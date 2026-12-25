@@ -1,0 +1,1 @@
+Initial release of Suzaku Clipper for Safari on macOS with drag-and-drop capture, batch media save, area/visible/full-page screenshots, and zero-config local Suzaku Desktop auto-detection.
