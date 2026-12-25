@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0c0b0e">
-  <title>Suzaku — Local-First Visual Library &amp; Reference Studio in Rust</title>
-  <meta name="description" content="Named after Suzaku (朱雀, Japanese for the Vermilion Bird / Phoenix), Suzaku is a local-first visual library and reference studio built in Rust for 1.5M+ files. Non-destructive Eagle .library adoption, PureRef-style moodboards, local WD3 AI tagging, browser clipper (Chrome, Firefox, Edge &amp; Safari), and native iOS &amp; Android apps.">
+  <title>Suzaku — Fast Local-First Media Organizer, Viewer &amp; Visual Library in Rust</title>
+  <meta name="description" content="Named after Suzaku (朱雀, Japanese for the Vermilion Bird / Phoenix), Suzaku is a fast, local-first media organizer, viewer, and visual library built in Rust for large libraries (1M+ files) and better local-first AI capabilities. Non-destructive Eagle .library adoption, PureRef-style moodboards, browser clipper (Chrome, Firefox, Edge &amp; Safari), and native iOS &amp; Android apps.">
   <link rel="canonical" href="https://fredddi43.github.io/suzaku/">
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" media="(prefers-color-scheme: light)">
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-dark-32.png" media="(prefers-color-scheme: dark)">
@@ -122,11 +122,18 @@
       <a href="#clipper">Browser Clipper</a>
       <a href="#mobile">Mobile Companion</a>
       <a href="#downloads">Downloads</a>
+      <a href="#contribute">Contribute / Issues</a>
       <a href="./plugins.html">Plugins</a>
       <a href="./privacy.html">Privacy Policy</a>
       <div class="mobile-nav-drawer-actions">
-        <a class="btn btn-outline btn-sm" href="https://github.com/Fredddi43/suzaku" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a class="btn btn-primary btn-sm" href="#demo" data-action="jump-demo">Try Live Demo</a>
+        <a class="gh-star-btn mobile-drawer-gh" href="https://github.com/Fredddi43/suzaku" target="_blank" rel="noopener noreferrer" aria-label="Suzaku on GitHub">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2.5a9.5 9.5 0 0 0-3 18.5c.48.09.65-.2.65-.46v-1.7c-2.66.58-3.22-1.13-3.22-1.13-.44-1.1-1.06-1.4-1.06-1.4-.87-.59.06-.58.06-.58.96.07 1.47.99 1.47.99.85 1.46 2.24 1.04 2.79.8.09-.62.34-1.04.61-1.28-2.12-.24-4.36-1.06-4.36-4.72 0-1.04.37-1.9.98-2.56-.1-.24-.43-1.22.09-2.53 0 0 .8-.26 2.62.98a9.1 9.1 0 0 1 4.78 0c1.82-1.24 2.62-.98 2.62-.98.52 1.31.19 2.29.09 2.53.61.66.98 1.52.98 2.56 0 3.67-2.24 4.48-4.38 4.71.35.3.65.89.65 1.79v2.66c0 .26.17.56.66.46A9.5 9.5 0 0 0 12 2.5Z"/>
+          </svg>
+          <span>GitHub</span>
+          <span class="gh-star-count" data-gh-stars hidden></span>
+        </a>
+        <a class="btn btn-primary btn-md" href="#downloads">Download Free</a>
       </div>
     </nav>
   </header>
@@ -139,19 +146,20 @@
       <div class="container hero-inner">
         <div class="section-kicker">
           <span class="kicker-dot" aria-hidden="true"></span>
-          <span>Local-First · Rust + GPU · Desktop, iOS, Android &amp; Clipper</span>
+          <span>Local-First Media Organizer &amp; Viewer · Rust + Local AI</span>
         </div>
 
         <h1 id="hero-heading" class="hero-headline">
-          Your entire visual archive,<br>
-          <em>effortless</em> at 1.5M+ files.
+          Media organizer &amp; visual library,<br>
+          <em>effortless</em> at 1M+ files.
         </h1>
 
         <p class="hero-lead">
           Named after <strong>Suzaku</strong> (<em>朱雀</em>, Japanese for the Vermilion Bird / Phoenix),
-          Suzaku is a free, open-source visual library and reference studio engineered in Rust.
-          Open your existing Eagle <code>.library</code> in place without lock-in, arrange PureRef-style moodboards,
-          auto-tag locally with WD3 ONNX, and carry your archive on native iOS &amp; Android.
+          Suzaku is a fast, free, open-source <strong>media organizer, viewer, and visual library</strong> built in Rust
+          primarily for <strong>large libraries (1M+ files)</strong> and <strong>better local-first AI capabilities</strong>.
+          Open your existing Eagle <code>.library</code> in place, run local WD3 ONNX tagging &amp; AI library tools offline,
+          arrange PureRef-style moodboards, and carry your archive on native iOS &amp; Android.
         </p>
 
         <div class="hero-ctas">
@@ -242,12 +250,12 @@
           <div>
             <span class="section-kicker">Why We Built Suzaku</span>
             <h2 id="why-heading" class="section-title">
-              Reference tools shouldn’t slow down, phone home, or <em>hold your files hostage.</em>
+              Built for massive media libraries and <em>local-first AI—without lock-in.</em>
             </h2>
             <p class="section-sub">
-              Artists, architects, and designers spend years curating visual libraries—only to hit Electron memory walls,
-              missing mobile apps, proprietary lock-in, or recurring subscriptions. We engineered Suzaku from scratch in Rust
-              so a million-file archive opens like a local sketchbook, works offline on every screen, and stays yours forever.
+              Most media organizers and visual libraries hit Electron memory walls once collections pass tens of thousands of files,
+              while locking AI tagging behind cloud subscriptions. We engineered Suzaku from scratch in Rust as a daily media organizer,
+              high-speed viewer, and visual library so 1M+ file archives stay fluid at 120 fps with better local-first AI on your own hardware.
             </p>
           </div>
 
@@ -300,80 +308,80 @@
                 <tbody>
                   <tr>
                     <th scope="row">Core Engine &amp; Footprint</th>
-                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Native Rust + GPU (~68 MB idle)</span></td>
-                    <td>Electron (Chromium + Node RAM)</td>
-                    <td>Native C++ (canvas only)</td>
-                    <td>Heavy desktop suite / catalog</td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Native Rust + GPU (~68 MB idle)</span></td>
+                    <td data-label="Eagle">Electron (Chromium + Node RAM)</td>
+                    <td data-label="PureRef">Native C++ (canvas only)</td>
+                    <td data-label="Lightroom / Bridge">Heavy desktop suite / catalog</td>
                   </tr>
                   <tr>
-                    <th scope="row">1.5M+ Asset Scale</th>
-                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> &lt;12 ms roaring-bitmap search</span></td>
-                    <td>Slows noticeably at huge libraries</td>
-                    <td>Per-board file limit</td>
-                    <td>Slows on large mixed-format libraries</td>
+                    <th scope="row">1M+ Asset Scale</th>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> &lt;12 ms roaring-bitmap search</span></td>
+                    <td data-label="Eagle">Slows noticeably at huge libraries</td>
+                    <td data-label="PureRef">Per-board file limit</td>
+                    <td data-label="Lightroom / Bridge">Slows on large mixed-format libraries</td>
                   </tr>
                   <tr>
                     <th scope="row">Eagle <code>.library</code> Compatibility</th>
-                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Non-destructive in-place adopt</span></td>
-                    <td>Native format</td>
-                    <td>None</td>
-                    <td>None</td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Non-destructive in-place adopt</span></td>
+                    <td data-label="Eagle">Native format</td>
+                    <td data-label="PureRef">None</td>
+                    <td data-label="Lightroom / Bridge">None</td>
                   </tr>
                   <tr>
                     <th scope="row">PureRef-Style Moodboards</th>
-                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Built-in (Desktop &amp; Mobile)</span></td>
-                    <td><span class="cmp-no">Not built-in</span></td>
-                    <td>Core specialty</td>
-                    <td><span class="cmp-no">None</span></td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Built-in (Desktop &amp; Mobile)</span></td>
+                    <td data-label="Eagle"><span class="cmp-no">Not built-in</span></td>
+                    <td data-label="PureRef">Core specialty</td>
+                    <td data-label="Lightroom / Bridge"><span class="cmp-no">None</span></td>
                   </tr>
                   <tr>
                     <th scope="row">Native iOS &amp; Android Apps</th>
-                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> LAN / Tailscale + Offline cache</span></td>
-                    <td><span class="cmp-no">No official mobile app</span></td>
-                    <td><span class="cmp-no">Desktop only</span></td>
-                    <td>Cloud subscription required</td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> LAN / Tailscale + Offline cache</span></td>
+                    <td data-label="Eagle"><span class="cmp-no">No official mobile app</span></td>
+                    <td data-label="PureRef"><span class="cmp-no">Desktop only</span></td>
+                    <td data-label="Lightroom / Bridge">Cloud subscription required</td>
                   </tr>
                   <tr>
                     <th scope="row">Browser Clipper</th>
-                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Chrome, Firefox, Edge &amp; Safari (macOS + iOS)</span></td>
-                    <td>Yes (Chrome / Firefox / Edge / Safari)</td>
-                    <td>Drag from browser</td>
-                    <td><span class="cmp-no">None</span></td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Chrome, Firefox, Edge &amp; Safari (macOS + iOS)</span></td>
+                    <td data-label="Eagle">Yes (Chrome / Firefox / Edge / Safari)</td>
+                    <td data-label="PureRef">Drag from browser</td>
+                    <td data-label="Lightroom / Bridge"><span class="cmp-no">None</span></td>
                   </tr>
                   <tr>
-                    <th scope="row">Local AI Auto-Tagging</th>
-                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Built-in WD3 ONNX (100% offline)</span></td>
-                    <td>Third-party plugin</td>
-                    <td><span class="cmp-no">None</span></td>
-                    <td>Cloud Sensei / proprietary</td>
+                    <th scope="row">Local-First AI Capabilities</th>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Local WD3 ONNX + Vision + AI Assistant (offline)</span></td>
+                    <td data-label="Eagle">Third-party plugin</td>
+                    <td data-label="PureRef"><span class="cmp-no">None</span></td>
+                    <td data-label="Lightroom / Bridge">Cloud Sensei / proprietary</td>
                   </tr>
                   <tr>
                     <th scope="row">Video Study &amp; A–B Repeat</th>
-                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> A–B loop, −1f/+1f step, scrub sheets</span></td>
-                    <td>Basic playback &amp; bookmarks</td>
-                    <td><span class="cmp-no">No video</span></td>
-                    <td>Basic preview</td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> A–B loop, −1f/+1f step, scrub sheets</span></td>
+                    <td data-label="Eagle">Basic playback &amp; bookmarks</td>
+                    <td data-label="PureRef"><span class="cmp-no">No video</span></td>
+                    <td data-label="Lightroom / Bridge">Basic preview</td>
                   </tr>
                   <tr>
                     <th scope="row">Locked Vaults &amp; Read-Only</th>
-                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Password vaults + Read-Only mode</span></td>
-                    <td>Folder password</td>
-                    <td><span class="cmp-no">None</span></td>
-                    <td><span class="cmp-no">None</span></td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Password vaults + Read-Only mode</span></td>
+                    <td data-label="Eagle">Folder password</td>
+                    <td data-label="PureRef"><span class="cmp-no">None</span></td>
+                    <td data-label="Lightroom / Bridge"><span class="cmp-no">None</span></td>
                   </tr>
                   <tr>
                     <th scope="row">Plugin Architecture</th>
-                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Sandboxed WASM + Themes + Hooks</span></td>
-                    <td>JS/Electron plugins</td>
-                    <td><span class="cmp-no">None</span></td>
-                    <td>Proprietary SDK</td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Sandboxed WASM + Themes + Hooks</span></td>
+                    <td data-label="Eagle">JS/Electron plugins</td>
+                    <td data-label="PureRef"><span class="cmp-no">None</span></td>
+                    <td data-label="Lightroom / Bridge">Proprietary SDK</td>
                   </tr>
                   <tr>
                     <th scope="row">License &amp; Pricing</th>
-                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Free &amp; Open Source (AGPL-3.0; optional $3.99 iOS App Store)</span></td>
-                    <td>Paid proprietary license</td>
-                    <td>Pay-what-you-want proprietary</td>
-                    <td>Monthly subscription / proprietary</td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Free &amp; Open Source (AGPL-3.0; optional $3.99 iOS App Store)</span></td>
+                    <td data-label="Eagle">Paid proprietary license</td>
+                    <td data-label="PureRef">Pay-what-you-want proprietary</td>
+                    <td data-label="Lightroom / Bridge">Monthly subscription / proprietary</td>
                   </tr>
                 </tbody>
               </table>
@@ -905,6 +913,59 @@
         </div>
       </div>
     </section>
+
+    <!-- Open Source Contribution Callout: Missing something? Open a PR or issue -->
+    <section id="contribute" class="section-tight contribute-section" aria-labelledby="contribute-heading">
+      <div class="container">
+        <div class="bezel-shell" data-reveal>
+          <div class="bezel-core contribute-card">
+            <div class="contribute-copy">
+              <span class="section-kicker">
+                <span class="kicker-dot" aria-hidden="true"></span>
+                <span>Open Source · Built in the Open</span>
+              </span>
+              <h2 id="contribute-heading" class="section-title contribute-title">
+                Missing something? <em>Open a PR or issue.</em>
+              </h2>
+              <p class="section-sub">
+                Need a file format, a local AI workflow, a viewer shortcut, or a plugin hook? Found a bug or already have a fix ready?
+                Suzaku is AGPL-3.0 open source—file a feature request or bug report, or send a pull request directly on GitHub.
+              </p>
+            </div>
+
+            <div class="contribute-actions">
+              <a
+                class="btn btn-primary btn-lg"
+                href="https://github.com/Fredddi43/suzaku/issues/new"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span>Open an Issue</span>
+                <span class="btn-orb" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M9 7h8v8"/></svg>
+                </span>
+              </a>
+              <a
+                class="btn btn-glass btn-lg btn-no-orb"
+                href="https://github.com/Fredddi43/suzaku/pulls"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span>Open a Pull Request</span>
+              </a>
+              <a
+                class="btn btn-outline btn-lg btn-no-orb"
+                href="https://github.com/Fredddi43/suzaku/blob/main/CONTRIBUTING.md"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span>Contributing Guide</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <!-- Footer -->
@@ -921,7 +982,7 @@
             <span class="agpl-badge">AGPL-3.0-only Open Source</span>
           </div>
           <p class="footer-tagline">
-            Local-first visual library &amp; reference studio crafted in Rust for artists, designers, architects, and researchers.
+            Fast, local-first media organizer, viewer, and visual library crafted in Rust for large libraries (1M+ files) and local-first AI.
           </p>
         </div>
 

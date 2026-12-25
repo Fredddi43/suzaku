@@ -118,13 +118,22 @@ function activeViewTitle(engine) {
   return 'All Items';
 }
 
-export function mountSuzakuDemo(mountEl, { onToast = () => {} } = {}) {
+export function mountSuzakuDemo(mountEl, { onToast = () => {}, getViewportWidth = null } = {}) {
   const engine = createDemoEngine();
   const state = engine.state;
+
+  function isNarrowDrawerViewport() {
+    if (typeof getViewportWidth === 'function') return getViewportWidth() <= 1080;
+    return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 1080;
+  }
 
   // Match initial page theme if running in browser
   if (typeof document !== 'undefined' && document.documentElement?.dataset?.pageTheme) {
     state.theme = document.documentElement.dataset.pageTheme === 'light' ? 'light' : 'dark';
+  }
+  // On mobile & tablet viewports matching @media (max-width: 1080px), start with Inspector closed so the gallery is immediately visible
+  if (isNarrowDrawerViewport()) {
+    state.inspectorOpen = false;
   }
 
   let activeModal = null; // null | 'vault' | 'smart-folder' | 'shortcuts'
@@ -160,6 +169,13 @@ export function mountSuzakuDemo(mountEl, { onToast = () => {} } = {}) {
 
     return `
       <aside class="d-sidebar" aria-label="Library navigation">
+        <div class="d-sidebar-mobile-head">
+          <span class="d-lib-brand">
+            <img src="${iconSrc}" alt="" width="18" height="18">
+            <span>Folders &amp; Views</span>
+          </span>
+          <button type="button" class="d-icon-btn bordered" data-cmd="close-drawers" aria-label="Close folders menu">×</button>
+        </div>
         <div class="d-sidebar-top">
           <button type="button" class="d-jump-box" data-cmd="focus-search">
             <span>Search or jump…</span>
@@ -778,10 +794,10 @@ export function mountSuzakuDemo(mountEl, { onToast = () => {} } = {}) {
             <button type="button" id="sz-tab-desktop" class="d-device-tab" role="tab" aria-selected="${state.deviceMode === 'desktop'}" aria-controls="sz-tabpanel-desktop" data-device="desktop">Desktop</button>
             <button type="button" id="sz-tab-mobile" class="d-device-tab" role="tab" aria-selected="${state.deviceMode === 'mobile'}" aria-controls="sz-tabpanel-mobile" data-device="mobile">iOS</button>
           </div>
-          <button type="button" class="d-icon-btn ${state.displayMode === 'justified' ? 'is-active' : ''}" data-cmd="cycle-layout" title="Switch Justified / Grid layout">${state.displayMode === 'justified' ? 'Justified' : 'Grid'}</button>
+          <button type="button" class="d-icon-btn d-layout-btn ${state.displayMode === 'justified' ? 'is-active' : ''}" data-cmd="cycle-layout" title="Switch Justified / Grid layout">${state.displayMode === 'justified' ? 'Justified' : 'Grid'}</button>
           <button type="button" class="d-icon-btn" data-cmd="toggle-demo-theme" aria-label="Toggle demo Light or Dark theme" title="Toggle Demo Theme">${state.theme === 'dark' ? '☀' : '☾'}</button>
-          <button type="button" class="d-icon-btn ${state.shortcutsEnabled ? 'is-active' : ''}" data-cmd="toggle-shortcuts" data-focus-key="titlebar-shortcuts" aria-pressed="${state.shortcutsEnabled}" title="Single-key shortcuts">Keys</button>
-          <button type="button" class="d-icon-btn" data-cmd="open-shortcuts" aria-label="Show keyboard shortcuts" title="Keyboard shortcuts">?</button>
+          <button type="button" class="d-icon-btn d-desktop-only-ctl ${state.shortcutsEnabled ? 'is-active' : ''}" data-cmd="toggle-shortcuts" data-focus-key="titlebar-shortcuts" aria-pressed="${state.shortcutsEnabled}" title="Single-key shortcuts">Keys</button>
+          <button type="button" class="d-icon-btn d-desktop-only-ctl" data-cmd="open-shortcuts" aria-label="Show keyboard shortcuts" title="Keyboard shortcuts">?</button>
           <button type="button" class="d-icon-btn ${state.inspectorOpen ? 'is-active' : ''}" data-cmd="toggle-inspector" aria-pressed="${state.inspectorOpen}" title="Toggle Info Inspector">Info</button>
           <button type="button" class="d-icon-btn" data-cmd="toggle-fullscreen" aria-label="${state.fullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}">${state.fullscreen ? '⤡' : '⤢'}</button>
         </div>
@@ -789,6 +805,7 @@ export function mountSuzakuDemo(mountEl, { onToast = () => {} } = {}) {
 
       <div id="sz-tabpanel-desktop" role="tabpanel" aria-labelledby="sz-tab-desktop" ${state.deviceMode !== 'desktop' ? 'hidden' : ''} style="display:${state.deviceMode === 'desktop' ? 'flex' : 'none'};flex:1 1 auto;min-height:0;">
         <div class="${workspaceClasses}" style="width:100%;">
+          <div class="d-drawer-scrim" data-cmd="close-drawers" aria-hidden="true"></div>
           ${renderSidebar(counts)}
           <div class="d-main">
             ${
@@ -802,8 +819,12 @@ export function mountSuzakuDemo(mountEl, { onToast = () => {} } = {}) {
                 `
             }
             <div class="d-statusbar">
-              <span>${items.length} items · ${state.selectedIds.length} selected${selectedItem ? ` · ${escapeHtml(selectedItem.name)} · ${selectedItem.width} × ${selectedItem.height}` : ''}</span>
-              <span>${state.displayMode === 'justified' ? 'Justified' : 'Grid'} · Studio.library</span>
+              <span class="d-statusbar-text">${items.length} items · ${state.selectedIds.length} selected${selectedItem ? ` · ${escapeHtml(selectedItem.name)}` : ''}</span>
+              <span class="d-statusbar-meta">${state.displayMode === 'justified' ? 'Justified' : 'Grid'} · Studio.library</span>
+              <div class="d-statusbar-mobile-actions">
+                <button type="button" class="d-icon-btn bordered" data-cmd="open-viewer" ${selectedItem ? '' : 'disabled'}>View</button>
+                <button type="button" class="d-icon-btn bordered ${state.inspectorOpen ? 'is-active' : ''}" data-cmd="toggle-inspector" aria-pressed="${state.inspectorOpen}">Info</button>
+              </div>
             </div>
           </div>
           ${renderInspector(items)}
@@ -889,6 +910,14 @@ export function mountSuzakuDemo(mountEl, { onToast = () => {} } = {}) {
       } else if (state.viewer.open) {
         state.viewer.open = false;
         render();
+      } else if (state.sidebarOpen) {
+        state.sidebarOpen = false;
+        render();
+        mountEl.querySelector?.('[data-cmd="toggle-sidebar"]')?.focus?.();
+      } else if (state.inspectorOpen && isNarrowDrawerViewport()) {
+        state.inspectorOpen = false;
+        render();
+        mountEl.querySelector?.('[data-cmd="toggle-inspector"]')?.focus?.();
       } else if (state.fullscreen) {
         state.fullscreen = false;
         render();
@@ -1101,10 +1130,28 @@ export function mountSuzakuDemo(mountEl, { onToast = () => {} } = {}) {
       switch (cmd) {
         case 'toggle-sidebar':
           state.sidebarOpen = !state.sidebarOpen;
+          if (state.sidebarOpen && isNarrowDrawerViewport()) {
+            state.inspectorOpen = false;
+          }
           break;
         case 'toggle-inspector':
           state.inspectorOpen = !state.inspectorOpen;
+          if (state.inspectorOpen && isNarrowDrawerViewport()) {
+            state.sidebarOpen = false;
+          }
           break;
+        case 'close-drawers': {
+          const hadSidebar = state.sidebarOpen;
+          const hadNarrowInspector = state.inspectorOpen && isNarrowDrawerViewport();
+          state.sidebarOpen = false;
+          if (hadNarrowInspector) {
+            state.inspectorOpen = false;
+          }
+          render();
+          if (hadSidebar) mountEl.querySelector?.('[data-cmd="toggle-sidebar"]')?.focus?.();
+          else if (hadNarrowInspector) mountEl.querySelector?.('[data-cmd="toggle-inspector"]')?.focus?.();
+          return;
+        }
         case 'toggle-demo-theme':
           themeUserOverridden = true;
           state.theme = state.theme === 'dark' ? 'light' : 'dark';
