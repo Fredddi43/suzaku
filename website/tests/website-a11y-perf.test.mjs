@@ -1109,4 +1109,124 @@ test('hero/header copy explains Suzaku name without A-B repeat mention, and pric
   // Accurate iOS App Store $3.99 one-time pricing & free macOS Safari Clipper copy
   assert.ok(indexHtml.includes('$3.99 one-time'), 'index.html should note $3.99 one-time iOS App Store pricing');
   assert.ok(indexHtml.includes('Safari (macOS Free &amp; iOS)'), 'index.html should highlight free macOS Safari Clipper & iOS Safari');
+
+  // Positioning highlights media organizer, viewer, visual library, 1M+ large libraries, and local-first AI
+  assert.match(heroLead, /media organizer/i, 'hero lead should highlight media organizer positioning');
+  assert.match(heroLead, /viewer/i, 'hero lead should highlight viewer positioning');
+  assert.match(heroLead, /visual library/i, 'hero lead should highlight visual library positioning');
+  assert.match(heroLead, /1M\+\s*files/i, 'hero lead should highlight large libraries (1M+ files)');
+  assert.match(heroLead, /local-first AI/i, 'hero lead should highlight local-first AI capabilities');
+});
+
+test('mobile overhaul: responsive layout rules, comparison cards, demo mobile drawers, and contribution callout', () => {
+  const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
+  const pluginsHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'plugins.html'), 'utf8');
+  const privacyHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'privacy.html'), 'utf8');
+  const stylesCss = fs.readFileSync(path.join(WEBSITE_DIR, 'styles.css'), 'utf8');
+  const pluginsCss = fs.readFileSync(path.join(WEBSITE_DIR, 'src/plugins-directory.css'), 'utf8');
+  const demoUi = fs.readFileSync(path.join(WEBSITE_DIR, 'src/demo-ui.mjs'), 'utf8');
+
+  // 1. Global img height: auto prevents aspect-ratio distortion on mobile viewports
+  assert.match(stylesCss, /\bimg\s*\{\s*height:\s*auto;\s*\}/, 'styles.css must set img { height: auto; }');
+
+  // 2. Mobile nav drawer carries GitHub star counter on all 3 pages and uses >=44px tap targets
+  for (const [name, html] of [
+    ['index.html', indexHtml],
+    ['plugins.html', pluginsHtml],
+    ['privacy.html', privacyHtml],
+  ]) {
+    const drawer = html.match(/<nav id="mobile-nav-drawer"[\s\S]*?<\/nav>/)?.[0] ?? '';
+    assert.ok(drawer.includes('data-gh-stars'), `${name} mobile nav drawer should expose live GitHub star badge`);
+  }
+  assert.match(stylesCss, /\.mobile-nav-drawer\s*>\s*a\s*\{[\s\S]*?min-height:\s*44px;/);
+  assert.match(pluginsCss, /\.mobile-nav-drawer\s*>\s*a\s*\{[\s\S]*?min-height:\s*44px;/);
+
+  // 3. Comparison table exposes data-label attributes on every <td> and stacks cleanly on <=720px
+  const tbody = indexHtml.match(/<table class="compare-table">[\s\S]*?<tbody>([\s\S]*?)<\/tbody>/)?.[1] ?? '';
+  const tdMatches = [...tbody.matchAll(/<td\b[^>]*>/g)];
+  assert.ok(tdMatches.length >= 40, 'expected comparison table cells');
+  for (const m of tdMatches) {
+    assert.ok(m[0].includes('data-label="'), `comparison table cell missing data-label: ${m[0]}`);
+  }
+  assert.ok(stylesCss.includes('content: attr(data-label);'), 'styles.css must render data-label cards on mobile');
+
+  // 4. Interactive demo mobile ergonomics: closes inspector by default at <=1080px, 2-col grid, scrim, visibility:hidden off-screen
+  assert.ok(demoUi.includes('window.innerWidth <= 1080'), 'demo-ui.mjs should align initial inspectorOpen=false with <=1080px breakpoint');
+  assert.ok(demoUi.includes('data-cmd="close-drawers"'), 'demo-ui.mjs should wire close-drawers scrim/button');
+  assert.ok(stylesCss.includes('grid-template-columns: repeat(2, minmax(0, 1fr));'), 'styles.css should render 2-column gallery on mobile');
+
+  const media1080 = stylesCss.match(/@media\s*\(max-width:\s*1080px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+  assert.match(
+    media1080,
+    /\.desktop-workspace\.inspector-closed\s+\.d-inspector\s*\{[\s\S]*?visibility:\s*hidden;[\s\S]*?pointer-events:\s*none;/,
+    'closed off-screen .d-inspector at <=1080px must set visibility: hidden and pointer-events: none',
+  );
+  const media720 = stylesCss.match(/@media\s*\(max-width:\s*720px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+  assert.match(
+    media720,
+    /\.desktop-workspace\s+\.d-sidebar\s*\{[\s\S]*?visibility:\s*hidden;[\s\S]*?pointer-events:\s*none;/,
+    'closed off-screen .d-sidebar at <=720px must set visibility: hidden and pointer-events: none',
+  );
+  assert.match(
+    media720,
+    /\.desktop-workspace\.sidebar-drawer-open\s+\.d-sidebar\s*\{[\s\S]*?visibility:\s*visible;[\s\S]*?pointer-events:\s*auto;/,
+    'open .d-sidebar at <=720px must restore visibility: visible and pointer-events: auto',
+  );
+
+  // Verify Escape dismisses open slide-over drawers and restores focus to triggering toggle button (before exiting fullscreen)
+  const focusedButtons = [];
+  const sidebarToggleBtn = { focus: () => focusedButtons.push('toggle-sidebar') };
+  const inspectorToggleBtn = { focus: () => focusedButtons.push('toggle-inspector') };
+  const fakeMount = {
+    dataset: {},
+    innerHTML: '',
+    classList: { toggle() {} },
+    addEventListener() {},
+    querySelector: (sel) => {
+      if (sel === '[data-cmd="toggle-sidebar"]') return sidebarToggleBtn;
+      if (sel === '[data-cmd="toggle-inspector"]') return inspectorToggleBtn;
+      return null;
+    },
+    contains: () => false,
+  };
+  const narrowDemo = mountSuzakuDemo(fakeMount, { getViewportWidth: () => 1024 });
+  assert.equal(narrowDemo.engine.state.inspectorOpen, false, 'inspector must start closed at 1024px');
+
+  narrowDemo.engine.state.fullscreen = true;
+  narrowDemo.engine.state.sidebarOpen = true;
+  narrowDemo.handleMountKeydown({ key: 'Escape', ctrlKey: false, metaKey: false, altKey: false });
+  assert.equal(narrowDemo.engine.state.sidebarOpen, false, 'Escape should close open sidebar drawer');
+  assert.equal(narrowDemo.engine.state.fullscreen, true, 'Escape should dismiss drawer before exiting fullscreen');
+  assert.equal(focusedButtons.at(-1), 'toggle-sidebar', 'Escape closing sidebar should restore focus to sidebar toggle');
+
+  narrowDemo.engine.state.inspectorOpen = true;
+  narrowDemo.handleMountKeydown({ key: 'Escape', ctrlKey: false, metaKey: false, altKey: false });
+  assert.equal(narrowDemo.engine.state.inspectorOpen, false, 'Escape should close open inspector drawer on <=1080px');
+  assert.equal(narrowDemo.engine.state.fullscreen, true, 'Escape should dismiss inspector drawer before exiting fullscreen');
+  assert.equal(focusedButtons.at(-1), 'toggle-inspector', 'Escape closing inspector should restore focus to inspector toggle');
+
+  // 5. Plugins directory mobile SVG & 1220px navbar breakpoint
+  assert.match(pluginsCss, /\.source-feed-note\s+svg\s*\{[\s\S]*?flex-shrink:\s*0;/);
+  assert.ok(stylesCss.includes('@media (max-width: 1220px)'), 'styles.css must switch navbar to mobile drawer at <=1220px');
+  assert.ok(pluginsCss.includes('@media (max-width: 1220px)'), 'plugins-directory.css must switch navbar to mobile drawer at <=1220px');
+
+  // 6. Prominent "Missing something? Open a PR or issue" section with exact href matching
+  const contributeSection = indexHtml.match(/<section id="contribute"[\s\S]*?<\/section>/)?.[0] ?? '';
+  assert.ok(contributeSection.includes('Missing something?'), 'index.html missing "Missing something?" section');
+  assert.ok(contributeSection.includes('Open a PR or issue'), 'index.html missing "Open a PR or issue" copy');
+  const contributeHrefs = new Set(
+    [...contributeSection.matchAll(/href="([^"]+)"/g)].map((m) => m[1]),
+  );
+  assert.ok(
+    contributeHrefs.has('https://github.com/Fredddi43/suzaku/issues/new'),
+    'contribute section must link to GitHub new issue URL',
+  );
+  assert.ok(
+    contributeHrefs.has('https://github.com/Fredddi43/suzaku/pulls'),
+    'contribute section must link to GitHub pull requests URL',
+  );
+  assert.ok(
+    contributeHrefs.has('https://github.com/Fredddi43/suzaku/blob/main/CONTRIBUTING.md'),
+    'contribute section must link to CONTRIBUTING.md',
+  );
 });
