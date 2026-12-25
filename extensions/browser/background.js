@@ -1,0 +1,808 @@
+import {
+  MIN_CAPTURE_INTERVAL_MS,
+  buildScreenshotName,
+  computeCropRect,
+  computeScrollStitchPlan,
+  computeVisibleOutputSize,
+  resolveStitchSlice,
+  screenshotMimeAndQuality,
+} from "./lib/capture-math.js";
+import { SuzakuApiError, resolveClientForSettings } from "./lib/client.js";
+import { getMessagesForLanguage } from "./lib/i18n.js";
+import { normalizeScannedMedia, parseSrcsetBestUrl } from "./lib/page-scanner.js";
+import {
+  COMMAND_NAME_TO_ACTION,
+  buildDebugReport,
+  flattenFolderTree,
+  inferItemName,
+  isPregrantedServerUrl,
+  orderFoldersForQuickDrop,
+  parseTagsInput,
+  pickContentSettings,
+  recordRecentFolderId,
+  redactSecret,
+  sanitizeServerUrlForDebug,
+  sanitizeUrlForLog,
+  serverOriginMatchPattern,
+} from "./lib/suzaku-core.js";
+import {
+  captureVisibleTab,
+  captureVisibleTabThumbnail,
+  createContextMenuItem,
+  ext,
+  getActiveTab,
+  getBrowserCommands,
+  hasOriginPermission,
+  loadConnectionStatus,
+  loadDiagnosticLogs,
+  loadSettings,
+  openShortcutsPage,
+  recordDiagnosticLog,
+  removeAllContextMenus,
+  saveConnectionStatus,
+  saveSettings,
+  sendMessageToTab,
+  showNotification,
+} from "./lib/webext.js";
+
+const MENU_IDS = Object.freeze({
+  IMAGE: "suzaku-save-image",
+  VIDEO: "suzaku-save-video",
+  BOOKMARK: "suzaku-save-bookmark",
+});
+
+const MENU_DEFINITIONS = Object.freeze([
+  {
+    id: MENU_IDS.IMAGE,
+    title: "Save Image to Suzaku",
+    contexts: ["image"],
+  },
+  {
+    id: MENU_IDS.VIDEO,
+    title: "Save Video to Suzaku",
+    contexts: ["video"],
+  },
+  {
+    id: MENU_IDS.BOOKMARK,
+    title: "Save Page Bookmark to Suzaku",
+    contexts: ["page", "frame", "selection", "link", "image", "video"],
+  },
+]);
+
+let menuRegistrationChain = Promise.resolve();
+let lastCaptureTimestampMs = 0;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Calls `captureVisibleTab` while respecting Chromium's `MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND`
+ * quota (2 calls/sec). Spaces consecutive captures by at least `MIN_CAPTURE_INTERVAL_MS` and
+ * retries once if a quota error still occurs.
+ */
+async function captureVisibleTabPaced(windowId, options) {
+  const now = Date.now();
+  const elapsed = now - lastCaptureTimestampMs;
+  if (lastCaptureTimestampMs > 0 && elapsed < MIN_CAPTURE_INTERVAL_MS) {
+    await sleep(MIN_CAPTURE_INTERVAL_MS - elapsed);
+  }
+  try {
+    lastCaptureTimestampMs = Date.now();
+    return await captureVisibleTab(windowId, options);
+  } catch (error) {
+    const msg = String(error?.message || "");
+    if (/MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|quota/i.test(msg)) {
+      await sleep(600);
+      lastCaptureTimestampMs = Date.now();
+      return await captureVisibleTab(windowId, options);
+    }
+    throw error;
+  }
+}
+
+async function performRegisterContextMenus() {
+  if (!ext.contextMenus) {
+    return;
+  }
+  await removeAllContextMenus();
+  for (const def of MENU_DEFINITIONS) {
+    await createContextMenuItem(def);
+  }
+}
+
+function registerContextMenus() {
+  menuRegistrationChain = menuRegistrationChain.then(
+    () => performRegisterContextMenus(),
+    () => performRegisterContextMenus(),
+  );
+  return menuRegistrationChain;
+}
+
+async function resolveConnection(settings) {
+  if (settings.connectionMode === "remote") {
+    if (!isPregrantedServerUrl(settings.serverUrl)) {
+      const pattern = serverOriginMatchPattern(settings.serverUrl);
+      const granted = await hasOriginPermission(pattern);
+      if (!granted) {
+        throw new SuzakuApiError(`Host permission required for ${pattern}.`, {
+          status: 0,
+          code: "PERMISSION_REQUIRED",
+        });
+      }
+    }
+    if (!settings.token.trim()) {
+      throw new SuzakuApiError("Bearer token is required for remote servers.", {
+        status: 401,
+        code: "AUTH_REQUIRED",
+      });
+    }
+  }
+  return resolveClientForSettings(settings);
+}
+
+async function notifyTabOrBrowser(tabId, { tone = "ok", title = "Suzaku Clipper", message }) {
+  if (typeof tabId === "number") {
+    try {
+      await sendMessageToTab(tabId, {
+        type: "suzaku:toast",
+        tone,
+        message,
+      });
+      return;
+    } catch {
+      // Fall back to system notification on restricted pages.
+    }
+  }
+  await showNotification(title, message);
+}
+
+async function fetchMediaViaTab(tabId, url) {
+  if (typeof tabId !== "number" || !url || url.toLowerCase().startsWith("data:")) {
+    return null;
+  }
+  try {
+    const resp = await sendMessageToTab(tabId, {
+      type: "suzaku:fetch-media-data-url",
+      url,
+    });
+    if (resp && resp.ok && typeof resp.dataUrl === "string" && resp.dataUrl.startsWith("data:")) {
+      return resp.dataUrl;
+    }
+  } catch {
+    // Fallback to direct daemon fetch if tab fetch fails.
+  }
+  return null;
+}
+
+async function performCheckConnection({ forContentScript = false } = {}) {
+  const settings = await loadSettings();
+  const safeSettings = forContentScript ? pickContentSettings(settings) : settings;
+  const checkedAt = new Date().toISOString();
+  try {
+    const resolved = await resolveConnection(settings);
+    const [libraryInfo, rawFolders] = await Promise.all([
+      resolved.client.getLibraryInfo(),
+      resolved.client.listFolders(),
+    ]);
+    const flattened = flattenFolderTree(rawFolders);
+    const libraryName = libraryInfo.discoveryName || libraryInfo.name || "Library";
+    const status = {
+      connected: true,
+      mode: resolved.mode,
+      serverUrl: sanitizeServerUrlForDebug(resolved.serverUrl),
+      libraryName,
+      daemonVersion: resolved.health?.version || null,
+      lastCheckedAt: checkedAt,
+      lastError: null,
+    };
+    await saveConnectionStatus(status);
+    const reply = {
+      ok: true,
+      mode: resolved.mode,
+      health: resolved.health,
+      libraryInfo,
+      folders: flattened,
+      quickFolders: orderFoldersForQuickDrop(flattened, settings.recentFolderIds, settings.folderId),
+      settings: safeSettings,
+    };
+    if (!forContentScript) {
+      reply.serverUrl = resolved.serverUrl;
+    }
+    return reply;
+  } catch (error) {
+    const safeError = redactSecret(error?.message || "Connection failed.", settings.token);
+    const status = {
+      connected: false,
+      mode: settings.connectionMode,
+      serverUrl:
+        settings.connectionMode === "remote"
+          ? sanitizeServerUrlForDebug(settings.serverUrl)
+          : "http://127.0.0.1:47120",
+      libraryName: null,
+      daemonVersion: null,
+      lastCheckedAt: checkedAt,
+      lastError: safeError,
+    };
+    await saveConnectionStatus(status);
+    await recordDiagnosticLog(
+      { level: "warn", event: "connection.check_failed", detail: safeError },
+      settings.token,
+    );
+    return {
+      ok: false,
+      code: error instanceof SuzakuApiError ? error.code : "ERROR",
+      status: error instanceof SuzakuApiError ? error.status : 0,
+      error: safeError,
+      settings: safeSettings,
+    };
+  }
+}
+
+async function performCreateFolder({ folderName, parent }) {
+  const settings = await loadSettings();
+  try {
+    const resolved = await resolveConnection(settings);
+    const created = await resolved.client.createFolder({ folderName, parent });
+    const recentFolderIds = recordRecentFolderId(settings.recentFolderIds, String(created.id));
+    await saveSettings({ recentFolderIds });
+    const rawFolders = await resolved.client.listFolders();
+    const flattened = flattenFolderTree(rawFolders);
+    await recordDiagnosticLog(
+      { level: "info", event: "folder.create", detail: `Created folder ${created.name}` },
+      settings.token,
+    );
+    return {
+      ok: true,
+      folder: created,
+      folders: flattened,
+      quickFolders: orderFoldersForQuickDrop(flattened, recentFolderIds, settings.folderId),
+    };
+  } catch (error) {
+    const message = redactSecret(error?.message || "Failed to create folder.", settings.token);
+    await recordDiagnosticLog(
+      { level: "error", event: "folder.create_failed", detail: message },
+      settings.token,
+    );
+    return {
+      ok: false,
+      code: error instanceof SuzakuApiError ? error.code : "ERROR",
+      error: message,
+    };
+  }
+}
+
+async function performSaveMedia(payload, tabId) {
+  const settings = await loadSettings();
+  try {
+    const resolved = await resolveConnection(settings);
+    let captureUrl = payload.url;
+    if (typeof payload.srcset === "string" && payload.srcset.trim()) {
+      const bestFromSrcset = parseSrcsetBestUrl(payload.srcset, payload.website || "");
+      if (bestFromSrcset) {
+        captureUrl = bestFromSrcset;
+      }
+    }
+    const isAlreadyDataUrl =
+      typeof captureUrl === "string" && captureUrl.slice(0, 5).toLowerCase() === "data:";
+    const inferredName = inferItemName(captureUrl, payload.name || "");
+
+    // Never route video payloads through in-browser base64 encoding; match performBatchSave.
+    if (
+      !isAlreadyDataUrl &&
+      !payload.skipBrowserDownload &&
+      payload.kind !== "video" &&
+      settings.downloadViaBrowser
+    ) {
+      const dataUrl = await fetchMediaViaTab(tabId, captureUrl);
+      if (dataUrl) {
+        captureUrl = dataUrl;
+      }
+    }
+
+    const tags =
+      payload.tags !== undefined ? parseTagsInput(payload.tags) : parseTagsInput(settings.defaultTags);
+    const folderId =
+      payload.folderId !== undefined ? payload.folderId || undefined : settings.folderId || undefined;
+
+    const data = await resolved.client.addFromUrl({
+      url: captureUrl,
+      name: inferredName,
+      website: payload.website || "",
+      referer: payload.referer || payload.website || "",
+      tags,
+      folderId,
+      star: Number.isInteger(payload.star) ? payload.star : undefined,
+      annotation: typeof payload.annotation === "string" ? payload.annotation : undefined,
+    });
+
+    if (folderId) {
+      const recentFolderIds = recordRecentFolderId(settings.recentFolderIds, folderId);
+      await saveSettings({ recentFolderIds });
+    }
+    await recordDiagnosticLog(
+      {
+        level: "info",
+        event: "capture.media",
+        detail: `${inferredName} (${data?.duplicate ? "duplicate" : "saved"})`,
+      },
+      settings.token,
+    );
+    return { ok: true, data };
+  } catch (error) {
+    const message = redactSecret(error?.message || "Capture failed.", settings.token);
+    await recordDiagnosticLog(
+      { level: "error", event: "capture.media_failed", detail: message },
+      settings.token,
+    );
+    return {
+      ok: false,
+      code: error instanceof SuzakuApiError ? error.code : "ERROR",
+      status: error instanceof SuzakuApiError ? error.status : 0,
+      error: message,
+    };
+  }
+}
+
+async function performSaveBookmark(payload = {}) {
+  const settings = await loadSettings();
+  try {
+    const resolved = await resolveConnection(settings);
+    let tab = null;
+    if (!payload.url || typeof payload.windowId !== "number") {
+      tab = await getActiveTab();
+    }
+    const pageUrl = payload.url || tab?.url || "";
+    if (!pageUrl) {
+      throw new Error("This tab does not have a bookmarkable URL.");
+    }
+    const windowId = typeof payload.windowId === "number" ? payload.windowId : tab?.windowId;
+    const thumbnail =
+      typeof windowId === "number" ? await captureVisibleTabThumbnail(windowId) : null;
+    const tags =
+      payload.tags !== undefined ? parseTagsInput(payload.tags) : parseTagsInput(settings.defaultTags);
+    const folderId =
+      payload.folderId !== undefined ? payload.folderId || undefined : settings.folderId || undefined;
+
+    const data = await resolved.client.addBookmark({
+      url: pageUrl,
+      name: payload.name || tab?.title || "",
+      base64: thumbnail ?? undefined,
+      tags,
+      folderId,
+      star: Number.isInteger(payload.star) ? payload.star : undefined,
+      annotation: typeof payload.annotation === "string" ? payload.annotation : undefined,
+    });
+
+    if (folderId) {
+      const recentFolderIds = recordRecentFolderId(settings.recentFolderIds, folderId);
+      await saveSettings({ recentFolderIds });
+    }
+    await recordDiagnosticLog(
+      {
+        level: "info",
+        event: "capture.bookmark",
+        detail: `${sanitizeUrlForLog(pageUrl)} (${data?.duplicate ? "duplicate" : "saved"})`,
+      },
+      settings.token,
+    );
+    return { ok: true, data, pageUrl, title: payload.name || tab?.title || "" };
+  } catch (error) {
+    const message = redactSecret(error?.message || "Failed to save bookmark.", settings.token);
+    await recordDiagnosticLog(
+      { level: "error", event: "capture.bookmark_failed", detail: message },
+      settings.token,
+    );
+    return {
+      ok: false,
+      code: error instanceof SuzakuApiError ? error.code : "ERROR",
+      status: error instanceof SuzakuApiError ? error.status : 0,
+      error: message,
+    };
+  }
+}
+
+async function performBatchSave(payload, tabId) {
+  const settings = await loadSettings();
+  try {
+    const resolved = await resolveConnection(settings);
+    const useBrowserDownload =
+      payload.downloadViaBrowser !== undefined
+        ? Boolean(payload.downloadViaBrowser)
+        : settings.downloadViaBrowser;
+    const tags =
+      payload.tags !== undefined ? parseTagsInput(payload.tags) : parseTagsInput(settings.defaultTags);
+    const folderId =
+      payload.folderId !== undefined ? payload.folderId || undefined : settings.folderId || undefined;
+
+    const preparedItems = [];
+    for (const item of payload.items || []) {
+      let url = item.url;
+      const name = inferItemName(url, item.name || "");
+      const isData = typeof url === "string" && url.slice(0, 5).toLowerCase() === "data:";
+      if (useBrowserDownload && !isData && item.kind !== "video" && typeof tabId === "number") {
+        const fetchedDataUrl = await fetchMediaViaTab(tabId, url);
+        if (fetchedDataUrl) {
+          url = fetchedDataUrl;
+        }
+      }
+      preparedItems.push({
+        url,
+        name,
+        website: item.website || payload.pageUrl || "",
+        referer: item.referer || payload.pageUrl || "",
+        tags,
+      });
+    }
+
+    const outcome = await resolved.client.addFromUrls(preparedItems, { folderId });
+    if (folderId && outcome.succeeded > 0) {
+      const recentFolderIds = recordRecentFolderId(settings.recentFolderIds, folderId);
+      await saveSettings({ recentFolderIds });
+    }
+    await recordDiagnosticLog(
+      {
+        level: "info",
+        event: "capture.batch",
+        detail: `${outcome.succeeded}/${outcome.total} saved (${outcome.failed} failed)`,
+      },
+      settings.token,
+    );
+    return { ok: true, outcome };
+  } catch (error) {
+    const message = redactSecret(error?.message || "Batch capture failed.", settings.token);
+    await recordDiagnosticLog(
+      { level: "error", event: "capture.batch_failed", detail: message },
+      settings.token,
+    );
+    return {
+      ok: false,
+      code: error instanceof SuzakuApiError ? error.code : "ERROR",
+      status: error instanceof SuzakuApiError ? error.status : 0,
+      error: message,
+    };
+  }
+}
+
+async function dispatchAction(action, explicitTabId = null) {
+  const tab =
+    typeof explicitTabId === "number"
+      ? await ext.tabs.get(explicitTabId).catch(() => null)
+      : await getActiveTab();
+  if (!tab || typeof tab.id !== "number") {
+    await showNotification("Suzaku Clipper", "No active tab available.");
+    return { ok: false, error: "No active tab available." };
+  }
+
+  if (action === "saveBookmark") {
+    const result = await performSaveBookmark({
+      url: tab.url,
+      name: tab.title,
+      windowId: tab.windowId,
+    });
+    if (result.ok) {
+      const msg = result.data?.duplicate
+        ? "Bookmark is already in your Suzaku library."
+        : "Page bookmark saved to Suzaku.";
+      await notifyTabOrBrowser(tab.id, { tone: result.data?.duplicate ? "warn" : "ok", message: msg });
+    } else {
+      await notifyTabOrBrowser(tab.id, { tone: "error", message: result.error });
+    }
+    return result;
+  }
+
+  if (!tab.url || (!tab.url.startsWith("http://") && !tab.url.startsWith("https://"))) {
+    const err = "This action is only supported on http:// and https:// pages.";
+    await showNotification("Suzaku Clipper", err);
+    return { ok: false, error: err };
+  }
+
+  try {
+    await sendMessageToTab(tab.id, {
+      type: "suzaku:run-action",
+      action,
+    });
+    return { ok: true };
+  } catch (error) {
+    const msg = error?.message || "Cannot run on this page.";
+    await showNotification("Suzaku Clipper", msg);
+    return { ok: false, error: msg };
+  }
+}
+
+async function handleContextMenuClick(info, tab) {
+  const settings = await loadSettings();
+  const tabId = typeof tab?.id === "number" ? tab.id : null;
+
+  if (info.menuItemId === MENU_IDS.BOOKMARK) {
+    const pageUrl = tab?.url || info.pageUrl || "";
+    const result = await performSaveBookmark({
+      url: pageUrl,
+      name: tab?.title || "",
+      windowId: tab?.windowId,
+    });
+    if (result.ok) {
+      const msg = result.data?.duplicate
+        ? "Bookmark is already in your Suzaku library."
+        : "Page bookmark saved to Suzaku.";
+      await notifyTabOrBrowser(tabId, { tone: result.data?.duplicate ? "warn" : "ok", message: msg });
+    } else {
+      await notifyTabOrBrowser(tabId, {
+        tone: "error",
+        title: "Suzaku Clipper — Capture Failed",
+        message: result.error,
+      });
+    }
+    return;
+  }
+
+  if (info.menuItemId === MENU_IDS.IMAGE || info.menuItemId === MENU_IDS.VIDEO) {
+    const targetUrl = info.srcUrl;
+    if (!targetUrl) {
+      await notifyTabOrBrowser(tabId, {
+        tone: "error",
+        message: "Could not determine the media URL for this element.",
+      });
+      return;
+    }
+    const pageUrl = tab?.url || info.pageUrl || "";
+    const kind = info.menuItemId === MENU_IDS.VIDEO ? "video" : "image";
+    const inferredName = inferItemName(targetUrl, "");
+
+    if (settings.askWhereToSave && tabId !== null) {
+      try {
+        const state = await performCheckConnection({ forContentScript: true });
+        await sendMessageToTab(tabId, {
+          type: "suzaku:open-save-modal",
+          item: {
+            url: targetUrl,
+            kind,
+            name: inferredName,
+            website: pageUrl,
+            referer: pageUrl,
+          },
+          folders: state.ok ? state.folders : [],
+          settings: pickContentSettings(settings),
+        });
+        return;
+      } catch {
+        // Fall through to direct save on restricted pages.
+      }
+    }
+
+    const result = await performSaveMedia(
+      {
+        url: targetUrl,
+        name: inferredName,
+        website: pageUrl,
+        referer: pageUrl,
+        kind,
+      },
+      tabId,
+    );
+    const kindLabel = kind === "video" ? "Video" : "Image";
+    if (result.ok) {
+      const msg = result.data?.duplicate
+        ? `${kindLabel} is already in your Suzaku library.`
+        : `${kindLabel} saved to Suzaku.`;
+      await notifyTabOrBrowser(tabId, { tone: result.data?.duplicate ? "warn" : "ok", message: msg });
+    } else {
+      await notifyTabOrBrowser(tabId, {
+        tone: "error",
+        title: "Suzaku Clipper — Capture Failed",
+        message: result.error,
+      });
+    }
+  }
+}
+
+async function handleRuntimeMessage(message, sender) {
+  if (!message || typeof message !== "object") {
+    return { ok: false, error: "Invalid message." };
+  }
+  const fromContentScript = Boolean(sender?.tab);
+  const tabId = typeof sender?.tab?.id === "number" ? sender.tab.id : message.tabId ?? null;
+
+  switch (message.type) {
+    case "suzaku:check-connection":
+      return performCheckConnection({ forContentScript: fromContentScript });
+
+    case "suzaku:list-folders": {
+      const state = await performCheckConnection({ forContentScript: true });
+      return state.ok
+        ? {
+            ok: true,
+            folders: state.folders,
+            quickFolders: state.quickFolders,
+            settings: state.settings,
+          }
+        : state;
+    }
+
+    case "suzaku:create-folder":
+      return performCreateFolder({
+        folderName: message.folderName,
+        parent: message.parent,
+      });
+
+    case "suzaku:save-media":
+      return performSaveMedia(message.payload || message, tabId);
+
+    case "suzaku:save-bookmark":
+      return performSaveBookmark({
+        ...(message.payload || message),
+        windowId: sender?.tab?.windowId ?? message.windowId,
+      });
+
+    case "suzaku:batch-save":
+      return performBatchSave(message.payload || message, tabId);
+
+    case "suzaku:capture-visible-tab": {
+      const windowId = sender?.tab?.windowId ?? message.windowId;
+      if (typeof windowId !== "number") {
+        return { ok: false, error: "Could not determine browser window for screenshot." };
+      }
+      try {
+        const dataUrl = await captureVisibleTabPaced(windowId, {
+          format: message.format || "png",
+          quality: message.quality ?? 92,
+        });
+        const reply = { ok: true, dataUrl };
+        if (message.step && typeof message.viewportHeight === "number") {
+          reply.slice = resolveStitchSlice(
+            message.step,
+            message.actualScrollY,
+            message.viewportHeight,
+          );
+        }
+        return reply;
+      } catch (error) {
+        return { ok: false, error: error?.message || "Failed to capture visible tab." };
+      }
+    }
+
+    case "suzaku:compute-crop-rect": {
+      try {
+        const settings = await loadSettings();
+        const rect = computeCropRect({
+          selection: message.selection,
+          viewport: message.viewport,
+          imageSize: message.imageSize,
+          dpr: message.dpr,
+          retina: settings.retinaCapture,
+        });
+        const format = screenshotMimeAndQuality(settings.screenshotFormat);
+        const name = buildScreenshotName("Area", message.pageTitle || "");
+        return { ok: true, rect, format, name };
+      } catch (error) {
+        return { ok: false, error: error?.message || "Invalid crop area." };
+      }
+    }
+
+    case "suzaku:compute-visible-size": {
+      try {
+        const settings = await loadSettings();
+        const size = computeVisibleOutputSize({
+          imageWidth: message.imageWidth,
+          imageHeight: message.imageHeight,
+          viewportWidth: message.viewportWidth,
+          viewportHeight: message.viewportHeight,
+          dpr: message.dpr,
+          retina: settings.retinaCapture,
+        });
+        const format = screenshotMimeAndQuality(settings.screenshotFormat);
+        const name = buildScreenshotName("Visible", message.pageTitle || "");
+        return { ok: true, size, format, name };
+      } catch (error) {
+        return { ok: false, error: error?.message || "Invalid visible capture dimensions." };
+      }
+    }
+
+    case "suzaku:compute-stitch-plan": {
+      try {
+        const settings = await loadSettings();
+        const plan = computeScrollStitchPlan({
+          scrollHeight: message.scrollHeight,
+          viewportHeight: message.viewportHeight,
+          viewportWidth: message.viewportWidth,
+          dpr: message.dpr,
+          retina: settings.retinaCapture,
+        });
+        const format = screenshotMimeAndQuality(settings.screenshotFormat);
+        const name = buildScreenshotName("Full Page", message.pageTitle || "");
+        return { ok: true, plan, format, name, scrollDelaySec: settings.scrollDelaySec };
+      } catch (error) {
+        return { ok: false, error: error?.message || "Failed to compute stitch plan." };
+      }
+    }
+
+    case "suzaku:normalize-scanned-media": {
+      const normalized = normalizeScannedMedia(message.items, message.pageUrl || "");
+      return { ok: true, ...normalized };
+    }
+
+    case "suzaku:dispatch-action":
+      return dispatchAction(message.action, message.tabId ?? tabId);
+
+    case "suzaku:get-commands": {
+      const commands = await getBrowserCommands();
+      return { ok: true, commands };
+    }
+
+    case "suzaku:open-shortcuts": {
+      const opened = await openShortcutsPage();
+      return { ok: opened };
+    }
+
+    case "suzaku:get-i18n": {
+      const [settings, browserCommands] = await Promise.all([
+        loadSettings(),
+        getBrowserCommands(),
+      ]);
+      const { lang, messages } = getMessagesForLanguage(settings.language);
+      return {
+        ok: true,
+        lang,
+        messages,
+        settings: pickContentSettings(settings),
+        browserCommands,
+      };
+    }
+
+    case "suzaku:get-debug-report": {
+      const [settings, connectionStatus, logs] = await Promise.all([
+        loadSettings(),
+        loadConnectionStatus(),
+        loadDiagnosticLogs(),
+      ]);
+      const manifest =
+        ext.runtime && typeof ext.runtime.getManifest === "function"
+          ? ext.runtime.getManifest()
+          : null;
+      const report = buildDebugReport({
+        manifest,
+        settings,
+        connectionStatus,
+        logs,
+      });
+      return { ok: true, report };
+    }
+
+    default:
+      return { ok: false, error: `Unknown message type: ${String(message.type)}` };
+  }
+}
+
+ext.runtime.onInstalled.addListener(() => {
+  void registerContextMenus();
+});
+
+if (ext.runtime.onStartup) {
+  ext.runtime.onStartup.addListener(() => {
+    void registerContextMenus();
+  });
+}
+
+if (ext.contextMenus?.onClicked) {
+  ext.contextMenus.onClicked.addListener((info, tab) => {
+    void handleContextMenuClick(info, tab);
+  });
+}
+
+if (ext.commands?.onCommand) {
+  ext.commands.onCommand.addListener((command) => {
+    const action = COMMAND_NAME_TO_ACTION[command];
+    if (action) {
+      void dispatchAction(action);
+    }
+  });
+}
+
+if (ext.runtime?.onMessage) {
+  ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    handleRuntimeMessage(message, sender)
+      .then((res) => sendResponse(res))
+      .catch((error) => sendResponse({ ok: false, error: error?.message || "Internal error." }));
+    return true;
+  });
+}

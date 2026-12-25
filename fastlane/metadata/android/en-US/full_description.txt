@@ -1,0 +1,33 @@
+Suzaku is the phone companion to Suzaku Desktop, a local-first library for large collections of images, videos and PDFs.
+
+<b>You need Suzaku Desktop.</b> The app connects to the library on your own Windows, macOS or Linux computer over your local network or tailnet. There is no Suzaku account and no cloud service. Without a computer you can only look around the built-in sample library.
+
+<b>Browse and search</b>
+• Justified, grid, masonry and list views with adjustable columns
+• Nested folders, tags, favorites, unseen and untagged files
+• Filter by tag, rating, color, type, shape, size and date
+• Smart folders and saved searches
+• Find similar images and exact duplicates
+
+<b>View</b>
+• Pinch to zoom, swipe through a set, compare two images side by side
+• Video with playback speed, A-B repeat, frame stepping and picture in picture
+• PDF pages
+
+<b>Organize</b>
+• Rate, tag, favorite, comment and file items one at a time or in batches
+• Crop, rotate and flip without changing the original file
+• Move files to the trash and restore them
+• Ask the assistant for things like untagged or top-rated files, and review the changes it proposes before they apply
+
+<b>Offline and import</b>
+• Keep whole folders on the phone. Edits made offline are sent when the computer is back
+• Import from your gallery and files, or share images, videos and PDFs to Suzaku from other apps
+• Optional Wi-Fi only transfers and a storage limit
+
+<b>Privacy</b>
+• Pair by scanning the QR code shown in Suzaku Desktop
+• Password-protected folders stay locked until you enter the password, and lock again when you leave the app
+• No ads, analytics or tracking
+
+Requires Android 8.0 or later. Suzaku is free and open source under AGPL-3.0-only.

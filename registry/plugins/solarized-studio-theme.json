@@ -1,0 +1,20 @@
+{
+  "id": "solarized-studio-theme",
+  "repo": "Fredddi43/suzaku-plugins",
+  "name": "Solarized Studio Theme",
+  "summary": "Original low-fatigue deep-teal palette with amber accents and teal fills, inspired by precision terminal color schemes. Pure declarative theme override.",
+  "category": "Themes & UI",
+  "tags": ["theme", "dark", "solarized", "teal", "amber"],
+  "capabilities": ["ThemeOverride"],
+  "permissions": ["theme:override"],
+  "author": "Friedemann Lipphardt",
+  "version": "1.0.0",
+  "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/solarized-studio-theme",
+  "manifestPath": "plugins/solarized-studio-theme/plugin.json",
+  "branch": "main",
+  "minSuzakuVersion": "0.1.0",
+  "license": "MIT",
+  "verified": true,
+  "featured": false,
+  "updatedAt": "2026-12-25T20:35:36Z"
+}

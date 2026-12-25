@@ -1,0 +1,1993 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Suzaku Mobile 2.0 — Design Preview</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --su-font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --su-bg: #0b0b0d;
+  --su-panel: #151519;
+  --su-panel-2: #1c1c22;
+  --su-ctl: rgba(255, 255, 255, 0.08);
+  --su-ctl-strong: rgba(255, 255, 255, 0.14);
+  --su-hair: rgba(255, 255, 255, 0.085);
+  --su-img-ring: rgba(255, 255, 255, 0.11);
+  --su-text: #f5f5f7;
+  --su-text-2: #b4b4be;
+  --su-text-3: #8a8a96;
+  --su-accent: #4c8dff;
+  --su-accent-fill: #2563eb;
+  --su-on-accent: #ffffff;
+  --su-star: #f2be4a;
+  --su-heart: #fb4f68;
+  --su-teal: #2dd4bf;
+  --su-chip-sel-bg: #f5f5f7;
+  --su-chip-sel-fg: #111114;
+  --su-glass: linear-gradient(180deg, rgba(40, 40, 48, 0.82) 0%, rgba(20, 20, 26, 0.80) 100%);
+  --su-glass-border: rgba(255, 255, 255, 0.17);
+  --su-glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.35);
+  --su-glass-shadow: 0 8px 24px rgba(0, 0, 0, 0.52), 0 0 0 0.5px rgba(255, 255, 255, 0.10);
+  --su-glass-tab: rgba(255, 255, 255, 0.13);
+  --su-fade-rgb: 11, 11, 13;
+  --su-bezel: #222228;
+  --su-frame-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 22px 48px rgba(0, 0, 0, 0.55);
+}
+
+[data-theme="light"] {
+  --su-bg: #f3f3f1;
+  --su-panel: #ffffff;
+  --su-panel-2: #f6f6f4;
+  --su-ctl: rgba(0, 0, 0, 0.055);
+  --su-ctl-strong: rgba(0, 0, 0, 0.095);
+  --su-hair: rgba(0, 0, 0, 0.075);
+  --su-img-ring: rgba(0, 0, 0, 0.10);
+  --su-text: #151518;
+  --su-text-2: #4a4a52;
+  --su-text-3: #686872;
+  --su-accent: #2563eb;
+  --su-accent-fill: #2563eb;
+  --su-on-accent: #ffffff;
+  --su-star: #c4850a;
+  --su-heart: #e11d48;
+  --su-teal: #0d9488;
+  --su-chip-sel-bg: #151518;
+  --su-chip-sel-fg: #ffffff;
+  --su-glass: linear-gradient(180deg, rgba(255, 255, 255, 0.88) 0%, rgba(246, 246, 248, 0.78) 100%);
+  --su-glass-border: rgba(255, 255, 255, 0.85);
+  --su-glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.96), inset 0 -1px 0 rgba(0, 0, 0, 0.05);
+  --su-glass-shadow: 0 8px 24px rgba(0, 0, 0, 0.10), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  --su-glass-tab: rgba(0, 0, 0, 0.07);
+  --su-fade-rgb: 243, 243, 241;
+  --su-bezel: #d8d8dc;
+  --su-frame-shadow: 0 0 0 1px rgba(0, 0, 0, 0.12), 0 18px 40px rgba(0, 0, 0, 0.14);
+}
+
+html, body {
+  font-family: var(--su-font);
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+
+.wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding-bottom: 12px;
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mode-switch {
+  display: inline-flex;
+  background: var(--secondary, rgba(128,128,140,0.16));
+  border: 1px solid var(--border, rgba(128,128,140,0.22));
+  border-radius: 999px;
+  padding: 3px;
+  gap: 2px;
+}
+
+.mode-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground, #8e8e98);
+  font: 500 12px/1 var(--su-font);
+  padding: 7px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+  white-space: nowrap;
+}
+
+.mode-btn.active {
+  background: var(--primary, #2563eb);
+  color: var(--primary-foreground, #ffffff);
+}
+
+.slot.hidden { display: none; }
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px 18px;
+  justify-items: center;
+}
+
+@media (max-width: 680px) {
+  .grid { grid-template-columns: 1fr; }
+}
+
+.slot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  max-width: 344px;
+}
+
+.slot-cap {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted-foreground, #9a9aa4);
+  letter-spacing: -0.005em;
+}
+
+/* iPhone 16 Pro frame scaled cleanly for 2-up 728px review */
+.phone {
+  width: 336px;
+  height: 716px;
+  border-radius: 44px;
+  background: var(--su-bg);
+  color: var(--su-text);
+  position: relative;
+  overflow: hidden;
+  box-shadow: var(--su-frame-shadow);
+  border: 3px solid var(--su-bezel);
+  display: flex;
+  flex-direction: column;
+  user-select: none;
+}
+
+.phone.oled {
+  background: #000000;
+  color: #ffffff;
+}
+
+/* Status bar + Dynamic Island */
+.sb {
+  height: 46px;
+  padding: 13px 24px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  position: relative;
+  z-index: 20;
+  flex: none;
+}
+
+.island {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 96px;
+  height: 27px;
+  border-radius: 16px;
+  background: #000000;
+}
+
+.sb-icons {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.home-ind {
+  position: absolute;
+  bottom: 7px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 116px;
+  height: 4.5px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.28;
+  z-index: 40;
+  pointer-events: none;
+}
+
+/* Reusable restrained Liquid Glass */
+.glass {
+  background: var(--su-glass);
+  backdrop-filter: blur(22px) saturate(1.85);
+  -webkit-backdrop-filter: blur(22px) saturate(1.85);
+  border: 1px solid var(--su-glass-border);
+  box-shadow: var(--su-glass-rim), var(--su-glass-shadow);
+}
+
+.glass-dark {
+  background: linear-gradient(180deg, rgba(44, 44, 54, 0.78) 0%, rgba(18, 18, 24, 0.80) 100%);
+  backdrop-filter: blur(22px) saturate(1.85);
+  -webkit-backdrop-filter: blur(22px) saturate(1.85);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.35), 0 10px 26px rgba(0, 0, 0, 0.55);
+  color: #ffffff;
+}
+
+/* Bottom fade behind floating dock */
+.bottom-fade {
+  position: absolute;
+  left: 0; right: 0; bottom: 0;
+  height: 108px;
+  background: linear-gradient(180deg, rgba(var(--su-fade-rgb), 0) 0%, rgba(var(--su-fade-rgb), 0.72) 52%, rgba(var(--su-fade-rgb), 0.96) 100%);
+  pointer-events: none;
+  z-index: 25;
+}
+
+/* Floating iOS 26 3-Tab Liquid Glass Dock + detached Search circle */
+.dock-row {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 20px;
+  height: 54px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  z-index: 30;
+}
+
+.dock-pill {
+  flex: 1;
+  height: 54px;
+  border-radius: 999px;
+  padding: 4px;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  align-items: center;
+}
+
+.dock-tab {
+  height: 46px;
+  border-radius: 999px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: var(--su-text-2);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.dock-tab.active {
+  background: var(--su-glass-tab);
+  color: var(--su-text);
+  font-weight: 600;
+}
+
+.dock-search {
+  width: 54px;
+  height: 54px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--su-text);
+  flex: none;
+}
+
+.dock-search.active {
+  background: var(--su-accent-fill);
+  border-color: rgba(255,255,255,0.22);
+  color: #ffffff;
+}
+
+/* Floating stepper pill inside Folder Detail */
+.stepper-pill {
+  flex: 1;
+  height: 48px;
+  border-radius: 999px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+/* Screen body */
+.screen {
+  flex: 1;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.pad { padding: 0 14px; }
+
+/* Hero header */
+.hero-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 16px 12px;
+  gap: 8px;
+  flex: none;
+}
+
+.hero-h {
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.12;
+}
+
+.server-pill {
+  height: 30px;
+  padding: 0 10px 0 8px;
+  border-radius: 999px;
+  background: var(--su-ctl);
+  border: 1px solid var(--su-hair);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--su-text-2);
+}
+
+.dot-ok {
+  width: 7px; height: 7px; border-radius: 999px;
+  background: var(--su-teal);
+}
+
+.icon-btn-sm {
+  width: 32px; height: 32px;
+  border-radius: 999px;
+  background: var(--su-ctl);
+  border: 1px solid var(--su-hair);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--su-text);
+}
+
+/* 2x2 Smart Bento */
+.bento {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  padding: 0 14px 14px;
+  flex: none;
+}
+
+.bento-card {
+  background: var(--su-panel);
+  border: 1px solid var(--su-hair);
+  border-radius: 16px;
+  padding: 11px 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.bento-ico {
+  width: 28px; height: 28px;
+  border-radius: 8px;
+  background: var(--su-ctl);
+  display: flex; align-items: center; justify-content: center;
+  color: var(--su-text-2);
+  flex: none;
+}
+
+.bento-title { font-size: 13.5px; font-weight: 600; line-height: 1.2; }
+.bento-cnt { font-size: 12px; color: var(--su-text-3); margin-top: 1px; }
+
+.sec-hd {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 2px 16px 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--su-text-3);
+  flex: none;
+}
+
+.sec-hd span:last-child { font-weight: 500; }
+
+/* Horizontal Offline Albums */
+.offline-strip {
+  display: flex;
+  gap: 8px;
+  padding: 0 14px 14px;
+  flex: none;
+}
+
+.offline-card {
+  flex: 1;
+  background: var(--su-panel);
+  border: 1px solid var(--su-hair);
+  border-radius: 15px;
+  padding: 7px 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.offline-thumb {
+  width: 36px; height: 36px;
+  border-radius: 9px;
+  overflow: hidden;
+  flex: none;
+  outline: 1px solid var(--su-img-ring);
+  outline-offset: -1px;
+}
+
+.offline-name { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.offline-meta { font-size: 11px; color: var(--su-teal); display: flex; align-items: center; gap: 3px; margin-top: 1px; white-space: nowrap; }
+
+/* Grouped Folder List */
+.list-card {
+  margin: 0 14px;
+  background: var(--su-panel);
+  border: 1px solid var(--su-hair);
+  border-radius: 18px;
+  overflow: hidden;
+  flex: none;
+}
+
+.folder-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--su-hair);
+}
+.folder-row:last-child { border-bottom: 0; }
+
+.folder-av {
+  width: 38px; height: 38px;
+  border-radius: 9px;
+  overflow: hidden;
+  flex: none;
+  outline: 1px solid var(--su-img-ring);
+  outline-offset: -1px;
+}
+
+.folder-info { flex: 1; min-width: 0; }
+.folder-name { font-size: 14px; font-weight: 500; display: flex; align-items: center; gap: 6px; }
+.unseen-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--su-accent); flex: none; }
+.folder-sub { font-size: 12px; color: var(--su-text-3); margin-top: 1px; }
+.folder-cnt { font-size: 12.5px; color: var(--su-text-3); display: flex; align-items: center; gap: 5px; }
+
+/* Floating Navigation Header (Folders Detail & Viewer) */
+.float-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 14px 10px;
+  gap: 8px;
+  z-index: 20;
+  flex: none;
+}
+
+.pill-back {
+  height: 36px;
+  padding: 0 12px 0 9px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.nav-mid {
+  text-align: center;
+  min-width: 0;
+  flex: 1;
+}
+.nav-mid-t { font-size: 15px; font-weight: 600; letter-spacing: -0.012em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nav-mid-s { font-size: 11.5px; color: var(--su-text-3); }
+
+.circle-btn {
+  width: 36px; height: 36px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+/* Subfolder visual cover grid (Screen 2) */
+.sub-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 8px;
+  padding: 2px 12px 14px;
+  flex: none;
+}
+
+.sub-card { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+
+.sub-cover {
+  aspect-ratio: 4 / 5;
+  border-radius: 12px;
+  overflow: hidden;
+  position: relative;
+  outline: 1px solid var(--su-img-ring);
+  outline-offset: -1px;
+}
+
+.sub-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sub-meta { font-size: 11px; color: var(--su-text-3); display: flex; align-items: center; gap: 4px; }
+
+.scrim-badge {
+  position: absolute;
+  right: 5px; bottom: 5px;
+  background: rgba(10, 10, 14, 0.72);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 6px;
+  backdrop-filter: blur(8px);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.scrim-tl {
+  position: absolute;
+  left: 6px; top: 6px;
+  width: 7px; height: 7px;
+  border-radius: 999px;
+  background: var(--su-accent);
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.45);
+}
+
+/* Edge-to-edge Justified Photo Wall (Screen 3) */
+.chip-row {
+  display: flex;
+  gap: 6px;
+  padding: 0 14px 10px;
+  overflow: hidden;
+  flex: none;
+}
+
+.chip {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--su-ctl);
+  border: 1px solid var(--su-hair);
+  color: var(--su-text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  flex: none;
+}
+
+.chip.sel {
+  background: var(--su-chip-sel-bg);
+  color: var(--su-chip-sel-fg);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.wall {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 2px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.wall-row {
+  display: flex;
+  gap: 2px;
+  width: 100%;
+  flex: none;
+}
+
+.tile {
+  position: relative;
+  overflow: hidden;
+  border-radius: 3px;
+  outline: 1px solid var(--su-img-ring);
+  outline-offset: -1px;
+}
+
+.tile-star {
+  position: absolute;
+  left: 5px; bottom: 5px;
+  background: rgba(10, 10, 14, 0.68);
+  color: var(--su-star);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1.5px 5px;
+  border-radius: 5px;
+}
+
+.tile-heart {
+  position: absolute;
+  right: 5px; top: 5px;
+  color: var(--su-heart);
+  filter: drop-shadow(0 1px 3px rgba(0,0,0,0.6));
+}
+
+.tile-doc {
+  background: var(--su-panel-2);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+/* Photo & Video Viewer (Screens 4 & 5) */
+.viewer-stage {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.viewer-top {
+  position: absolute;
+  top: 54px;
+  left: 14px;
+  right: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  z-index: 30;
+}
+
+.viewer-pill-title {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.viewer-pill-title span { opacity: 0.65; font-weight: 500; }
+
+.filmstrip {
+  position: absolute;
+  left: 12px; right: 12px;
+  bottom: 84px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  z-index: 30;
+}
+
+.fs-item {
+  width: 28px; height: 38px;
+  border-radius: 5px;
+  overflow: hidden;
+  opacity: 0.62;
+  outline: 1px solid rgba(255,255,255,0.16);
+  outline-offset: -1px;
+}
+
+.fs-item.active {
+  width: 34px; height: 46px;
+  border-radius: 7px;
+  opacity: 1;
+  outline: 2px solid #ffffff;
+  outline-offset: -1px;
+  margin: 0 3px;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.55);
+}
+
+.viewer-dock {
+  position: absolute;
+  left: 16px; right: 16px;
+  bottom: 22px;
+  height: 50px;
+  border-radius: 999px;
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  align-items: center;
+  justify-items: center;
+  z-index: 30;
+}
+
+/* Video transport dock */
+.video-badge {
+  position: absolute;
+  left: 16px;
+  bottom: 82px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  z-index: 30;
+}
+
+.video-dock {
+  position: absolute;
+  left: 16px; right: 16px;
+  bottom: 22px;
+  height: 50px;
+  border-radius: 999px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  z-index: 30;
+}
+
+.scrub-track {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255,255,255,0.24);
+  position: relative;
+}
+.scrub-fill {
+  width: 42%;
+  height: 100%;
+  border-radius: 999px;
+  background: #ffffff;
+}
+.scrub-knob {
+  position: absolute;
+  left: 42%; top: 50%;
+  transform: translate(-50%, -50%);
+  width: 12px; height: 12px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0,0,0,0.5);
+}
+
+/* Modal Info Sheet (Screen 6) */
+.sheet-backdrop {
+  position: absolute;
+  top: 0; left: 0; right: 0; height: 220px;
+  overflow: hidden;
+  filter: brightness(0.55);
+}
+
+.sheet-body {
+  position: absolute;
+  top: 132px; left: 0; right: 0; bottom: 0;
+  background: var(--su-panel);
+  border-top-left-radius: 28px;
+  border-top-right-radius: 28px;
+  border-top: 1px solid var(--su-hair);
+  padding: 8px 16px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  z-index: 20;
+}
+
+.grabber {
+  width: 36px; height: 4px;
+  border-radius: 999px;
+  background: var(--su-ctl-strong);
+  margin: 0 auto 2px;
+}
+
+.sheet-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.palette-bar {
+  height: 16px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  outline: 1px solid var(--su-hair);
+}
+
+.sim-row {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+}
+
+.sim-thumb {
+  aspect-ratio: 3 / 4;
+  border-radius: 8px;
+  overflow: hidden;
+  outline: 1px solid var(--su-img-ring);
+  outline-offset: -1px;
+}
+
+.prop-card {
+  background: var(--su-panel-2);
+  border: 1px solid var(--su-hair);
+  border-radius: 15px;
+  overflow: hidden;
+}
+
+.prop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--su-hair);
+  font-size: 13px;
+}
+.prop-row:last-child { border-bottom: 0; }
+.prop-k { color: var(--su-text-3); }
+.prop-v { font-weight: 500; display: inline-flex; align-items: center; gap: 6px; }
+
+.tag-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+.tag-chip {
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--su-ctl);
+  border: 1px solid var(--su-hair);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--su-text-2);
+}
+
+/* Assistant Screen (Screen 7) */
+.chat-wrap {
+  padding: 4px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.bubble-user {
+  align-self: flex-end;
+  max-width: 82%;
+  background: var(--su-accent-fill);
+  color: #ffffff;
+  padding: 10px 14px;
+  border-radius: 18px 18px 6px 18px;
+  font-size: 13.5px;
+  line-height: 1.35;
+}
+
+.cs-card {
+  background: var(--su-panel);
+  border: 1px solid var(--su-hair);
+  border-radius: 18px;
+  padding: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cs-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.cs-title { font-size: 14px; font-weight: 600; }
+.cs-cnt { font-size: 11.5px; color: var(--su-text-3); }
+
+.cs-thumbs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+.cs-thumb {
+  aspect-ratio: 3 / 4;
+  border-radius: 9px;
+  overflow: hidden;
+  outline: 1px solid var(--su-img-ring);
+  outline-offset: -1px;
+}
+
+.cs-ops {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--su-text-2);
+}
+.cs-op { display: flex; align-items: center; gap: 7px; }
+
+.cs-btns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.btn-primary {
+  height: 38px;
+  border-radius: 12px;
+  background: var(--su-accent-fill);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  display: flex; align-items: center; justify-content: center;
+}
+
+.btn-secondary {
+  height: 38px;
+  border-radius: 12px;
+  background: var(--su-ctl);
+  border: 1px solid var(--su-hair);
+  color: var(--su-text);
+  font-size: 13px;
+  font-weight: 600;
+  display: flex; align-items: center; justify-content: center;
+}
+
+.history-card {
+  background: var(--su-panel);
+  border: 1px solid var(--su-hair);
+  border-radius: 15px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.composer-pill {
+  position: absolute;
+  left: 14px; right: 14px;
+  bottom: 84px;
+  height: 46px;
+  border-radius: 999px;
+  background: var(--su-panel);
+  border: 1px solid var(--su-hair);
+  padding: 5px 5px 5px 15px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--su-text-3);
+  font-size: 13.5px;
+  z-index: 30;
+}
+
+.send-btn {
+  width: 34px; height: 34px;
+  border-radius: 999px;
+  background: var(--su-accent-fill);
+  color: #ffffff;
+  display: flex; align-items: center; justify-content: center;
+}
+
+/* Search Screen (Screen 8) */
+.search-bar {
+  margin: 4px 14px 10px;
+  height: 42px;
+  border-radius: 14px;
+  background: var(--su-panel);
+  border: 1px solid var(--su-hair);
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14.5px;
+  flex: none;
+}
+
+/* Server & Sync Modal Sheet (Screen 9) */
+.sheet-dim {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.48);
+  z-index: 15;
+}
+.sync-sheet {
+  position: absolute;
+  top: 108px; left: 0; right: 0; bottom: 0;
+  background: var(--su-panel);
+  border-top-left-radius: 28px;
+  border-top-right-radius: 28px;
+  border-top: 1px solid var(--su-hair);
+  padding: 8px 16px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  z-index: 25;
+}
+.status-banner {
+  background: var(--su-panel-2);
+  border: 1px solid var(--su-hair);
+  border-radius: 16px;
+  padding: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.meter-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--su-ctl);
+  overflow: hidden;
+  margin-top: 6px;
+}
+.meter-fill {
+  height: 100%;
+  width: 38%;
+  border-radius: 999px;
+  background: var(--su-accent);
+}
+
+.search-clear {
+  width: 20px; height: 20px;
+  border-radius: 999px;
+  background: var(--su-ctl-strong);
+  color: var(--su-text-2);
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 11px;
+  margin-left: auto;
+}
+
+/* SVG Artwork inside tiles */
+.art { width: 100%; height: 100%; display: block; }
+</style>
+</head>
+<body>
+<div class="wrap" id="root" data-theme="dark">
+  <div class="bar">
+    <div class="mode-switch" role="tablist" aria-label="Screens">
+      <button class="mode-btn active" id="tab-browse" onclick="setView('browse')">Browse (4)</button>
+      <button class="mode-btn" id="tab-viewer" onclick="setView('viewer')">Viewer &amp; AI (4)</button>
+      <button class="mode-btn" id="tab-server" onclick="setView('server')">Server Sheet (2)</button>
+      <button class="mode-btn" id="tab-all" onclick="setView('all')">All 9</button>
+    </div>
+    <div class="mode-switch" role="tablist" aria-label="Theme">
+      <button class="mode-btn active" id="btn-dark" onclick="setTheme('dark')">Dark</button>
+      <button class="mode-btn" id="btn-light" onclick="setTheme('light')">Light</button>
+    </div>
+  </div>
+
+  <div class="grid">
+
+    <!-- ==================== 1. FOLDERS HOME ==================== -->
+    <div class="slot" data-groups="browse server all">
+      <div class="phone">
+        <div class="sb">
+          <span>9:41</span>
+          <div class="island"></div>
+          <div class="sb-icons">
+            <svg width="16" height="11" viewBox="0 0 16 11" fill="currentColor"><rect x="0" y="7" width="3" height="4" rx="1"/><rect x="4.5" y="4.5" width="3" height="6.5" rx="1"/><rect x="9" y="2" width="3" height="9" rx="1"/><rect x="13" y="0" width="3" height="11" rx="1"/></svg>
+            <svg width="22" height="11" viewBox="0 0 22 11" fill="none"><rect x="0.7" y="0.7" width="18" height="9.6" rx="2.6" stroke="currentColor" stroke-width="1.2" opacity="0.45"/><rect x="2.5" y="2.5" width="14.4" height="6" rx="1.2" fill="currentColor"/><rect x="19.8" y="3.5" width="1.6" height="4" rx="0.8" fill="currentColor" opacity="0.45"/></svg>
+          </div>
+        </div>
+        <div class="screen">
+          <div class="hero-row">
+            <div class="hero-h">Folders</div>
+            <div style="display:flex;align-items:center;gap:7px;">
+              <div class="server-pill"><span class="dot-ok"></span>studio-pc</div>
+              <div class="icon-btn-sm" title="Import from Phone">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              </div>
+            </div>
+          </div>
+
+          <div class="bento">
+            <div class="bento-card">
+              <div class="bento-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></div>
+              <div><div class="bento-title">All</div><div class="bento-cnt">1,508,099</div></div>
+            </div>
+            <div class="bento-card">
+              <div class="bento-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div>
+              <div><div class="bento-title">Recent</div><div class="bento-cnt">3,410</div></div>
+            </div>
+            <div class="bento-card">
+              <div class="bento-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20.5l-1.3-1.2C5.6 14.8 2.5 12 2.5 8.5A4.8 4.8 0 0 1 7.4 3.7c1.7 0 3.4.8 4.6 2.1 1.2-1.3 2.9-2.1 4.6-2.1a4.8 4.8 0 0 1 4.9 4.8c0 3.5-3.1 6.3-8.2 10.8L12 20.5z"/></svg></div>
+              <div><div class="bento-title">Favourites</div><div class="bento-cnt">2,904</div></div>
+            </div>
+            <div class="bento-card">
+              <div class="bento-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg></div>
+              <div><div class="bento-title">Random</div><div class="bento-cnt">Shuffle all</div></div>
+            </div>
+          </div>
+
+          <div class="sec-hd"><span>Offline albums</span><span>2 pinned</span></div>
+          <div class="offline-strip">
+            <div class="offline-card">
+              <div class="offline-thumb" data-art="kyoto"></div>
+              <div style="min-width:0">
+                <div class="offline-name">Kyoto 2025</div>
+                <div class="offline-meta">✓ 48 offline</div>
+              </div>
+            </div>
+            <div class="offline-card">
+              <div class="offline-thumb" data-art="neon"></div>
+              <div style="min-width:0">
+                <div class="offline-name">Motion Reels</div>
+                <div class="offline-meta">✓ 34 offline</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="sec-hd"><span>Folders</span><span>54,625</span></div>
+          <div class="list-card">
+            <div class="folder-row">
+              <div class="folder-av" data-art="sunset"></div>
+              <div class="folder-info">
+                <div class="folder-name">Photography <span class="unseen-dot"></span></div>
+                <div class="folder-sub">18 subfolders · 24 unseen</div>
+              </div>
+              <div class="folder-cnt">9,412 <span>›</span></div>
+            </div>
+            <div class="folder-row">
+              <div class="folder-av" data-art="arch"></div>
+              <div class="folder-info">
+                <div class="folder-name">Architecture</div>
+                <div class="folder-sub">6 subfolders</div>
+              </div>
+              <div class="folder-cnt">3,108 <span>›</span></div>
+            </div>
+            <div class="folder-row">
+              <div class="folder-av" data-art="ui"></div>
+              <div class="folder-info">
+                <div class="folder-name">UI References <span class="unseen-dot"></span></div>
+                <div class="folder-sub">12 subfolders · 9 unseen</div>
+              </div>
+              <div class="folder-cnt">5,930 <span>›</span></div>
+            </div>
+            <div class="folder-row">
+              <div class="folder-av" data-art="ceramic"></div>
+              <div class="folder-info">
+                <div class="folder-name">3D &amp; Materials</div>
+                <div class="folder-sub">4 subfolders</div>
+              </div>
+              <div class="folder-cnt">1,840 <span>›</span></div>
+            </div>
+            <div class="folder-row">
+              <div class="folder-av" data-art="forest"></div>
+              <div class="folder-info">
+                <div class="folder-name">Motion &amp; Clips</div>
+                <div class="folder-sub">All viewed</div>
+              </div>
+              <div class="folder-cnt">846 <span>›</span></div>
+            </div>
+          </div>
+
+          <div class="bottom-fade"></div>
+          <div class="dock-row">
+            <div class="dock-pill glass">
+              <div class="dock-tab active">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h3.9c.7 0 1.4.3 1.8.8l1.2 1.4c.2.2.5.3.8.3h5.3A2.5 2.5 0 0 1 21 9v8.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-11z"/></svg>
+                <span>Folders</span>
+              </div>
+              <div class="dock-tab">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></svg>
+                <span>Library</span>
+              </div>
+              <div class="dock-tab">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/></svg>
+                <span>Assistant</span>
+              </div>
+            </div>
+            <div class="dock-search glass">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            </div>
+          </div>
+        </div>
+        <div class="home-ind"></div>
+      </div>
+      <div class="slot-cap">1. Folders &amp; Offline Albums (Server pill top-right)</div>
+    </div>
+
+    <!-- ==================== 2. FOLDER DETAIL (SUBFOLDERS) ==================== -->
+    <div class="slot" data-groups="browse all">
+      <div class="phone">
+        <div class="sb">
+          <span>9:41</span>
+          <div class="island"></div>
+          <div class="sb-icons">
+            <svg width="16" height="11" viewBox="0 0 16 11" fill="currentColor"><rect x="0" y="7" width="3" height="4" rx="1"/><rect x="4.5" y="4.5" width="3" height="6.5" rx="1"/><rect x="9" y="2" width="3" height="9" rx="1"/><rect x="13" y="0" width="3" height="11" rx="1"/></svg>
+            <svg width="22" height="11" viewBox="0 0 22 11" fill="none"><rect x="0.7" y="0.7" width="18" height="9.6" rx="2.6" stroke="currentColor" stroke-width="1.2" opacity="0.45"/><rect x="2.5" y="2.5" width="14.4" height="6" rx="1.2" fill="currentColor"/><rect x="19.8" y="3.5" width="1.6" height="4" rx="0.8" fill="currentColor" opacity="0.45"/></svg>
+          </div>
+        </div>
+        <div class="screen">
+          <div class="float-nav">
+            <div class="pill-back glass">‹ Folders</div>
+            <div class="nav-mid">
+              <div class="nav-mid-t">Photography</div>
+              <div class="nav-mid-s">18 subfolders · 9,412 items</div>
+            </div>
+            <div class="circle-btn glass">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M7 12h10M10 17h4"/></svg>
+            </div>
+          </div>
+
+          <div class="sub-grid">
+            <div class="sub-card">
+              <div class="sub-cover" data-art="kyoto">
+                <div class="scrim-tl"></div>
+                <div class="scrim-badge">▶ 48</div>
+              </div>
+              <div class="sub-title">Kyoto 2025</div>
+              <div class="sub-meta">30 Nov · <span style="color:var(--su-star)">★ 5</span></div>
+            </div>
+            <div class="sub-card">
+              <div class="sub-cover" data-art="iceland">
+                <div class="scrim-tl"></div>
+                <div class="scrim-badge">388</div>
+              </div>
+              <div class="sub-title">Iceland Ring</div>
+              <div class="sub-meta">21 Nov · <span style="color:var(--su-star)">★ 5</span></div>
+            </div>
+            <div class="sub-card">
+              <div class="sub-cover" data-art="lisbon">
+                <div class="scrim-badge">214</div>
+              </div>
+              <div class="sub-title">Lisbon Streets</div>
+              <div class="sub-meta">12 Nov · <span style="color:var(--su-star)">★ 4</span></div>
+            </div>
+            <div class="sub-card">
+              <div class="sub-cover" data-art="patagonia">
+                <div class="scrim-badge">530</div>
+              </div>
+              <div class="sub-title">Patagonia</div>
+              <div class="sub-meta">3 Nov</div>
+            </div>
+            <div class="sub-card">
+              <div class="sub-cover" data-art="dune">
+                <div class="scrim-badge">142</div>
+              </div>
+              <div class="sub-title">Sahara Dusk</div>
+              <div class="sub-meta">25 Oct · <span style="color:var(--su-star)">★ 4</span></div>
+            </div>
+            <div class="sub-card">
+              <div class="sub-cover" data-art="neon">
+                <div class="scrim-tl"></div>
+                <div class="scrim-badge">▶ 88</div>
+              </div>
+              <div class="sub-title">Shinjuku Rain</div>
+              <div class="sub-meta">16 Oct</div>
+            </div>
+            <div class="sub-card">
+              <div class="sub-cover" data-art="alpine">
+                <div class="scrim-badge">64</div>
+              </div>
+              <div class="sub-title">Dolomites</div>
+              <div class="sub-meta">9 Oct</div>
+            </div>
+            <div class="sub-card">
+              <div class="sub-cover" data-art="coast">
+                <div class="scrim-badge">196</div>
+              </div>
+              <div class="sub-title">Big Sur</div>
+              <div class="sub-meta">2 Oct</div>
+            </div>
+            <div class="sub-card">
+              <div class="sub-cover" data-art="forest">
+                <div class="scrim-badge">73</div>
+              </div>
+              <div class="sub-title">Yakushima</div>
+              <div class="sub-meta">28 Sep</div>
+            </div>
+          </div>
+
+          <div class="bottom-fade"></div>
+          <div class="dock-row">
+            <div class="stepper-pill glass">
+              <span style="opacity:0.6">‹</span>
+              <span>Photography <span style="color:var(--su-text-3);font-weight:400;margin-left:4px;">1 / 12</span></span>
+              <span style="opacity:0.6">›</span>
+            </div>
+            <div class="dock-search glass" style="width:48px;height:48px;" title="Pin for offline">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="var(--su-teal)" stroke-width="2" stroke-linecap="round"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14"/></svg>
+            </div>
+          </div>
+        </div>
+        <div class="home-ind"></div>
+      </div>
+      <div class="slot-cap">2. Nested Folder Covers (Any depth, zero cosplay forcing)</div>
+    </div>
+
+    <!-- ==================== 3. LIBRARY JUSTIFIED WALL ==================== -->
+    <div class="slot" data-groups="browse all">
+      <div class="phone">
+        <div class="sb">
+          <span>9:41</span>
+          <div class="island"></div>
+          <div class="sb-icons">
+            <svg width="16" height="11" viewBox="0 0 16 11" fill="currentColor"><rect x="0" y="7" width="3" height="4" rx="1"/><rect x="4.5" y="4.5" width="3" height="6.5" rx="1"/><rect x="9" y="2" width="3" height="9" rx="1"/><rect x="13" y="0" width="3" height="11" rx="1"/></svg>
+            <svg width="22" height="11" viewBox="0 0 22 11" fill="none"><rect x="0.7" y="0.7" width="18" height="9.6" rx="2.6" stroke="currentColor" stroke-width="1.2" opacity="0.45"/><rect x="2.5" y="2.5" width="14.4" height="6" rx="1.2" fill="currentColor"/><rect x="19.8" y="3.5" width="1.6" height="4" rx="0.8" fill="currentColor" opacity="0.45"/></svg>
+          </div>
+        </div>
+        <div class="screen">
+          <div class="hero-row" style="padding-bottom:8px;">
+            <div class="hero-h">Library</div>
+            <div style="display:flex;align-items:center;gap:7px;">
+              <div class="icon-btn-sm" title="Layout &amp; Sort">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M7 12h10M10 17h4"/></svg>
+              </div>
+              <div class="icon-btn-sm" title="Select">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.3 2.3 4.7-5.3"/></svg>
+              </div>
+            </div>
+          </div>
+
+          <div class="chip-row">
+            <div class="chip sel">All</div>
+            <div class="chip">Videos</div>
+            <div class="chip">4★+</div>
+            <div class="chip">Favourites</div>
+            <div class="chip">Unseen</div>
+          </div>
+
+          <!-- Natural justified rows: 90% pure photography! -->
+          <div class="wall">
+            <div class="wall-row" style="height:112px;">
+              <div class="tile" style="flex:1.45" data-art="kyoto">
+                <div class="tile-heart"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M12 21l-1.5-1.3C5.4 15.1 2 12.1 2 8.5 2 5.4 4.4 3 7.5 3c1.7 0 3.4.8 4.5 2.1C13.1 3.8 14.8 3 16.5 3 19.6 3 22 5.4 22 8.5c0 3.6-3.4 6.6-8.5 11.2L12 21z"/></svg></div>
+                <div class="tile-star">★ 5</div>
+              </div>
+              <div class="tile" style="flex:0.85" data-art="arch"></div>
+              <div class="tile" style="flex:1.0" data-art="ceramic"></div>
+            </div>
+            <div class="wall-row" style="height:132px;">
+              <div class="tile" style="flex:0.78" data-art="neon">
+                <div class="scrim-badge">▶ 0:26</div>
+              </div>
+              <div class="tile" style="flex:1.45" data-art="iceland">
+                <div class="tile-star">★ 4</div>
+              </div>
+              <div class="tile" style="flex:0.82" data-art="lisbon"></div>
+            </div>
+            <div class="wall-row" style="height:116px;">
+              <div class="tile" style="flex:1.15" data-art="ui">
+                <div class="scrim-badge" style="left:5px;right:auto;top:5px;bottom:auto;">GIF</div>
+              </div>
+              <div class="tile" style="flex:1.1" data-art="sunset"></div>
+              <div class="tile tile-doc" style="flex:0.85">
+                <div style="font-size:12px;font-weight:700;padding:4px 8px;border-radius:7px;background:var(--su-ctl);color:var(--su-text-2)">PDF</div>
+                <div style="font-size:10.5px;color:var(--su-text-3)">2.4 MB</div>
+              </div>
+            </div>
+            <div class="wall-row" style="height:126px;">
+              <div class="tile" style="flex:0.9" data-art="patagonia"></div>
+              <div class="tile" style="flex:0.95" data-art="dune">
+                <div class="scrim-badge">▶ 1:14</div>
+              </div>
+              <div class="tile" style="flex:1.25" data-art="coast"></div>
+            </div>
+            <div class="wall-row" style="height:110px;">
+              <div class="tile" style="flex:1.2" data-art="forest"></div>
+              <div class="tile" style="flex:0.9" data-art="alpine"></div>
+              <div class="tile" style="flex:1.0" data-art="kyoto"></div>
+            </div>
+          </div>
+
+          <div class="bottom-fade"></div>
+          <div class="dock-row">
+            <div class="dock-pill glass">
+              <div class="dock-tab">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+                <span>Folders</span>
+              </div>
+              <div class="dock-tab active">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></svg>
+                <span>Library</span>
+              </div>
+              <div class="dock-tab">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/></svg>
+                <span>Assistant</span>
+              </div>
+            </div>
+            <div class="dock-search glass">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            </div>
+          </div>
+        </div>
+        <div class="home-ind"></div>
+      </div>
+      <div class="slot-cap">3. Library — Justified Edge-to-Edge Wall (Zero chrome bloat)</div>
+    </div>
+
+    <!-- ==================== 4. DARKROOM PHOTO VIEWER ==================== -->
+    <div class="slot hidden" data-groups="viewer all">
+      <div class="phone oled">
+        <div class="sb" style="color:#fff">
+          <span>9:41</span>
+          <div class="island"></div>
+          <div class="sb-icons">
+            <svg width="16" height="11" viewBox="0 0 16 11" fill="currentColor"><rect x="0" y="7" width="3" height="4" rx="1"/><rect x="4.5" y="4.5" width="3" height="6.5" rx="1"/><rect x="9" y="2" width="3" height="9" rx="1"/><rect x="13" y="0" width="3" height="11" rx="1"/></svg>
+            <svg width="22" height="11" viewBox="0 0 22 11" fill="none"><rect x="0.7" y="0.7" width="18" height="9.6" rx="2.6" stroke="currentColor" stroke-width="1.2" opacity="0.45"/><rect x="2.5" y="2.5" width="14.4" height="6" rx="1.2" fill="currentColor"/><rect x="19.8" y="3.5" width="1.6" height="4" rx="0.8" fill="currentColor" opacity="0.45"/></svg>
+          </div>
+        </div>
+        <div class="viewer-stage">
+          <div style="width:100%;height:500px;" data-art="kyoto"></div>
+        </div>
+        <div class="viewer-top">
+          <div class="circle-btn glass-dark">‹</div>
+          <div class="viewer-pill-title glass-dark">Kyoto 2025 <span>15 / 48</span></div>
+          <div class="circle-btn glass-dark">⋯</div>
+        </div>
+
+        <div class="filmstrip">
+          <div class="fs-item" data-art="sunset"></div>
+          <div class="fs-item" data-art="lisbon"></div>
+          <div class="fs-item" data-art="arch"></div>
+          <div class="fs-item active" data-art="kyoto"></div>
+          <div class="fs-item" data-art="neon"></div>
+          <div class="fs-item" data-art="iceland"></div>
+          <div class="fs-item" data-art="forest"></div>
+        </div>
+
+        <div class="viewer-dock glass-dark">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="var(--su-star)" stroke="var(--su-star)" stroke-width="1.5"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9L12 3z"/></svg>
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3v12M8 7l4-4 4 4M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/></svg>
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="var(--su-heart)"><path d="M12 21l-1.5-1.3C5.4 15.1 2 12.1 2 8.5 2 5.4 4.4 3 7.5 3c1.7 0 3.4.8 4.5 2.1C13.1 3.8 14.8 3 16.5 3 19.6 3 22 5.4 22 8.5c0 3.6-3.4 6.6-8.5 11.2L12 21z"/></svg>
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14"/></svg>
+        </div>
+        <div class="home-ind" style="color:#fff"></div>
+      </div>
+      <div class="slot-cap">5. Darkroom Lightbox (Full-bleed above tabs + filmstrip)</div>
+    </div>
+
+    <!-- ==================== 5. VIDEO PLAYER ==================== -->
+    <div class="slot hidden" data-groups="viewer all">
+      <div class="phone oled">
+        <div class="sb" style="color:#fff">
+          <span>9:41</span>
+          <div class="island"></div>
+          <div class="sb-icons">
+            <svg width="16" height="11" viewBox="0 0 16 11" fill="currentColor"><rect x="0" y="7" width="3" height="4" rx="1"/><rect x="4.5" y="4.5" width="3" height="6.5" rx="1"/><rect x="9" y="2" width="3" height="9" rx="1"/><rect x="13" y="0" width="3" height="11" rx="1"/></svg>
+            <svg width="22" height="11" viewBox="0 0 22 11" fill="none"><rect x="0.7" y="0.7" width="18" height="9.6" rx="2.6" stroke="currentColor" stroke-width="1.2" opacity="0.45"/><rect x="2.5" y="2.5" width="14.4" height="6" rx="1.2" fill="currentColor"/><rect x="19.8" y="3.5" width="1.6" height="4" rx="0.8" fill="currentColor" opacity="0.45"/></svg>
+          </div>
+        </div>
+        <div class="viewer-stage">
+          <div style="width:100%;height:500px;" data-art="neon"></div>
+        </div>
+        <div class="viewer-top">
+          <div class="circle-btn glass-dark">‹</div>
+          <div class="viewer-pill-title glass-dark">Shinjuku Rain <span>5 / 88</span></div>
+          <div class="circle-btn glass-dark">⋯</div>
+        </div>
+
+        <div class="video-badge glass-dark">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M6.3 6.3a8 8 0 0 0 0 11.4M17.7 6.3a8 8 0 0 1 0 11.4"/></svg>
+          Direct · 4K 60
+        </div>
+
+        <div class="video-dock glass-dark">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>
+          <span style="font-size:11.5px;opacity:0.85">0:11</span>
+          <div class="scrub-track"><div class="scrub-fill"></div><div class="scrub-knob"></div></div>
+          <span style="font-size:11.5px;opacity:0.65">0:26</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><rect x="12" y="11" width="6" height="5" rx="1" fill="currentColor" stroke="none"/></svg>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M11 5L6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 0 1 0 7"/></svg>
+        </div>
+        <div class="home-ind" style="color:#fff"></div>
+      </div>
+      <div class="slot-cap">6. Native Video Player (AVPlayer Range stream + PiP)</div>
+    </div>
+
+    <!-- ==================== 6. MODAL INFO SHEET ==================== -->
+    <div class="slot hidden" data-groups="viewer all">
+      <div class="phone oled">
+        <div class="sb" style="color:#fff">
+          <span>9:41</span>
+          <div class="island"></div>
+          <div class="sb-icons">
+            <svg width="16" height="11" viewBox="0 0 16 11" fill="currentColor"><rect x="0" y="7" width="3" height="4" rx="1"/><rect x="4.5" y="4.5" width="3" height="6.5" rx="1"/><rect x="9" y="2" width="3" height="9" rx="1"/><rect x="13" y="0" width="3" height="11" rx="1"/></svg>
+            <svg width="22" height="11" viewBox="0 0 22 11" fill="none"><rect x="0.7" y="0.7" width="18" height="9.6" rx="2.6" stroke="currentColor" stroke-width="1.2" opacity="0.45"/><rect x="2.5" y="2.5" width="14.4" height="6" rx="1.2" fill="currentColor"/><rect x="19.8" y="3.5" width="1.6" height="4" rx="0.8" fill="currentColor" opacity="0.45"/></svg>
+          </div>
+        </div>
+        <div class="sheet-backdrop" data-art="kyoto"></div>
+        <div class="sheet-body" style="color:var(--su-text)">
+          <div class="grabber"></div>
+          <div class="sheet-head">
+            <div style="min-width:0">
+              <div style="font-size:16px;font-weight:600;letter-spacing:-0.015em">kyoto_garden_pond_015</div>
+              <div style="font-size:12px;color:var(--su-text-3);margin-top:2px;">JPG · 4000 × 6000 · 15.6 MB · 30 Nov</div>
+            </div>
+            <div class="icon-btn-sm">×</div>
+          </div>
+
+          <div class="palette-bar">
+            <div style="flex:34;background:#d9623f"></div>
+            <div style="flex:28;background:#26374d"></div>
+            <div style="flex:18;background:#e8bfa2"></div>
+            <div style="flex:12;background:#596e52"></div>
+            <div style="flex:8;background:#1c1d24"></div>
+          </div>
+
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--su-text-3);margin-bottom:6px;">
+              <span>More in Kyoto 2025</span><span style="font-weight:500">47 more</span>
+            </div>
+            <div class="sim-row">
+              <div class="sim-thumb" data-art="sunset"></div>
+              <div class="sim-thumb" data-art="lisbon"></div>
+              <div class="sim-thumb" data-art="forest"></div>
+              <div class="sim-thumb" data-art="dune"></div>
+              <div class="sim-thumb" data-art="alpine"></div>
+            </div>
+          </div>
+
+          <div class="prop-card">
+            <div class="prop-row">
+              <span class="prop-k">Rating</span>
+              <span class="prop-v" style="color:var(--su-star);letter-spacing:2px;font-size:15px;">★★★★<span style="color:var(--su-text-3)">☆</span></span>
+            </div>
+            <div class="prop-row">
+              <span class="prop-k">Folder</span>
+              <span class="prop-v">Kyoto 2025 <span style="color:var(--su-text-3)">›</span></span>
+            </div>
+            <div class="prop-row">
+              <span class="prop-k">Notes</span>
+              <span class="prop-v" style="color:var(--su-text-2)">Golden hour reflection</span>
+            </div>
+            <div class="prop-row">
+              <span class="prop-k">Source</span>
+              <span class="prop-v" style="color:var(--su-accent)">unsplash.com ↗</span>
+            </div>
+          </div>
+
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--su-text-3);margin-bottom:7px;">
+              <span>Tags</span><span>6</span>
+            </div>
+            <div class="tag-wrap">
+              <span class="tag-chip">vermilion</span>
+              <span class="tag-chip">dusk</span>
+              <span class="tag-chip">architecture</span>
+              <span class="tag-chip">reflection</span>
+              <span class="tag-chip">autumn</span>
+              <span class="tag-chip" style="color:var(--su-accent);border-style:dashed">+ Add tag</span>
+            </div>
+          </div>
+        </div>
+        <div class="home-ind" style="color:var(--su-text)"></div>
+      </div>
+      <div class="slot-cap">7. Viewer Info Sheet (Native half-sheet over dimmed photo)</div>
+    </div>
+
+    <!-- ==================== 7. ASSISTANT TAB ==================== -->
+    <div class="slot hidden" data-groups="viewer all">
+      <div class="phone">
+        <div class="sb">
+          <span>9:41</span>
+          <div class="island"></div>
+          <div class="sb-icons">
+            <svg width="16" height="11" viewBox="0 0 16 11" fill="currentColor"><rect x="0" y="7" width="3" height="4" rx="1"/><rect x="4.5" y="4.5" width="3" height="6.5" rx="1"/><rect x="9" y="2" width="3" height="9" rx="1"/><rect x="13" y="0" width="3" height="11" rx="1"/></svg>
+            <svg width="22" height="11" viewBox="0 0 22 11" fill="none"><rect x="0.7" y="0.7" width="18" height="9.6" rx="2.6" stroke="currentColor" stroke-width="1.2" opacity="0.45"/><rect x="2.5" y="2.5" width="14.4" height="6" rx="1.2" fill="currentColor"/><rect x="19.8" y="3.5" width="1.6" height="4" rx="0.8" fill="currentColor" opacity="0.45"/></svg>
+          </div>
+        </div>
+        <div class="screen">
+          <div class="hero-row">
+            <div class="hero-h">Assistant</div>
+            <div class="icon-btn-sm" title="Undo History">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2"/></svg>
+            </div>
+          </div>
+
+          <div class="chat-wrap">
+            <div class="bubble-user">Tag untagged travel shots in Photography and mark 4K clips as footage</div>
+
+            <div class="cs-card">
+              <div class="cs-top">
+                <span class="cs-title">Change Set</span>
+                <span class="cs-cnt">64 items · 3 folders</span>
+              </div>
+              <div class="cs-thumbs">
+                <div class="cs-thumb" data-art="kyoto"></div>
+                <div class="cs-thumb" data-art="iceland"></div>
+                <div class="cs-thumb" data-art="neon"></div>
+                <div class="cs-thumb" data-art="coast"></div>
+              </div>
+              <div class="cs-ops">
+                <div class="cs-op"><span>🏷</span> Add “travel” to 48 untagged items</div>
+                <div class="cs-op"><span>🎬</span> Add “footage” to 16 4K videos</div>
+                <div class="cs-op"><span>↺</span> Logged to 90-day undo history</div>
+              </div>
+              <div class="cs-btns">
+                <div class="btn-primary">Apply changes</div>
+                <div class="btn-secondary">Inspect</div>
+              </div>
+            </div>
+
+            <div class="history-card">
+              <div style="min-width:0">
+                <div style="font-size:13.5px;font-weight:600">Rated 12 shots · Kyoto</div>
+                <div style="font-size:11.5px;color:var(--su-text-3);margin-top:1px;">Applied 14m ago · 12 items</div>
+              </div>
+              <div class="chip" style="height:28px;padding:0 10px;">↺ Undo</div>
+            </div>
+          </div>
+
+          <div class="composer-pill">
+            <span>Ask about your library…</span>
+            <div class="send-btn">↑</div>
+          </div>
+
+          <div class="bottom-fade"></div>
+          <div class="dock-row">
+            <div class="dock-pill glass">
+              <div class="dock-tab">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+                <span>Folders</span>
+              </div>
+              <div class="dock-tab">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></svg>
+                <span>Library</span>
+              </div>
+              <div class="dock-tab active">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5l2 5.7 5.7 2-5.7 2-2 5.7-2-5.7-5.7-2 5.7-2 2-5.7z"/></svg>
+                <span>Assistant</span>
+              </div>
+            </div>
+            <div class="dock-search glass">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            </div>
+          </div>
+        </div>
+        <div class="home-ind"></div>
+      </div>
+      <div class="slot-cap">8. Assistant (Visual ChangeSet preview + Apply &amp; Undo)</div>
+    </div>
+
+    <!-- ==================== 8. INSTANT SEARCH ==================== -->
+    <div class="slot" data-groups="browse all">
+      <div class="phone">
+        <div class="sb">
+          <span>9:41</span>
+          <div class="island"></div>
+          <div class="sb-icons">
+            <svg width="16" height="11" viewBox="0 0 16 11" fill="currentColor"><rect x="0" y="7" width="3" height="4" rx="1"/><rect x="4.5" y="4.5" width="3" height="6.5" rx="1"/><rect x="9" y="2" width="3" height="9" rx="1"/><rect x="13" y="0" width="3" height="11" rx="1"/></svg>
+            <svg width="22" height="11" viewBox="0 0 22 11" fill="none"><rect x="0.7" y="0.7" width="18" height="9.6" rx="2.6" stroke="currentColor" stroke-width="1.2" opacity="0.45"/><rect x="2.5" y="2.5" width="14.4" height="6" rx="1.2" fill="currentColor"/><rect x="19.8" y="3.5" width="1.6" height="4" rx="0.8" fill="currentColor" opacity="0.45"/></svg>
+          </div>
+        </div>
+        <div class="screen">
+          <div class="search-bar">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--su-text-3)" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            <span>kyoto dusk</span>
+            <span class="search-clear">×</span>
+          </div>
+
+          <div class="chip-row">
+            <div class="chip sel">All · 142</div>
+            <div class="chip">Videos · 18</div>
+            <div class="chip">Folders · 4</div>
+            <div class="chip">4★+</div>
+          </div>
+
+          <div class="sec-hd"><span>Matching folders</span><span>4</span></div>
+          <div class="list-card" style="margin-bottom:12px;">
+            <div class="folder-row">
+              <div class="folder-av" data-art="kyoto"></div>
+              <div class="folder-info">
+                <div class="folder-name">Photography › Kyoto 2025</div>
+                <div class="folder-sub">48 items · 30 Nov</div>
+              </div>
+              <div class="folder-cnt">›</div>
+            </div>
+            <div class="folder-row">
+              <div class="folder-av" data-art="neon"></div>
+              <div class="folder-info">
+                <div class="folder-name">Photography › Shinjuku Rain</div>
+                <div class="folder-sub">88 items · 16 Oct</div>
+              </div>
+              <div class="folder-cnt">›</div>
+            </div>
+          </div>
+
+          <div class="sec-hd"><span>Items</span><span>142</span></div>
+          <div class="wall" style="padding:0 14px;gap:4px;">
+            <div class="wall-row" style="height:124px;gap:4px;">
+              <div class="tile" style="flex:1;border-radius:8px" data-art="kyoto"></div>
+              <div class="tile" style="flex:1;border-radius:8px" data-art="sunset"></div>
+              <div class="tile" style="flex:1;border-radius:8px" data-art="lisbon"></div>
+            </div>
+            <div class="wall-row" style="height:124px;gap:4px;">
+              <div class="tile" style="flex:1;border-radius:8px" data-art="dune"></div>
+              <div class="tile" style="flex:1;border-radius:8px" data-art="neon"><div class="scrim-badge">▶ 0:34</div></div>
+              <div class="tile" style="flex:1;border-radius:8px" data-art="arch"></div>
+            </div>
+            <div class="wall-row" style="height:124px;gap:4px;">
+              <div class="tile" style="flex:1;border-radius:8px" data-art="iceland"></div>
+              <div class="tile" style="flex:1;border-radius:8px" data-art="coast"></div>
+              <div class="tile" style="flex:1;border-radius:8px" data-art="forest"></div>
+            </div>
+          </div>
+
+          <div class="bottom-fade"></div>
+          <div class="dock-row">
+            <div class="dock-pill glass">
+              <div class="dock-tab">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+                <span>Folders</span>
+              </div>
+              <div class="dock-tab">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></svg>
+                <span>Library</span>
+              </div>
+              <div class="dock-tab">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/></svg>
+                <span>Assistant</span>
+              </div>
+            </div>
+            <div class="dock-search glass active">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            </div>
+          </div>
+        </div>
+        <div class="home-ind"></div>
+      </div>
+      <div class="slot-cap">4. Instant Search (Offline index + Matching folders + grid)</div>
+    </div>
+
+    <!-- ==================== 9. SERVER & SYNC SHEET ==================== -->
+    <div class="slot hidden" data-groups="server all">
+      <div class="phone">
+        <div class="sb">
+          <span>9:41</span>
+          <div class="island"></div>
+          <div class="sb-icons">
+            <svg width="16" height="11" viewBox="0 0 16 11" fill="currentColor"><rect x="0" y="7" width="3" height="4" rx="1"/><rect x="4.5" y="4.5" width="3" height="6.5" rx="1"/><rect x="9" y="2" width="3" height="9" rx="1"/><rect x="13" y="0" width="3" height="11" rx="1"/></svg>
+            <svg width="22" height="11" viewBox="0 0 22 11" fill="none"><rect x="0.7" y="0.7" width="18" height="9.6" rx="2.6" stroke="currentColor" stroke-width="1.2" opacity="0.45"/><rect x="2.5" y="2.5" width="14.4" height="6" rx="1.2" fill="currentColor"/><rect x="19.8" y="3.5" width="1.6" height="4" rx="0.8" fill="currentColor" opacity="0.45"/></svg>
+          </div>
+        </div>
+        <div class="screen">
+          <div class="hero-row" style="opacity:0.45">
+            <div class="hero-h">Folders</div>
+            <div class="server-pill"><span class="dot-ok"></span>studio-pc</div>
+          </div>
+          <div class="sheet-dim"></div>
+          <div class="sync-sheet">
+            <div class="grabber"></div>
+            <div class="sheet-head" style="align-items:center;">
+              <div>
+                <div style="font-size:17px;font-weight:600;letter-spacing:-0.015em">Server &amp; Offline</div>
+                <div style="font-size:12px;color:var(--su-text-3);margin-top:1px;">Opened from ● studio-pc status pill</div>
+              </div>
+              <div class="icon-btn-sm">×</div>
+            </div>
+
+            <div class="status-banner">
+              <div style="min-width:0">
+                <div style="display:flex;align-items:center;gap:6px;font-size:14px;font-weight:600;">
+                  <span class="dot-ok"></span>studio-pc · LAN Direct
+                </div>
+                <div style="font-size:11.5px;color:var(--su-text-3);margin-top:2px;">1,508,099 items · Synced 12s ago</div>
+              </div>
+              <div class="btn-primary" style="height:32px;padding:0 12px;border-radius:999px;font-size:12px;flex:none;">Sync now</div>
+            </div>
+
+            <div class="prop-card">
+              <div class="prop-row">
+                <span class="prop-k">Host</span>
+                <span class="prop-v" style="font-size:12px;color:var(--su-text-2)">studio-pc.local:41595</span>
+              </div>
+              <div class="prop-row">
+                <span class="prop-k">Offline Albums</span>
+                <span class="prop-v">2 pinned · 82 files</span>
+              </div>
+              <div class="prop-row">
+                <span class="prop-k">Pending Uploads</span>
+                <span class="prop-v" style="color:var(--su-teal)">All synced</span>
+              </div>
+              <div class="prop-row">
+                <span class="prop-k">Queued Edits</span>
+                <span class="prop-v" style="color:var(--su-text-2)">0 pending</span>
+              </div>
+            </div>
+
+            <div style="background:var(--su-panel-2);border:1px solid var(--su-hair);border-radius:15px;padding:11px 12px;">
+              <div style="display:flex;justify-content:space-between;font-size:12.5px;">
+                <span style="font-weight:600;">Disk Cache</span>
+                <span style="color:var(--su-text-3);">284 MB / 750 MB</span>
+              </div>
+              <div class="meter-bar"><div class="meter-fill"></div></div>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">
+                <span style="font-size:11.5px;color:var(--su-text-3);">Pinned albums &amp; uploads preserved</span>
+                <span style="font-size:12px;font-weight:600;color:var(--su-accent);">Clear cache</span>
+              </div>
+            </div>
+
+            <div class="cs-btns" style="margin-top:auto;">
+              <div class="btn-secondary">Pair new host</div>
+              <div class="btn-secondary">Demo library</div>
+            </div>
+          </div>
+        </div>
+        <div class="home-ind"></div>
+      </div>
+      <div class="slot-cap">9. Server &amp; Sync Sheet (Replaces old 5th Server tab)</div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+// Procedural editorial photography-style SVG artwork so every tile is rich, varied, and self-contained
+const ARTS = {
+  kyoto: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="k1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1b263b"/><stop offset="48%" stop-color="#c95b3c"/><stop offset="72%" stop-color="#eba97a"/><stop offset="100%" stop-color="#1d232f"/></linearGradient>
+      <radialGradient id="k2" cx="62%" cy="54%" r="36%"><stop offset="0%" stop-color="#ffd5a6" stop-opacity="0.9"/><stop offset="100%" stop-color="#c95b3c" stop-opacity="0"/></radialGradient>
+    </defs>
+    <rect width="300" height="400" fill="url(#k1)"/>
+    <rect width="300" height="400" fill="url(#k2)"/>
+    <path d="M0 250 Q75 220 155 245 T300 235 L300 400 L0 400 Z" fill="#171e2b" opacity="0.72"/>
+    <path d="M88 158 L212 158 L200 174 L100 174 Z" fill="#a83222"/>
+    <rect x="116" y="174" width="12" height="96" fill="#9c2c1e"/>
+    <rect x="172" y="174" width="12" height="96" fill="#9c2c1e"/>
+    <rect x="102" y="192" width="96" height="9" fill="#822217"/>
+    <rect x="0" y="270" width="300" height="130" fill="#121824" opacity="0.55"/>
+    <rect x="118" y="274" width="10" height="70" fill="#c95b3c" opacity="0.32"/>
+    <rect x="174" y="274" width="10" height="70" fill="#c95b3c" opacity="0.32"/>
+  </svg>`,
+  neon: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="n1" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1021"/><stop offset="50%" stop-color="#1e1538"/><stop offset="100%" stop-color="#0d1b2a"/></linearGradient>
+      <radialGradient id="n2" cx="28%" cy="35%" r="48%"><stop offset="0%" stop-color="#ff2e88" stop-opacity="0.78"/><stop offset="100%" stop-color="#ff2e88" stop-opacity="0"/></radialGradient>
+      <radialGradient id="n3" cx="78%" cy="62%" r="46%"><stop offset="0%" stop-color="#00d4ff" stop-opacity="0.65"/><stop offset="100%" stop-color="#00d4ff" stop-opacity="0"/></radialGradient>
+    </defs>
+    <rect width="300" height="400" fill="url(#n1)"/>
+    <rect width="300" height="400" fill="url(#n2)"/>
+    <rect width="300" height="400" fill="url(#n3)"/>
+    <rect x="26" y="70" width="64" height="220" rx="6" fill="#090c18" opacity="0.78"/>
+    <rect x="206" y="46" width="76" height="244" rx="6" fill="#090c18" opacity="0.82"/>
+    <rect x="44" y="110" width="28" height="86" rx="4" fill="#ff3b8d" opacity="0.9"/>
+    <rect x="220" y="130" width="38" height="16" rx="4" fill="#32e6ff" opacity="0.9"/>
+    <rect x="220" y="160" width="44" height="16" rx="4" fill="#ffcf56" opacity="0.85"/>
+    <ellipse cx="150" cy="340" rx="120" ry="26" fill="#ff3b8d" opacity="0.22"/>
+    <ellipse cx="195" cy="355" rx="90" ry="18" fill="#32e6ff" opacity="0.24"/>
+  </svg>`,
+  iceland: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="i1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#22384c"/><stop offset="52%" stop-color="#6b93aa"/><stop offset="76%" stop-color="#d8e3e7"/><stop offset="100%" stop-color="#1c2730"/></linearGradient></defs>
+    <rect width="300" height="400" fill="url(#i1)"/>
+    <polygon points="0,255 95,125 185,255" fill="#2d4354"/>
+    <polygon points="95,125 128,175 102,188 74,165" fill="#e9f1f4" opacity="0.92"/>
+    <polygon points="115,260 225,148 310,260" fill="#1f3140"/>
+    <polygon points="225,148 250,185 215,190" fill="#dce8ed" opacity="0.85"/>
+    <rect x="0" y="255" width="300" height="145" fill="#17232c" opacity="0.86"/>
+    <path d="M0 305 Q150 285 300 315" stroke="#9ec4d8" stroke-width="2" fill="none" opacity="0.45"/>
+  </svg>`,
+  arch: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="a1" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#d8d4cb"/><stop offset="100%" stop-color="#8b877f"/></linearGradient></defs>
+    <rect width="300" height="400" fill="url(#a1)"/>
+    <polygon points="0,0 165,0 120,400 0,400" fill="#eceae3"/>
+    <polygon points="165,0 300,0 300,400 120,400" fill="#3a3d45"/>
+    <path d="M120 400 Q175 160 280 90 L300 90 L300 400 Z" fill="#202229"/>
+    <line x1="165" y1="0" x2="120" y2="400" stroke="#ffffff" stroke-width="2" opacity="0.55"/>
+  </svg>`,
+  sunset: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="s1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2c2444"/><stop offset="42%" stop-color="#b44f5c"/><stop offset="72%" stop-color="#f3a261"/><stop offset="100%" stop-color="#2b1e2e"/></linearGradient></defs>
+    <rect width="300" height="400" fill="url(#s1)"/>
+    <circle cx="165" cy="210" r="46" fill="#ffe1a8" opacity="0.92"/>
+    <path d="M0 262 Q90 245 190 264 T300 256 L300 400 L0 400 Z" fill="#231826"/>
+    <ellipse cx="165" cy="312" rx="68" ry="12" fill="#f3a261" opacity="0.38"/>
+  </svg>`,
+  lisbon: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="l1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#5d96c8"/><stop offset="55%" stop-color="#d6c5ae"/><stop offset="100%" stop-color="#7c5b43"/></linearGradient></defs>
+    <rect width="300" height="400" fill="url(#l1)"/>
+    <rect x="0" y="90" width="110" height="310" fill="#d97b54"/>
+    <rect x="195" y="70" width="105" height="330" fill="#e5ba62"/>
+    <rect x="28" y="130" width="32" height="52" rx="3" fill="#3a4a5e"/>
+    <rect x="224" y="118" width="34" height="58" rx="3" fill="#2f3f52"/>
+    <rect x="118" y="218" width="68" height="92" rx="12" fill="#f2c94c"/>
+    <rect x="128" y="232" width="48" height="34" rx="5" fill="#2b3a4a"/>
+  </svg>`,
+  ui: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="u1" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#12141c"/><stop offset="100%" stop-color="#1e2538"/></linearGradient></defs>
+    <rect width="300" height="400" fill="url(#u1)"/>
+    <rect x="28" y="52" width="244" height="122" rx="20" fill="#232a3d" stroke="#ffffff" stroke-opacity="0.14"/>
+    <circle cx="68" cy="96" r="18" fill="#4c8dff"/>
+    <rect x="100" y="84" width="120" height="10" rx="5" fill="#ffffff" opacity="0.85"/>
+    <rect x="100" y="104" width="84" height="8" rx="4" fill="#ffffff" opacity="0.35"/>
+    <rect x="28" y="194" width="114" height="148" rx="20" fill="#1a2030" stroke="#ffffff" stroke-opacity="0.1"/>
+    <rect x="158" y="194" width="114" height="148" rx="20" fill="#2563eb" opacity="0.9"/>
+  </svg>`,
+  ceramic: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="c1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#e9e2d6"/><stop offset="100%" stop-color="#c3b7a6"/></linearGradient></defs>
+    <rect width="300" height="400" fill="url(#c1)"/>
+    <ellipse cx="150" cy="316" rx="74" ry="18" fill="#8b7d6b" opacity="0.4"/>
+    <path d="M115 110 C115 95 185 95 185 110 C185 155 215 190 212 260 C210 305 182 320 150 320 C118 320 90 305 88 260 C85 190 115 155 115 110 Z" fill="#f7f3ec"/>
+    <path d="M150 99 C174 99 185 106 185 110 C185 155 215 190 212 260 C210 305 182 320 150 320 Z" fill="#ddd2c2" opacity="0.65"/>
+  </svg>`,
+  patagonia: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="p1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1f2d47"/><stop offset="45%" stop-color="#5d7ca6"/><stop offset="72%" stop-color="#d9947b"/><stop offset="100%" stop-color="#19232e"/></linearGradient></defs>
+    <rect width="300" height="400" fill="url(#p1)"/>
+    <polygon points="20,285 105,88 158,285" fill="#2c3a4f"/>
+    <polygon points="105,88 124,132 95,142" fill="#f4d5c6" opacity="0.9"/>
+    <polygon points="130,285 205,112 285,285" fill="#222d3e"/>
+    <rect x="0" y="280" width="300" height="120" fill="#182734"/>
+  </svg>`,
+  dune: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="d1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3c2f4d"/><stop offset="42%" stop-color="#d47d4a"/><stop offset="100%" stop-color="#69341c"/></linearGradient></defs>
+    <rect width="300" height="400" fill="url(#d1)"/>
+    <path d="M0 215 Q120 155 300 235 L300 400 L0 400 Z" fill="#c96e38"/>
+    <path d="M0 285 Q175 215 300 295 L300 400 L0 400 Z" fill="#8f4320"/>
+    <path d="M0 285 Q140 245 220 272 L160 400 L0 400 Z" fill="#5e2912" opacity="0.72"/>
+  </svg>`,
+  alpine: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="al1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#304c69"/><stop offset="55%" stop-color="#9cb7cc"/><stop offset="100%" stop-color="#2a3d35"/></linearGradient></defs>
+    <rect width="300" height="400" fill="url(#al1)"/>
+    <polygon points="0,270 110,120 210,270" fill="#546572"/>
+    <polygon points="110,120 148,176 92,184" fill="#ffffff" opacity="0.9"/>
+    <path d="M0 265 Q150 230 300 265 L300 400 L0 400 Z" fill="#2c4a3c"/>
+  </svg>`,
+  coast: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="co1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#7faec7"/><stop offset="48%" stop-color="#1c5c75"/><stop offset="100%" stop-color="#0d2e3d"/></linearGradient></defs>
+    <rect width="300" height="400" fill="url(#co1)"/>
+    <path d="M0 185 Q135 200 220 265 T300 320 L300 400 L0 400 Z" fill="#23362f"/>
+    <path d="M0 210 Q120 222 195 276" stroke="#e8f6fa" stroke-width="5" fill="none" opacity="0.65"/>
+  </svg>`,
+  forest: `<svg class="art" viewBox="0 0 300 400" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="f1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1b3028"/><stop offset="55%" stop-color="#2f5241"/><stop offset="100%" stop-color="#0e1a15"/></linearGradient></defs>
+    <rect width="300" height="400" fill="url(#f1)"/>
+    <ellipse cx="150" cy="140" rx="90" ry="120" fill="#a8d5ba" opacity="0.16"/>
+    <rect x="44" y="0" width="22" height="400" fill="#0d1914" opacity="0.82"/>
+    <rect x="132" y="0" width="30" height="400" fill="#0b1511" opacity="0.88"/>
+    <rect x="234" y="0" width="26" height="400" fill="#0d1914" opacity="0.78"/>
+  </svg>`
+};
+
+let artUid = 0;
+document.querySelectorAll('[data-art]').forEach(el => {
+  const key = el.getAttribute('data-art');
+  if (!ARTS[key]) return;
+  const uid = ++artUid;
+  const svg = ARTS[key]
+    .replace(/\bid="([a-zA-Z0-9_-]+)"/g, (_, id) => `id="${id}_${uid}"`)
+    .replace(/url\(#([a-zA-Z0-9_-]+)\)/g, (_, id) => `url(#${id}_${uid})`);
+  el.insertAdjacentHTML('afterbegin', svg);
+});
+
+function setTheme(mode) {
+  document.documentElement.setAttribute('data-theme', mode);
+  document.getElementById('root').setAttribute('data-theme', mode);
+  document.getElementById('btn-dark').classList.toggle('active', mode === 'dark');
+  document.getElementById('btn-light').classList.toggle('active', mode === 'light');
+}
+
+function setView(view) {
+  document.querySelectorAll('.slot[data-groups]').forEach(el => {
+    const groups = (el.getAttribute('data-groups') || '').split(/\s+/);
+    el.classList.toggle('hidden', !groups.includes(view));
+  });
+  ['browse', 'viewer', 'server', 'all'].forEach(k => {
+    const btn = document.getElementById('tab-' + k);
+    if (btn) btn.classList.toggle('active', k === view);
+  });
+}
+</script>
+</body>
+</html>

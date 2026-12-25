@@ -1,0 +1,920 @@
+import { getMessagesForLanguage, t } from "./lib/i18n.js";
+import { normalizeScannedMedia, scanDocumentMedia } from "./lib/page-scanner.js";
+import {
+  ACTION_TO_COMMAND_NAME,
+  BROWSER_COMMAND_ONLY_ACTIONS,
+  DEFAULT_SETTINGS,
+  DEFAULT_SHORTCUTS,
+  SHORTCUT_ACTIONS,
+  clampScrollDelay,
+  eventToShortcut,
+  isPregrantedServerUrl,
+  normalizeServerUrl,
+  redactSecret,
+  resolveSelectedFolderId,
+  serverOriginMatchPattern,
+} from "./lib/suzaku-core.js";
+import {
+  ext,
+  getActiveTab,
+  loadSettings,
+  requestOriginPermission,
+  saveSettings,
+} from "./lib/webext.js";
+
+const views = {
+  main: document.getElementById("view-main"),
+  batch: document.getElementById("view-batch"),
+  prefs: document.getElementById("view-prefs"),
+};
+
+const els = {
+  // Main view
+  statusPill: document.getElementById("status-pill"),
+  statusText: document.getElementById("status-text"),
+  offlineBanner: document.getElementById("offline-banner"),
+  offlineBannerText: document.getElementById("offline-banner-text"),
+  offlineRetryBtn: document.getElementById("offline-retry-btn"),
+  actSaveUrl: document.getElementById("act-save-url"),
+  actBatchSave: document.getElementById("act-batch-save"),
+  actCaptureArea: document.getElementById("act-capture-area"),
+  actCaptureVisible: document.getElementById("act-capture-visible"),
+  actCapturePage: document.getElementById("act-capture-page"),
+  inlineDragMode: document.getElementById("inline-drag-mode"),
+  openPrefsBtn: document.getElementById("open-prefs-btn"),
+  mainFeedback: document.getElementById("main-feedback"),
+
+  // Batch view
+  batchBackBtn: document.getElementById("batch-back-btn"),
+  batchRescanBtn: document.getElementById("batch-rescan-btn"),
+  batchSizeFilter: document.getElementById("batch-size-filter"),
+  batchFolderSelect: document.getElementById("batch-folder-select"),
+  batchNewFolderBtn: document.getElementById("batch-new-folder-btn"),
+  batchNewFolderRow: document.getElementById("batch-new-folder-row"),
+  batchNewFolderInput: document.getElementById("batch-new-folder-input"),
+  batchNewFolderSave: document.getElementById("batch-new-folder-save"),
+  batchTagsInput: document.getElementById("batch-tags-input"),
+  batchBlobNote: document.getElementById("batch-blob-note"),
+  batchFeedback: document.getElementById("batch-feedback"),
+  batchGrid: document.getElementById("batch-grid"),
+  batchSummary: document.getElementById("batch-summary"),
+  batchSubmitBtn: document.getElementById("batch-submit-btn"),
+  selectAllBtn: document.getElementById("select-all-btn"),
+  selectNoneBtn: document.getElementById("select-none-btn"),
+  countAll: document.getElementById("count-all"),
+  countImage: document.getElementById("count-image"),
+  countVideo: document.getElementById("count-video"),
+  filterChips: Array.from(document.querySelectorAll(".chip[data-filter]")),
+
+  // Prefs view
+  prefsBackBtn: document.getElementById("prefs-back-btn"),
+  themeCards: Array.from(document.querySelectorAll("[data-theme-choice]")),
+  dragCards: Array.from(document.querySelectorAll("[data-drag-choice]")),
+  formatBtns: Array.from(document.querySelectorAll("[data-format-choice]")),
+  connModeBtns: Array.from(document.querySelectorAll("[data-conn-mode]")),
+  prefLanguage: document.getElementById("pref-language"),
+  prefAskWhere: document.getElementById("pref-ask-where"),
+  prefDownloadBrowser: document.getElementById("pref-download-browser"),
+  prefRetina: document.getElementById("pref-retina"),
+  prefScrollDelay: document.getElementById("pref-scroll-delay"),
+  connLocalBox: document.getElementById("conn-local-box"),
+  connLocalStatus: document.getElementById("conn-local-status"),
+  connLocalReconnect: document.getElementById("conn-local-reconnect"),
+  connRemoteForm: document.getElementById("conn-remote-form"),
+  prefServerUrl: document.getElementById("pref-server-url"),
+  prefBearerToken: document.getElementById("pref-bearer-token"),
+  toggleTokenBtn: document.getElementById("toggle-token-btn"),
+  saveRemoteBtn: document.getElementById("save-remote-btn"),
+  prefsConnFeedback: document.getElementById("prefs-conn-feedback"),
+  prefFolderSelect: document.getElementById("pref-folder-select"),
+  prefNewFolderBtn: document.getElementById("pref-new-folder-btn"),
+  prefNewFolderRow: document.getElementById("pref-new-folder-row"),
+  prefNewFolderInput: document.getElementById("pref-new-folder-input"),
+  prefNewFolderSave: document.getElementById("pref-new-folder-save"),
+  refreshFoldersBtn: document.getElementById("refresh-folders-btn"),
+  prefDefaultTags: document.getElementById("pref-default-tags"),
+  shortcutsList: document.getElementById("shortcuts-list"),
+  resetShortcutsBtn: document.getElementById("reset-shortcuts-btn"),
+  openBrowserShortcutsBtn: document.getElementById("open-browser-shortcuts-btn"),
+  downloadDebugBtn: document.getElementById("download-debug-btn"),
+};
+
+const state = {
+  settings: { ...DEFAULT_SETTINGS },
+  browserCommands: {},
+  lang: "en",
+  connected: false,
+  folders: [],
+  batchTabId: null,
+  batchPageUrl: "",
+  batchItems: [],
+  batchFilter: "all",
+  batchMinEdge: 0,
+  batchBusy: false,
+  recordingShortcutAction: null,
+};
+
+function sendRuntime(message) {
+  return new Promise((resolve) => {
+    try {
+      const res = ext.runtime.sendMessage(message, (reply) => {
+        void ext.runtime.lastError;
+        resolve(reply || { ok: false, error: "No response from background worker." });
+      });
+      if (res && typeof res.then === "function") {
+        res.then(resolve, (err) => resolve({ ok: false, error: err?.message || "Message failed." }));
+      }
+    } catch (err) {
+      resolve({ ok: false, error: err?.message || "Extension error." });
+    }
+  });
+}
+
+function showView(name) {
+  for (const [key, node] of Object.entries(views)) {
+    node.hidden = key !== name;
+  }
+  document.body.classList.toggle("wide-view", name !== "main");
+}
+
+function showFeedback(el, tone, message) {
+  el.dataset.tone = tone;
+  el.textContent = message;
+  el.hidden = false;
+}
+
+function clearFeedback(el) {
+  el.hidden = true;
+  el.textContent = "";
+}
+
+function applyTheme(theme) {
+  if (theme === "light" || theme === "dark") {
+    document.documentElement.dataset.theme = theme;
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+  for (const card of els.themeCards) {
+    card.classList.toggle("active", card.dataset.themeChoice === theme);
+  }
+}
+
+function applyLanguage(languagePref) {
+  const { lang } = getMessagesForLanguage(languagePref);
+  state.lang = lang;
+  for (const node of document.querySelectorAll("[data-i18n]")) {
+    const key = node.getAttribute("data-i18n");
+    if (key) {
+      node.textContent = t(lang, key);
+    }
+  }
+  renderShortcutsList();
+}
+
+function displayShortcutForAction(action) {
+  const commandName = ACTION_TO_COMMAND_NAME[action];
+  const browserShortcut = commandName ? state.browserCommands[commandName] : "";
+  if (BROWSER_COMMAND_ONLY_ACTIONS.includes(action)) {
+    return browserShortcut || "Not set";
+  }
+  const custom = state.settings.shortcuts?.[action];
+  if (custom && custom !== DEFAULT_SHORTCUTS[action]) {
+    return custom;
+  }
+  return browserShortcut || custom || DEFAULT_SHORTCUTS[action];
+}
+
+function updateShortcutBadges() {
+  for (const action of SHORTCUT_ACTIONS) {
+    const kbd = document.getElementById(`kbd-${action}`);
+    if (kbd) {
+      kbd.textContent = displayShortcutForAction(action);
+    }
+  }
+}
+
+function applyDragModeUI(mode) {
+  els.inlineDragMode.value = mode;
+  for (const card of els.dragCards) {
+    card.classList.toggle("active", card.dataset.dragChoice === mode);
+  }
+}
+
+function applyFormatUI(format) {
+  for (const btn of els.formatBtns) {
+    btn.classList.toggle("active", btn.dataset.formatChoice === format);
+  }
+}
+
+function applyConnectionModeUI(mode) {
+  for (const btn of els.connModeBtns) {
+    btn.classList.toggle("active", btn.dataset.connMode === mode);
+  }
+  els.connLocalBox.hidden = mode !== "local";
+  els.connRemoteForm.hidden = mode !== "remote";
+}
+
+function populateFolderSelect(selectEl, folders, selectedId) {
+  selectEl.replaceChildren();
+  const rootOpt = document.createElement("option");
+  rootOpt.value = "";
+  rootOpt.textContent = "(Library Root / Unfiled)";
+  selectEl.appendChild(rootOpt);
+  for (const folder of folders) {
+    const opt = document.createElement("option");
+    opt.value = folder.id;
+    opt.textContent = folder.label || folder.name;
+    if (folder.isLocked) opt.disabled = true;
+    selectEl.appendChild(opt);
+  }
+  selectEl.value = selectedId || "";
+}
+
+function syncFolderSelects(folders) {
+  state.folders = Array.isArray(folders) ? folders : [];
+  const { selectedFolderId, shouldClear } = resolveSelectedFolderId(
+    state.folders,
+    state.settings.folderId,
+  );
+  if (shouldClear) {
+    state.settings.folderId = "";
+    void saveSettings({ folderId: "" });
+  }
+  populateFolderSelect(els.prefFolderSelect, state.folders, selectedFolderId);
+  const currentBatchFolder = els.batchFolderSelect.value || selectedFolderId;
+  populateFolderSelect(els.batchFolderSelect, state.folders, currentBatchFolder);
+}
+
+function setStatus(kind, message) {
+  els.statusPill.dataset.state = kind;
+  els.statusText.textContent = message;
+}
+
+async function refreshConnection() {
+  setStatus("checking", t(state.lang, "status.checking"));
+  els.connLocalStatus.textContent = "Probing http://127.0.0.1:47120…";
+  state.connected = false;
+
+  const res = await sendRuntime({ type: "suzaku:check-connection" });
+  if (res && res.ok) {
+    state.connected = true;
+    els.offlineBanner.hidden = true;
+    const libName = res.libraryInfo?.discoveryName || res.libraryInfo?.name || "Library";
+    const total = Number.isFinite(res.libraryInfo?.totalItems)
+      ? ` · ${res.libraryInfo.totalItems.toLocaleString()}`
+      : "";
+    setStatus("connected", `${libName}${total}`);
+    els.connLocalStatus.textContent = `Connected to ${libName} (${res.serverUrl})`;
+    syncFolderSelects(res.folders || []);
+  } else {
+    state.connected = false;
+    const mode = state.settings.connectionMode;
+    if (mode === "local") {
+      setStatus("error", "Local offline");
+      els.offlineBannerText.textContent = t(state.lang, "status.localOffline");
+      els.offlineBanner.hidden = false;
+      els.connLocalStatus.textContent = t(state.lang, "status.localOffline");
+    } else if (res?.code === "AUTH_REQUIRED") {
+      setStatus("warn", t(state.lang, "status.remoteTokenRequired"));
+      els.offlineBannerText.textContent = res.error || t(state.lang, "status.remoteTokenRequired");
+      els.offlineBanner.hidden = false;
+    } else if (res?.code === "PERMISSION_REQUIRED") {
+      setStatus("warn", t(state.lang, "status.permissionNeeded"));
+      els.offlineBannerText.textContent = res.error || t(state.lang, "status.permissionNeeded");
+      els.offlineBanner.hidden = false;
+    } else {
+      setStatus("error", "Offline");
+      els.offlineBannerText.textContent = res?.error || t(state.lang, "status.remoteOffline");
+      els.offlineBanner.hidden = false;
+    }
+  }
+}
+
+async function updatePreference(patch) {
+  state.settings = { ...state.settings, ...patch };
+  await saveSettings(patch);
+}
+
+// ---------- Main Menu Actions ----------
+async function handleSaveUrl() {
+  clearFeedback(els.mainFeedback);
+  els.actSaveUrl.disabled = true;
+  try {
+    const tab = await getActiveTab();
+    if (!tab?.url) {
+      throw new Error("No active tab found.");
+    }
+    const res = await sendRuntime({
+      type: "suzaku:save-bookmark",
+      payload: {
+        url: tab.url,
+        name: tab.title || "",
+        windowId: tab.windowId,
+      },
+    });
+    if (res && res.ok) {
+      if (res.data?.duplicate) {
+        showFeedback(els.mainFeedback, "warn", "Bookmark is already in your Suzaku library.");
+      } else {
+        showFeedback(els.mainFeedback, "ok", `Saved "${tab.title || tab.url}".`);
+      }
+    } else {
+      showFeedback(els.mainFeedback, "error", res?.error || "Failed to save bookmark.");
+    }
+  } catch (err) {
+    showFeedback(els.mainFeedback, "error", err?.message || "Failed to save bookmark.");
+  } finally {
+    els.actSaveUrl.disabled = false;
+  }
+}
+
+async function triggerTabCapture(action) {
+  clearFeedback(els.mainFeedback);
+  const tab = await getActiveTab();
+  if (!tab || typeof tab.id !== "number") {
+    showFeedback(els.mainFeedback, "error", "No active tab found.");
+    return;
+  }
+  if (!tab.url || (!tab.url.startsWith("http://") && !tab.url.startsWith("https://"))) {
+    showFeedback(els.mainFeedback, "warn", "Screenshots work on http:// and https:// pages.");
+    return;
+  }
+  const res = await sendRuntime({
+    type: "suzaku:dispatch-action",
+    action,
+    tabId: tab.id,
+  });
+  if (res && res.ok) {
+    window.close();
+  } else {
+    showFeedback(els.mainFeedback, "error", res?.error || "Could not start capture on this page.");
+  }
+}
+
+// ---------- Batch Save View ----------
+function visibleBatchItems() {
+  return state.batchItems.filter((item) => {
+    if (state.batchFilter !== "all" && item.kind !== state.batchFilter) return false;
+    if (state.batchMinEdge > 0 && Math.max(item.width, item.height) < state.batchMinEdge) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function updateBatchCounters() {
+  const imageCount = state.batchItems.filter((i) => i.kind === "image").length;
+  const videoCount = state.batchItems.filter((i) => i.kind === "video").length;
+  const selectedCount = state.batchItems.filter((i) => i.selected).length;
+
+  els.countAll.textContent = String(state.batchItems.length);
+  els.countImage.textContent = String(imageCount);
+  els.countVideo.textContent = String(videoCount);
+  els.batchSummary.textContent = `${selectedCount} of ${state.batchItems.length} selected`;
+  els.batchSubmitBtn.textContent = state.batchBusy
+    ? "Saving…"
+    : `Save Selected (${selectedCount})`;
+  els.batchSubmitBtn.disabled = state.batchBusy || selectedCount === 0;
+}
+
+function renderBatchGrid() {
+  els.batchGrid.replaceChildren();
+  for (const item of visibleBatchItems()) {
+    const card = document.createElement("label");
+    card.className = `media-card${item.selected ? " selected" : ""}`;
+    card.title = item.resultError ? `${item.name} — ${item.resultError}` : `${item.name}\n${item.url}`;
+
+    const thumbWrap = document.createElement("div");
+    thumbWrap.className = "media-thumb-wrap";
+
+    if (item.kind === "image" || item.poster) {
+      const img = document.createElement("img");
+      img.className = "media-thumb";
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      img.src = item.kind === "image" ? item.url : item.poster;
+      img.alt = item.name;
+      thumbWrap.appendChild(img);
+    } else {
+      const ph = document.createElement("span");
+      ph.className = "media-video-placeholder";
+      ph.textContent = "VIDEO";
+      thumbWrap.appendChild(ph);
+    }
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "media-checkbox";
+    cb.checked = item.selected;
+    cb.disabled = state.batchBusy;
+    cb.addEventListener("change", () => {
+      item.selected = cb.checked;
+      card.classList.toggle("selected", item.selected);
+      updateBatchCounters();
+    });
+    thumbWrap.appendChild(cb);
+
+    const badge = document.createElement("span");
+    badge.className = "media-kind-badge";
+    badge.textContent = item.kind === "video" ? "VID" : "IMG";
+    thumbWrap.appendChild(badge);
+
+    if (item.resultStatus) {
+      const rb = document.createElement("span");
+      rb.className = "media-result-badge";
+      rb.dataset.status = item.resultStatus;
+      rb.textContent =
+        item.resultStatus === "success"
+          ? "Saved"
+          : item.resultStatus === "duplicate"
+            ? "Duplicate"
+            : item.resultError || "Error";
+      thumbWrap.appendChild(rb);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "media-meta";
+    const nameEl = document.createElement("span");
+    nameEl.className = "media-name";
+    nameEl.textContent = item.name;
+    const dimsEl = document.createElement("span");
+    dimsEl.className = "media-dims";
+    dimsEl.textContent =
+      item.width > 0 && item.height > 0 ? `${item.width}×${item.height}` : item.kind;
+    meta.append(nameEl, dimsEl);
+
+    card.append(thumbWrap, meta);
+    els.batchGrid.appendChild(card);
+  }
+  updateBatchCounters();
+}
+
+async function openBatchView() {
+  clearFeedback(els.mainFeedback);
+  clearFeedback(els.batchFeedback);
+  els.batchTagsInput.value = state.settings.defaultTags || "";
+  populateFolderSelect(els.batchFolderSelect, state.folders, state.settings.folderId);
+  showView("batch");
+  await scanActiveTabForBatch();
+}
+
+async function scanActiveTabForBatch() {
+  clearFeedback(els.batchFeedback);
+  try {
+    const tab = await getActiveTab();
+    if (!tab || typeof tab.id !== "number") {
+      throw new Error("No active tab available to scan.");
+    }
+    if (!tab.url || (!tab.url.startsWith("http://") && !tab.url.startsWith("https://"))) {
+      throw new Error("Batch Save works on http:// and https:// pages.");
+    }
+    const executions = await ext.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: scanDocumentMedia,
+    });
+    const scanResult = executions?.[0]?.result;
+    const normalized = normalizeScannedMedia(scanResult?.items ?? [], scanResult?.pageUrl || tab.url);
+
+    state.batchTabId = tab.id;
+    state.batchPageUrl = scanResult?.pageUrl || tab.url;
+    state.batchFilter = "all";
+    state.batchMinEdge = 0;
+    els.batchSizeFilter.value = "0";
+    for (const chip of els.filterChips) {
+      chip.classList.toggle("active", chip.dataset.filter === "all");
+    }
+
+    state.batchItems = normalized.items.map((item) => ({
+      ...item,
+      selected: true,
+      resultStatus: null,
+      resultError: null,
+    }));
+
+    if (normalized.skippedBlobVideos > 0) {
+      els.batchBlobNote.textContent = `Skipped ${normalized.skippedBlobVideos} streaming blob: video source(s).`;
+      els.batchBlobNote.hidden = false;
+    } else {
+      els.batchBlobNote.hidden = true;
+    }
+
+    if (state.batchItems.length === 0) {
+      showFeedback(els.batchFeedback, "warn", "No capturable images or videos found on this page.");
+    }
+    renderBatchGrid();
+  } catch (err) {
+    showFeedback(els.batchFeedback, "error", err?.message || "Failed to scan page media.");
+  }
+}
+
+async function handleBatchSubmit() {
+  clearFeedback(els.batchFeedback);
+  const chosen = state.batchItems.filter((i) => i.selected);
+  if (chosen.length === 0) return;
+
+  state.batchBusy = true;
+  for (const item of chosen) {
+    item.resultStatus = null;
+    item.resultError = null;
+  }
+  renderBatchGrid();
+
+  try {
+    const res = await sendRuntime({
+      type: "suzaku:batch-save",
+      tabId: state.batchTabId,
+      payload: {
+        items: chosen,
+        folderId: els.batchFolderSelect.value || undefined,
+        tags: els.batchTagsInput.value,
+        pageUrl: state.batchPageUrl,
+      },
+    });
+    if (!res || !res.ok) {
+      throw new Error(res?.error || "Batch capture failed.");
+    }
+    const outcome = res.outcome;
+    for (const entry of outcome.results) {
+      const target = chosen[entry.index];
+      if (!target) continue;
+      if (entry.status === "success") {
+        target.resultStatus = entry.data?.duplicate ? "duplicate" : "success";
+        target.resultError = null;
+        target.selected = false;
+      } else {
+        target.resultStatus = "error";
+        target.resultError = entry.error || "Capture failed";
+      }
+    }
+    const tone = outcome.failed === 0 ? "ok" : outcome.succeeded > 0 ? "warn" : "error";
+    showFeedback(
+      els.batchFeedback,
+      tone,
+      `Saved ${outcome.succeeded}/${outcome.total}${outcome.failed ? ` (${outcome.failed} failed)` : ""}.`,
+    );
+  } catch (err) {
+    showFeedback(
+      els.batchFeedback,
+      "error",
+      redactSecret(err?.message || "Batch save failed.", state.settings.token),
+    );
+  } finally {
+    state.batchBusy = false;
+    renderBatchGrid();
+  }
+}
+
+async function createInlineFolder(inputEl, rowEl, selectEl, feedbackEl, parentId = "") {
+  const folderName = inputEl.value.trim();
+  if (!folderName) return;
+  const res = await sendRuntime({
+    type: "suzaku:create-folder",
+    folderName,
+    parent: parentId || undefined,
+  });
+  if (res && res.ok) {
+    syncFolderSelects(res.folders || []);
+    const createdId = String(res.folder.id);
+    selectEl.value = createdId;
+    if (selectEl === els.prefFolderSelect) {
+      await updatePreference({ folderId: createdId });
+    }
+    inputEl.value = "";
+    rowEl.hidden = true;
+    showFeedback(feedbackEl, "ok", `Created folder "${res.folder.name}".`);
+  } else {
+    showFeedback(feedbackEl, "error", res?.error || "Failed to create folder.");
+  }
+}
+
+// ---------- Preferences: Connection & Shortcuts & Debug Report ----------
+async function handleSaveRemote(event) {
+  event.preventDefault();
+  clearFeedback(els.prefsConnFeedback);
+
+  let normalizedUrl;
+  try {
+    normalizedUrl = normalizeServerUrl(els.prefServerUrl.value);
+  } catch (err) {
+    showFeedback(els.prefsConnFeedback, "error", err.message);
+    return;
+  }
+
+  const token = els.prefBearerToken.value.trim();
+  if (!token) {
+    showFeedback(els.prefsConnFeedback, "warn", "Bearer token is required for remote servers.");
+    return;
+  }
+
+  if (!isPregrantedServerUrl(normalizedUrl)) {
+    const pattern = serverOriginMatchPattern(normalizedUrl);
+    const granted = await requestOriginPermission(pattern);
+    if (!granted) {
+      showFeedback(
+        els.prefsConnFeedback,
+        "warn",
+        `Host permission for ${pattern} was denied. Grant it to connect.`,
+      );
+      return;
+    }
+  }
+
+  els.prefServerUrl.value = normalizedUrl;
+  await updatePreference({
+    connectionMode: "remote",
+    serverUrl: normalizedUrl,
+    token,
+  });
+
+  els.saveRemoteBtn.disabled = true;
+  try {
+    await refreshConnection();
+    if (state.connected) {
+      showFeedback(els.prefsConnFeedback, "ok", "Connected to remote Suzaku server.");
+    } else {
+      showFeedback(
+        els.prefsConnFeedback,
+        "error",
+        els.offlineBannerText.textContent || "Could not connect to remote server.",
+      );
+    }
+  } finally {
+    els.saveRemoteBtn.disabled = false;
+  }
+}
+
+function renderShortcutsList() {
+  els.shortcutsList.replaceChildren();
+  for (const action of SHORTCUT_ACTIONS) {
+    const isBrowserManaged = BROWSER_COMMAND_ONLY_ACTIONS.includes(action);
+    const row = document.createElement("div");
+    row.className = "shortcut-row";
+
+    const label = document.createElement("span");
+    label.className = "shortcut-name";
+    label.textContent = t(state.lang, `shortcut.${action}`);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `shortcut-btn${state.recordingShortcutAction === action ? " recording" : ""}`;
+    btn.textContent =
+      state.recordingShortcutAction === action
+        ? "Press keys…"
+        : displayShortcutForAction(action);
+    btn.title = isBrowserManaged
+      ? "Managed in Browser Shortcuts so screenshot permissions work cleanly — click to customize"
+      : "Click to change in-page shortcut (Esc to cancel)";
+    btn.addEventListener("click", () => {
+      if (isBrowserManaged) {
+        void sendRuntime({ type: "suzaku:open-shortcuts" });
+        return;
+      }
+      state.recordingShortcutAction = state.recordingShortcutAction === action ? null : action;
+      renderShortcutsList();
+    });
+
+    row.append(label, btn);
+    els.shortcutsList.appendChild(row);
+  }
+  const note = document.createElement("p");
+  note.className = "hint";
+  note.textContent =
+    "Screenshot shortcuts (Area, Visible, Page) are configured via Browser Shortcuts so MV3 activeTab capture permissions are granted automatically.";
+  els.shortcutsList.appendChild(note);
+  updateShortcutBadges();
+}
+
+document.addEventListener("keydown", async (event) => {
+  if (!state.recordingShortcutAction) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.key === "Escape") {
+    state.recordingShortcutAction = null;
+    renderShortcutsList();
+    return;
+  }
+  const combo = eventToShortcut(event);
+  if (!combo) return;
+  const action = state.recordingShortcutAction;
+  state.recordingShortcutAction = null;
+  const nextShortcuts = { ...(state.settings.shortcuts || DEFAULT_SHORTCUTS), [action]: combo };
+  await updatePreference({ shortcuts: nextShortcuts });
+  renderShortcutsList();
+});
+
+async function handleDownloadDebugReport() {
+  const res = await sendRuntime({ type: "suzaku:get-debug-report" });
+  if (!res || !res.ok || !res.report) {
+    showFeedback(els.prefsConnFeedback, "error", "Could not generate debug report.");
+    return;
+  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const filename = `suzaku-clipper-debug-${stamp}.json`;
+  const blob = new Blob([JSON.stringify(res.report, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ---------- Init ----------
+async function init() {
+  const [loadedSettings, commandsRes] = await Promise.all([
+    loadSettings(),
+    sendRuntime({ type: "suzaku:get-commands" }),
+  ]);
+  state.settings = loadedSettings;
+  state.browserCommands = commandsRes?.ok && commandsRes.commands ? commandsRes.commands : {};
+
+  applyTheme(state.settings.theme);
+  applyLanguage(state.settings.language);
+  applyDragModeUI(state.settings.dragMode);
+  applyFormatUI(state.settings.screenshotFormat);
+  applyConnectionModeUI(state.settings.connectionMode);
+
+  els.prefLanguage.value = state.settings.language;
+  els.prefAskWhere.checked = state.settings.askWhereToSave;
+  els.prefDownloadBrowser.checked = state.settings.downloadViaBrowser;
+  els.prefRetina.checked = state.settings.retinaCapture;
+  els.prefScrollDelay.value = String(state.settings.scrollDelaySec);
+  els.prefServerUrl.value = state.settings.serverUrl;
+  els.prefBearerToken.value = state.settings.token;
+  els.prefDefaultTags.value = state.settings.defaultTags;
+
+  // Main menu listeners
+  els.statusPill.addEventListener("click", () => {
+    if (state.connected) {
+      void refreshConnection();
+    } else {
+      showView("prefs");
+    }
+  });
+  els.offlineRetryBtn.addEventListener("click", () => void refreshConnection());
+  els.actSaveUrl.addEventListener("click", () => void handleSaveUrl());
+  els.actBatchSave.addEventListener("click", () => void openBatchView());
+  els.actCaptureArea.addEventListener("click", () => void triggerTabCapture("captureArea"));
+  els.actCaptureVisible.addEventListener("click", () => void triggerTabCapture("captureVisible"));
+  els.actCapturePage.addEventListener("click", () => void triggerTabCapture("capturePage"));
+  els.inlineDragMode.addEventListener("change", () => {
+    const mode = els.inlineDragMode.value;
+    applyDragModeUI(mode);
+    void updatePreference({ dragMode: mode });
+  });
+  els.openPrefsBtn.addEventListener("click", () => showView("prefs"));
+
+  // Batch view listeners
+  els.batchBackBtn.addEventListener("click", () => showView("main"));
+  els.batchRescanBtn.addEventListener("click", () => void scanActiveTabForBatch());
+  for (const chip of els.filterChips) {
+    chip.addEventListener("click", () => {
+      state.batchFilter = chip.dataset.filter || "all";
+      for (const other of els.filterChips) {
+        other.classList.toggle("active", other === chip);
+      }
+      renderBatchGrid();
+    });
+  }
+  els.batchSizeFilter.addEventListener("change", () => {
+    state.batchMinEdge = Number(els.batchSizeFilter.value) || 0;
+    renderBatchGrid();
+  });
+  els.selectAllBtn.addEventListener("click", () => {
+    for (const item of visibleBatchItems()) item.selected = true;
+    renderBatchGrid();
+  });
+  els.selectNoneBtn.addEventListener("click", () => {
+    for (const item of visibleBatchItems()) item.selected = false;
+    renderBatchGrid();
+  });
+  els.batchSubmitBtn.addEventListener("click", () => void handleBatchSubmit());
+  els.batchNewFolderBtn.addEventListener("click", () => {
+    els.batchNewFolderRow.hidden = !els.batchNewFolderRow.hidden;
+    if (!els.batchNewFolderRow.hidden) els.batchNewFolderInput.focus();
+  });
+  els.batchNewFolderSave.addEventListener("click", () =>
+    void createInlineFolder(
+      els.batchNewFolderInput,
+      els.batchNewFolderRow,
+      els.batchFolderSelect,
+      els.batchFeedback,
+      els.batchFolderSelect.value,
+    ),
+  );
+
+  // Preferences listeners
+  els.prefsBackBtn.addEventListener("click", () => {
+    state.recordingShortcutAction = null;
+    showView("main");
+  });
+
+  for (const card of els.themeCards) {
+    card.addEventListener("click", () => {
+      const theme = card.dataset.themeChoice;
+      applyTheme(theme);
+      void updatePreference({ theme });
+    });
+  }
+
+  els.prefLanguage.addEventListener("change", () => {
+    const language = els.prefLanguage.value;
+    applyLanguage(language);
+    void updatePreference({ language });
+  });
+
+  for (const card of els.dragCards) {
+    card.addEventListener("click", () => {
+      const dragMode = card.dataset.dragChoice;
+      applyDragModeUI(dragMode);
+      void updatePreference({ dragMode });
+    });
+  }
+
+  els.prefAskWhere.addEventListener("change", () => {
+    void updatePreference({ askWhereToSave: els.prefAskWhere.checked });
+  });
+
+  els.prefDownloadBrowser.addEventListener("change", () => {
+    void updatePreference({ downloadViaBrowser: els.prefDownloadBrowser.checked });
+  });
+
+  for (const btn of els.formatBtns) {
+    btn.addEventListener("click", () => {
+      const screenshotFormat = btn.dataset.formatChoice;
+      applyFormatUI(screenshotFormat);
+      void updatePreference({ screenshotFormat });
+    });
+  }
+
+  els.prefRetina.addEventListener("change", () => {
+    void updatePreference({ retinaCapture: els.prefRetina.checked });
+  });
+
+  els.prefScrollDelay.addEventListener("change", () => {
+    const clamped = clampScrollDelay(els.prefScrollDelay.value);
+    els.prefScrollDelay.value = String(clamped);
+    void updatePreference({ scrollDelaySec: clamped });
+  });
+
+  for (const btn of els.connModeBtns) {
+    btn.addEventListener("click", async () => {
+      const connectionMode = btn.dataset.connMode;
+      clearFeedback(els.prefsConnFeedback);
+      applyConnectionModeUI(connectionMode);
+      await updatePreference({ connectionMode });
+      if (connectionMode === "local") {
+        await refreshConnection();
+      }
+    });
+  }
+
+  els.connLocalReconnect.addEventListener("click", () => void refreshConnection());
+  els.connRemoteForm.addEventListener("submit", (e) => void handleSaveRemote(e));
+
+  els.toggleTokenBtn.addEventListener("click", () => {
+    const showing = els.prefBearerToken.type === "text";
+    els.prefBearerToken.type = showing ? "password" : "text";
+    els.toggleTokenBtn.textContent = showing ? "Show" : "Hide";
+  });
+
+  els.prefFolderSelect.addEventListener("change", () => {
+    void updatePreference({ folderId: els.prefFolderSelect.value });
+  });
+  els.refreshFoldersBtn.addEventListener("click", () => void refreshConnection());
+  els.prefNewFolderBtn.addEventListener("click", () => {
+    els.prefNewFolderRow.hidden = !els.prefNewFolderRow.hidden;
+    if (!els.prefNewFolderRow.hidden) els.prefNewFolderInput.focus();
+  });
+  els.prefNewFolderSave.addEventListener("click", () =>
+    void createInlineFolder(
+      els.prefNewFolderInput,
+      els.prefNewFolderRow,
+      els.prefFolderSelect,
+      els.prefsConnFeedback,
+      els.prefFolderSelect.value,
+    ),
+  );
+
+  els.prefDefaultTags.addEventListener("input", () => {
+    void updatePreference({ defaultTags: els.prefDefaultTags.value });
+  });
+
+  els.resetShortcutsBtn.addEventListener("click", async () => {
+    state.recordingShortcutAction = null;
+    await updatePreference({ shortcuts: { ...DEFAULT_SHORTCUTS } });
+    renderShortcutsList();
+  });
+
+  els.openBrowserShortcutsBtn.addEventListener("click", () => {
+    void sendRuntime({ type: "suzaku:open-shortcuts" });
+  });
+
+  els.downloadDebugBtn.addEventListener("click", () => void handleDownloadDebugReport());
+
+  await refreshConnection();
+}
+
+void init();

@@ -1,0 +1,20 @@
+{
+  "id": "curation-sprint",
+  "repo": "Fredddi43/suzaku-plugins",
+  "name": "Curation Sprint",
+  "summary": "Review-session shortcuts: unseen videos, unseen images, favorite images by file size, one-click mark reviewed for the selection, and a full workspace reset.",
+  "category": "Workflow",
+  "tags": ["curation", "review", "unseen", "macros", "workflow"],
+  "capabilities": ["BatchMacro", "ToolbarAction", "ContextMenu"],
+  "permissions": ["library:read", "library:write", "ui:toolbar"],
+  "author": "Friedemann Lipphardt",
+  "version": "2.0.0",
+  "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/curation-sprint",
+  "manifestPath": "plugins/curation-sprint/plugin.json",
+  "branch": "main",
+  "minSuzakuVersion": "0.1.0",
+  "license": "MIT",
+  "verified": true,
+  "featured": false,
+  "updatedAt": "2026-12-25T20:35:36Z"
+}

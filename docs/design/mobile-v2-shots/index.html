@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Suzaku on iPhone and iPad</title>
+<style>
+  :root{color-scheme:light dark}
+  body{margin:0;font:15px var(--font-sans,system-ui)}
+  main{max-width:846px;margin:auto;padding:16px}
+  main.tablet{max-width:1360px}
+  header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+  h1{font-size:20px;margin:0;letter-spacing:-.3px}
+  a{color:inherit;text-underline-offset:4px}
+  #position{font-size:13px;font-variant-numeric:tabular-nums;color:var(--muted-foreground,GrayText)}
+  @media(min-width:521px){section{gap:24px}}
+  nav{display:flex;gap:6px;align-items:center;margin-bottom:12px}
+  select,button{min-height:44px;min-width:44px;padding:0 12px;border-radius:20px;font:inherit;color:inherit;border:1px solid var(--border,GrayText);background:var(--secondary,ButtonFace)}
+  select{flex:1;min-width:0;font-weight:600}
+  button{cursor:pointer;font-size:20px}
+  section{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  figure{margin:0;min-width:0}
+  figcaption{font-size:13px;font-weight:550;margin:0 0 8px;color:var(--muted-foreground,GrayText)}
+  img{width:100%;height:auto;display:block;border-radius:14px;outline:1px solid var(--border,#8884)}
+  [hidden]{display:none}
+  @media(max-width:520px){section{grid-template-columns:1fr}}
+</style>
+<main>
+  <header>
+    <h1>Suzaku <span id="position"></span></h1>
+    <a href="../mobile-v2.html">Browse by workflow</a>
+  </header>
+  <nav aria-label="Screens">
+    <select aria-label="Choose a screen"></select>
+    <button aria-label="Previous screen" id="previous">←</button>
+    <button aria-label="Next screen" id="next">→</button>
+  </nav>
+  <div id="screens" aria-live="polite"></div>
+</main>
+<script>
+const screens = {
+  folders:"Folders","folder-sort":"Sort & View","folder-grid":"Folders · grid",creators:"Archives · 41 creators",sets:"Creator · 112 sets",folder:"First set",
+  "next-set":"Next set","long-name":"Long set name","large-text":"Accessibility Large",ax3:"Accessibility XL",ax4:"Accessibility XXL",ax5:"Accessibility XXXL",
+  files:"All Files",pinch:"Grid pinch · four to three columns",scroll:"After scrolling",timeline:"Jump to June 2026","archive-viewer":"Viewer after a month jump",display:"Display",justified:"Justified",masonry:"Masonry",list:"List",tags:"Tags and formats","tag-rules":"Include and exclude tags",
+  "port-refine":"Filters","port-scope":"Search in","port-ranges":"Filter ranges","port-jump":"Jump to",
+  "port-actions":"Actions","port-review":"Review an action","port-edit":"Edit image","port-viewer":"Saved crop",
+  "port-paired":"Paired Info","port-heic":"HEIC · edit and JPEG copy","port-webp":"WebP · flip and rotate","remove-location":"WebP copy · remove location",
+  "port-gif":"Animated GIF · editing unavailable","port-ranking":"Similar · desktop","port-similar":"Similar · on phone",
+  colored:"Paired folders · cover colors",matching:"Edit all matching files",confirm:"Confirm scope",history:"Activity · recovered Undo",
+  "batch-progress":"Applying a batch","batch-partial":"Partial rollback","batch-failed":"Rolled back",interrupted:"Activity · interrupted rollback",
+  preview:"Item preview",selection:"Selection",rate:"Batch rating","tag-batch":"Batch tags","folder-batch":"Batch filing",
+  "trash-batch":"Move to Trash",trash:"Trash · 8 files","trash-menu":"Trash · Restore All",viewer:"Viewer",palette:"Details · properties and palette",zoom:"Focal zoom","set-end":"End of set",rating:"Viewer · rating",filmstrip:"Viewer · filmstrip",
+  "quick-tags":"Quick tags",info:"File information",videos:"Videos",video:"Movie viewer","movie-preview":"Movie · long press",playback:"System playback",
+  search:"Search",results:"Top rated",saved:"Saved and recent searches",
+  assistant:"Assistant",conversation:"Assistant results",sync:"Desktop Sync",keyboard:"Manual setup",pair:"Pairing review",
+  desktop:"Desktop Sync · connected",storage:"Offline storage limit",paired:"1.5M · indexing in progress",
+  "paired-directory":"1.5M · folder totals","paired-grid":"1.5M · online All Files",
+  "paired-complete":"1.5M · completed sync", "paired-cjk":"1.5M · online search for 青井",
+  "paired-local":"1.5M · offline search with queued edit", "paired-scroll":"1.5M · offline scroll with queued edit",
+  diagnostics:"Full sync · memory", "cold-start":"Offline relaunch · startup and memory",
+  "upload-progress":"Import · live upload", "upload-row":"Queue · upload progress",
+  "paired-root":"1.5M · relaunch", "paired-relaunch":"1.5M · queue after relaunch",import:"Import menu",photos:"Photos picker",inbox:"Shared copy · simulator fixture",
+  queue:"Offline edit",discard:"Reveal Discard","queue-error":"Rejected edit",offline:"Offline folders","offline-search":"Offline search",
+  "offline-set":"Offline set",error:"Desktop busy",
+  "ipad-folders":"iPad · Folders","ipad-creators":"iPad · Creators","ipad-sets":"iPad · Sets",
+  "ipad-files":"iPad · All Files","ipad-wide":"iPad · All Files without sidebar","ipad-viewer":"iPad · Viewer","ipad-search":"iPad · Search",
+  "ipad-refine":"iPad · Filters","ipad-scope":"iPad · Search in","ipad-jump":"iPad · Jump to",
+  "ipad-selection":"iPad · Selection","ipad-actions":"iPad · Actions","ipad-review":"iPad · Review",
+  "ipad-large-text":"iPad · Accessibility XL","ipad-info":"iPad · Info inspector","ipad-edit":"iPad · Framing and crop menu",
+  "ipad-assistant":"iPad · Assistant","ipad-sync":"iPad · Desktop Sync"
+};
+const select = document.querySelector("select");
+const host = document.getElementById("screens");
+const pages = Object.entries(screens).map(([key,name]) => {
+  select.add(new Option(name,key));
+  const section = document.createElement("section");
+  section.hidden = true;
+  for(const mode of ["dark","light"]) {
+    const figure = document.createElement("figure");
+    const caption = document.createElement("figcaption");
+    caption.textContent = mode === "dark" ? "Dark" : "Light";
+    const photo = new Image();
+    photo.loading = "lazy";
+    photo.alt = name + " in " + mode + " mode";
+    photo.src = (key.startsWith("port-") ? "../mobile-port-shots/"+key.slice(5) : key)+"-"+mode+".png";
+    const link = document.createElement("a");
+    link.href = photo.src;
+    link.append(photo);
+    figure.append(caption,link);
+    section.append(figure);
+  }
+  host.append(section);
+  return section;
+});
+function show(index){
+  select.selectedIndex = (index+pages.length)%pages.length;
+  pages.forEach((page,i) => page.hidden = i !== select.selectedIndex);
+  document.querySelector("main").classList.toggle("tablet",select.value.startsWith("ipad-"));
+  document.getElementById("position").textContent = (select.selectedIndex+1)+" / "+pages.length;
+  if(location.hash.slice(1)!==select.value) location.replace("#"+select.value);
+}
+select.onchange = () => show(select.selectedIndex);
+document.getElementById("previous").onclick = () => show(select.selectedIndex-1);
+document.getElementById("next").onclick = () => show(select.selectedIndex+1);
+const followLink=()=>show(Math.max(0, Object.keys(screens).indexOf(location.hash.slice(1))));
+window.addEventListener("hashchange",followLink);
+followLink();
+document.addEventListener("keydown", event => {
+  if(event.target===select) return;
+  if(event.key==="ArrowRight")show(select.selectedIndex+1);
+  if(event.key==="ArrowLeft")show(select.selectedIndex-1);
+});
+</script>
+</html>

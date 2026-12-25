@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en" data-page-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0c0b0e">
+  <title>Privacy Policy — Suzaku</title>
+  <meta name="description" content="Suzaku Privacy Policy for Suzaku Desktop, Suzaku Mobile (iOS &amp; Android), and Suzaku Clipper (Chrome, Firefox, Edge): 100% local-first, zero analytics, zero trackers, zero ads.">
+  <link rel="canonical" href="https://fredddi43.github.io/suzaku/privacy.html">
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-dark-32.png" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/png" sizes="192x192" href="./assets/favicon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('suzaku-page-theme');
+        var theme = saved === 'light' || saved === 'dark'
+          ? saved
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+        document.documentElement.dataset.pageTheme = theme;
+        document.documentElement.style.colorScheme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'light' ? '#f7f4ee' : '#0c0b0e');
+        if (localStorage.getItem('suzaku-motion-paused') === 'true') {
+          document.documentElement.dataset.motionPaused = 'true';
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header id="top" class="site-nav-wrap">
+    <nav class="site-nav" aria-label="Primary navigation">
+      <a class="nav-brand" href="./index.html">
+        <span class="brand-icon-wrap" aria-hidden="true">
+          <img class="brand-icon-light" src="./assets/suzaku-icon-light-64.png" alt="" width="28" height="28">
+          <img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28">
+        </span>
+        <span class="nav-title">Suzaku</span>
+        <span class="nav-pill-tag">Privacy</span>
+      </a>
+
+      <div class="nav-links">
+        <a href="./index.html">Home</a>
+        <a href="./index.html#demo">Live Demo</a>
+        <a href="./index.html#clipper">Clipper</a>
+        <a href="./index.html#mobile">Mobile</a>
+        <a href="./index.html#downloads">Downloads</a>
+        <a href="./plugins.html">Plugins</a>
+        <a href="./privacy.html" class="is-active">Privacy</a>
+      </div>
+
+      <div class="nav-actions">
+        <button
+          type="button"
+          class="theme-toggle-btn"
+          data-theme-toggle
+          aria-pressed="false"
+          aria-label="Switch to light theme"
+          title="Switch to light theme"
+        >
+          <svg class="theme-icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4.2"/>
+            <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/>
+          </svg>
+          <svg class="theme-icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.2 14.4A8.2 8.2 0 0 1 9.6 3.8a8.2 8.2 0 1 0 10.6 10.6Z"/>
+          </svg>
+        </button>
+
+        <a
+          class="gh-star-btn"
+          href="https://github.com/Fredddi43/suzaku"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="Suzaku on GitHub"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2.5a9.5 9.5 0 0 0-3 18.5c.48.09.65-.2.65-.46v-1.7c-2.66.58-3.22-1.13-3.22-1.13-.44-1.1-1.06-1.4-1.06-1.4-.87-.59.06-.58.06-.58.96.07 1.47.99 1.47.99.85 1.46 2.24 1.04 2.79.8.09-.62.34-1.04.61-1.28-2.12-.24-4.36-1.06-4.36-4.72 0-1.04.37-1.9.98-2.56-.1-.24-.43-1.22.09-2.53 0 0 .8-.26 2.62.98a9.1 9.1 0 0 1 4.78 0c1.82-1.24 2.62-.98 2.62-.98.52 1.31.19 2.29.09 2.53.61.66.98 1.52.98 2.56 0 3.67-2.24 4.48-4.38 4.71.35.3.65.89.65 1.79v2.66c0 .26.17.56.66.46A9.5 9.5 0 0 0 12 2.5Z"/>
+          </svg>
+          <span>GitHub</span>
+          <span class="gh-star-count" data-gh-stars hidden></span>
+        </a>
+
+        <a class="btn btn-primary btn-sm" href="./index.html#downloads">
+          <span>Download</span>
+        </a>
+
+        <button
+          type="button"
+          id="mobile-nav-toggle"
+          class="nav-menu-btn"
+          aria-expanded="false"
+          aria-controls="mobile-nav-drawer"
+          aria-label="Toggle navigation menu"
+        >
+          <span class="hamburger-lines" aria-hidden="true">
+            <span></span>
+            <span></span>
+          </span>
+        </button>
+      </div>
+    </nav>
+
+    <nav id="mobile-nav-drawer" class="mobile-nav-drawer" aria-label="Mobile navigation" hidden>
+      <a href="./index.html">Home</a>
+      <a href="./index.html#demo">Live Demo</a>
+      <a href="./index.html#clipper">Browser Clipper</a>
+      <a href="./index.html#mobile">Mobile Companion</a>
+      <a href="./index.html#downloads">Downloads</a>
+      <a href="./plugins.html">Plugins</a>
+      <div class="mobile-nav-drawer-actions">
+        <a class="btn btn-outline btn-sm" href="https://github.com/Fredddi43/suzaku" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="./index.html#downloads">Download</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main-content" tabindex="-1">
+    <section class="prose-section" aria-labelledby="privacy-heading">
+      <div class="container prose-shell">
+        <div class="bezel-shell">
+          <article class="bezel-core prose-body">
+            <span class="section-kicker">
+              <span class="kicker-dot" aria-hidden="true"></span>
+              <span>Effective December 2026 · Plain English</span>
+            </span>
+
+            <h1 id="privacy-heading">Privacy Policy</h1>
+            <p>
+              Suzaku is built from the ground up to be <strong>100% local-first</strong>. This policy applies to
+              <strong>Suzaku Desktop</strong> (Windows, macOS, Linux), <strong>Suzaku Mobile</strong> (iOS &amp; Android),
+              <strong>Suzaku Clipper</strong> (Chrome, Firefox, and Edge browser extensions), and this static website.
+            </p>
+
+            <div class="prose-summary-grid">
+              <div class="prose-pill-card">
+                <strong>Zero Tracking</strong>
+                <span>No analytics, no telemetry beacons, no ad SDKs, and no tracking cookies.</span>
+              </div>
+              <div class="prose-pill-card">
+                <strong>Zero Data Sold</strong>
+                <span>We never collect, broker, rent, or share personal data or library metadata.</span>
+              </div>
+              <div class="prose-pill-card">
+                <strong>Local Storage Only</strong>
+                <span>Your files, SQLite index, tags, and AI tagger models stay on your own devices.</span>
+              </div>
+            </div>
+
+            <h2>1. Suzaku Desktop (Windows, macOS &amp; Linux)</h2>
+            <ul>
+              <li><strong>Local files &amp; index:</strong> All imported media, Eagle <code>.library</code> catalogs, thumbnails, tags, notes, moodboards, and password-locked vaults remain strictly on local storage chosen by you.</li>
+              <li><strong>Local AI auto-tagging:</strong> Built-in WD3 ONNX auto-tagging executes locally on your machine. No images or metadata are transmitted to external servers. If you manually configure a third-party vision endpoint or community plugin, network access occurs only when you explicitly invoke it.</li>
+              <li><strong>Optional crash reporting:</strong> Disabled by default. Crash diagnostics are never sent automatically; if opt-in reporting is offered in a build, it remains strictly opt-in and off unless you explicitly enable it.</li>
+            </ul>
+
+            <h2>2. Suzaku Mobile (iOS &amp; Android)</h2>
+            <ul>
+              <li><strong>Direct peer connection:</strong> Suzaku Mobile communicates solely with the Suzaku Desktop daemon (<code>suzakud</code>) you pair over your local network (LAN) or private overlay network (such as Tailscale).</li>
+              <li><strong>No Suzaku cloud servers:</strong> We do not operate cloud relay servers that inspect or store your photos, videos, or metadata.</li>
+              <li><strong>Offline cache:</strong> Items you pin for offline access are stored locally in the app’s private device storage and cleared when you unpin or uninstall the app.</li>
+            </ul>
+
+            <h2>3. Suzaku Clipper (Chrome, Firefox &amp; Edge)</h2>
+            <ul>
+              <li><strong>Strictly local communication:</strong> Suzaku Clipper communicates exclusively with your local Suzaku daemon on <code>127.0.0.1</code> (loopback) or a remote LAN host that you explicitly pair and authorize.</li>
+              <li><strong>Only what you save:</strong> The extension accesses image URLs, page titles, source URLs, or screenshot captures only when you explicitly trigger a save, drag-and-drop onto the drop zone, or run Batch Save / Capture.</li>
+              <li><strong>No browsing history collection:</strong> Suzaku Clipper never logs, transmits, or sells your browsing history.</li>
+            </ul>
+
+            <h2>4. This Website (<code>fredddi43.github.io/suzaku</code>)</h2>
+            <ul>
+              <li>Hosted as a static site on GitHub Pages with zero third-party analytics or advertising scripts.</li>
+              <li>Typography stylesheets and webfont files are loaded directly from Google Fonts (<code>fonts.googleapis.com</code> and <code>fonts.gstatic.com</code>).</li>
+              <li>Your Light/Dark theme preference and “Pause animation” preference are stored only in your browser’s <code>localStorage</code>.</li>
+              <li>To display the live GitHub star badge, your browser makes a direct read-only request to <code>api.github.com/repos/Fredddi43/suzaku</code> and caches the count in <code>sessionStorage</code> for 10 minutes.</li>
+            </ul>
+
+            <h2>5. Open Source Verification &amp; Contact</h2>
+            <p>
+              Suzaku is open source under <strong>AGPL-3.0-only</strong>, so you can inspect the exact network and storage behavior in source code at any time.
+              If you have privacy questions or want to report a security concern, please open an issue on GitHub at
+              <a href="https://github.com/Fredddi43/suzaku/issues" target="_blank" rel="noopener noreferrer" style="text-decoration:underline;">github.com/Fredddi43/suzaku/issues</a>.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-top">
+        <div>
+          <div class="footer-brand-row">
+            <span class="brand-icon-wrap" aria-hidden="true">
+              <img class="brand-icon-light" src="./assets/suzaku-icon-light-64.png" alt="" width="28" height="28">
+              <img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28">
+            </span>
+            <strong>Suzaku</strong>
+            <span class="agpl-badge">AGPL-3.0-only Open Source</span>
+          </div>
+          <p class="footer-tagline">
+            Local-first visual library &amp; reference studio crafted in Rust.
+          </p>
+        </div>
+        <nav class="footer-links" aria-label="Footer navigation">
+          <a href="./index.html">Home</a>
+          <a href="./index.html#demo">Live Demo</a>
+          <a href="./index.html#downloads">Downloads</a>
+          <a href="./plugins.html">Plugins</a>
+          <a href="./privacy.html">Privacy Policy</a>
+          <a href="https://github.com/Fredddi43/suzaku" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/Fredddi43/suzaku/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+        </nav>
+      </div>
+    </div>
+  </footer>
+
+  <button
+    type="button"
+    id="hero-motion-toggle"
+    class="motion-toggle-fab"
+    aria-pressed="false"
+  >
+    <span class="motion-fab-dot" aria-hidden="true"></span>
+    <span data-motion-label>Pause animation</span>
+  </button>
+
+  <script type="module">
+    import { initSharedSiteChrome } from './src/site-chrome.mjs';
+    initSharedSiteChrome();
+  </script>
+</body>
+</html>

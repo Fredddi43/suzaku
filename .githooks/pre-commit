@@ -1,0 +1,60 @@
+#!/bin/bash
+# Fast local mirror of the CI lint gates, triggered by what is staged. Enable once per clone:
+#   git config core.hooksPath .githooks
+# Skip for one commit with `git commit --no-verify`. The full checks (clippy, tests, typecheck,
+# Android) stay in CI and in README.md "Test & lint". It checks the working-tree copy of the
+# staged files, not the index, so an error fixed only in the working tree is not caught.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+ACTIONLINT_PY="actionlint-py==1.7.12.25"
+SHELLCHECK_PY="shellcheck-py==0.12.0.1"
+
+staged=()
+while IFS= read -r line; do
+  [ -n "$line" ] && staged+=("$line")
+done < <(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR)
+[ "${#staged[@]}" -gt 0 ] || exit 0
+
+has() { grep -Eq "$1" < <(printf '%s\n' "${staged[@]}"); }
+
+if has '\.rs$|(^|/)Cargo\.toml$|^rust-toolchain\.toml$'; then
+  echo "pre-commit: cargo fmt --check"
+  cargo fmt --all --check
+fi
+
+mobile_files=()
+while IFS= read -r line; do
+  [ -n "$line" ] && mobile_files+=("$line")
+done < <(printf '%s\n' "${staged[@]}" | grep -E '^mobile/.*\.(ts|tsx|js|mjs|json)$' | sed 's#^mobile/##' || true)
+if [ "${#mobile_files[@]}" -gt 0 ]; then
+  if [ -x mobile/node_modules/.bin/biome ]; then
+    echo "pre-commit: biome lint (mobile)"
+    (cd mobile && ./node_modules/.bin/biome lint --diagnostic-level=error --no-errors-on-unmatched --files-ignore-unknown=true "${mobile_files[@]}")
+  else
+    echo "pre-commit: skipping biome (run 'bun install' in mobile/ first)" >&2
+  fi
+fi
+
+if has '^\.github/workflows/|^\.github/actionlint\.yaml$'; then
+  if command -v uvx >/dev/null 2>&1; then
+    echo "pre-commit: actionlint"
+    uvx --quiet --from "$ACTIONLINT_PY" --with "$SHELLCHECK_PY" actionlint
+  else
+    echo "pre-commit: skipping actionlint (uvx not installed)" >&2
+  fi
+fi
+
+shell_files=()
+while IFS= read -r line; do
+  [ -n "$line" ] && shell_files+=("$line")
+done < <(printf '%s\n' "${staged[@]}" | grep -E '\.sh$|^\.githooks/' || true)
+if [ "${#shell_files[@]}" -gt 0 ]; then
+  if command -v uvx >/dev/null 2>&1; then
+    echo "pre-commit: shellcheck"
+    uvx --quiet --from "$SHELLCHECK_PY" shellcheck -x --source-path=SCRIPTDIR "${shell_files[@]}"
+  else
+    echo "pre-commit: skipping shellcheck (uvx not installed)" >&2
+  fi
+fi

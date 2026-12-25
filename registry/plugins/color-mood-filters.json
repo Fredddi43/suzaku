@@ -1,0 +1,20 @@
+{
+  "id": "color-mood-filters",
+  "repo": "Fredddi43/suzaku-plugins",
+  "name": "Color & Mood Filters",
+  "summary": "Visual mood shortcuts: high-rating portraits, landscape cinematography, GIF loop deck, recent imports, and dominant-color moods (golden hour, deep blue, noir).",
+  "category": "Workflow",
+  "tags": ["color", "mood", "filters", "macros", "portraits"],
+  "capabilities": ["ToolbarAction", "BatchMacro"],
+  "permissions": ["library:read", "ui:toolbar"],
+  "author": "Friedemann Lipphardt",
+  "version": "2.0.0",
+  "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/color-mood-filters",
+  "manifestPath": "plugins/color-mood-filters/plugin.json",
+  "branch": "main",
+  "minSuzakuVersion": "0.1.0",
+  "license": "MIT",
+  "verified": true,
+  "featured": false,
+  "updatedAt": "2026-12-25T20:35:36Z"
+}

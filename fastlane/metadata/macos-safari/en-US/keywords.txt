@@ -1,0 +1,1 @@
+web,clipper,safari,extension,image,video,screenshot,bookmark,reference,library,design,artist

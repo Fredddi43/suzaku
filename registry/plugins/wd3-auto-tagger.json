@@ -1,0 +1,20 @@
+{
+  "id": "wd3-auto-tagger",
+  "repo": "Fredddi43/suzaku-plugins",
+  "name": "Suzaku Autotagger",
+  "summary": "Tags your library locally with WD v3, SigLIP2, and PixAI models: run passes over images and videos, tune thresholds, label policy, and folder rules, and roll runs back.",
+  "category": "AI & Tagging",
+  "tags": ["autotagger", "wd3", "siglip2", "pixai", "ai"],
+  "capabilities": ["AutoTagger", "BatchMacro", "RunnerPanel"],
+  "permissions": ["library:read", "tags:write", "ui:panel", "process:exec", "network:https"],
+  "author": "Friedemann Lipphardt",
+  "version": "2.0.0",
+  "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/wd3-auto-tagger",
+  "manifestPath": "plugins/wd3-auto-tagger/plugin.json",
+  "branch": "main",
+  "minSuzakuVersion": "0.1.0",
+  "license": "MIT",
+  "verified": true,
+  "featured": true,
+  "updatedAt": "2026-12-25T20:35:36Z"
+}

@@ -1,0 +1,28 @@
+Thank you for reviewing Suzaku.
+
+OVERVIEW
+Suzaku is an open-source (AGPL-3.0-only) local-first visual reference library companion for iPhone and iPad offered as a one-time paid App Store purchase to support ongoing open-source development (the desktop companion and source builds remain free). It connects to the user's own Suzaku Desktop app (Windows, macOS, or Linux) over local Wi-Fi or Tailscale. There are no user accounts, no cloud servers, no in-app purchases or subscriptions, no ads, and no third-party analytics or tracking SDKs.
+
+HOW TO TEST IMMEDIATELY (NO DESKTOP SERVER OR SIGN-IN REQUIRED)
+On first launch, Suzaku opens directly into a built-in navigable sample library with bundled reference stills and 6 looping video clips. No account, login, or server setup is needed to review the complete UI:
+1. Browse the sample library across nested folders, tags, favorites, and trash in justified, grid, masonry, or list views.
+2. Open Search and test filters by tag, star rating, color, media type, shape, and Smart Folders, as well as the Duplicates view.
+3. Open Reference Moodboards to pan, pinch-zoom, create or edit a board, arrange cards, and add sticky notes.
+4. Tap any image to test full-screen viewing, non-destructive crop/rotate/flip, and select two items to test 2-up side-by-side Compare.
+5. Open Motion (Motion > Jun > 001 Light loops) to test video playback, speed control, A-B repeat, frame stepping, timestamp notes, and Picture in Picture.
+6. Open the Assistant tab to try prompts such as "Tag untagged items as inbox" or "Show top rated" (the sample assistant runs deterministically on-device and proposes reviewable changes with Undo).
+7. Test the Share Extension: in Apple Photos or Files, tap Share on any image, video, or PDF and choose "Suzaku" to stage a copy into the app's local inbox.
+8. Test the Safari Web Extension (Suzaku Clipper): open Settings > Apps > Safari > Extensions > Suzaku Clipper and enable it. Then open any webpage in Safari, tap the Extensions button in the address bar, and choose "Suzaku Clipper" to inspect the clipper popup, preferences, and page capture tools.
+
+OPTIONAL DESKTOP PAIRING
+If you would like to test live desktop synchronization or live Safari clipping as well, the free open-source Suzaku Desktop app is available at https://github.com/Fredddi43/suzaku. Enable phone access in Suzaku Desktop, then open Desktop Sync in the iOS app to pair via QR code or Bonjour discovery (or configure the desktop LAN URL + bearer token in Suzaku Clipper's Connection Settings).
+
+PERMISSIONS & EXTENSIONS
+• Local Network (NSLocalNetworkUsageDescription / _suzaku._tcp Bonjour service): Used solely to discover and connect to the user's own Suzaku Desktop library on the local network or Tailscale.
+• Camera (NSCameraUsageDescription): Used solely to scan the pairing QR code displayed by Suzaku Desktop.
+• Photo Library Read & Add (NSPhotoLibraryUsageDescription / NSPhotoLibraryAddUsageDescription): Used only when the user imports selected photos/videos into their library or saves a library item back to Photos.
+• Share Extension (com.lipphardt.suzaku.share): Copies user-selected images, videos, or PDFs into the shared App Group container (group.com.lipphardt.suzaku) for local import into the main app. No credentials or network requests enter the Share Extension.
+• Safari Web Extension (com.lipphardt.suzaku.safari): Standard Manifest V3 Safari Web Extension (Suzaku Clipper) that lets the user clip images, videos, screenshots, and bookmarks from Safari to their own Suzaku Desktop library. Stores settings locally in browser.storage.local with zero third-party servers or tracking.
+
+EXPORT COMPLIANCE
+ITSAppUsesNonExemptEncryption is set to false. The app contains no custom encryption and uses only standard Apple OS HTTPS/TLS networking when connecting to a user-configured HTTPS endpoint.

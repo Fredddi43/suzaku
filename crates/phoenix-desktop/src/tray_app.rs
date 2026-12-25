@@ -1,0 +1,1363 @@
+//! Suzaku's native system tray icon and its menu, Start at Boot (login item) registration, and
+//! the close-to-tray decision.
+//!
+//! The menu also carries the local Suzaku Server (`suzakud`) controls on every platform: its
+//! status, the mobile LAN access toggle, copying the mobile pairing link and opening the pairing
+//! dialog. The desktop starts its server with `--no-tray`, so these replace the daemon's own
+//! (Windows-only) tray icon instead of adding a second one.
+//!
+//! The tray lives on the UI thread (a thread-local), is created in `on_setup` once the event
+//! loop runs, and never exists in headless runs (`--snap`, `--demo`, `--scene`) or tests, so
+//! every function here is a no-op there. Tray menu picks arrive on the tray's own thread and are
+//! forwarded to the app with [`rune::AppHandle`].
+
+use std::cell::RefCell;
+
+use rune::{
+    AppHandle, CloseResponse, LoginItemOptions, LoginItemStatus, Tray, TrayEvent, TrayIcon,
+    TrayItem, TraySpec, Tx,
+};
+
+use crate::state::{DesktopPreferences, DesktopState, JobSlot};
+
+/// Stable tray id (Linux StatusNotifierItem `Id`).
+pub const TRAY_ID: &str = "jp.lipphardt.suzaku";
+/// Windows `Run` value name and Linux `<app-id>.desktop` autostart file name.
+pub const LOGIN_ITEM_APP_ID: &str = "Suzaku";
+/// Launch argument that starts Suzaku hidden in the tray (`--hidden` is accepted too).
+pub const MINIMIZED_ARG: &str = "--minimized";
+
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/suzaku-icon-64.png");
+
+/// Tray menu item ids, as they come back in [`TrayEvent::Menu`].
+pub mod ids {
+    pub const OPEN: &str = "open";
+    pub const SYNC_EAGLE: &str = "sync-eagle";
+    pub const START_AT_BOOT: &str = "start-at-boot";
+    pub const START_MINIMIZED: &str = "start-minimized";
+    pub const KEEP_RUNNING: &str = "keep-running";
+    pub const QUIT: &str = "quit";
+    /// The (never pickable) Suzaku Server status line.
+    pub const SERVER_STATUS: &str = "server-status";
+    pub const MOBILE_LAN: &str = "mobile-lan";
+    pub const COPY_PAIRING_LINK: &str = "copy-pairing-link";
+    pub const PAIR_MOBILE: &str = "pair-mobile";
+}
+
+/// What the tray's Suzaku Server section shows, from the last reply of the local server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerStatus {
+    /// The local `suzakud` answered.
+    pub reachable: bool,
+    /// Mobile LAN access is on.
+    pub lan_enabled: bool,
+    /// A mobile pairing link is ready to copy.
+    pub has_pairing_link: bool,
+    /// Password lock is up: server actions that toggle settings or copy the mobile token stay disabled.
+    pub locked: bool,
+}
+
+impl ServerStatus {
+    /// The status line's text.
+    pub fn label(self) -> &'static str {
+        match (self.reachable, self.lan_enabled) {
+            (false, _) => "Suzaku Server: Not Running",
+            (true, false) => "Suzaku Server: Running",
+            (true, true) => "Suzaku Server: Running, Mobile Access On",
+        }
+    }
+}
+
+/// The tray menu for the current preferences and server status; `Sync from Another App…` only
+/// with an imported library open.
+pub fn build_tray_menu(
+    prefs: &DesktopPreferences,
+    has_eagle: bool,
+    server: ServerStatus,
+) -> Vec<TrayItem> {
+    let mut menu = vec![TrayItem::action(ids::OPEN, "Open Suzaku")];
+    if has_eagle {
+        menu.push(TrayItem::action(ids::SYNC_EAGLE, "Sync from Another App…"));
+    }
+    menu.extend([
+        TrayItem::Separator,
+        TrayItem::action(ids::SERVER_STATUS, server.label()).enabled(false),
+        TrayItem::check(ids::MOBILE_LAN, "Mobile LAN Access", server.lan_enabled)
+            .enabled(!server.locked && server.reachable),
+        TrayItem::action(ids::COPY_PAIRING_LINK, "Copy Mobile Pairing Link").enabled(
+            !server.locked && server.reachable && server.lan_enabled && server.has_pairing_link,
+        ),
+        TrayItem::action(ids::PAIR_MOBILE, "Pair Mobile Device…"),
+        TrayItem::Separator,
+        TrayItem::check(ids::START_AT_BOOT, "Start at Boot", prefs.start_at_boot),
+        TrayItem::check(
+            ids::START_MINIMIZED,
+            "Start Minimized",
+            prefs.start_minimized,
+        ),
+        TrayItem::check(
+            ids::KEEP_RUNNING,
+            "Keep Running in Background",
+            prefs.keep_running_in_background,
+        ),
+        TrayItem::Separator,
+        TrayItem::action(ids::QUIT, "Quit Suzaku"),
+    ]);
+    menu
+}
+
+/// What a tray click or menu pick asks the app to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayCommand {
+    /// Show, restore and focus the window (with a Wayland activation token when one came).
+    Open(Option<String>),
+    /// Open the window on the "Sync from another app" list.
+    SyncFromApp,
+    ToggleStartAtBoot,
+    ToggleStartMinimized,
+    ToggleKeepRunning,
+    /// Turn the local server's mobile LAN access on or off.
+    ToggleMobileLan,
+    /// Copy the mobile pairing link (it carries the mobile token) to the clipboard.
+    CopyPairingLink,
+    /// Open the window on the mobile pairing dialog.
+    PairMobile,
+    Quit,
+}
+
+/// Maps a tray event to its command; unknown menu ids map to nothing.
+pub fn tray_command(event: &TrayEvent) -> Option<TrayCommand> {
+    match event {
+        TrayEvent::Activate { token } => Some(TrayCommand::Open(token.clone())),
+        TrayEvent::Menu(id) => match id.as_str() {
+            ids::OPEN => Some(TrayCommand::Open(None)),
+            ids::SYNC_EAGLE => Some(TrayCommand::SyncFromApp),
+            ids::START_AT_BOOT => Some(TrayCommand::ToggleStartAtBoot),
+            ids::START_MINIMIZED => Some(TrayCommand::ToggleStartMinimized),
+            ids::KEEP_RUNNING => Some(TrayCommand::ToggleKeepRunning),
+            ids::MOBILE_LAN => Some(TrayCommand::ToggleMobileLan),
+            ids::COPY_PAIRING_LINK => Some(TrayCommand::CopyPairingLink),
+            ids::PAIR_MOBILE => Some(TrayCommand::PairMobile),
+            ids::QUIT => Some(TrayCommand::Quit),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Runs `command` against the app from the tray's thread. `open` (not `show`) restores a
+/// minimized window and brings it to the front; `activate` does the same with a token.
+fn dispatch(handle: &AppHandle<DesktopState>, command: TrayCommand) {
+    match command {
+        TrayCommand::Open(Some(token)) => handle.activate(token),
+        TrayCommand::Open(None) => handle.open(),
+        TrayCommand::SyncFromApp | TrayCommand::PairMobile => {
+            handle.open();
+            handle.update(move |s, _| {
+                apply_state_command(s, &command);
+            });
+        }
+        TrayCommand::CopyPairingLink => handle.update(|s, tx| {
+            if let Some(link) = pairing_link_to_copy(s) {
+                tx.copy(link);
+                s.status_toast_filter = None;
+                s.status_toast = Some("Copied the mobile pairing link".to_string());
+            }
+        }),
+        TrayCommand::ToggleStartAtBoot
+        | TrayCommand::ToggleStartMinimized
+        | TrayCommand::ToggleKeepRunning
+        | TrayCommand::ToggleMobileLan => {
+            handle.update(move |s, _| {
+                apply_state_command(s, &command);
+            });
+        }
+        TrayCommand::Quit => {
+            phoenix_ai::llama_runtime::kill_all_servers();
+            crate::plugin_jobs::global().shutdown();
+            handle.quit()
+        }
+    }
+}
+
+/// Runs a tray command that changes data or settings. While the password lock is up the tray
+/// may still open the window (to the lock screen) or quit, but nothing else: a locked app must
+/// not sync from another app or flip its own settings behind the lock. `true` when it ran.
+pub fn apply_state_command(state: &mut DesktopState, command: &TrayCommand) -> bool {
+    if state.is_locked() {
+        return false;
+    }
+    match command {
+        // There is no library to sync into while it is still opening (or failed to).
+        TrayCommand::SyncFromApp if state.library_is_opening() => return false,
+        TrayCommand::SyncFromApp => state.open_dialog(crate::dialogs::Dialog::SyncSources),
+        TrayCommand::ToggleStartAtBoot => state.toggle_start_at_boot(),
+        TrayCommand::ToggleStartMinimized => state.toggle_start_minimized(),
+        TrayCommand::ToggleKeepRunning => state.toggle_keep_running_in_background(),
+        // Nothing to toggle without a server, nor while a change is still on its way.
+        TrayCommand::ToggleMobileLan if !state.pairing_daemon_reachable || state.pairing_busy => {
+            return false;
+        }
+        TrayCommand::ToggleMobileLan => state.toggle_pairing_lan(!state.pairing_lan_enabled),
+        TrayCommand::PairMobile => state.open_pairing_modal(),
+        // Copying needs the clipboard, see [`pairing_link_to_copy`].
+        TrayCommand::CopyPairingLink | TrayCommand::Open(_) | TrayCommand::Quit => return false,
+    }
+    true
+}
+
+/// The mobile pairing link the tray's Copy item puts on the clipboard (the custom address from
+/// the pairing dialog applied), or `None` while locked, with LAN access off or no link known.
+pub fn pairing_link_to_copy(state: &DesktopState) -> Option<String> {
+    if state.is_locked() || !state.pairing_daemon_reachable || !state.pairing_lan_enabled {
+        return None;
+    }
+    state.effective_pairing_uri()
+}
+
+/// `(start_at_boot, start_minimized, keep_running, has_eagle, server)`: what the shown menu
+/// reflects.
+type MenuKey = (bool, bool, bool, bool, ServerStatus);
+
+fn menu_key(prefs: &DesktopPreferences, has_eagle: bool, server: ServerStatus) -> MenuKey {
+    (
+        prefs.start_at_boot,
+        prefs.start_minimized,
+        prefs.keep_running_in_background,
+        has_eagle,
+        server,
+    )
+}
+
+struct LiveTray {
+    tray: Tray,
+    shown: MenuKey,
+}
+
+thread_local! {
+    /// The app handle `on_setup` creates the tray with (set by `main` before `run`).
+    static HANDLE: RefCell<Option<AppHandle<DesktopState>>> = const { RefCell::new(None) };
+    static TRAY: RefCell<Option<LiveTray>> = const { RefCell::new(None) };
+}
+
+/// Hands the running app's handle to [`install_tray`]. Called by `main` before `run`.
+pub fn prepare(handle: AppHandle<DesktopState>) {
+    HANDLE.with(|h| *h.borrow_mut() = Some(handle));
+}
+
+/// The decoded tray icon.
+pub fn tray_icon() -> Result<TrayIcon, String> {
+    TrayIcon::from_png(TRAY_ICON_PNG).map_err(|e| e.to_string())
+}
+
+/// Creates the native tray icon (on the UI thread, inside the running event loop). Without a
+/// prepared handle (headless runs, tests) it does nothing and reports so.
+pub fn install_tray(
+    prefs: &DesktopPreferences,
+    has_eagle: bool,
+    server: ServerStatus,
+) -> Result<(), String> {
+    let Some(handle) = HANDLE.with(|h| h.borrow().clone()) else {
+        return Err("no app handle".to_string());
+    };
+    let spec = TraySpec::new(TRAY_ID, "Suzaku", tray_icon()?)
+        .tooltip("Suzaku")
+        .menu(build_tray_menu(prefs, has_eagle, server));
+    let tray = Tray::new(spec, move |event| {
+        if let Some(command) = tray_command(&event) {
+            dispatch(&handle, command);
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    TRAY.with(|t| {
+        *t.borrow_mut() = Some(LiveTray {
+            tray,
+            shown: menu_key(prefs, has_eagle, server),
+        });
+    });
+    Ok(())
+}
+
+/// The prepared app handle, for showing the window when the tray could not be created.
+#[cfg_attr(test, allow(dead_code))]
+pub fn app_handle() -> Option<AppHandle<DesktopState>> {
+    HANDLE.with(|h| h.borrow().clone())
+}
+
+/// Brings the window up (restoring it from the tray or a minimized start). No-op without a
+/// prepared app handle (headless runs, tests, which only count the call).
+pub fn show_window() {
+    #[cfg(test)]
+    TEST_WINDOW_SHOWS.with(|c| c.set(c.get() + 1));
+    if let Some(handle) = app_handle() {
+        handle.open();
+    }
+}
+
+/// Removes the tray icon (after `run` returns).
+pub fn remove_tray() {
+    TRAY.with(|t| t.borrow_mut().take());
+    HANDLE.with(|h| h.borrow_mut().take());
+}
+
+/// Whether a native tray icon is up, so a closed window can still be reopened.
+pub fn tray_is_live() -> bool {
+    #[cfg(test)]
+    if let Some(live) = TEST_TRAY_LIVE.with(std::cell::Cell::get) {
+        return live;
+    }
+    TRAY.with(|t| t.borrow().is_some())
+}
+
+/// Updates the live tray menu's checkmarks and items when they changed (cheap to call every
+/// poll); no-op without a tray.
+pub fn sync_tray_menu(prefs: &DesktopPreferences, has_eagle: bool, server: ServerStatus) {
+    let key = menu_key(prefs, has_eagle, server);
+    TRAY.with(|t| {
+        if let Some(live) = t.borrow_mut().as_mut()
+            && live.shown != key
+        {
+            live.tray
+                .set_menu(build_tray_menu(prefs, has_eagle, server));
+            live.shown = key;
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TRAY_LIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WINDOW_SHOWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`show_window`] ran on this test thread.
+#[cfg(test)]
+pub fn window_shows_for_test() -> u32 {
+    TEST_WINDOW_SHOWS.with(std::cell::Cell::get)
+}
+
+/// Pretends a tray is (or is not) up on this test thread.
+#[cfg(test)]
+pub fn set_tray_live_for_test(live: Option<bool>) {
+    TEST_TRAY_LIVE.with(|c| c.set(live));
+}
+
+// ── Lifecycle ────────────────────────────────────────────────────────────────────────────
+
+/// Whether Suzaku starts hidden in the tray: never headless, else when `--minimized` /
+/// `--hidden` was passed or Start Minimized is on.
+pub fn starts_minimized(headless: bool, cli_minimized: bool, pref_start_minimized: bool) -> bool {
+    !headless && (cli_minimized || pref_start_minimized)
+}
+
+/// Whether `args` asks to start hidden in the tray.
+pub fn cli_wants_minimized<S: AsRef<str>>(args: &[S]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_ref(), MINIMIZED_ARG | "--hidden"))
+}
+
+/// What closing the window does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Keep running: the window hides to the tray.
+    Hide,
+    /// Quit the app.
+    Quit,
+}
+
+/// Closing the window hides Suzaku to the tray only when Keep Running in Background is on and a
+/// tray icon is there to bring it back; otherwise it quits.
+pub fn hides_on_close(keep_running_in_background: bool, tray_live: bool) -> bool {
+    keep_running_in_background && tray_live
+}
+
+/// The close decision for the current preferences and tray.
+pub fn close_action(keep_running_in_background: bool, tray_live: bool) -> CloseAction {
+    if hides_on_close(keep_running_in_background, tray_live) {
+        CloseAction::Hide
+    } else {
+        CloseAction::Quit
+    }
+}
+
+/// Runs `quit` when closing the window should quit the app.
+fn handle_close(state: &DesktopState, quit: impl FnOnce()) {
+    if close_action(state.prefs.keep_running_in_background, tray_is_live()) == CloseAction::Quit {
+        crate::plugin_jobs::global().shutdown();
+        quit();
+    }
+}
+
+/// `App::on_close_request`: the app always runs with `keep_running`, so a plain close hides the
+/// window; when it should not stay in the background, this quits instead.
+pub fn on_close_request(state: &mut DesktopState, tx: &mut Tx) -> CloseResponse {
+    state.flush_dirty_boards_save();
+    if close_response(state, tray_is_live()) == CloseAction::Quit {
+        phoenix_ai::llama_runtime::kill_all_servers();
+        crate::plugin_jobs::global().shutdown();
+        tx.quit();
+    }
+    CloseResponse::Close
+}
+
+/// What closing the window does for the current preferences; hiding to the tray also locks the
+/// app first when "Lock when hidden" is on and a password is set.
+fn close_response(state: &mut DesktopState, tray_live: bool) -> CloseAction {
+    let action = close_action(state.prefs.keep_running_in_background, tray_live);
+    if action == CloseAction::Hide && state.prefs.lock.lock_on_hide && state.has_password() {
+        state.lock_now();
+    }
+    action
+}
+
+/// `App::on_close`: the same decision for every close path (its `Tx::quit` always quits).
+pub fn on_close(state: &mut DesktopState, tx: &mut Tx) {
+    handle_close(state, || {
+        phoenix_ai::llama_runtime::kill_all_servers();
+        tx.quit()
+    });
+}
+
+/// For tests: whether closing would quit, observed through the same path the hooks use.
+#[cfg(test)]
+pub fn close_would_quit(state: &DesktopState) -> bool {
+    let mut quit = false;
+    handle_close(state, || quit = true);
+    quit
+}
+
+// ── Start at Boot ────────────────────────────────────────────────────────────────────────
+
+/// The login item Suzaku registers: its own id and name, plus `--minimized` when it should
+/// start hidden in the tray (Windows and Linux; macOS ignores launch arguments).
+pub fn login_item_options(start_minimized: bool) -> LoginItemOptions {
+    let options = LoginItemOptions::new()
+        .app_id(LOGIN_ITEM_APP_ID)
+        .display_name("Suzaku");
+    if start_minimized {
+        options.arg(MINIMIZED_ARG)
+    } else {
+        options
+    }
+}
+
+/// A finished login-item registration: what was asked and what the OS answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginItemOutcome {
+    pub requested: bool,
+    pub result: Result<LoginItemStatus, String>,
+    /// A read of the system state at startup, not the answer to a change the user asked for:
+    /// it corrects the preference but never raises a note.
+    pub observed: bool,
+    /// What was done to the daemon's own autostart entry alongside (Windows only).
+    pub daemon: DaemonAutostartChange,
+}
+
+impl LoginItemOutcome {
+    /// What the system reports at startup (nothing was requested): reconciles the preference
+    /// with the real login-item state, silently.
+    pub fn observed(status: LoginItemStatus) -> Self {
+        let requested = matches!(
+            status,
+            LoginItemStatus::Enabled | LoginItemStatus::RequiresApproval
+        );
+        Self {
+            requested,
+            result: Ok(status),
+            observed: true,
+            daemon: DaemonAutostartChange::Unchanged,
+        }
+    }
+
+    /// Whether Suzaku really is registered now (a registration waiting for approval counts).
+    pub fn effective_enabled(&self) -> Option<bool> {
+        match &self.result {
+            Ok(LoginItemStatus::Enabled | LoginItemStatus::RequiresApproval) => Some(true),
+            Ok(
+                LoginItemStatus::Disabled
+                | LoginItemStatus::NotFound
+                | LoginItemStatus::Unsupported,
+            ) => Some(false),
+            Err(_) => Some(!self.requested),
+        }
+    }
+
+    /// A note for the user when the change did not fully apply.
+    pub fn note(&self) -> Option<String> {
+        if self.observed {
+            return None;
+        }
+        match &self.result {
+            Ok(LoginItemStatus::Enabled) if self.requested => None,
+            Ok(LoginItemStatus::Disabled) if !self.requested => None,
+            Ok(LoginItemStatus::RequiresApproval) => Some(
+                "Start at Boot needs approval: allow Suzaku in System Settings → Login Items \
+                 (or Task Manager → Startup apps)"
+                    .to_string(),
+            ),
+            Ok(LoginItemStatus::NotFound) => {
+                Some("Start at Boot needs the installed Suzaku app".to_string())
+            }
+            Ok(LoginItemStatus::Unsupported) => {
+                Some("Start at Boot is not supported on this system".to_string())
+            }
+            Ok(status) => Some(format!("Start at Boot is {status:?}")),
+            Err(e) => Some(format!("Could not change Start at Boot: {e}")),
+        }
+    }
+}
+
+// ── The daemon's own autostart entry ─────────────────────────────────────────────────────
+
+/// The daemon's own `HKCU\…\Run` values on Windows (`suzakud`'s tray "Start with Windows", and
+/// the pre-rebrand name). With Start at Boot on, Suzaku starts the daemon itself — without its
+/// tray icon, since Suzaku owns the tray — so these would only add a second icon at login.
+///
+/// Policy, applied both when Start at Boot is toggled and when Suzaku starts and reads the real
+/// login-item state: while Suzaku's login item is registered the daemon's entries are removed
+/// (their exact command, arguments included, is remembered in the preferences); once Suzaku's
+/// login item is not registered any more and an entry was removed by us, it is written back
+/// *exactly as it was* — so turning Start at Boot off never leaves the daemon's own autostart
+/// half-removed. An entry the user enables later through the daemon's tray is left alone.
+/// Writing it needs its own registry access: `rune`'s login item always targets the running
+/// executable (`suzaku.exe`), never `suzakud.exe`.
+#[cfg_attr(not(windows), allow(dead_code))]
+const DAEMON_AUTOSTART_IDS: [&str; 2] = ["SuzakuServer", "PhoenixServer"];
+
+/// What the reconcile did to the daemon's entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DaemonAutostartChange {
+    #[default]
+    Unchanged,
+    /// The entry was removed; this is the command it held (to be written back later).
+    Removed { command: String },
+    /// The saved entry is no longer owed (written back, or the user re-created one).
+    Restored,
+}
+
+/// The Run values of the current user, abstracted so the policy is tested off Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub trait RunValues {
+    /// The command stored under `name`.
+    fn read(&self, name: &str) -> Option<String>;
+    fn write(&self, name: &str, command: &str) -> bool;
+    fn delete(&self, name: &str) -> bool;
+}
+
+/// The remembered form of a removed entry: the plain command for the current name (what older
+/// builds stored), `<name>\t<command>` for the legacy one, so it is restored under its own name.
+fn remembered(id: &str, command: &str) -> String {
+    if id == DAEMON_AUTOSTART_IDS[0] {
+        command.to_string()
+    } else {
+        format!("{id}\t{command}")
+    }
+}
+
+/// Inverse of [`remembered`]: the value name and the command.
+fn forgotten(saved: &str) -> (&str, &str) {
+    saved
+        .split_once('\t')
+        .filter(|(id, _)| DAEMON_AUTOSTART_IDS.contains(id))
+        .unwrap_or((DAEMON_AUTOSTART_IDS[0], saved))
+}
+
+/// What is remembered for every daemon entry that was present: one entry keeps the form of
+/// [`remembered`]; two (both names registered) are joined as `<name>\t<command>` lines so each
+/// is written back under its own name.
+fn remembered_all(present: &[(&str, String)]) -> String {
+    if let [(id, command)] = present {
+        return remembered(id, command);
+    }
+    present
+        .iter()
+        .map(|(id, command)| format!("{id}\t{command}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Inverse of [`remembered_all`].
+fn forgotten_all(saved: &str) -> Vec<(&str, &str)> {
+    saved
+        .split('\n')
+        .filter(|line| !line.is_empty())
+        .map(forgotten)
+        .collect()
+}
+
+/// The union of two remembered forms, `newer` winning where both name the same entry: what a
+/// settings save keeps when its in-memory copy (`stale`) and the one a worker persisted
+/// meanwhile (`newer`) differ, so neither a one-entry copy nor a later two-entry one is lost.
+pub fn merge_remembered(stale: &str, newer: &str) -> String {
+    let mut merged: Vec<(&str, &str)> = Vec::new();
+    for (id, command) in forgotten_all(stale).into_iter().chain(forgotten_all(newer)) {
+        match merged.iter_mut().find(|(known, _)| *known == id) {
+            Some(slot) => slot.1 = command,
+            None => merged.push((id, command)),
+        }
+    }
+    merged.sort_by_key(|(id, _)| DAEMON_AUTOSTART_IDS.iter().position(|known| known == id));
+    let present: Vec<(&str, String)> = merged
+        .into_iter()
+        .map(|(id, command)| (id, command.to_string()))
+        .collect();
+    remembered_all(&present)
+}
+
+/// Applies the policy above. `os_enabled`: Suzaku's login item is registered (or waiting for
+/// approval). `saved`: the command removed earlier (in the [`remembered`] form). `persist`
+/// stores that form durably (the preferences file) and says whether it did: it is called
+/// *before* the registry value is deleted, so a crash or a failed save in between can never
+/// leave an entry removed that nobody remembers; when it fails the entry is left alone.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn reconcile_daemon_autostart(
+    os_enabled: bool,
+    saved: Option<&str>,
+    run: &dyn RunValues,
+    persist: &dyn Fn(&str) -> bool,
+) -> DaemonAutostartChange {
+    let present: Vec<(&str, String)> = DAEMON_AUTOSTART_IDS
+        .iter()
+        .filter_map(|id| run.read(id).map(|cmd| (*id, cmd)))
+        .collect();
+    if os_enabled {
+        let Some((id, command)) = present.first() else {
+            return DaemonAutostartChange::Unchanged;
+        };
+        let _ = (id, command);
+        let command = remembered_all(&present);
+        if saved != Some(command.as_str()) && !persist(&command) {
+            return DaemonAutostartChange::Unchanged;
+        }
+        let mut all_gone = true;
+        for (id, _) in &present {
+            all_gone &= run.delete(id);
+        }
+        // Remembered only when it really went away.
+        return if all_gone {
+            DaemonAutostartChange::Removed { command }
+        } else {
+            DaemonAutostartChange::Unchanged
+        };
+    }
+    let Some(saved) = saved else {
+        return DaemonAutostartChange::Unchanged;
+    };
+    if present.is_empty() {
+        let entries = forgotten_all(saved);
+        // Every entry that was removed comes back; a partial restore is retried next time.
+        if !entries.is_empty() && entries.iter().all(|(id, command)| run.write(id, command)) {
+            return DaemonAutostartChange::Restored;
+        }
+        return DaemonAutostartChange::Unchanged;
+    }
+    // Someone (the daemon's tray) registered it again meanwhile: nothing is owed any more.
+    DaemonAutostartChange::Restored
+}
+
+/// Stores the removed entry in the preferences file (read–modify–write, so nothing else in it
+/// is rewritten from a stale copy) and reads it back; `true` only when it is really there.
+#[cfg(windows)]
+fn persist_removed_daemon_autostart(saved: &str) -> bool {
+    crate::state::DesktopPreferences::persist_daemon_autostart_removed(saved)
+}
+
+/// The registry-backed [`RunValues`].
+#[cfg(windows)]
+pub struct WindowsRunValues;
+
+/// `HKCU\\…\\Run` through the safe `windows-registry` wrapper (this crate forbids `unsafe`).
+#[cfg(windows)]
+mod registry {
+    use windows_registry::CURRENT_USER;
+
+    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+    pub fn read(name: &str) -> Option<String> {
+        CURRENT_USER
+            .open(RUN_KEY)
+            .ok()?
+            .get_string(name)
+            .ok()
+            .map(|command| command.trim_end_matches('\0').to_string())
+    }
+
+    pub fn write(name: &str, command: &str) -> bool {
+        CURRENT_USER
+            .create(RUN_KEY)
+            .and_then(|key| key.set_string(name, command))
+            .is_ok()
+    }
+
+    pub fn delete(name: &str) -> bool {
+        // No Run key, or no such value: already gone.
+        let Ok(key) = CURRENT_USER.open(RUN_KEY) else {
+            return true;
+        };
+        key.get_string(name).is_err() || key.remove_value(name).is_ok()
+    }
+}
+
+#[cfg(windows)]
+impl RunValues for WindowsRunValues {
+    fn read(&self, name: &str) -> Option<String> {
+        registry::read(name)
+    }
+    fn write(&self, name: &str, command: &str) -> bool {
+        registry::write(name, command)
+    }
+    fn delete(&self, name: &str) -> bool {
+        registry::delete(name)
+    }
+}
+
+/// [`reconcile_daemon_autostart`] on the real registry; a no-op elsewhere.
+#[cfg_attr(test, allow(dead_code))]
+fn reconcile_daemon_autostart_for_os(
+    os_enabled: bool,
+    saved: Option<&str>,
+) -> DaemonAutostartChange {
+    #[cfg(windows)]
+    {
+        reconcile_daemon_autostart(
+            os_enabled,
+            saved,
+            &WindowsRunValues,
+            &persist_removed_daemon_autostart,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (os_enabled, saved);
+        DaemonAutostartChange::Unchanged
+    }
+}
+
+/// Whether a login-item answer means Suzaku is registered (`None`: the call failed, so the
+/// daemon's entry is left as it is).
+fn login_item_registered(result: &Result<LoginItemStatus, String>) -> Option<bool> {
+    match result {
+        Ok(LoginItemStatus::Enabled | LoginItemStatus::RequiresApproval) => Some(true),
+        Ok(
+            LoginItemStatus::Disabled | LoginItemStatus::NotFound | LoginItemStatus::Unsupported,
+        ) => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// Reads the real login-item state off the UI thread and lands it in `slot` as an observed
+/// outcome, so [`DesktopState::drain_login_item_job`] can correct a stale Start at Boot
+/// preference (the entry was removed in Task Manager, the app moved, a reinstall …).
+pub fn observe_login_item(
+    start_minimized: bool,
+    saved_daemon_autostart: Option<String>,
+    slot: JobSlot<LoginItemOutcome>,
+    waker: Option<rune::Waker>,
+) {
+    #[cfg(test)]
+    {
+        let _ = (start_minimized, saved_daemon_autostart, slot, waker);
+    }
+    #[cfg(not(test))]
+    {
+        let options = login_item_options(start_minimized);
+        let _ = std::thread::Builder::new()
+            .name("suzaku-login-item-status".to_string())
+            .spawn(move || {
+                let status = rune::login_item::status_with(&options);
+                let mut outcome = LoginItemOutcome::observed(status);
+                // Startup reconcile of the daemon's own entry, both ways.
+                if let Some(registered) = login_item_registered(&outcome.result) {
+                    outcome.daemon = reconcile_daemon_autostart_for_os(
+                        registered,
+                        saved_daemon_autostart.as_deref(),
+                    );
+                }
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(outcome);
+                }
+                if let Some(waker) = waker {
+                    waker();
+                }
+            });
+    }
+}
+
+/// Registers (or removes) the login item off the UI thread — the OS call can block — and lands
+/// the outcome in `slot`, waking the app. Tests never touch the host OS.
+pub fn sync_login_item(
+    enabled: bool,
+    start_minimized: bool,
+    saved_daemon_autostart: Option<String>,
+    slot: JobSlot<LoginItemOutcome>,
+    waker: Option<rune::Waker>,
+) {
+    let options = login_item_options(start_minimized);
+    let finish = move |result: Result<LoginItemStatus, String>, daemon: DaemonAutostartChange| {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(LoginItemOutcome {
+                requested: enabled,
+                result,
+                observed: false,
+                daemon,
+            });
+        }
+        if let Some(waker) = waker {
+            waker();
+        }
+    };
+    #[cfg(test)]
+    {
+        let _ = (options, saved_daemon_autostart);
+        finish(
+            Ok(if enabled {
+                LoginItemStatus::Enabled
+            } else {
+                LoginItemStatus::Disabled
+            }),
+            DaemonAutostartChange::Unchanged,
+        );
+    }
+    #[cfg(not(test))]
+    {
+        let spawned = std::thread::Builder::new()
+            .name("suzaku-login-item".to_string())
+            .spawn({
+                let finish = finish.clone();
+                move || {
+                    let result = rune::login_item::set_enabled_with(enabled, &options)
+                        .map_err(|e| e.to_string());
+                    let daemon = login_item_registered(&result)
+                        .map(|registered| {
+                            reconcile_daemon_autostart_for_os(
+                                registered,
+                                saved_daemon_autostart.as_deref(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    finish(result, daemon);
+                }
+            });
+        if let Err(e) = spawned {
+            finish(
+                Err(format!("could not start worker ({e})")),
+                DaemonAutostartChange::Unchanged,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hiding_to_the_tray_locks_when_lock_on_hide_is_set() {
+        let hash =
+            crate::app_lock::hash_password("pw-1234", argon2::Params::new(8, 1, 1, None).unwrap())
+                .unwrap();
+        let mut s = DesktopState::default();
+        s.prefs.lock.password_hash = Some(hash);
+        s.prefs.lock.lock_on_hide = true;
+        s.prefs.keep_running_in_background = true;
+        // Hiding (tray is up): locks.
+        assert_eq!(close_response(&mut s, true), CloseAction::Hide);
+        assert!(s.is_locked());
+        // Without the setting, hiding does not lock.
+        let mut s = DesktopState::default();
+        s.prefs.lock.password_hash = Some("x".into());
+        s.prefs.lock.lock_on_hide = false;
+        assert_eq!(close_response(&mut s, true), CloseAction::Hide);
+        assert!(!s.is_locked());
+        // Quitting does not bother to lock.
+        let mut s = DesktopState::default();
+        s.prefs.lock.password_hash = Some("x".into());
+        s.prefs.lock.lock_on_hide = true;
+        assert_eq!(close_response(&mut s, false), CloseAction::Quit);
+        assert!(!s.is_locked());
+    }
+
+    use super::*;
+
+    fn ids_of(menu: &[TrayItem]) -> Vec<Option<(String, Option<bool>)>> {
+        menu.iter()
+            .map(|item| match item {
+                TrayItem::Action { id, .. } => Some((id.clone(), None)),
+                TrayItem::Check { id, checked, .. } => Some((id.clone(), Some(*checked))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_tray_menu_reflects_the_preferences() {
+        let prefs = DesktopPreferences::default();
+        let menu = build_tray_menu(&prefs, false, ServerStatus::default());
+        assert_eq!(
+            menu,
+            vec![
+                TrayItem::action("open", "Open Suzaku"),
+                TrayItem::Separator,
+                TrayItem::action("server-status", "Suzaku Server: Not Running").enabled(false),
+                TrayItem::check("mobile-lan", "Mobile LAN Access", false).enabled(false),
+                TrayItem::action("copy-pairing-link", "Copy Mobile Pairing Link").enabled(false),
+                TrayItem::action("pair-mobile", "Pair Mobile Device…"),
+                TrayItem::Separator,
+                TrayItem::check("start-at-boot", "Start at Boot", false),
+                TrayItem::check("start-minimized", "Start Minimized", false),
+                TrayItem::check("keep-running", "Keep Running in Background", true),
+                TrayItem::Separator,
+                TrayItem::action("quit", "Quit Suzaku"),
+            ]
+        );
+
+        let prefs = DesktopPreferences {
+            start_at_boot: true,
+            start_minimized: true,
+            keep_running_in_background: false,
+            ..DesktopPreferences::default()
+        };
+        let running = ServerStatus {
+            reachable: true,
+            lan_enabled: true,
+            has_pairing_link: true,
+            locked: false,
+        };
+        let menu = build_tray_menu(&prefs, true, running);
+        assert!(
+            menu.contains(&TrayItem::action("sync-eagle", "Sync from Another App…")),
+            "the tray names no app"
+        );
+        assert_eq!(
+            ids_of(&menu),
+            vec![
+                Some(("open".into(), None)),
+                Some(("sync-eagle".into(), None)),
+                None,
+                Some(("server-status".into(), None)),
+                Some(("mobile-lan".into(), Some(true))),
+                Some(("copy-pairing-link".into(), None)),
+                Some(("pair-mobile".into(), None)),
+                None,
+                Some(("start-at-boot".into(), Some(true))),
+                Some(("start-minimized".into(), Some(true))),
+                Some(("keep-running".into(), Some(false))),
+                None,
+                Some(("quit".into(), None)),
+            ]
+        );
+        assert!(
+            menu.contains(
+                &TrayItem::action("server-status", "Suzaku Server: Running, Mobile Access On")
+                    .enabled(false)
+            )
+        );
+        assert!(menu.contains(&TrayItem::action(
+            "copy-pairing-link",
+            "Copy Mobile Pairing Link"
+        )));
+    }
+
+    #[test]
+    fn the_server_section_only_offers_what_the_server_can_do() {
+        let prefs = DesktopPreferences::default();
+        let find = |menu: &[TrayItem], wanted: &str| {
+            menu.iter()
+                .find(|item| match item {
+                    TrayItem::Action { id, .. } | TrayItem::Check { id, .. } => id == wanted,
+                    _ => false,
+                })
+                .cloned()
+                .expect("item present")
+        };
+        let local_only = ServerStatus {
+            reachable: true,
+            lan_enabled: false,
+            has_pairing_link: false,
+            locked: false,
+        };
+        let menu = build_tray_menu(&prefs, false, local_only);
+        assert_eq!(
+            find(&menu, "server-status"),
+            TrayItem::action("server-status", "Suzaku Server: Running").enabled(false)
+        );
+        assert_eq!(
+            find(&menu, "mobile-lan"),
+            TrayItem::check("mobile-lan", "Mobile LAN Access", false),
+            "LAN access can be turned on once the server answers"
+        );
+        assert_eq!(
+            find(&menu, "copy-pairing-link"),
+            TrayItem::action("copy-pairing-link", "Copy Mobile Pairing Link").enabled(false),
+            "no link to copy while LAN access is off"
+        );
+        // A stale link never outlives the server.
+        let gone = ServerStatus {
+            reachable: false,
+            lan_enabled: true,
+            has_pairing_link: true,
+            locked: false,
+        };
+        let menu = build_tray_menu(&prefs, false, gone);
+        assert!(matches!(
+            find(&menu, "copy-pairing-link"),
+            TrayItem::Action { enabled: false, .. }
+        ));
+        assert!(matches!(
+            find(&menu, "mobile-lan"),
+            TrayItem::Check { enabled: false, .. }
+        ));
+        // Password lock disables LAN toggle and pairing link copy in the menu too.
+        let locked = ServerStatus {
+            reachable: true,
+            lan_enabled: true,
+            has_pairing_link: true,
+            locked: true,
+        };
+        let menu = build_tray_menu(&prefs, false, locked);
+        assert!(matches!(
+            find(&menu, "copy-pairing-link"),
+            TrayItem::Action { enabled: false, .. }
+        ));
+        assert!(matches!(
+            find(&menu, "mobile-lan"),
+            TrayItem::Check { enabled: false, .. }
+        ));
+        // Pairing always opens the dialog (or lock screen), which explains a stopped server.
+        assert!(matches!(
+            find(&menu, "pair-mobile"),
+            TrayItem::Action { enabled: true, .. }
+        ));
+    }
+
+    #[test]
+    fn tray_events_map_to_commands() {
+        assert_eq!(
+            tray_command(&TrayEvent::Activate { token: None }),
+            Some(TrayCommand::Open(None))
+        );
+        assert_eq!(
+            tray_command(&TrayEvent::Activate {
+                token: Some("tok".into())
+            }),
+            Some(TrayCommand::Open(Some("tok".into())))
+        );
+        for (id, command) in [
+            ("open", TrayCommand::Open(None)),
+            ("sync-eagle", TrayCommand::SyncFromApp),
+            ("start-at-boot", TrayCommand::ToggleStartAtBoot),
+            ("start-minimized", TrayCommand::ToggleStartMinimized),
+            ("keep-running", TrayCommand::ToggleKeepRunning),
+            ("mobile-lan", TrayCommand::ToggleMobileLan),
+            ("copy-pairing-link", TrayCommand::CopyPairingLink),
+            ("pair-mobile", TrayCommand::PairMobile),
+            ("quit", TrayCommand::Quit),
+        ] {
+            assert_eq!(tray_command(&TrayEvent::Menu(id.into())), Some(command));
+        }
+        assert_eq!(tray_command(&TrayEvent::Menu("bogus".into())), None);
+        assert_eq!(
+            tray_command(&TrayEvent::Menu("server-status".into())),
+            None,
+            "the status line does nothing"
+        );
+    }
+
+    #[test]
+    fn the_tray_icon_decodes() {
+        assert!(tray_icon().is_ok());
+    }
+
+    #[test]
+    fn no_tray_exists_in_tests() {
+        assert!(!tray_is_live());
+        assert!(
+            install_tray(
+                &DesktopPreferences::default(),
+                false,
+                ServerStatus::default()
+            )
+            .is_err()
+        );
+        // Without a tray, syncing the menu is a no-op.
+        sync_tray_menu(
+            &DesktopPreferences::default(),
+            true,
+            ServerStatus::default(),
+        );
+        assert!(!tray_is_live());
+    }
+
+    #[test]
+    fn the_login_item_carries_minimized_only_when_asked() {
+        let plain = login_item_options(false);
+        assert_eq!(plain.app_id_override(), Some("Suzaku"));
+        assert_eq!(plain.display_name_override(), Some("Suzaku"));
+        assert!(plain.launch_args().is_empty());
+        let hidden = login_item_options(true);
+        assert_eq!(hidden.app_id_override(), Some("Suzaku"));
+        assert_eq!(hidden.launch_args(), ["--minimized".to_string()]);
+    }
+
+    #[test]
+    fn login_item_outcomes_set_the_real_state_and_explain_failures() {
+        let ok = LoginItemOutcome {
+            requested: true,
+            result: Ok(LoginItemStatus::Enabled),
+            observed: false,
+            daemon: DaemonAutostartChange::Unchanged,
+        };
+        assert_eq!(ok.effective_enabled(), Some(true));
+        assert_eq!(ok.note(), None);
+        let off = LoginItemOutcome {
+            requested: false,
+            result: Ok(LoginItemStatus::Disabled),
+            observed: false,
+            daemon: DaemonAutostartChange::Unchanged,
+        };
+        assert_eq!(off.effective_enabled(), Some(false));
+        assert_eq!(off.note(), None);
+        let approval = LoginItemOutcome {
+            requested: true,
+            result: Ok(LoginItemStatus::RequiresApproval),
+            observed: false,
+            daemon: DaemonAutostartChange::Unchanged,
+        };
+        assert_eq!(approval.effective_enabled(), Some(true));
+        assert!(approval.note().unwrap().contains("approval"));
+        let unsupported = LoginItemOutcome {
+            requested: true,
+            result: Ok(LoginItemStatus::Unsupported),
+            observed: false,
+            daemon: DaemonAutostartChange::Unchanged,
+        };
+        assert_eq!(unsupported.effective_enabled(), Some(false));
+        assert!(unsupported.note().is_some());
+        let failed = LoginItemOutcome {
+            requested: true,
+            result: Err("denied".into()),
+            observed: false,
+            daemon: DaemonAutostartChange::Unchanged,
+        };
+        assert_eq!(failed.effective_enabled(), Some(false));
+        assert!(failed.note().unwrap().contains("denied"));
+        let failed_off = LoginItemOutcome {
+            requested: false,
+            result: Err("io".into()),
+            observed: false,
+            daemon: DaemonAutostartChange::Unchanged,
+        };
+        assert_eq!(
+            failed_off.effective_enabled(),
+            Some(true),
+            "still registered"
+        );
+
+        // An observation at startup corrects the preference but never raises a note.
+        for status in [
+            LoginItemStatus::NotFound,
+            LoginItemStatus::Unsupported,
+            LoginItemStatus::RequiresApproval,
+            LoginItemStatus::Enabled,
+            LoginItemStatus::Disabled,
+        ] {
+            assert_eq!(
+                LoginItemOutcome::observed(status).note(),
+                None,
+                "{status:?}"
+            );
+        }
+        assert_eq!(
+            LoginItemOutcome::observed(LoginItemStatus::NotFound).effective_enabled(),
+            Some(false)
+        );
+        assert_eq!(
+            LoginItemOutcome::observed(LoginItemStatus::RequiresApproval).effective_enabled(),
+            Some(true)
+        );
+    }
+
+    /// An in-memory `HKCU\\…\\Run`.
+    #[derive(Default)]
+    struct FakeRun(std::cell::RefCell<std::collections::BTreeMap<String, String>>);
+
+    impl RunValues for FakeRun {
+        fn read(&self, name: &str) -> Option<String> {
+            self.0.borrow().get(name).cloned()
+        }
+        fn write(&self, name: &str, command: &str) -> bool {
+            self.0.borrow_mut().insert(name.into(), command.into());
+            true
+        }
+        fn delete(&self, name: &str) -> bool {
+            self.0.borrow_mut().remove(name);
+            true
+        }
+    }
+
+    #[test]
+    fn start_at_boot_removes_the_daemons_entry_and_turning_it_off_writes_it_back_exactly() {
+        let daemon = r#""C:\Program Files\Suzaku\suzakud.exe" --tray"#;
+        let run = FakeRun::default();
+        run.write("SuzakuServer", daemon);
+        run.write("PhoenixServer", "legacy");
+        run.write("Other", "x");
+
+        // Registered: both daemon entries go, the command is remembered.
+        let change = reconcile_daemon_autostart(true, None, &run, &|_| true);
+        // Both registered names are remembered, each to come back under its own name.
+        let both = format!("SuzakuServer\t{daemon}\nPhoenixServer\tlegacy");
+        assert_eq!(
+            change,
+            DaemonAutostartChange::Removed {
+                command: both.clone()
+            }
+        );
+        assert_eq!(run.read("SuzakuServer"), None);
+        assert_eq!(run.read("PhoenixServer"), None);
+        assert_eq!(
+            run.read("Other").as_deref(),
+            Some("x"),
+            "nothing else is touched"
+        );
+
+        // The startup reconcile finds nothing more to do while it stays registered.
+        assert_eq!(
+            reconcile_daemon_autostart(true, Some(&both), &run, &|_| true),
+            DaemonAutostartChange::Unchanged
+        );
+
+        // Turned off (or never took effect): the entries come back as they were, arguments
+        // included.
+        assert_eq!(
+            reconcile_daemon_autostart(false, Some(&both), &run, &|_| true),
+            DaemonAutostartChange::Restored
+        );
+        assert_eq!(run.read("SuzakuServer").as_deref(), Some(daemon));
+        assert_eq!(run.read("PhoenixServer").as_deref(), Some("legacy"));
+        // And it is not written again on the next reconcile.
+        assert_eq!(
+            reconcile_daemon_autostart(false, None, &run, &|_| true),
+            DaemonAutostartChange::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_legacy_entry_is_written_back_under_its_own_name() {
+        let legacy = r#""C:\Phoenix\phoenixd.exe""#;
+        let run = FakeRun::default();
+        run.write("PhoenixServer", legacy);
+        let remembered = match reconcile_daemon_autostart(true, None, &run, &|_| true) {
+            DaemonAutostartChange::Removed { command } => command,
+            other => panic!("expected Removed, got {other:?}"),
+        };
+        assert_eq!(run.read("PhoenixServer"), None);
+        assert_eq!(
+            reconcile_daemon_autostart(false, Some(&remembered), &run, &|_| true),
+            DaemonAutostartChange::Restored
+        );
+        assert_eq!(run.read("PhoenixServer").as_deref(), Some(legacy));
+        assert_eq!(
+            run.read("SuzakuServer"),
+            None,
+            "a legacy value is not renamed behind the user's back"
+        );
+        // What older builds stored (the bare command) still restores as the current name.
+        let run = FakeRun::default();
+        assert_eq!(
+            reconcile_daemon_autostart(false, Some("bare"), &run, &|_| true),
+            DaemonAutostartChange::Restored
+        );
+        assert_eq!(run.read("SuzakuServer").as_deref(), Some("bare"));
+    }
+
+    #[test]
+    fn the_command_is_saved_before_the_entry_is_deleted_and_a_failed_save_keeps_it() {
+        let daemon = r#""C:\Suzaku\suzakud.exe" --tray"#;
+        let run = FakeRun::default();
+        run.write("SuzakuServer", daemon);
+        let saved_while_present = std::cell::Cell::new(None);
+        let change = reconcile_daemon_autostart(true, None, &run, &|saved| {
+            saved_while_present.set(Some(run.read("SuzakuServer").is_some()));
+            assert_eq!(saved, daemon);
+            true
+        });
+        assert_eq!(
+            saved_while_present.get(),
+            Some(true),
+            "persisted while the registry value still exists"
+        );
+        assert_eq!(
+            change,
+            DaemonAutostartChange::Removed {
+                command: daemon.into()
+            }
+        );
+        assert_eq!(run.read("SuzakuServer"), None);
+
+        // The preferences cannot be written: nothing is removed, nothing is lost.
+        let run = FakeRun::default();
+        run.write("SuzakuServer", daemon);
+        assert_eq!(
+            reconcile_daemon_autostart(true, None, &run, &|_| false),
+            DaemonAutostartChange::Unchanged
+        );
+        assert_eq!(run.read("SuzakuServer").as_deref(), Some(daemon));
+    }
+
+    #[test]
+    fn an_entry_nobody_removed_is_never_invented_or_overwritten() {
+        let run = FakeRun::default();
+        // Off, nothing saved: nothing is written.
+        assert_eq!(
+            reconcile_daemon_autostart(false, None, &run, &|_| true),
+            DaemonAutostartChange::Unchanged
+        );
+        assert_eq!(run.read("SuzakuServer"), None);
+        // The user re-enabled the daemon's own entry while Start at Boot was on and then turned
+        // it off: their entry stays as it is, and the saved command is simply dropped.
+        run.write("SuzakuServer", "mine");
+        assert_eq!(
+            reconcile_daemon_autostart(false, Some("old"), &run, &|_| true),
+            DaemonAutostartChange::Restored
+        );
+        assert_eq!(run.read("SuzakuServer").as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn a_failed_login_item_call_leaves_the_daemons_entry_alone() {
+        assert_eq!(login_item_registered(&Err("denied".into())), None);
+        assert_eq!(
+            login_item_registered(&Ok(LoginItemStatus::Enabled)),
+            Some(true)
+        );
+        assert_eq!(
+            login_item_registered(&Ok(LoginItemStatus::NotFound)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn closing_hides_to_the_tray_only_with_keep_running_and_a_tray() {
+        assert!(hides_on_close(true, true));
+        assert!(!hides_on_close(false, true), "keep running off: quit");
+        assert!(
+            !hides_on_close(true, false),
+            "no tray to come back from: quit"
+        );
+        assert!(!hides_on_close(false, false));
+    }
+
+    #[test]
+    fn start_minimized_needs_a_window_system_and_a_request() {
+        assert!(!starts_minimized(true, true, true), "never headless");
+        assert!(starts_minimized(false, true, false));
+        assert!(starts_minimized(false, false, true));
+        assert!(!starts_minimized(false, false, false));
+        assert!(cli_wants_minimized(&["suzaku", "--minimized"]));
+        assert!(cli_wants_minimized(&["suzaku", "--hidden"]));
+        assert!(!cli_wants_minimized(&["suzaku", "--db", "x.db"]));
+    }
+}

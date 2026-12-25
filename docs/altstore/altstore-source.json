@@ -1,0 +1,49 @@
+{
+  "name": "Suzaku",
+  "identifier": "com.lipphardt.suzaku.source",
+  "subtitle": "Local-first media library for iOS, macOS, Windows, and Linux.",
+  "description": "Official AltStore and SideStore source for Suzaku — the open-source (AGPL-3.0-only) mobile companion for Suzaku Desktop. Browse, tag, pin offline, and upload images, videos, and PDFs over your local network or tailnet.",
+  "iconURL": "https://fredddi43.github.io/suzaku/altstore/icon.png",
+  "website": "https://fredddi43.github.io/suzaku/",
+  "tintColor": "#E04A2A",
+  "featuredApps": [
+    "com.lipphardt.suzaku"
+  ],
+  "apps": [
+    {
+      "name": "Suzaku",
+      "bundleIdentifier": "com.lipphardt.suzaku",
+      "developerName": "Friedemann Lipphardt",
+      "subtitle": "Local-first media library companion for Suzaku Desktop.",
+      "localizedDescription": "Suzaku connects to the Suzaku library running on your computer over your local network or tailnet so you can browse, search, rate, tag, pin offline, and import large collections of images, videos, and PDFs.\n\n• Fast native browsing for large reference and media libraries\n• Smart folders, color/tag filters, and password-locked folders\n• Offline media pinning and iOS Share Extension imports\n• QR code pairing with Suzaku Desktop\n• Free and open source under AGPL-3.0-only (https://github.com/Fredddi43/suzaku)",
+      "iconURL": "https://fredddi43.github.io/suzaku/altstore/icon.png",
+      "tintColor": "#E04A2A",
+      "category": "photo-video",
+      "screenshots": [],
+      "versions": [],
+      "appPermissions": {
+        "entitlements": [
+          "com.apple.security.application-groups"
+        ],
+        "privacy": {
+          "NSCameraUsageDescription": "Suzaku uses your camera to scan the QR code shown in Suzaku Desktop for instant pairing.",
+          "NSLocalNetworkUsageDescription": "Suzaku connects to the Suzaku library on your computer over your local network or tailnet to browse, download and upload your photos and videos.",
+          "NSPhotoLibraryUsageDescription": "Suzaku imports the photos and videos you pick into the library on your computer.",
+          "NSPhotoLibraryAddUsageDescription": "Suzaku saves the photos and videos you choose to your Photos library."
+        }
+      }
+    }
+  ],
+  "news": [
+    {
+      "title": "Welcome to Suzaku on AltStore & SideStore",
+      "identifier": "suzaku-source-launch",
+      "caption": "Sideload official open-source Suzaku iOS releases directly from GitHub Releases.",
+      "date": "2026-12-24T00:00:00Z",
+      "tintColor": "#E04A2A",
+      "url": "https://github.com/Fredddi43/suzaku/releases",
+      "appID": "com.lipphardt.suzaku",
+      "notify": false
+    }
+  ]
+}

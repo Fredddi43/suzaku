@@ -1,0 +1,141 @@
+name: iOS TestFlight
+
+# On-demand only. Builds the NitroUI + React + TypeScript app in mobile/ on the self-hosted macOS
+# runner, signs it with the Apple Distribution certificate + "Suzaku TestFlight" profile, and
+# uploads it to TestFlight.
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_upload:
+        description: 'Archive and export signed IPA without uploading to TestFlight'
+        type: boolean
+        default: false
+      what_to_test:
+        description: 'TestFlight What to Test notes'
+        type: string
+        default: 'Suzaku iOS TestFlight build'
+      tester_email:
+        description: 'Optional TestFlight tester email to ensure is invited (defaults to TESTFLIGHT_TESTER_EMAIL repo variable)'
+        type: string
+        default: ''
+      build_number:
+        description: 'Optional CFBundleVersion override (auto-incremented from ASC if empty)'
+        type: string
+        default: ''
+      wait_for_processing:
+        description: 'Wait for Apple to finish processing the build (adds ~4-5 min; not needed when Private Internal auto-distributes all builds)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: phoenix-ios-testflight
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  testflight:
+    runs-on: [self-hosted, macOS, ARM64, macos-ci]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          clean: false
+
+      - name: Clean stale untracked files (preserve Nitro/node caches)
+        run: |
+          set -euo pipefail
+          git clean -ffdx \
+            -e mobile/node_modules/ \
+            -e 'mobile/Modules/*/node_modules/' \
+            -e mobile/.nitro/ \
+            -e 'mobile/Modules/*/nitrogen/'
+
+      # JavaScript checks first: they fail in seconds, long before the native archive would.
+      # Reuse mobile/node_modules, mobile/.nitro, and nitrogen/generated when dependency/module
+      # manifests are unchanged so Xcode's persistent DerivedData keeps warm incremental mtimes.
+      - name: Install, typecheck and test
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.bun/bin:/opt/homebrew/bin:$PATH"
+
+          lock_hash="$(
+            {
+              printf '%s\n' "$PWD"
+              shasum -a 256 bun.lock package.json app.json
+              if [ -f ios/nitro-ui.json ]; then
+                shasum -a 256 ios/nitro-ui.json
+              fi
+              if [ -d patches ]; then
+                find patches -type f -name '*.patch' | LC_ALL=C sort \
+                  | while IFS= read -r f; do [ -n "$f" ] && shasum -a 256 "$f"; done
+              fi
+              find Modules \( -name node_modules -o -name nitrogen \) -prune -o \
+                -type f \( -name 'package.json' -o -name 'nitro.json' -o -name 'Package.swift' -o -name '*.ts' -o -name '*.tsx' \) \
+                -print | LC_ALL=C sort \
+                | while IFS= read -r f; do [ -n "$f" ] && shasum -a 256 "$f"; done
+            } | shasum -a 256 | awk '{print $1}'
+          )"
+
+          if [ -d node_modules ] \
+            && [ -f .nitro/NitroUI.xcconfig ] \
+            && grep -Fq "NITRO_PROJECT_ROOT = $PWD" .nitro/NitroUI.xcconfig \
+            && [ -f .nitro/app/Package.swift ] \
+            && [ -d .nitro/native ] \
+            && [ -d Modules/SuzakuNative/nitrogen/generated ] \
+            && [ -d Modules/PhoenixLinking/nitrogen/generated ] \
+            && [ -f .nitro/.ci-ios-lock-hash ] \
+            && [ "$(cat .nitro/.ci-ios-lock-hash)" = "$lock_hash" ]; then
+            echo "==> [mobile-install] skipped (node_modules & .nitro match hash ${lock_hash:0:12})"
+          else
+            rm -rf .nitro Modules/*/nitrogen
+            bun install --frozen-lockfile
+            test -f .nitro/NitroUI.xcconfig
+            grep -Fq "NITRO_PROJECT_ROOT = $PWD" .nitro/NitroUI.xcconfig
+            test -f .nitro/app/Package.swift
+            test -d .nitro/native
+            test -d Modules/SuzakuNative/nitrogen/generated
+            test -d Modules/PhoenixLinking/nitrogen/generated
+            printf '%s\n' "$lock_hash" > .nitro/.ci-ios-lock-hash.tmp
+            mv -f .nitro/.ci-ios-lock-hash.tmp .nitro/.ci-ios-lock-hash
+          fi
+
+          bun run typecheck
+          node --test tests/*.test.mjs
+
+      # The runner is a LaunchAgent in a background session, where codesign cannot use the
+      # login keychain's private keys. Re-enter the user's Aqua GUI session with launchctl asuser.
+      # Workflow inputs travel as environment variables, never interpolated into the shell text.
+      - name: Build, sign and upload
+        env:
+          PHOENIX_WORKDIR: ${{ github.workspace }}
+          PHOENIX_SKIP_UPLOAD: ${{ inputs.skip_upload }}
+          PHOENIX_WAIT_FOR_PROCESSING: ${{ inputs.wait_for_processing }}
+          PHOENIX_WHAT_TO_TEST: ${{ inputs.what_to_test }}
+          PHOENIX_TESTER_EMAIL: ${{ inputs.tester_email || vars.TESTFLIGHT_TESTER_EMAIL }}
+          PHOENIX_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          sudo launchctl asuser "$(id -u)" sudo -u "$(whoami)" \
+            env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 \
+              GITHUB_RUN_NUMBER="$GITHUB_RUN_NUMBER" \
+              PHOENIX_WORKDIR="$PHOENIX_WORKDIR" \
+              PHOENIX_SKIP_UPLOAD="$PHOENIX_SKIP_UPLOAD" \
+              PHOENIX_WAIT_FOR_PROCESSING="$PHOENIX_WAIT_FOR_PROCESSING" \
+              PHOENIX_WHAT_TO_TEST="$PHOENIX_WHAT_TO_TEST" \
+              PHOENIX_TESTER_EMAIL="$PHOENIX_TESTER_EMAIL" \
+              PHOENIX_BUILD_NUMBER="$PHOENIX_BUILD_NUMBER" \
+            /bin/zsh -lc '
+              cd "$PHOENIX_WORKDIR"
+              args=(--skip-js-checks)
+              if [ -n "$PHOENIX_WHAT_TO_TEST" ]; then args+=(--what-to-test "$PHOENIX_WHAT_TO_TEST"); fi
+              if [ -n "$PHOENIX_TESTER_EMAIL" ]; then args+=(--tester-email "$PHOENIX_TESTER_EMAIL"); fi
+              if [ -n "$PHOENIX_BUILD_NUMBER" ]; then args+=(--build-number "$PHOENIX_BUILD_NUMBER"); fi
+              if [ "$PHOENIX_SKIP_UPLOAD" = "true" ]; then args+=(--skip-upload); fi
+              if [ "$PHOENIX_WAIT_FOR_PROCESSING" = "true" ]; then args+=(--wait); fi
+              ./scripts/deploy_testflight.sh "${args[@]}"
+            '

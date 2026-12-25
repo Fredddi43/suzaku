@@ -1,0 +1,970 @@
+<!doctype html>
+<html lang="en" data-page-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0c0b0e">
+  <title>Suzaku — Local-First Visual Library &amp; Reference Studio in Rust</title>
+  <meta name="description" content="Named after Suzaku (朱雀, Japanese for the Vermilion Bird / Phoenix), Suzaku is a local-first visual library and reference studio built in Rust for 1.5M+ files. Non-destructive Eagle .library adoption, PureRef-style moodboards, local WD3 AI tagging, browser clipper (Chrome, Firefox, Edge &amp; Safari), and native iOS &amp; Android apps.">
+  <link rel="canonical" href="https://fredddi43.github.io/suzaku/">
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-dark-32.png" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/png" sizes="192x192" href="./assets/favicon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('suzaku-page-theme');
+        var theme = saved === 'light' || saved === 'dark'
+          ? saved
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+        document.documentElement.dataset.pageTheme = theme;
+        document.documentElement.style.colorScheme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'light' ? '#f7f4ee' : '#0c0b0e');
+        if (localStorage.getItem('suzaku-motion-paused') === 'true') {
+          document.documentElement.dataset.motionPaused = 'true';
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <!-- Floating Island Sticky Header -->
+  <header id="top" class="site-nav-wrap">
+    <nav class="site-nav" aria-label="Primary navigation">
+      <a class="nav-brand" href="#top">
+        <span class="brand-icon-wrap" aria-hidden="true">
+          <img class="brand-icon-light" src="./assets/suzaku-icon-light-64.png" alt="" width="28" height="28">
+          <img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28">
+        </span>
+        <span class="nav-title">Suzaku</span>
+        <span class="nav-pill-tag">AGPL-3.0</span>
+      </a>
+
+      <div class="nav-links">
+        <a href="#why-suzaku">Why Suzaku</a>
+        <a href="#showcase">Screenshots</a>
+        <a href="#demo">Live Demo</a>
+        <a href="#features">Features</a>
+        <a href="#clipper">Clipper</a>
+        <a href="#mobile">Mobile</a>
+        <a href="#downloads">Downloads</a>
+        <a href="./plugins.html">Plugins</a>
+      </div>
+
+      <div class="nav-actions">
+        <button
+          type="button"
+          class="theme-toggle-btn"
+          data-theme-toggle
+          aria-pressed="false"
+          aria-label="Switch to light theme"
+          title="Switch to light theme"
+        >
+          <svg class="theme-icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4.2"/>
+            <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/>
+          </svg>
+          <svg class="theme-icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.2 14.4A8.2 8.2 0 0 1 9.6 3.8a8.2 8.2 0 1 0 10.6 10.6Z"/>
+          </svg>
+        </button>
+
+        <a
+          class="gh-star-btn"
+          href="https://github.com/Fredddi43/suzaku"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="Suzaku on GitHub"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2.5a9.5 9.5 0 0 0-3 18.5c.48.09.65-.2.65-.46v-1.7c-2.66.58-3.22-1.13-3.22-1.13-.44-1.1-1.06-1.4-1.06-1.4-.87-.59.06-.58.06-.58.96.07 1.47.99 1.47.99.85 1.46 2.24 1.04 2.79.8.09-.62.34-1.04.61-1.28-2.12-.24-4.36-1.06-4.36-4.72 0-1.04.37-1.9.98-2.56-.1-.24-.43-1.22.09-2.53 0 0 .8-.26 2.62.98a9.1 9.1 0 0 1 4.78 0c1.82-1.24 2.62-.98 2.62-.98.52 1.31.19 2.29.09 2.53.61.66.98 1.52.98 2.56 0 3.67-2.24 4.48-4.38 4.71.35.3.65.89.65 1.79v2.66c0 .26.17.56.66.46A9.5 9.5 0 0 0 12 2.5Z"/>
+          </svg>
+          <span>GitHub</span>
+          <span class="gh-star-count" data-gh-stars hidden></span>
+        </a>
+
+        <a class="btn btn-primary btn-sm" href="#downloads">
+          <span>Download</span>
+          <span class="btn-orb" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M9 7h8v8"/></svg>
+          </span>
+        </a>
+
+        <button
+          type="button"
+          id="mobile-nav-toggle"
+          class="nav-menu-btn"
+          aria-expanded="false"
+          aria-controls="mobile-nav-drawer"
+          aria-label="Toggle navigation menu"
+        >
+          <span class="hamburger-lines" aria-hidden="true">
+            <span></span>
+            <span></span>
+          </span>
+        </button>
+      </div>
+    </nav>
+
+    <nav id="mobile-nav-drawer" class="mobile-nav-drawer" aria-label="Mobile navigation" hidden>
+      <a href="#why-suzaku">Why Suzaku</a>
+      <a href="#showcase">Screenshots</a>
+      <a href="#demo" data-action="jump-demo">Live Demo</a>
+      <a href="#features">Features</a>
+      <a href="#clipper">Browser Clipper</a>
+      <a href="#mobile">Mobile Companion</a>
+      <a href="#downloads">Downloads</a>
+      <a href="./plugins.html">Plugins</a>
+      <a href="./privacy.html">Privacy Policy</a>
+      <div class="mobile-nav-drawer-actions">
+        <a class="btn btn-outline btn-sm" href="https://github.com/Fredddi43/suzaku" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="#demo" data-action="jump-demo">Try Live Demo</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main-content" tabindex="-1">
+    <!-- Hero Section -->
+    <section class="hero" aria-labelledby="hero-heading">
+      <canvas id="hero-ambient-canvas" class="hero-ambient" aria-hidden="true"></canvas>
+
+      <div class="container hero-inner">
+        <div class="section-kicker">
+          <span class="kicker-dot" aria-hidden="true"></span>
+          <span>Local-First · Rust + GPU · Desktop, iOS, Android &amp; Clipper</span>
+        </div>
+
+        <h1 id="hero-heading" class="hero-headline">
+          Your entire visual archive,<br>
+          <em>effortless</em> at 1.5M+ files.
+        </h1>
+
+        <p class="hero-lead">
+          Named after <strong>Suzaku</strong> (<em>朱雀</em>, Japanese for the Vermilion Bird / Phoenix),
+          Suzaku is a free, open-source visual library and reference studio engineered in Rust.
+          Open your existing Eagle <code>.library</code> in place without lock-in, arrange PureRef-style moodboards,
+          auto-tag locally with WD3 ONNX, and carry your archive on native iOS &amp; Android.
+        </p>
+
+        <div class="hero-ctas">
+          <a class="btn btn-primary btn-lg" href="#demo" data-action="jump-demo">
+            <span>Try Interactive Studio</span>
+            <span class="btn-orb" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+            </span>
+          </a>
+          <a class="btn btn-glass btn-lg btn-no-orb" href="#downloads">
+            <span>Download Free (AGPL-3.0)</span>
+          </a>
+          <a class="btn btn-outline btn-lg btn-no-orb" href="#why-suzaku">
+            <span>Compare vs. Eagle</span>
+          </a>
+        </div>
+
+        <!-- Hero Real Desktop Screenshot Stage (Double-Bezel) -->
+        <div class="hero-stage bezel-shell">
+          <div class="bezel-core">
+            <div class="hero-stage-bar">
+              <span class="hero-stage-caption">
+                <span class="kicker-dot" aria-hidden="true"></span>
+                <span id="hero-stage-label">Real Suzaku Desktop · Studio.library (Retina capture)</span>
+              </span>
+              <div class="hero-stage-pills" role="group" aria-label="Hero preview view">
+                <button type="button" class="stage-pill-btn is-active" data-hero-shot="auto" aria-pressed="true">Auto Theme</button>
+                <button type="button" class="stage-pill-btn" data-hero-shot="dark" aria-pressed="false">Dark Studio</button>
+                <button type="button" class="stage-pill-btn" data-hero-shot="light" aria-pressed="false">Light Paper</button>
+                <button type="button" class="stage-pill-btn" data-hero-shot="viewer" aria-pressed="false">Lightbox Viewer</button>
+              </div>
+            </div>
+            <div class="hero-stage-img-wrap" id="hero-stage-img-wrap" data-shot-mode="auto">
+              <img
+                class="theme-shot-dark"
+                src="./assets/screenshots/desktop-studio-dark.webp"
+                alt="Suzaku Desktop running in Obsidian Dark mode showing Studio.library with justified reference grid, sidebar folders, filter strip, and right-hand Info Inspector"
+                width="1920"
+                height="1200"
+                fetchpriority="high"
+              >
+              <img
+                class="theme-shot-light"
+                src="./assets/screenshots/desktop-studio-light.webp"
+                alt="Suzaku Desktop running in Museum Alabaster Light mode showing Studio.library with justified reference grid, sidebar folders, filter strip, and right-hand Info Inspector"
+                width="1920"
+                height="1200"
+                fetchpriority="high"
+              >
+              <img
+                class="hero-shot-override"
+                src="./assets/screenshots/desktop-studio-viewer.webp"
+                alt="Suzaku Desktop full-bleed Lightbox Viewer displaying Kyoto Museum Atrium with zoom controls and bottom filmstrip"
+                width="1920"
+                height="1200"
+                loading="lazy"
+                hidden
+              >
+            </div>
+          </div>
+        </div>
+
+        <dl class="hero-metrics">
+          <div class="metric-card">
+            <dt>Library Scale</dt>
+            <dd><strong>1.5M+</strong> files indexed smoothly</dd>
+          </div>
+          <div class="metric-card">
+            <dt>Query Speed</dt>
+            <dd><strong>&lt;12 ms</strong> roaring-bitmap filter</dd>
+          </div>
+          <div class="metric-card">
+            <dt>File Ownership</dt>
+            <dd><strong>100%</strong> local SQLite &amp; originals</dd>
+          </div>
+          <div class="metric-card">
+            <dt>Privacy &amp; License</dt>
+            <dd><strong>0 telemetry</strong> · AGPL-3.0 free</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <!-- Narrative: Why Suzaku & Honest Comparison vs Eagle / PureRef / Traditional DAMs -->
+    <section id="why-suzaku" class="section" aria-labelledby="why-heading">
+      <div class="container">
+        <div class="editorial-split" data-reveal>
+          <div>
+            <span class="section-kicker">Why We Built Suzaku</span>
+            <h2 id="why-heading" class="section-title">
+              Reference tools shouldn’t slow down, phone home, or <em>hold your files hostage.</em>
+            </h2>
+            <p class="section-sub">
+              Artists, architects, and designers spend years curating visual libraries—only to hit Electron memory walls,
+              missing mobile apps, proprietary lock-in, or recurring subscriptions. We engineered Suzaku from scratch in Rust
+              so a million-file archive opens like a local sketchbook, works offline on every screen, and stays yours forever.
+            </p>
+          </div>
+
+          <div class="conviction-grid">
+            <article class="conviction-card">
+              <span class="conviction-num">01 / OWNERSHIP</span>
+              <h3>Zero cloud lock-in, zero telemetry</h3>
+              <p>Your originals stay untouched on your drive alongside an open SQLite WAL index. No accounts, no tracking pixels, no subscription rent.</p>
+            </article>
+            <article class="conviction-card">
+              <span class="conviction-num">02 / NATIVE SPEED</span>
+              <h3>Rust + GPU instead of Electron lag</h3>
+              <p>Roaring-bitmap query planning and GPU-accelerated grids keep 1.5M+ file libraries fluid at 120 fps on a fraction of Electron’s RAM.</p>
+            </article>
+            <article class="conviction-card">
+              <span class="conviction-num">03 / ZERO MIGRATION TAX</span>
+              <h3>Adopt Eagle <code>.library</code> in place</h3>
+              <p>Already on Eagle? Open your existing <code>.library</code> directly without duplicating gigabytes of media, with dry-run sync previews and automatic backups.</p>
+            </article>
+            <article class="conviction-card">
+              <span class="conviction-num">04 / OPEN FOREVER</span>
+              <h3>Free &amp; AGPL-3.0 open source</h3>
+              <p>Audit every line of code, extend Suzaku with sandboxed WASM plugins, and never worry about a vendor sunsetting your creative archive.</p>
+            </article>
+          </div>
+        </div>
+
+        <!-- Comparison Matrix -->
+        <div data-reveal>
+          <div class="compare-header">
+            <div>
+              <h3>Why switch from Eagle, PureRef, or traditional DAMs?</h3>
+              <p>A factual, side-by-side comparison so you can decide if Suzaku fits your studio workflow.</p>
+            </div>
+            <a class="btn btn-outline btn-sm" href="#downloads">Start in 60 seconds →</a>
+          </div>
+
+          <div class="bezel-shell">
+            <div class="bezel-core compare-table-wrap">
+              <table class="compare-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Capability</th>
+                    <th scope="col" class="col-suzaku">Suzaku</th>
+                    <th scope="col">Eagle</th>
+                    <th scope="col">PureRef</th>
+                    <th scope="col">Lightroom / Bridge</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">Core Engine &amp; Footprint</th>
+                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Native Rust + GPU (~68 MB idle)</span></td>
+                    <td>Electron (Chromium + Node RAM)</td>
+                    <td>Native C++ (canvas only)</td>
+                    <td>Heavy desktop suite / catalog</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">1.5M+ Asset Scale</th>
+                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> &lt;12 ms roaring-bitmap search</span></td>
+                    <td>Slows noticeably at huge libraries</td>
+                    <td>Per-board file limit</td>
+                    <td>Slows on large mixed-format libraries</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Eagle <code>.library</code> Compatibility</th>
+                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Non-destructive in-place adopt</span></td>
+                    <td>Native format</td>
+                    <td>None</td>
+                    <td>None</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">PureRef-Style Moodboards</th>
+                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Built-in (Desktop &amp; Mobile)</span></td>
+                    <td><span class="cmp-no">Not built-in</span></td>
+                    <td>Core specialty</td>
+                    <td><span class="cmp-no">None</span></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Native iOS &amp; Android Apps</th>
+                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> LAN / Tailscale + Offline cache</span></td>
+                    <td><span class="cmp-no">No official mobile app</span></td>
+                    <td><span class="cmp-no">Desktop only</span></td>
+                    <td>Cloud subscription required</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Browser Clipper</th>
+                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Chrome, Firefox, Edge &amp; Safari (macOS + iOS)</span></td>
+                    <td>Yes (Chrome / Firefox / Edge / Safari)</td>
+                    <td>Drag from browser</td>
+                    <td><span class="cmp-no">None</span></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Local AI Auto-Tagging</th>
+                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Built-in WD3 ONNX (100% offline)</span></td>
+                    <td>Third-party plugin</td>
+                    <td><span class="cmp-no">None</span></td>
+                    <td>Cloud Sensei / proprietary</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Video Study &amp; A–B Repeat</th>
+                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> A–B loop, −1f/+1f step, scrub sheets</span></td>
+                    <td>Basic playback &amp; bookmarks</td>
+                    <td><span class="cmp-no">No video</span></td>
+                    <td>Basic preview</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Locked Vaults &amp; Read-Only</th>
+                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Password vaults + Read-Only mode</span></td>
+                    <td>Folder password</td>
+                    <td><span class="cmp-no">None</span></td>
+                    <td><span class="cmp-no">None</span></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Plugin Architecture</th>
+                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Sandboxed WASM + Themes + Hooks</span></td>
+                    <td>JS/Electron plugins</td>
+                    <td><span class="cmp-no">None</span></td>
+                    <td>Proprietary SDK</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">License &amp; Pricing</th>
+                    <td class="col-suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Free &amp; Open Source (AGPL-3.0; optional $3.99 iOS App Store)</span></td>
+                    <td>Paid proprietary license</td>
+                    <td>Pay-what-you-want proprietary</td>
+                    <td>Monthly subscription / proprietary</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Real Screenshots Showcase (Desktop + iOS) -->
+    <section id="showcase" class="section-tight" aria-labelledby="showcase-heading">
+      <div class="container">
+        <div class="section-head-center" data-reveal>
+          <span class="section-kicker">Real Captures · Zero Mockups</span>
+          <h2 id="showcase-heading" class="section-title">Calm, museum-grade clarity in <em>Light and Dark.</em></h2>
+          <p class="section-sub">
+            Switch between actual Retina captures of Suzaku Desktop and the Liquid Glass iOS Companion.
+            Every interface surface gets out of the way so your color values and proportions stay true.
+          </p>
+        </div>
+
+        <div class="showcase-controls" role="tablist" aria-label="Real application screenshots">
+          <button type="button" class="showcase-tab is-active" role="tab" aria-selected="true" data-showcase-id="desktop-dark">Desktop · Dark Grid</button>
+          <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-showcase-id="desktop-light">Desktop · Light Paper</button>
+          <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-showcase-id="desktop-viewer">Desktop · Lightbox Viewer</button>
+          <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-showcase-id="ios-light">iOS · Light Grid</button>
+          <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-showcase-id="ios-dark">iOS · Dark Grid</button>
+          <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-showcase-id="ios-viewer">iOS · Dark Viewer</button>
+        </div>
+
+        <div class="bezel-shell showcase-stage" data-reveal>
+          <div class="bezel-core" style="width: 100%;">
+            <div class="showcase-viewport">
+              <img
+                id="showcase-active-img"
+                class="showcase-img-desktop"
+                src="./assets/screenshots/desktop-studio-dark.webp"
+                alt="Suzaku Desktop Dark Grid showing Studio.library with justified layout, folder sidebar, filter strip, and right-docked Info Inspector"
+                width="1920"
+                height="1200"
+                loading="lazy"
+              >
+            </div>
+            <div class="showcase-meta">
+              <div>
+                <div id="showcase-meta-title" class="showcase-meta-title">Suzaku Desktop · Obsidian Studio Dark</div>
+                <div id="showcase-meta-desc" class="showcase-meta-desc">Justified gallery canvas with OKLab palette extraction, folder tree, filter strip, and docked Info Inspector.</div>
+              </div>
+              <span id="showcase-meta-tag" class="showcase-meta-tag">macOS / Windows / Linux · Native GPU</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Flagship Live Interactive Demo Section -->
+    <section id="demo" class="demo-section" aria-labelledby="demo-heading">
+      <div class="container">
+        <div class="demo-header-row" data-reveal>
+          <div>
+            <span class="section-kicker">Interactive Live Sandbox</span>
+            <h2 id="demo-heading" class="section-title">Test Suzaku Desktop right in your browser.</h2>
+            <p class="section-sub">
+              Modeled directly after Suzaku Desktop’s real 3-pane studio workspace. Filter all 12 curated studio references
+              by OKLab palette, query DSL, Smart Folders, or rating; expand into the Lightbox Viewer with bottom filmstrip;
+              open the PureRef Moodboard canvas; or unlock the Client Vault (PIN <code>1234</code>).
+            </p>
+          </div>
+          <div>
+            <button type="button" class="btn btn-primary btn-md" data-action="launch-fullscreen-demo">
+              <span>Fullscreen App Mode</span>
+              <span class="btn-orb" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6"/></svg>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="demo-guided-bar" role="group" aria-label="Quick demo actions">
+          <span class="guided-label">Jump straight to:</span>
+          <button type="button" class="guided-chip" data-quick-demo="color-vermilion">OKLab Terracotta Match</button>
+          <button type="button" class="guided-chip" data-quick-demo="query-dsl">Query: <code>star&gt;=5 tag:kyoto</code></button>
+          <button type="button" class="guided-chip" data-quick-demo="viewer">Lightbox Viewer + Filmstrip</button>
+          <button type="button" class="guided-chip" data-quick-demo="moodboard">PureRef Moodboard</button>
+          <button type="button" class="guided-chip" data-quick-demo="compare">2-Up Compare</button>
+          <button type="button" class="guided-chip" data-quick-demo="video-ab">Video Study (A–B Repeat)</button>
+          <button type="button" class="guided-chip" data-quick-demo="vault">Unlock Client Vault (1234)</button>
+          <button type="button" class="guided-chip" data-quick-demo="mobile">iOS Preview</button>
+        </div>
+      </div>
+
+      <div class="demo-frame-outer">
+        <div class="bezel-shell">
+          <div id="suzaku-demo-shell" class="demo-shell" data-theme="dark">
+            <div class="demo-loading-fallback" role="region" aria-label="Interactive Studio launcher">
+              <strong>Suzaku Interactive Studio</strong>
+              <p>Loads on demand as you scroll here, or launch immediately to explore Studio.library, Lightbox filmstrip, OKLab color search, and PureRef Moodboards.</p>
+              <button type="button" class="btn btn-primary btn-md" data-action="load-demo-now">Launch Interactive Studio</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Feature Highlights Bento Grid -->
+    <section id="features" class="section" aria-labelledby="features-heading">
+      <div class="container">
+        <div class="section-head" data-reveal>
+          <span class="section-kicker">Crafted for Working Artists &amp; Studios</span>
+          <h2 id="features-heading" class="section-title">Everything a reference darkroom demands, <em>built native.</em></h2>
+          <p class="section-sub">
+            Every workflow is tuned for tactile speed: instant filtering, color-accurate study tools, broad creative file decoding,
+            on-device AI tagging, and sandboxed extensibility.
+          </p>
+        </div>
+
+        <div class="bento-grid" data-reveal>
+          <article class="bento-card bento-span-8">
+            <div class="bento-card-inner">
+              <div class="bento-icon">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M13.2 2.8 5.5 13.2h6.1l-.8 8 7.7-10.4h-6.1l.8-8Z"/></svg>
+              </div>
+              <h3>1.5M+ File Rust + GPU Engine &amp; Instant Search DSL</h3>
+              <p>
+                SQLite WAL storage paired with in-memory roaring bitmaps and perceptual OKLab color indexing.
+                Combine natural query syntax like <code>star&gt;=5 ext:psd,raw tag:kyoto -tag:draft</code> with visual color swatches
+                and receive exact results in under 12 milliseconds while scrolling at 120 fps.
+              </p>
+              <div class="bento-tags">
+                <span>Rust Edition 2024</span>
+                <span>Roaring Bitmaps</span>
+                <span>OKLab ΔE Color</span>
+                <span>SQLite WAL + Undo Log</span>
+              </div>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-card-inner">
+              <div class="bento-icon violet">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3.5" y="4.5" width="7.5" height="9" rx="1.6"/><rect x="13" y="4.5" width="7.5" height="5.5" rx="1.6"/><rect x="13" y="12" width="7.5" height="7.5" rx="1.6"/><rect x="3.5" y="15.5" width="7.5" height="4" rx="1.4"/></svg>
+              </div>
+              <h3>PureRef-Style Moodboards</h3>
+              <p>
+                Arrange references freely on an infinite zoomable canvas across both Desktop and Mobile.
+                Toggle grayscale value checks, flip horizontally, lock hero plates, and auto-pack grids cleanly.
+              </p>
+              <div class="bento-tags">
+                <span>Desktop + Mobile</span>
+                <span>Grayscale &amp; Flip</span>
+              </div>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-card-inner">
+              <div class="bento-icon amber">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="5.5" width="13.5" height="13" rx="2.2"/><path d="m16.5 10.2 4.5-2.7v9l-4.5-2.7" stroke-linejoin="round"/></svg>
+              </div>
+              <h3>Native Video Study &amp; A–B Repeat</h3>
+              <p>
+                Break down animation arcs and cinematography without leaving Suzaku: set precision A–B loops,
+                step frame-by-frame (<code>−1f</code> / <code>+1f</code>), adjust speed, and hover-scrub contact thumbnails.
+              </p>
+              <div class="bento-tags">
+                <span>A–B Loop</span>
+                <span>Frame Step</span>
+                <span>Scrub Sheets</span>
+              </div>
+            </div>
+          </article>
+
+          <article class="bento-card bento-span-8">
+            <div class="bento-card-inner">
+              <div class="bento-icon sky">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3.5 8.5 4.5L12 12.5 3.5 8 12 3.5ZM3.5 12l8.5 4.5 8.5-4.5M3.5 16l8.5 4.5 8.5-4.5"/></svg>
+              </div>
+              <h3>Broad Creative Formats — Stills, RAW, Layered, 3D, Fonts &amp; Bookmarks</h3>
+              <p>
+                One unified library for every discipline: camera RAW (CR3, NEF, ARW, DNG), modern stills (HEIC, AVIF, WebP, JXL),
+                layered Photoshop PSDs, interactive 3D models (GLB, GLTF, OBJ, FBX, STL), type specimens (TTF, OTF, WOFF2),
+                multi-page PDFs, crisp SVGs, and rich Web Bookmarks.
+              </p>
+              <div class="bento-tags">
+                <span>RAW · HEIC · AVIF</span>
+                <span>PSD · SVG · PDF</span>
+                <span>3D GLB/GLTF/OBJ/FBX/STL</span>
+                <span>Fonts · Web Bookmarks</span>
+              </div>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-card-inner">
+              <div class="bento-icon jade">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9L12 3Z"/></svg>
+              </div>
+              <h3>Local AI Auto-Tagging (WD3 ONNX) &amp; Smart Auto-Filing</h3>
+              <p>
+                Run WD3 ONNX taggers 100% locally on your own hardware—nothing is ever uploaded.
+                Pair tags with Smart Folders and Auto-Filing rules to route incoming captures automatically.
+              </p>
+              <div class="bento-tags">
+                <span>WD3 ONNX Local</span>
+                <span>Smart Auto-Filing</span>
+              </div>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-card-inner">
+              <div class="bento-icon amber">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="5" y="10.5" width="14" height="10" rx="2.2"/><path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7"/></svg>
+              </div>
+              <h3>Password-Locked Vaults &amp; Read-Only Mode</h3>
+              <p>
+                Shield NDA client work behind password-locked folders hidden from search, grids, moodboards, and mobile until unlocked.
+                Enable Read-Only Mode when browsing archival SSDs or sharing a screen during critiques.
+              </p>
+              <div class="bento-tags">
+                <span>Locked Vaults</span>
+                <span>Read-Only Mode</span>
+              </div>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-card-inner">
+              <div class="bento-icon">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.1-3.1a5.5 5.5 0 0 1-7.4 7.4L6.8 20.2a2.1 2.1 0 0 1-3-3l6.6-6.6a5.5 5.5 0 0 1 7.4-7.4l-3.1 3.1Z"/></svg>
+              </div>
+              <h3>Sandboxed WASM Plugin Ecosystem</h3>
+              <p>
+                Extend Suzaku safely with fuel- and memory-capped WebAssembly plugins, custom darkroom themes,
+                and inspector panels—all PR-audited in the open Community Plugin Directory.
+              </p>
+              <div class="bento-tags">
+                <span>WASM Sandbox</span>
+                <span>Custom Themes</span>
+                <span>PR-Audited</span>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- STANDALONE Dedicated Browser Clipper Section -->
+    <section id="clipper" class="section" aria-labelledby="clipper-heading">
+      <div class="container">
+        <div class="clipper-split" data-reveal>
+          <div>
+            <span class="section-kicker">Dedicated Web Extension</span>
+            <h2 id="clipper-heading" class="section-title">Suzaku Clipper for <em>Chrome, Firefox, Edge &amp; Safari.</em></h2>
+            <p class="section-sub">
+              Save research from the open web without breaking flow. Suzaku Clipper is free for Chrome, Firefox, Edge, and
+              macOS Safari (plus bundled inside Suzaku iOS for iPhone &amp; iPad Safari), connecting automatically to your local
+              Suzaku daemon on <code>127.0.0.1</code>—or pairing securely with your remote LAN studio workstation—with zero cloud relays.
+            </p>
+
+            <ul class="browser-badges" aria-label="Supported browsers" style="list-style:none;padding:0;">
+              <li class="browser-badge">Chrome &amp; Chromium</li>
+              <li class="browser-badge">Firefox</li>
+              <li class="browser-badge">Microsoft Edge</li>
+              <li class="browser-badge">Safari (macOS Free &amp; iOS)</li>
+            </ul>
+
+            <ul class="clipper-list">
+              <li>
+                <span class="clipper-bullet" aria-hidden="true">1</span>
+                <div><strong>Drag-and-drop popup &amp; bottom drop zone:</strong> Drag any image on a page straight into your target folder without opening a save dialog.</div>
+              </li>
+              <li>
+                <span class="clipper-bullet" aria-hidden="true">2</span>
+                <div><strong>Batch Save &amp; Save URL:</strong> Inspect every high-resolution image on a page for one-click batch import, or bookmark entire web pages with rich metadata.</div>
+              </li>
+              <li>
+                <span class="clipper-bullet" aria-hidden="true">3</span>
+                <div><strong>Capture Area, Visible, or Full Page:</strong> Take crisp partial-region, viewport, or full-scrolling-page captures straight into your inbox.</div>
+              </li>
+              <li>
+                <span class="clipper-bullet" aria-hidden="true">4</span>
+                <div><strong>Download-through-browser &amp; zero-config auto-detect:</strong> Preserves authenticated browser sessions and referrer headers while discovering local Suzaku automatically (plus optional remote LAN pairing).</div>
+              </li>
+            </ul>
+
+            <a class="btn btn-primary btn-md" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
+              <span>Get Suzaku Clipper</span>
+              <span class="btn-orb" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M9 7h8v8"/></svg>
+              </span>
+            </a>
+          </div>
+
+          <div class="bezel-shell">
+            <div class="bezel-core clipper-mockup">
+              <div class="clipper-popup-card">
+                <div class="clipper-popup-head">
+                  <div style="display:flex;align-items:center;gap:10px;">
+                    <span class="brand-icon-wrap" aria-hidden="true">
+                      <img class="brand-icon-light" src="./assets/suzaku-icon-light-64.png" alt="" width="24" height="24">
+                      <img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="24" height="24">
+                    </span>
+                    <div>
+                      <strong style="display:block;font-size:0.9rem;">Suzaku Clipper</strong>
+                      <span style="font-size:0.75rem;color:var(--ink-3);">Target: Studio.library / Architecture</span>
+                    </div>
+                  </div>
+                  <span class="clipper-status-pill">● Local 127.0.0.1</span>
+                </div>
+
+                <div class="clipper-actions-grid">
+                  <div class="clipper-action-tile">
+                    <strong>Batch Save Page</strong>
+                    <span>Detect &amp; filter all images</span>
+                  </div>
+                  <div class="clipper-action-tile">
+                    <strong>Save URL Bookmark</strong>
+                    <span>Rich card + source metadata</span>
+                  </div>
+                  <div class="clipper-action-tile">
+                    <strong>Capture Area / Visible</strong>
+                    <span>Marquee or current viewport</span>
+                  </div>
+                  <div class="clipper-action-tile">
+                    <strong>Capture Full Page</strong>
+                    <span>Stitched scrolling reference</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="clipper-dropzone">
+                <div>
+                  <strong>Bottom Drop Zone Active</strong>
+                  <div style="font-size:0.78rem;color:var(--ink-2);">Drag any image from the page here — downloads through browser with original resolution &amp; source URL.</div>
+                </div>
+                <span class="showcase-meta-tag">LAN Pair Ready</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SEPARATE Mobile Companion Section (iOS & Android) -->
+    <section id="mobile" class="section" aria-labelledby="mobile-heading">
+      <div class="container">
+        <div class="mobile-split" data-reveal>
+          <div class="mobile-phones-stage">
+            <div class="mobile-phone-pair">
+              <div class="phone-shot-frame">
+                <img
+                  class="theme-shot-dark"
+                  src="./assets/screenshots/ios-dark-grid.webp"
+                  alt="Suzaku iOS Companion in Dark mode showing justified masonry gallery grid with ratings and Liquid Glass floating controls"
+                  width="720"
+                  height="1565"
+                  loading="lazy"
+                >
+                <img
+                  class="theme-shot-light"
+                  src="./assets/screenshots/ios-light-grid.webp"
+                  alt="Suzaku iOS Companion in Light mode showing justified masonry gallery grid with ratings and Liquid Glass floating controls"
+                  width="720"
+                  height="1565"
+                  loading="lazy"
+                >
+              </div>
+              <div class="phone-shot-frame secondary">
+                <img
+                  src="./assets/screenshots/ios-dark-viewer.webp"
+                  alt="Suzaku iOS Companion full-screen Dark Viewer with bottom Liquid Glass action dock"
+                  width="720"
+                  height="1565"
+                  loading="lazy"
+                >
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <span class="section-kicker">Native Mobile Companion</span>
+            <h2 id="mobile-heading" class="section-title">Your entire library on <em>iOS &amp; Android,</em> direct from your desk.</h2>
+            <p class="section-sub">
+              Pair your phone in two seconds with a QuickConnect QR code over your local network or Tailscale.
+              Browse massive desktop libraries with native Liquid Glass chrome, cache folders offline before a flight,
+              and sync ratings, tags, and moodboards bidirectionally.
+            </p>
+
+            <div class="mobile-feature-grid">
+              <article class="mobile-feat-card">
+                <h3>LAN &amp; Tailscale QuickConnect</h3>
+                <p>Scan one QR code from Suzaku Desktop—encrypted peer connection with zero third-party cloud storage.</p>
+              </article>
+              <article class="mobile-feat-card">
+                <h3>Liquid Glass Native UI</h3>
+                <p>Built natively for iOS &amp; iPadOS with fluid gesture zoom, color filters, and responsive justified grids.</p>
+              </article>
+              <article class="mobile-feat-card">
+                <h3>Offline Caching</h3>
+                <p>Pin entire folders or moodboards for offline sketching, client reviews, and travel reference.</p>
+              </article>
+              <article class="mobile-feat-card">
+                <h3>Two-Way Library Sync</h3>
+                <p>Star, favorite, tag, and capture field photos on mobile and see them reflected back on desktop.</p>
+              </article>
+            </div>
+
+            <div class="mobile-distro-note">
+              <strong>Transparent distribution:</strong> iOS via App Store ($3.99 one-time purchase supporting open-source development, includes Safari Clipper), TestFlight, or free 1-click AltStore / SideStore &amp; source builds.
+              Android via GitHub Releases APK, Obtainium, and IzzyOnDroid (no Google Play required or planned).
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Downloads Section -->
+    <section id="downloads" class="section" aria-labelledby="downloads-heading">
+      <div class="container">
+        <div class="section-head-center" data-reveal>
+          <span class="section-kicker">Download Suzaku</span>
+          <h2 id="downloads-heading" class="section-title">Free &amp; Open Source across <em>every screen.</em></h2>
+          <p class="section-sub">
+            Licensed under AGPL-3.0-only. Download native desktop builds, install the standalone Browser Clipper,
+            or pair iOS &amp; Android directly from GitHub Releases.
+          </p>
+        </div>
+
+        <div class="download-grid" data-reveal>
+          <!-- Desktop -->
+          <article class="dl-card">
+            <div class="dl-card-inner">
+              <div class="dl-header">
+                <span class="dl-badge">Desktop</span>
+                <h3>Windows, macOS &amp; Linux</h3>
+                <p>Native Rust desktop studio bundled with <code>suzakud</code> and <code>suzaku-cli</code>.</p>
+              </div>
+              <div class="dl-buttons">
+                <a class="dl-btn" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
+                  <span><strong>Windows</strong><small>x64 portable &amp; installer (.zip / .exe)</small></span>
+                  <span aria-hidden="true">↓</span>
+                </a>
+                <a class="dl-btn" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
+                  <span><strong>macOS</strong><small>Apple Silicon arm64 (.dmg)</small></span>
+                  <span aria-hidden="true">↓</span>
+                </a>
+                <a class="dl-btn" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
+                  <span><strong>Linux</strong><small>x64 (.tar.gz / AppImage)</small></span>
+                  <span aria-hidden="true">↓</span>
+                </a>
+              </div>
+            </div>
+          </article>
+
+          <!-- iOS -->
+          <article class="dl-card dl-card-featured">
+            <div class="dl-card-inner">
+              <div class="dl-header">
+                <span class="dl-badge sky">iOS · Liquid Glass</span>
+                <h3>iPhone &amp; iPad Companion</h3>
+                <p>$3.99 one-time on the App Store (includes Safari Clipper; supports open-source dev), or free via AltStore &amp; source builds.</p>
+              </div>
+              <div class="dl-buttons">
+                <a class="dl-btn primary" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
+                  <span><strong>App Store ($3.99 one-time)</strong><small>Coming soon (pending review) · includes Safari Clipper</small></span>
+                  <span aria-hidden="true">↗</span>
+                </a>
+                <a class="dl-btn" href="altstore://source?url=https://fredddi43.github.io/suzaku/altstore-source.json">
+                  <span><strong>1-Click AltStore / SideStore</strong><small>Free automated sideload source</small></span>
+                  <span aria-hidden="true">+</span>
+                </a>
+                <div class="dl-split-row">
+                  <a class="dl-btn" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
+                    <span><strong>Free .ipa</strong><small>GitHub Releases</small></span>
+                  </a>
+                  <button type="button" class="dl-btn" data-action="copy-altstore">
+                    <span><strong>Copy URL</strong><small>AltStore JSON</small></span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Android (Dedicated, No Google Play) -->
+          <article class="dl-card">
+            <div class="dl-card-inner">
+              <div class="dl-header">
+                <span class="dl-badge jade">Android</span>
+                <h3>Android Companion</h3>
+                <p>Direct signed APKs for 64-bit Android devices with automatic updates via Obtainium or IzzyOnDroid. No Google Play.</p>
+              </div>
+              <div class="dl-buttons">
+                <a class="dl-btn" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
+                  <span><strong>GitHub Releases APK</strong><small>Direct arm64-v8a signed APK</small></span>
+                  <span aria-hidden="true">↓</span>
+                </a>
+                <a class="dl-btn" href="https://fredddi43.github.io/suzaku/obtainium-config.json" target="_blank" rel="noopener noreferrer">
+                  <span><strong>Obtainium Config JSON</strong><small>Auto-update directly from GitHub</small></span>
+                  <span aria-hidden="true">↗</span>
+                </a>
+                <a class="dl-btn" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
+                  <span><strong>IzzyOnDroid Repo</strong><small>Planned F-Droid compatible channel</small></span>
+                  <span aria-hidden="true">→</span>
+                </a>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <div class="plugins-callout" data-reveal>
+          <div>
+            <span class="dl-badge violet">Community Plugins &amp; Clipper</span>
+            <h3>Extend Suzaku with Sandboxed WASM Plugins &amp; Free Browser Clipper</h3>
+            <p>
+              Explore PR-audited themes, exporters, and inspector panels in the Community Plugin Directory, or grab the free standalone Suzaku Clipper for Chrome, Firefox, Edge, and macOS Safari.
+            </p>
+          </div>
+          <div class="plugins-callout-actions">
+            <a class="btn btn-primary btn-md" href="./plugins.html">
+              <span>Browse Plugin Directory</span>
+              <span class="btn-orb" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+              </span>
+            </a>
+            <a class="btn btn-outline btn-md" href="./plugins.html#submit">Submit a Plugin</a>
+            <a class="btn btn-outline btn-md" href="#clipper">Browser Clipper</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-top">
+        <div>
+          <div class="footer-brand-row">
+            <span class="brand-icon-wrap" aria-hidden="true">
+              <img class="brand-icon-light" src="./assets/suzaku-icon-light-64.png" alt="" width="28" height="28">
+              <img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28">
+            </span>
+            <strong>Suzaku</strong>
+            <span class="agpl-badge">AGPL-3.0-only Open Source</span>
+          </div>
+          <p class="footer-tagline">
+            Local-first visual library &amp; reference studio crafted in Rust for artists, designers, architects, and researchers.
+          </p>
+        </div>
+
+        <nav class="footer-links" aria-label="Footer navigation">
+          <a href="#why-suzaku">Why Suzaku</a>
+          <a href="#demo">Live Demo</a>
+          <a href="#features">Features</a>
+          <a href="#clipper">Browser Clipper</a>
+          <a href="#mobile">Mobile</a>
+          <a href="#downloads">Downloads</a>
+          <a href="./plugins.html">Plugins</a>
+          <a href="./privacy.html">Privacy Policy</a>
+          <a href="https://github.com/Fredddi43/suzaku" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+          <a href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+          <a href="https://github.com/Fredddi43/suzaku/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+          <a href="https://github.com/Fredddi43/suzaku/blob/main/docs/release/code-signing-policy.md" target="_blank" rel="noopener noreferrer">Code signing policy</a>
+        </nav>
+      </div>
+
+      <div class="footer-legal">
+        <p class="trademark-disclaimer">
+          Eagle is a trademark of its respective owner. Suzaku is an independent open-source project not affiliated with, endorsed by, or sponsored by Eagle.
+        </p>
+        <p>
+          All curated studio reference media displayed in the interactive sandbox is bundled locally under <code>website/assets/demo/</code> for fast, zero-tracker browsing.
+        </p>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Bottom-Right Fixed Motion Control -->
+  <button
+    type="button"
+    id="hero-motion-toggle"
+    class="motion-toggle-fab"
+    aria-pressed="false"
+  >
+    <span class="motion-fab-dot" aria-hidden="true"></span>
+    <span data-motion-label>Pause animation</span>
+  </button>
+
+  <div id="site-toast" class="site-toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="./src/landing.mjs"></script>
+</body>
+</html>

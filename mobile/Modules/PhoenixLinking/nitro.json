@@ -1,0 +1,22 @@
+{
+  "environment": "bare",
+  "cxxNamespace": [
+    "app",
+    "phoenixlinking"
+  ],
+  "apple": {
+    "moduleName": "PhoenixLinking"
+  },
+  "android": {
+    "namespace": [
+      "app",
+      "phoenixlinking"
+    ],
+    "cxxLibName": "PhoenixLinking"
+  },
+  "ignorePaths": [
+    "**/node_modules",
+    "**/.build",
+    "**/.swiftpm"
+  ]
+}

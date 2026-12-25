@@ -1,0 +1,20 @@
+{
+  "id": "quick-triage-macros",
+  "repo": "Fredddi43/suzaku-plugins",
+  "name": "Quick Triage Macros",
+  "summary": "Toolbar shortcuts for daily triage: untagged items, an unseen queue sorted lowest-rated first, 4★+ favorites, videos by size, portrait reference pack, and unsorted inbox.",
+  "category": "Workflow",
+  "tags": ["triage", "macros", "inbox", "favorites", "workflow"],
+  "capabilities": ["BatchMacro", "ToolbarAction"],
+  "permissions": ["library:read", "ui:toolbar"],
+  "author": "Friedemann Lipphardt",
+  "version": "2.0.0",
+  "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/quick-triage-macros",
+  "manifestPath": "plugins/quick-triage-macros/plugin.json",
+  "branch": "main",
+  "minSuzakuVersion": "0.1.0",
+  "license": "MIT",
+  "verified": true,
+  "featured": true,
+  "updatedAt": "2026-12-25T20:35:36Z"
+}

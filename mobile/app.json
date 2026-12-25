@@ -1,0 +1,13 @@
+{
+  "name": "Phoenix",
+  "bundler": {
+    "plugins": [
+      "./scripts/funscript-gate.mjs"
+    ]
+  },
+  "modules": [
+    "Modules/*",
+    "node_modules/nitro-ui-glass",
+    "node_modules/nitro-mmkv"
+  ]
+}

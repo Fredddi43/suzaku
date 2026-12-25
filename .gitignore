@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+
+# Assembled website (scripts/build_site.sh)
+/_site/
+
+# Local databases & caches
+*.db
+*.db-wal
+*.db-shm
+/.gridlines/
+/graft/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp

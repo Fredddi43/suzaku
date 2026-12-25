@@ -1,0 +1,1880 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0b0d" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f4f4f2" media="(prefers-color-scheme: light)">
+<title>Phoenix Mobile</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/regular/style.css">
+<link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/fill/style.css">
+<style>
+/* ---------- design tokens (shared Phoenix system, strict 4-size mobile scale) ----------
+   Type scale: strictly 4 sizes across all 8 mobile screens (13px meta/chips/section headers,
+   15px body/rows/buttons, 17px nav titles & search input >= 16px, 28px top-level screen titles).
+   Zero 11px or 12px micro-text. Pure Geist everywhere. Longhand role classes preserve tabular-nums.
+   Liquid Glass: restrained translucency (0.74-0.80), blur(24px) saturate(1.85), specular top rim
+   on floating chrome only (dock pill, Search button, header pills, viewer bars). Cards stay solid.
+   Touch targets: >= 44x44px on every interactive control; 34px bottom safe area cleared everywhere.
+*/
+:root {
+  --font-ui: "Geist", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+
+  /* Strict 4-size mobile scale (zero 11px/12px) */
+  --fs-meta:  13px; --lh-meta:  1.35;
+  --fs-body:  15px; --lh-body:  1.38;
+  --fs-title: 17px; --lh-title: 1.28; --ls-title: -0.012em;
+  --fs-hero:  28px; --lh-hero:  1.15; --ls-hero:  -0.02em;
+
+  --fw-reg: 400;
+  --fw-med: 500;
+  --fw-semi: 600;
+
+  --ic: 20px;
+  --ic-lg: 22px;
+  --ic-s: 16px;
+
+  /* Light theme — warm alabaster canvas + pure white solid cards + restrained Liquid Glass */
+  --stage-bg: #e6e6e4;
+  --bg: #f4f4f2;
+  --panel: #ffffff;
+  --ctl: rgba(0, 0, 0, 0.05);
+  --ctl-strong: rgba(0, 0, 0, 0.09);
+  --hair: rgba(0, 0, 0, 0.08);
+  --img-outline: rgba(0, 0, 0, 0.1);
+
+  --text: #18181b;
+  --text-2: #484850;
+  --text-3: #5f5f68;
+  --on-scrim: #ffffff;
+
+  --chip-selected-bg: #18181b;
+  --chip-selected-fg: #ffffff;
+
+  --accent: #2563eb;
+  --accent-fill: #2563eb;
+  --on-accent: #ffffff;
+  --star: #b47b08;
+  --heart: #e11d48;
+  --offline: #0d9488;
+
+  /* Restrained Liquid Glass (light) */
+  --glass-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.84) 0%, rgba(248, 248, 250, 0.74) 100%);
+  --glass-border: rgba(255, 255, 255, 0.75);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 0 -1px 0 rgba(0, 0, 0, 0.04);
+  --glass-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 6px 20px rgba(0, 0, 0, 0.09), 0 16px 34px rgba(0, 0, 0, 0.09);
+  --glass-tab-active: rgba(255, 255, 255, 0.92);
+
+  --scrim: rgba(16, 16, 20, 0.68);
+  --cell: #e6e6e4;
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --frame-shadow: 0 0 0 1px rgba(0, 0, 0, 0.12), 0 24px 60px rgba(0, 0, 0, 0.18);
+  --fade-rgb: 244, 244, 242;
+}
+
+:root[data-theme="dark"] {
+  /* Dark theme — near-black OLED canvas + deep charcoal solid cards + restrained Liquid Glass */
+  --stage-bg: #050506;
+  --bg: #0b0b0d;
+  --panel: #141417;
+  --ctl: rgba(255, 255, 255, 0.075);
+  --ctl-strong: rgba(255, 255, 255, 0.13);
+  --hair: rgba(255, 255, 255, 0.085);
+  --img-outline: rgba(255, 255, 255, 0.1);
+
+  --text: #f4f4f6;
+  --text-2: #b8b8c2;
+  --text-3: #92929c;
+  --on-scrim: #ffffff;
+
+  --chip-selected-bg: #f4f4f6;
+  --chip-selected-fg: #141417;
+
+  --accent: #5294ff;
+  --accent-fill: #2563eb;
+  --on-accent: #ffffff;
+  --star: #f0be4a;
+  --heart: #fb4f68;
+  --offline: #2dd4bf;
+
+  /* Restrained Liquid Glass (dark) */
+  --glass-bg: linear-gradient(180deg, rgba(34, 34, 40, 0.86) 0%, rgba(20, 20, 24, 0.84) 100%);
+  --glass-border: rgba(255, 255, 255, 0.15);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.2), inset 0 -1px 0 rgba(0, 0, 0, 0.32);
+  --glass-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 10px 28px rgba(0, 0, 0, 0.56);
+  --glass-tab-active: rgba(255, 255, 255, 0.11);
+
+  --scrim: rgba(10, 10, 14, 0.72);
+  --cell: #1c1c21;
+  --card-shadow: none;
+  --frame-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 28px 64px rgba(0, 0, 0, 0.7);
+  --fade-rgb: 11, 11, 13;
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior: none;
+}
+body {
+  background: var(--stage-bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
+  font-weight: var(--fw-reg);
+  line-height: var(--lh-body);
+  font-variant-numeric: tabular-nums;
+  padding: 24px 32px;
+}
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+  transition: transform 120ms ease-out;
+}
+button:active:not([disabled]) { transform: scale(0.97); }
+@media (prefers-reduced-motion: reduce) {
+  button { transition: none; }
+  button:active:not([disabled]) { transform: none; }
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Strictly 4-size longhand type roles (13, 15, 17, 28) */
+.r-sec {
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-semi);
+  line-height: var(--lh-meta);
+  color: var(--text-3);
+}
+.r-meta {
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-reg);
+  line-height: var(--lh-meta);
+}
+.r-meta-m {
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-med);
+  line-height: var(--lh-meta);
+}
+.r-body-m {
+  font-size: var(--fs-body);
+  font-weight: var(--fw-med);
+  line-height: var(--lh-body);
+}
+.r-input {
+  font-size: var(--fs-title);
+  font-weight: var(--fw-reg);
+  line-height: var(--lh-title);
+}
+.r-title {
+  font-size: var(--fs-title);
+  font-weight: var(--fw-semi);
+  line-height: var(--lh-title);
+  letter-spacing: var(--ls-title);
+}
+.r-hero {
+  font-size: var(--fs-hero);
+  font-weight: var(--fw-semi);
+  line-height: var(--lh-hero);
+  letter-spacing: var(--ls-hero);
+}
+
+.ph, .ph-fill {
+  font-size: var(--ic);
+  line-height: 1;
+  flex: none;
+  display: block;
+}
+.ic-lg { font-size: var(--ic-lg); }
+.ic-s { font-size: var(--ic-s); }
+
+/* Reusable Liquid Glass surface */
+.glass {
+  background: var(--glass-bg);
+  backdrop-filter: blur(24px) saturate(1.85);
+  -webkit-backdrop-filter: blur(24px) saturate(1.85);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-rim), var(--glass-shadow);
+}
+.glass-dark {
+  background: linear-gradient(180deg, rgba(42, 42, 50, 0.78) 0%, rgba(20, 20, 24, 0.76) 100%);
+  backdrop-filter: blur(24px) saturate(1.85);
+  -webkit-backdrop-filter: blur(24px) saturate(1.85);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), inset 0 -1px 0 rgba(0, 0, 0, 0.32), 0 10px 28px rgba(0, 0, 0, 0.55);
+  color: #ffffff;
+}
+
+/* Gallery layout */
+.strip {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 24px;
+}
+.slot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+.slot-cap { color: var(--text-2); }
+
+/* iPhone 15 Pro logical viewport: 393 x 852 */
+.phone {
+  width: 393px;
+  height: 852px;
+  border-radius: 48px;
+  background: var(--bg);
+  position: relative;
+  overflow: hidden;
+  box-shadow: var(--frame-shadow);
+  display: flex;
+  flex-direction: column;
+  flex: none;
+}
+.phone.pure-dark {
+  background: #000000;
+  color: #f4f4f6;
+}
+
+/* Status bar + Dynamic Island (safe top 54px) */
+.status {
+  position: absolute;
+  inset-block: 0 auto;
+  inset-inline: 0;
+  height: 54px;
+  padding-inline: 28px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  z-index: 20;
+  pointer-events: none;
+}
+.status .time {
+  font-size: var(--fs-body);
+  font-weight: var(--fw-semi);
+  line-height: 1;
+}
+.island {
+  position: absolute;
+  top: 11px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 122px;
+  height: 34px;
+  border-radius: 17px;
+  background: #000000;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+.sys-icons { display: flex; align-items: center; gap: 6px; }
+.sys-icons svg { display: block; }
+.phone.pure-dark .status { color: #ffffff; }
+
+/* Home indicator (safe bottom 34px) */
+.home-ind {
+  position: absolute;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 134px;
+  height: 5px;
+  border-radius: 3px;
+  background: currentColor;
+  opacity: 0.28;
+  z-index: 20;
+  pointer-events: none;
+}
+.phone.pure-dark .home-ind { background: #ffffff; opacity: 0.45; }
+
+/* ---------- shared mobile header bar (starts at y=54, 44px controls -> centre y=76) ---------- */
+.mhead {
+  position: absolute;
+  inset-block: 0 auto;
+  inset-inline: 0;
+  padding-block: 54px 10px;
+  padding-inline: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  z-index: 12;
+  background: linear-gradient(to bottom, rgba(var(--fade-rgb), 0.94) 72%, rgba(var(--fade-rgb), 0));
+}
+.mhead.solid {
+  position: relative;
+  padding-block: 54px 8px;
+  background: transparent;
+}
+.mhead .title-block {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.mhead .title-block.center {
+  position: absolute;
+  left: 50%;
+  top: 54px;
+  height: 44px;
+  transform: translateX(-50%);
+  width: 144px;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  pointer-events: none;
+}
+.mhead .title-block.center > * {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mhead .sub { color: var(--text-2); }
+
+/* 44px Liquid Glass header buttons */
+.gbtn {
+  width: 44px;
+  height: 44px;
+  border-radius: 22px;
+  display: grid;
+  place-items: center;
+  color: var(--text);
+  flex: none;
+}
+.gbtn.glass-dark {
+  color: #ffffff;
+}
+.gbtn.quiet {
+  background: var(--ctl);
+  border: 1px solid transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.back-pill {
+  height: 44px;
+  max-width: 104px;
+  padding-inline: 10px 14px;
+  border-radius: 22px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text);
+  flex: none;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.back-pill span { overflow: hidden; text-overflow: ellipsis; }
+.back-pill .ph { font-size: var(--ic-s); }
+
+@media (hover: hover) and (pointer: fine) {
+  .gbtn:hover, .back-pill:hover, .mrow:hover { filter: brightness(1.04); }
+}
+
+/* Bottom receding fade behind floating Liquid Glass docks so scrolled text never bisects harshly */
+.bottom-fade {
+  position: absolute;
+  inset-block: auto 0;
+  inset-inline: 0;
+  height: 118px;
+  background: linear-gradient(to top, rgba(var(--fade-rgb), 0.96) 54%, rgba(var(--fade-rgb), 0));
+  z-index: 10;
+  pointer-events: none;
+}
+
+/* ---------- iOS 26 Liquid Glass bottom tab dock (3 tabs: Folders, Library, Assistant + Search) ---------- */
+.dock {
+  position: absolute;
+  bottom: 34px;
+  inset-inline: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  z-index: 15;
+}
+.dock-pill {
+  flex: 1;
+  min-width: 0;
+  height: 58px;
+  padding: 4px;
+  border-radius: 29px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.dock-pill.stepper {
+  height: 52px;
+  border-radius: 26px;
+}
+.dock-tab {
+  flex: 1;
+  min-width: 0;
+  height: 48px;
+  border-radius: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.dock-tab.on {
+  background: var(--glass-tab-active);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.dock-search {
+  width: 58px;
+  height: 58px;
+  border-radius: 29px;
+  display: grid;
+  place-items: center;
+  color: var(--text);
+  flex: none;
+}
+.dock-pill.stepper + .dock-search {
+  width: 52px;
+  height: 52px;
+  border-radius: 26px;
+}
+.dock-search.on {
+  background: var(--accent-fill);
+  border-color: transparent;
+  color: var(--on-accent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 8px 24px rgba(37, 99, 235, 0.35);
+}
+
+/* Set / creator stepper inside bottom Liquid Glass pill */
+.step-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 22px;
+  display: grid;
+  place-items: center;
+  color: var(--text);
+  flex: none;
+}
+.step-btn[disabled] { opacity: 0.35; cursor: default; }
+.step-mid {
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.step-mid .pos { color: var(--text-2); }
+
+/* ---------- scrollable phone body ---------- */
+.mscroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+}
+.mscroll::-webkit-scrollbar { display: none; }
+
+/* ---------- SCREEN 1: Folders & Offline (D9 + D33 + D34) ---------- */
+.folders-body {
+  padding-block: 4px 124px;
+  padding-inline: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.host-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.host-chip {
+  min-height: 30px;
+  padding-inline: 10px;
+  border-radius: 15px;
+  background: var(--ctl);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.host-chip .ph { font-size: var(--ic-s); color: var(--offline); }
+
+.qgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.qcard {
+  min-height: 56px;
+  padding-block: 8px;
+  padding-inline: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: start;
+}
+.qcard .ph { color: var(--text-2); }
+.qcard .qmeta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.qcard .qmeta span:last-child { color: var(--text-3); }
+
+.msec {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.msh {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.msh .r { color: var(--text-2); }
+
+/* Offline pinned cards (concentric: 14 outer - 6 pad - 1 border = 7px thumb) */
+.off-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.off-card {
+  border-radius: 14px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+  padding: 6px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: start;
+}
+.off-thumb {
+  width: 44px;
+  height: 56px;
+  border-radius: 7px;
+  background-size: cover;
+  background-position: 50% 10%;
+  box-shadow: inset 0 0 0 1px var(--img-outline);
+  flex: none;
+}
+.off-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.off-meta .ot { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.off-meta .os { display: flex; align-items: center; gap: 4px; color: var(--text-3); }
+.off-meta .os .ph-fill { font-size: 1em; color: var(--offline); }
+
+/* Grouped creator rows card (concentric: 16 outer - 4 pad - 1 border = 11px row) */
+.list-card {
+  border-radius: 16px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+}
+.mrow {
+  min-height: 56px;
+  padding-block: 6px;
+  padding-inline: 10px;
+  border-radius: 11px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: start;
+}
+.mrow + .mrow { position: relative; }
+.mrow + .mrow::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  inset-inline: 60px 10px;
+  height: 1px;
+  background: var(--hair);
+}
+.mav {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background-size: cover;
+  background-position: 50% 12%;
+  box-shadow: inset 0 0 0 1px var(--img-outline);
+  flex: none;
+}
+.mrow .mtxt {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mrow .mname { display: flex; align-items: center; gap: 6px; }
+.mrow .msub { color: var(--text-3); }
+.unseen-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.mrow .mright { display: flex; align-items: center; gap: 4px; color: var(--text-3); }
+.mrow .mright .ph { font-size: var(--ic-s); }
+
+/* ---------- SCREEN 2: Creator -> Sets (3-col covers on 16px gridlines) ---------- */
+.sets-body {
+  padding-block: 112px 116px;
+  padding-inline: 16px;
+}
+.msets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px 8px;
+}
+.mcard {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  text-align: start;
+}
+.mcv {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--cell);
+  position: relative;
+}
+/* Direct-child only: thumbnail images fill cover without affecting nested pill icons */
+.mcv > i, .mit > i {
+  position: absolute;
+  inset: 0;
+  background-repeat: no-repeat;
+}
+.mcv::after, .mit::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--img-outline);
+  pointer-events: none;
+}
+.unseen-pin {
+  position: absolute;
+  top: 6px;
+  inset-inline-start: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg);
+  z-index: 2;
+}
+.mpill {
+  position: absolute;
+  bottom: 6px;
+  inset-inline-end: 6px;
+  height: 22px;
+  padding-inline: 7px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--on-scrim);
+  background: var(--scrim);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  z-index: 2;
+}
+.mpill .ph-fill { font-size: 1em; }
+.mcard .mt {
+  margin-top: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-2);
+}
+.mcard.new .mt { color: var(--text); font-weight: var(--fw-med); }
+.mcard .ms { color: var(--text-3); display: flex; align-items: center; gap: 4px; }
+.mcard .ms .ph-fill { font-size: 1em; color: var(--star); }
+
+/* ---------- SCREEN 3: Set -> Items (Muse edge-to-edge 3-col grid) ---------- */
+.items-body {
+  padding-block: 112px 116px;
+  padding-inline: 4px;
+}
+.mitems {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+.mit {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--cell);
+  position: relative;
+}
+
+/* ---------- SCREEN 4 & 5: Photo & Video Viewers ---------- */
+.viewer-stage {
+  position: absolute;
+  inset: 0;
+  background: #000000;
+  display: grid;
+  place-items: center;
+}
+.viewer-img {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  background-size: cover;
+  background-position: 50% 10%;
+  margin-top: -16px;
+}
+.sheet-stage {
+  position: absolute;
+  inset: 0;
+  background: #000000;
+}
+.sheet-stage .viewer-img {
+  position: absolute;
+  inset: 0;
+  width: auto;
+  aspect-ratio: auto;
+  margin-top: 0;
+  background-position: 50% 4%;
+}
+.viewer-top-scrim {
+  position: absolute;
+  inset-block: 0 auto;
+  inset-inline: 0;
+  height: 132px;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.72), transparent);
+  z-index: 7;
+  pointer-events: none;
+}
+.viewer-bot-scrim {
+  position: absolute;
+  inset-block: auto 0;
+  inset-inline: 0;
+  height: 220px;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.82) 30%, transparent);
+  z-index: 7;
+  pointer-events: none;
+}
+.vhead {
+  position: absolute;
+  inset-block: 54px auto;
+  inset-inline: 16px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  z-index: 12;
+  color: #ffffff;
+}
+.vpos {
+  height: 38px;
+  padding-inline: 14px;
+  border-radius: 19px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.vpos .sub { color: rgba(255, 255, 255, 0.78); }
+
+.filmstrip {
+  position: absolute;
+  bottom: 100px;
+  inset-inline: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  z-index: 12;
+}
+.fthumb {
+  width: 28px;
+  height: 42px;
+  border-radius: 5px;
+  background-size: cover;
+  background-position: 50% 10%;
+  opacity: 0.65;
+  box-shadow: inset 0 0 0 1px var(--img-outline);
+  position: relative;
+  overflow: hidden;
+}
+.fthumb.cur {
+  width: 36px;
+  height: 50px;
+  opacity: 1;
+  margin-inline: 6px;
+  border-radius: 7px;
+  box-shadow: 0 0 0 2px #ffffff, 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+.fthumb .vdot {
+  position: absolute;
+  bottom: 3px;
+  inset-inline-end: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.74);
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+}
+.fthumb .vdot .ph-fill {
+  font-size: 1em;
+}
+
+.vdock {
+  position: absolute;
+  bottom: 34px;
+  inset-inline: 16px;
+  height: 52px;
+  padding-inline: 4px;
+  border-radius: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  z-index: 14;
+}
+.vdock button {
+  width: 48px;
+  height: 44px;
+  border-radius: 22px;
+  display: grid;
+  place-items: center;
+  color: #ffffff;
+}
+.vdock .heart { color: var(--heart); }
+
+/* Video transport overlay (minimal, non-music-player controls, D22 + D33) */
+.vplay-bar {
+  position: absolute;
+  bottom: 34px;
+  inset-inline: 16px;
+  padding: 6px 6px 6px 4px;
+  border-radius: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 14;
+}
+.vplay-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 22px;
+  display: grid;
+  place-items: center;
+  color: #ffffff;
+  flex: none;
+}
+.vscrub-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.vscrub-track {
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.25);
+  position: relative;
+}
+.vscrub-fill {
+  position: absolute;
+  inset-block: 0;
+  inset-inline: 0 auto;
+  width: 42%;
+  border-radius: 2px;
+  background: #ffffff;
+}
+.vscrub-knob {
+  position: absolute;
+  top: -5px;
+  inset-inline-start: calc(42% - 7px);
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+.vscrub-times {
+  display: flex;
+  justify-content: space-between;
+  color: rgba(255, 255, 255, 0.84);
+}
+.vstream-badge {
+  position: absolute;
+  bottom: 104px;
+  inset-inline-start: 16px;
+  height: 26px;
+  padding-inline: 10px;
+  border-radius: 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  z-index: 12;
+}
+
+/* ---------- SCREEN 6: Viewer Info Sheet (D34) ---------- */
+.sheet-dim {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.42);
+  z-index: 6;
+}
+.sheet {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  top: 172px;
+  border-radius: 28px 28px 0 0;
+  background: var(--panel);
+  border-top: 1px solid var(--hair);
+  box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.35);
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.grabber {
+  width: 36px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--ctl-strong);
+  margin: 10px auto 6px;
+  flex: none;
+}
+.sheet-body {
+  flex: 1;
+  min-height: 0;
+  padding-block: 4px 34px;
+  padding-inline: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+}
+.sheet-body::-webkit-scrollbar { display: none; }
+.sheet-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.sheet-head .sm { color: var(--text-3); margin-top: 2px; }
+
+/* Proportional colour palette strip: 44px touch targets around a 16px visual strip */
+.pal-strip {
+  height: 44px;
+  margin-block: -12px;
+  display: flex;
+  align-items: center;
+}
+.pal-strip button {
+  height: 44px;
+  min-width: 44px;
+  display: flex;
+  align-items: center;
+  position: relative;
+}
+.pal-strip button::before {
+  content: "";
+  width: 100%;
+  height: 16px;
+  background: var(--sw);
+  box-shadow: inset 0 1px 0 var(--img-outline), inset 0 -1px 0 var(--img-outline);
+}
+.pal-strip button:first-child::before {
+  border-start-start-radius: 8px;
+  border-end-start-radius: 8px;
+  box-shadow: inset 1px 1px 0 var(--img-outline), inset 0 -1px 0 var(--img-outline);
+}
+.pal-strip button:last-child::before {
+  border-start-end-radius: 8px;
+  border-end-end-radius: 8px;
+  box-shadow: inset -1px 1px 0 var(--img-outline), inset 0 -1px 0 var(--img-outline);
+}
+.pal-strip button:focus-visible {
+  outline-offset: -4px;
+  border-radius: 10px;
+}
+
+.mkv {
+  background: var(--bg);
+  border-radius: 14px;
+  border: 1px solid var(--hair);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+}
+.mkvr {
+  min-height: 36px;
+  padding-block: 4px;
+  padding-inline: 10px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mkvr .k {
+  width: 104px;
+  color: var(--text-3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex: none;
+}
+.mkvr .v {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mkvr .av-s {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background-size: cover;
+  background-position: 50% 10%;
+  box-shadow: inset 0 0 0 1px var(--img-outline);
+  flex: none;
+}
+.mkvr .c { color: var(--text-3); }
+.mkvr .go { color: var(--text-3); font-size: var(--ic-s); }
+.rate-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--ctl);
+  color: var(--text-2);
+}
+
+.mtg-list { display: flex; flex-direction: column; gap: 6px; }
+.mtg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.mtg-name { color: var(--text-3); margin-inline-end: 2px; }
+.mchip {
+  min-height: 26px;
+  padding-block: 3px;
+  padding-inline: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hair);
+  background: var(--bg);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+}
+.mprov { color: var(--text-3); }
+.msim {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+.msim i {
+  aspect-ratio: 2 / 3;
+  border-radius: 8px;
+  background-size: cover;
+  background-position: 50% 10%;
+  box-shadow: inset 0 0 0 1px var(--img-outline);
+}
+
+/* ---------- SCREEN 7: Assistant Tab (D33 + change-set preview + undo) ---------- */
+.asst-body {
+  padding-block: 4px 180px;
+  padding-inline: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.prompt-bubble {
+  align-self: flex-end;
+  max-width: 86%;
+  padding: 10px 14px;
+  border-radius: 18px 18px 6px 18px;
+  background: var(--accent-fill);
+  color: var(--on-accent);
+}
+.plan-card {
+  border-radius: 16px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.plan-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.plan-head .cnt { color: var(--text-3); }
+.plan-thumbs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.plan-thumbs i {
+  aspect-ratio: 2 / 3;
+  border-radius: 8px;
+  background-size: cover;
+  background-position: 50% 10%;
+  box-shadow: inset 0 0 0 1px var(--img-outline);
+}
+.plan-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-block: 10px;
+  border-block: 1px solid var(--hair);
+}
+.pstep {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-2);
+}
+.pstep .ph { font-size: var(--ic-s); color: var(--text-3); }
+.plan-actions {
+  display: flex;
+  gap: 8px;
+}
+.pbtn {
+  flex: 1;
+  min-height: 44px;
+  padding-inline: 14px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.pbtn.primary {
+  background: var(--accent-fill);
+  color: var(--on-accent);
+}
+.pbtn.secondary {
+  background: var(--ctl);
+  color: var(--text);
+}
+.undo-row {
+  border-radius: 14px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.undo-row .umeta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.undo-row .umeta span:last-child { color: var(--text-3); }
+.undo-btn {
+  min-height: 44px;
+  padding-inline: 14px;
+  border-radius: 12px;
+  background: var(--ctl);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.composer {
+  position: absolute;
+  bottom: 104px;
+  inset-inline: 16px;
+  min-height: 48px;
+  padding: 4px 4px 4px 16px;
+  border-radius: 24px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 14;
+}
+.composer .cph {
+  flex: 1;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer .csend {
+  width: 44px;
+  height: 44px;
+  border-radius: 22px;
+  background: var(--accent-fill);
+  color: var(--on-accent);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+/* ---------- SCREEN 8: Search ---------- */
+.search-head {
+  padding-block: 54px 8px;
+  padding-inline: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: none;
+}
+.sbox {
+  min-height: 48px;
+  padding-inline: 14px 4px;
+  border-radius: 24px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sbox .ph { color: var(--text-3); }
+.sbox .sval {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sbox .clear {
+  width: 44px;
+  height: 44px;
+  border-radius: 22px;
+  display: grid;
+  place-items: center;
+  color: var(--text-3);
+  flex: none;
+}
+.filter-chips {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-block: 6px;
+  padding-inline: 16px;
+  margin-inline: -16px;
+}
+.filter-chips::-webkit-scrollbar { display: none; }
+.fchip {
+  min-height: 44px;
+  padding-inline: 14px;
+  border-radius: 22px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex: none;
+}
+.fchip.on {
+  background: var(--chip-selected-bg);
+  color: var(--chip-selected-fg);
+  border-color: transparent;
+}
+.fchip .ph { font-size: var(--ic-s); }
+
+.search-body {
+  padding-block: 4px 124px;
+  padding-inline: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.sgrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+@media (forced-colors: active) {
+  .dock-tab.on, .fchip.on, .dock-search.on {
+    background: Highlight;
+    color: HighlightText;
+  }
+}
+</style>
+</head>
+<body>
+
+<div class="strip" id="strip">
+  <!-- ============ PHONE 1: Folders & Offline ============ -->
+  <div class="slot" data-screen="folders" data-group="browse">
+    <div class="phone" id="folders">
+      <div class="status"></div>
+      <div class="mhead solid">
+        <div class="title-block">
+          <div class="host-bar">
+            <h1 class="r-hero">Folders</h1>
+            <div class="host-chip r-meta-m"><i class="ph ph-check-circle"></i>studio-pc</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="mscroll">
+        <div class="folders-body">
+          <div class="qgrid">
+            <button class="qcard"><i class="ph ph-squares-four"></i><span class="qmeta"><span class="r-body-m">All</span><span class="r-meta">1,502,652</span></span></button>
+            <button class="qcard"><i class="ph ph-clock-counter-clockwise"></i><span class="qmeta"><span class="r-body-m">Recent</span><span class="r-meta">3,410</span></span></button>
+            <button class="qcard"><i class="ph ph-star"></i><span class="qmeta"><span class="r-body-m">Favourites</span><span class="r-meta">2,904</span></span></button>
+            <button class="qcard"><i class="ph ph-shuffle"></i><span class="qmeta"><span class="r-body-m">Random set</span><span class="r-meta">50,324 sets</span></span></button>
+          </div>
+
+          <div class="msec">
+            <div class="msh r-sec"><span>Offline albums</span><span class="r r-meta">2 pinned</span></div>
+            <div class="off-row">
+              <button class="off-card">
+                <span class="off-thumb" style="background-image:url(img/c07.jpg)"></span>
+                <span class="off-meta">
+                  <span class="ot r-body-m" title="momo lune">momo lune</span>
+                  <span class="os r-meta"><i class="ph-fill ph-check-circle"></i>176 sets</span>
+                </span>
+              </button>
+              <button class="off-card">
+                <span class="off-thumb" style="background-image:url(img/c10.jpg)"></span>
+                <span class="off-meta">
+                  <span class="ot r-body-m" title="nagisa">nagisa</span>
+                  <span class="os r-meta"><i class="ph-fill ph-check-circle"></i>97 sets</span>
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div class="msec">
+            <div class="msh r-sec"><span>Cosplay</span><span class="r r-meta">609 creators</span></div>
+            <div class="list-card" data-mcreators></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="bottom-fade"></div>
+      <nav class="dock" aria-label="Primary navigation">
+        <div class="dock-pill glass">
+          <button class="dock-tab on" aria-current="page"><i class="ph-fill ph-folders"></i><span class="r-meta-m">Folders</span></button>
+          <button class="dock-tab"><i class="ph ph-squares-four"></i><span class="r-meta-m">Library</span></button>
+          <button class="dock-tab"><i class="ph ph-chat-centered-text"></i><span class="r-meta-m">Assistant</span></button>
+        </div>
+        <button class="dock-search glass" aria-label="Search"><i class="ph ph-magnifying-glass ic-lg"></i></button>
+      </nav>
+      <div class="home-ind"></div>
+    </div>
+    <span class="slot-cap r-meta-m">1. Folders &amp; Offline Albums</span>
+  </div>
+
+  <!-- ============ PHONE 2: Creator -> Sets ============ -->
+  <div class="slot" data-screen="sets" data-group="browse">
+    <div class="phone" id="sets">
+      <div class="status"></div>
+      <div class="mhead">
+        <button class="back-pill glass" aria-label="Back to Cosplay"><i class="ph ph-caret-left"></i><span class="r-body-m">Cosplay</span></button>
+        <div class="title-block center">
+          <h1 class="r-title">mira tanaka</h1>
+          <span class="sub r-meta">138 sets</span>
+        </div>
+        <button class="gbtn glass" aria-label="Filter and sort"><i class="ph ph-sliders-horizontal"></i></button>
+      </div>
+
+      <div class="mscroll">
+        <div class="sets-body">
+          <div class="msets" data-msets></div>
+        </div>
+      </div>
+
+      <div class="bottom-fade"></div>
+      <nav class="dock" aria-label="Creator navigation">
+        <div class="dock-pill stepper glass">
+          <button class="step-btn" aria-label="Previous creator: minaduki rei"><i class="ph ph-caret-left"></i></button>
+          <div class="step-mid"><span class="r-body-m">mira tanaka</span><span class="pos r-meta">6 / 609</span></div>
+          <button class="step-btn" aria-label="Next creator: momo lune"><i class="ph ph-caret-right"></i></button>
+        </div>
+        <button class="dock-search glass" aria-label="Search"><i class="ph ph-magnifying-glass ic-lg"></i></button>
+      </nav>
+      <div class="home-ind"></div>
+    </div>
+    <span class="slot-cap r-meta-m">2. Creator Sets</span>
+  </div>
+
+  <!-- ============ PHONE 3: Set -> Dense Items Grid ============ -->
+  <div class="slot" data-screen="set" data-group="browse">
+    <div class="phone" id="set">
+      <div class="status"></div>
+      <div class="mhead">
+        <button class="back-pill glass" aria-label="Back to mira tanaka"><i class="ph ph-caret-left"></i><span class="r-body-m">Sets</span></button>
+        <div class="title-block center">
+          <h1 class="r-title">maid cat</h1>
+          <span class="sub r-meta">64 photos · 2 videos</span>
+        </div>
+        <button class="gbtn glass" aria-label="Set options"><i class="ph ph-dots-three"></i></button>
+      </div>
+
+      <div class="mscroll">
+        <div class="items-body">
+          <div class="mitems" data-mitems="24"></div>
+        </div>
+      </div>
+
+      <div class="bottom-fade"></div>
+      <nav class="dock" aria-label="Set navigation">
+        <div class="dock-pill stepper glass">
+          <button class="step-btn" disabled aria-label="No previous set"><i class="ph ph-caret-left"></i></button>
+          <div class="step-mid"><span class="r-body-m">maid cat</span><span class="pos r-meta">1 / 138</span></div>
+          <button class="step-btn" aria-label="Next set: 2b"><i class="ph ph-caret-right"></i></button>
+        </div>
+        <button class="dock-search glass" aria-label="Search"><i class="ph ph-magnifying-glass ic-lg"></i></button>
+      </nav>
+      <div class="home-ind"></div>
+    </div>
+    <span class="slot-cap r-meta-m">3. Set Grid</span>
+  </div>
+
+  <!-- ============ PHONE 4: Fullscreen Photo Viewer ============ -->
+  <div class="slot" data-screen="viewer" data-group="browse">
+    <div class="phone pure-dark" id="viewer">
+      <div class="status"></div>
+      <div class="viewer-stage">
+        <div class="viewer-img" style="background-image:url(img/c01.jpg)"></div>
+      </div>
+      <div class="viewer-top-scrim"></div>
+      <div class="viewer-bot-scrim"></div>
+
+      <div class="vhead">
+        <button class="gbtn glass-dark" aria-label="Close viewer"><i class="ph ph-caret-left"></i></button>
+        <div class="vpos glass-dark"><span class="r-body-m">maid cat</span><span class="sub r-meta">15 / 66</span></div>
+        <button class="gbtn glass-dark" aria-label="More actions"><i class="ph ph-dots-three"></i></button>
+      </div>
+
+      <div class="filmstrip" aria-label="Set filmstrip" data-filmstrip></div>
+
+      <div class="vdock glass-dark" role="toolbar" aria-label="Item actions">
+        <button aria-label="Info"><i class="ph ph-info ic-lg"></i></button>
+        <button aria-label="Find similar"><i class="ph ph-squares-four ic-lg"></i></button>
+        <button aria-label="Share"><i class="ph ph-export ic-lg"></i></button>
+        <button class="heart" aria-label="Favourite" aria-pressed="true"><i class="ph-fill ph-heart ic-lg"></i></button>
+        <button aria-label="Pin set offline"><i class="ph ph-download-simple ic-lg"></i></button>
+      </div>
+      <div class="home-ind"></div>
+    </div>
+    <span class="slot-cap r-meta-m">4. Photo Viewer</span>
+  </div>
+
+  <!-- ============ PHONE 5: Fullscreen Video Player (D22 + D33) ============ -->
+  <div class="slot" data-screen="video" data-group="extra">
+    <div class="phone pure-dark" id="video">
+      <div class="status"></div>
+      <div class="viewer-stage">
+        <div class="viewer-img" style="background-image:url(img/c01.jpg);background-size:150% auto;background-position:50% 6%"></div>
+      </div>
+      <div class="viewer-top-scrim"></div>
+      <div class="viewer-bot-scrim"></div>
+
+      <div class="vhead">
+        <button class="gbtn glass-dark" aria-label="Close video"><i class="ph ph-caret-left"></i></button>
+        <div class="vpos glass-dark"><span class="r-body-m">maid cat</span><span class="sub r-meta">5 / 66</span></div>
+        <button class="gbtn glass-dark" aria-label="Video options"><i class="ph ph-dots-three"></i></button>
+      </div>
+
+      <div class="vstream-badge glass-dark r-meta-m"><i class="ph ph-broadcast ic-s"></i>Direct · 4K 60</div>
+
+      <div class="vplay-bar glass-dark" role="toolbar" aria-label="Video controls">
+        <button class="vplay-btn" aria-label="Pause"><i class="ph-fill ph-pause ic-lg"></i></button>
+        <div class="vscrub-wrap">
+          <div class="vscrub-track">
+            <div class="vscrub-fill"></div>
+            <div class="vscrub-knob"></div>
+          </div>
+          <div class="vscrub-times r-meta"><span>0:11</span><span>0:26</span></div>
+        </div>
+        <button class="vplay-btn" aria-label="Mute"><i class="ph ph-speaker-high"></i></button>
+        <button class="vplay-btn" aria-label="Info"><i class="ph ph-info"></i></button>
+      </div>
+      <div class="home-ind"></div>
+    </div>
+    <span class="slot-cap r-meta-m">5. Video Player</span>
+  </div>
+
+  <!-- ============ PHONE 6: Viewer Info Sheet (D34) ============ -->
+  <div class="slot" data-screen="sheet" data-group="extra">
+    <div class="phone" id="sheet">
+      <div class="status" style="color:#ffffff"></div>
+      <div class="sheet-stage">
+        <div class="viewer-img" style="background-image:url(img/c01.jpg)"></div>
+      </div>
+      <div class="viewer-top-scrim"></div>
+      <div class="sheet-dim"></div>
+
+      <div class="sheet" role="dialog" aria-label="Item info">
+        <div class="grabber"></div>
+        <div class="sheet-body">
+          <div class="sheet-head">
+            <div>
+              <h1 class="r-title">mira_maidcat_015</h1>
+              <div class="sm r-meta">JPG · 2160 × 3840 · 15.6 MB · 30 Nov 2026</div>
+            </div>
+            <button class="gbtn quiet" aria-label="Close info"><i class="ph ph-x"></i></button>
+          </div>
+
+          <div class="pal-strip" role="group" aria-label="Proportional colour palette">
+            <button style="--sw:#d9d7d4;flex:34" aria-label="Filter by #d9d7d4, 34%"></button>
+            <button style="--sw:#b9b6b2;flex:24" aria-label="Filter by #b9b6b2, 24%"></button>
+            <button style="--sw:#263254;flex:17" aria-label="Filter by #263254, 17%"></button>
+            <button style="--sw:#e3c1ae;flex:13" aria-label="Filter by #e3c1ae, 13%"></button>
+            <button style="--sw:#3a3130;flex:12" aria-label="Filter by #3a3130, 12%"></button>
+          </div>
+
+          <div class="msec">
+            <div class="msh r-sec"><span>Find similar</span><span class="r r-meta">45 more</span></div>
+            <div class="msim">
+              <i style="background-image:url(img/c16.jpg)"></i>
+              <i style="background-image:url(img/c06.jpg)"></i>
+              <i style="background-image:url(img/c03.jpg)"></i>
+              <i style="background-image:url(img/c11.jpg)"></i>
+              <i style="background-image:url(img/c15.jpg)"></i>
+            </div>
+          </div>
+
+          <div class="mkv">
+            <div class="mkvr"><span class="k r-meta"><span>Performer</span><span class="av-s" style="background-image:url(img/c01.jpg)"></span></span><span class="v r-body-m">mira tanaka</span><span class="c r-meta">5,214</span><i class="ph ph-caret-right go"></i></div>
+            <div class="mkvr"><span class="k r-meta">Character</span><span class="v r-body-m">Chocola</span><span class="c r-meta">1,902</span><i class="ph ph-caret-right go"></i></div>
+            <div class="mkvr"><span class="k r-meta">Series</span><span class="v r-body-m">Nekopara</span><span class="c r-meta">6,377</span><i class="ph ph-caret-right go"></i></div>
+            <div class="mkvr"><span class="k r-meta">Set</span><span class="v r-body-m">maid cat</span><span class="c r-meta">66</span><i class="ph ph-caret-right go"></i></div>
+            <div class="mkvr"><span class="k r-meta">Rating</span><span class="v"><span class="rate-pill r-meta-m">Safe</span></span></div>
+          </div>
+
+          <div class="msec">
+            <div class="msh r-sec"><span>Tags</span><span class="r r-meta">34</span></div>
+            <div class="mtg-list">
+              <div class="mtg-row">
+                <span class="mtg-name r-meta">Clothing</span>
+                <span class="mchip r-meta-m">maid</span>
+                <span class="mchip r-meta-m">headdress</span>
+                <span class="mchip r-meta-m">thighhighs</span>
+              </div>
+              <div class="mtg-row">
+                <span class="mtg-name r-meta">Hair &amp; eyes</span>
+                <span class="mchip r-meta-m">black hair</span>
+                <span class="mchip r-meta-m">cat ears</span>
+              </div>
+              <div class="mtg-row">
+                <span class="mtg-name r-meta">Other</span>
+                <span class="mchip r-meta" style="color:var(--text-2)">29 more</span>
+              </div>
+            </div>
+            <div class="mprov r-meta">Tagged 2 Dec 2026 · wd3-v1</div>
+          </div>
+        </div>
+      </div>
+      <div class="home-ind"></div>
+    </div>
+    <span class="slot-cap r-meta-m">6. Viewer Info Sheet</span>
+  </div>
+
+  <!-- ============ PHONE 7: Assistant Tab (bottom tab, change-set + undo) ============ -->
+  <div class="slot" data-screen="assistant" data-group="extra">
+    <div class="phone" id="assistant">
+      <div class="status"></div>
+      <div class="mhead solid">
+        <div class="title-block">
+          <div class="host-bar">
+            <h1 class="r-hero">Assistant</h1>
+            <button class="gbtn quiet" aria-label="Change history"><i class="ph ph-clock-counter-clockwise"></i></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="mscroll">
+        <div class="asst-body">
+          <div class="prompt-bubble">Tag untagged sets from mira tanaka and add series labels</div>
+
+          <div class="plan-card">
+            <div class="plan-head">
+              <span class="r-title">Proposed change set</span>
+              <span class="cnt r-meta">184 items · 4 sets</span>
+            </div>
+            <div class="plan-thumbs">
+              <i style="background-image:url(img/c01.jpg)"></i>
+              <i style="background-image:url(img/c02.jpg)"></i>
+              <i style="background-image:url(img/c06.jpg)"></i>
+              <i style="background-image:url(img/c08.jpg)"></i>
+            </div>
+            <div class="plan-steps">
+              <div class="pstep r-meta"><i class="ph ph-tag"></i>Run wd3-v1 tagger on 4 untagged sets</div>
+              <div class="pstep r-meta"><i class="ph ph-folder-simple"></i>Set series: Nekopara, NieR, Fate</div>
+              <div class="pstep r-meta"><i class="ph ph-arrow-u-up-left"></i>Logged to 90-day undo history</div>
+            </div>
+            <div class="plan-actions">
+              <button class="pbtn primary r-body-m">Apply changes</button>
+              <button class="pbtn secondary r-body-m">Inspect</button>
+            </div>
+          </div>
+
+          <div class="undo-row">
+            <div class="umeta">
+              <span class="r-body-m">Added 2 tags to maid cat</span>
+              <span class="r-meta">Applied 14m ago · 66 items</span>
+            </div>
+            <button class="undo-btn r-meta-m"><i class="ph ph-arrow-u-up-left ic-s"></i>Undo</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="composer glass" role="form" aria-label="Ask assistant">
+        <span class="cph r-body-m">Ask about your library…</span>
+        <button class="csend" aria-label="Send"><i class="ph ph-arrow-up"></i></button>
+      </div>
+
+      <div class="bottom-fade"></div>
+      <nav class="dock" aria-label="Primary navigation">
+        <div class="dock-pill glass">
+          <button class="dock-tab"><i class="ph ph-folders"></i><span class="r-meta-m">Folders</span></button>
+          <button class="dock-tab"><i class="ph ph-squares-four"></i><span class="r-meta-m">Library</span></button>
+          <button class="dock-tab on" aria-current="page"><i class="ph-fill ph-chat-centered-text"></i><span class="r-meta-m">Assistant</span></button>
+        </div>
+        <button class="dock-search glass" aria-label="Search"><i class="ph ph-magnifying-glass ic-lg"></i></button>
+      </nav>
+      <div class="home-ind"></div>
+    </div>
+    <span class="slot-cap r-meta-m">7. Assistant Tab</span>
+  </div>
+
+  <!-- ============ PHONE 8: Search ============ -->
+  <div class="slot" data-screen="search" data-group="extra">
+    <div class="phone" id="search">
+      <div class="status"></div>
+      <div class="search-head">
+        <div class="sbox" role="search">
+          <i class="ph ph-magnifying-glass"></i>
+          <span class="sval r-input">chocola maid</span>
+          <button class="clear" aria-label="Clear search"><i class="ph ph-x-circle"></i></button>
+        </div>
+        <div class="filter-chips">
+          <button class="fchip on r-meta-m">All · 412</button>
+          <button class="fchip r-meta-m"><i class="ph ph-video-camera"></i>Videos · 18</button>
+          <button class="fchip r-meta-m"><i class="ph ph-folder"></i>Sets · 9</button>
+          <button class="fchip r-meta-m">Safe</button>
+        </div>
+      </div>
+
+      <div class="mscroll">
+        <div class="search-body">
+          <div class="msec">
+            <div class="msh r-sec"><span>Matching sets</span><span class="r r-meta">9</span></div>
+            <div class="list-card">
+              <button class="mrow">
+                <span class="mav" style="background-image:url(img/c01.jpg)"></span>
+                <span class="mtxt">
+                  <span class="mname r-body-m">mira tanaka · maid cat</span>
+                  <span class="msub r-meta">66 items · 30 Nov</span>
+                </span>
+                <span class="mright"><i class="ph ph-caret-right"></i></span>
+              </button>
+              <button class="mrow">
+                <span class="mav" style="background-image:url(img/c06.jpg)"></span>
+                <span class="mtxt">
+                  <span class="mname r-body-m">momo lune · cafe bunny</span>
+                  <span class="msub r-meta">54 items · 11 Nov</span>
+                </span>
+                <span class="mright"><i class="ph ph-caret-right"></i></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="msec">
+            <div class="msh r-sec"><span>Items</span><span class="r r-meta">412</span></div>
+            <div class="sgrid" data-sgrid="12"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="bottom-fade"></div>
+      <nav class="dock" aria-label="Primary navigation">
+        <div class="dock-pill glass">
+          <button class="dock-tab"><i class="ph ph-folders"></i><span class="r-meta-m">Folders</span></button>
+          <button class="dock-tab"><i class="ph ph-squares-four"></i><span class="r-meta-m">Library</span></button>
+          <button class="dock-tab"><i class="ph ph-chat-centered-text"></i><span class="r-meta-m">Assistant</span></button>
+        </div>
+        <button class="dock-search on" aria-label="Search" aria-current="page"><i class="ph ph-magnifying-glass ic-lg"></i></button>
+      </nav>
+      <div class="home-ind"></div>
+    </div>
+    <span class="slot-cap r-meta-m">8. Search</span>
+  </div>
+</div>
+
+<script>
+const q = new URLSearchParams(location.search);
+if (q.get('theme') !== 'light') document.documentElement.dataset.theme = 'dark';
+
+const IMG = n => `img/c${String(n).padStart(2, '0')}.jpg`;
+
+const statusHtml = `
+  <span class="time">9:41</span>
+  <span class="island" aria-hidden="true"></span>
+  <span class="sys-icons" aria-hidden="true">
+    <svg width="17" height="12" viewBox="0 0 17 12" fill="currentColor">
+      <rect x="0" y="7.5" width="3" height="4.5" rx="1"/>
+      <rect x="4.5" y="5" width="3" height="7" rx="1"/>
+      <rect x="9" y="2.5" width="3" height="9.5" rx="1"/>
+      <rect x="13.5" y="0" width="3" height="12" rx="1"/>
+    </svg>
+    <svg width="16" height="12" viewBox="0 0 16 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+      <path d="M1.5 4.2a9.5 9.5 0 0 1 13 0"/>
+      <path d="M4.2 7a5.8 5.8 0 0 1 7.6 0"/>
+      <circle cx="8" cy="10.2" r="1.2" fill="currentColor" stroke="none"/>
+    </svg>
+    <svg width="25" height="12" viewBox="0 0 25 12" fill="none">
+      <rect x="0.75" y="0.75" width="21" height="10.5" rx="3" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/>
+      <rect x="2.5" y="2.5" width="17.5" height="7" rx="1.6" fill="currentColor"/>
+      <path d="M23 4.2v3.6a1.4 1.4 0 0 0 0-3.6Z" fill="currentColor" fill-opacity="0.5"/>
+    </svg>
+  </span>`;
+document.querySelectorAll('.status').forEach(el => { el.innerHTML = statusHtml; });
+
+const mcreators = [
+  ['mia rose', 44, 1, 2],
+  ['miharu', 12, 0, 5],
+  ['mikan sora', 91, 3, 3],
+  ['mimsy', 28, 0, 9],
+  ['minaduki rei', 22, 0, 12],
+  ['mira tanaka', 138, 12, 1],
+  ['momo lune', 176, 4, 7],
+];
+document.querySelectorAll('[data-mcreators]').forEach(el => {
+  el.innerHTML = mcreators.map(([name, count, unseen, img]) => `
+    <button class="mrow">
+      <span class="mav" style="background-image:url(${IMG(img)})"></span>
+      <span class="mtxt">
+        <span class="mname r-body-m">${name}${unseen ? '<span class="unseen-dot" title="Unseen sets"></span>' : ''}</span>
+        <span class="msub r-meta">${unseen ? `${unseen} unseen` : 'All viewed'}</span>
+      </span>
+      <span class="mright r-meta">${count}<i class="ph ph-caret-right"></i></span>
+    </button>`).join('');
+});
+
+const msets = [
+  ['maid cat', 1, 66, true, '30 Nov', '5', 2],
+  ['2b', 2, 48, true, '21 Nov', '5', 0],
+  ['school uniform', 3, 41, false, '12 Nov', '4', 0],
+  ['qipao', 4, 37, false, '3 Nov', '', 0],
+  ['forest archer', 5, 52, false, '25 Oct', '3', 0],
+  ['bunny', 6, 88, true, '16 Oct', '', 0],
+  ['idol stage', 7, 45, false, '7 Oct', '5', 0],
+  ['beach', 8, 73, true, '28 Sept', '4', 1],
+  ['knight', 9, 29, false, '19 Sept', '', 0],
+  ['kimono fox', 10, 58, false, '10 Sept', '3', 0],
+  ['sailor', 11, 40, false, '2 Sept', '4', 0],
+  ['witch', 12, 34, false, '23 Aug', '5', 0],
+];
+document.querySelectorAll('[data-msets]').forEach(el => {
+  el.innerHTML = msets.map(([name, k, count, unseen, date, rating, vids]) => `
+    <button class="mcard${unseen ? ' new' : ''}" title="${name}">
+      <div class="mcv">
+        <i style="background-image:url(${IMG(k)});background-size:cover;background-position:50% 10%"></i>
+        ${unseen ? '<span class="unseen-pin" title="Unseen"></span>' : ''}
+        <span class="mpill r-meta-m">${vids ? `<i class="ph-fill ph-play"></i>` : ''}${count}</span>
+      </div>
+      <div class="mt">${name}</div>
+      <div class="ms r-meta">${date}${rating ? ` · <i class="ph-fill ph-star"></i>${rating}` : ''}</div>
+    </button>`).join('');
+});
+
+const framings = [
+  { z: 102, x: 50, y: 10, f: false, fl: 'brightness(1.00)' },
+  { z: 145, x: 50, y: 6,  f: false, fl: 'brightness(1.03) contrast(1.02)' },
+  { z: 210, x: 52, y: 5,  f: true,  fl: 'brightness(0.98)' },
+  { z: 120, x: 46, y: 18, f: false, fl: 'brightness(1.02) saturate(1.04)' },
+  { z: 175, x: 48, y: 8,  f: true,  fl: 'brightness(0.97) contrast(1.04)' },
+  { z: 112, x: 54, y: 28, f: false, fl: 'brightness(1.01)' },
+  { z: 160, x: 50, y: 14, f: false, fl: 'brightness(0.96)' },
+  { z: 235, x: 50, y: 6,  f: false, fl: 'brightness(1.04)' },
+  { z: 132, x: 48, y: 38, f: true,  fl: 'brightness(0.99)' },
+];
+document.querySelectorAll('[data-mitems]').forEach(el => {
+  const n = +el.dataset.mitems;
+  let h = '';
+  for (let i = 0; i < n; i++) {
+    const fr = framings[(i * 5 + 1) % framings.length];
+    const vb = (i === 4 || i === 13) ? `<span class="mpill r-meta-m"><i class="ph-fill ph-play"></i>0:${22 + i}</span>` : '';
+    const tf = fr.f ? 'transform:scaleX(-1);' : '';
+    h += `<button class="mit" aria-label="Item ${i + 1}"><i style="background-image:url(${IMG(1)});background-size:${fr.z}% auto;background-position:${fr.x}% ${fr.y}%;${tf}filter:${fr.fl}"></i>${vb}</button>`;
+  }
+  el.innerHTML = h;
+});
+
+document.querySelectorAll('[data-filmstrip]').forEach(el => {
+  const strip = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+  el.innerHTML = strip.map((idx, pos) => {
+    const fr = framings[idx % framings.length];
+    const cur = pos === 4;
+    const isVid = pos === 6;
+    return `<div class="fthumb${cur ? ' cur' : ''}" style="background-image:url(${IMG(1)});background-size:${cur ? 'cover' : fr.z + '% auto'};background-position:${fr.x}% ${fr.y}%">${isVid ? '<span class="vdot"><i class="ph-fill ph-play"></i></span>' : ''}</div>`;
+  }).join('');
+});
+
+const searchImgs = [1, 6, 1, 16, 3, 1, 11, 1, 15, 7, 1, 10];
+document.querySelectorAll('[data-sgrid]').forEach(el => {
+  el.innerHTML = searchImgs.map((k, i) => {
+    const vb = i === 4 ? `<span class="mpill r-meta-m"><i class="ph-fill ph-play"></i>0:34</span>` : '';
+    return `<button class="mit" aria-label="Result ${i + 1}"><i style="background-image:url(${IMG(k)});background-size:cover;background-position:50% 10%"></i>${vb}</button>`;
+  }).join('');
+});
+
+const group = q.get('group');
+const only = q.get('only');
+if (only) {
+  document.querySelectorAll('.slot').forEach(s => { if (s.dataset.screen !== only) s.remove(); });
+} else if (group) {
+  document.querySelectorAll('.slot').forEach(s => { if (s.dataset.group !== group) s.remove(); });
+}
+</script>
+</body>
+</html>

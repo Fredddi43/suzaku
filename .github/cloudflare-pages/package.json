@@ -1,0 +1,9 @@
+{
+  "name": "suzaku-cloudflare-pages",
+  "private": true,
+  "description": "Pins Wrangler and its dependencies for .github/workflows/cloudflare-pages.yml.",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "wrangler": "4.176.0"
+  }
+}

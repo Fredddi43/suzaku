@@ -1,0 +1,9 @@
+# One Rust toolchain for every machine and CI runner. Every self-hosted runner host (Linux CI
+# and release builds, macOS CI and release builds) needs 1.99.1 with clippy and rustfmt; the
+# Linux host also needs the x86_64-pc-windows-msvc (cargo-xwin) and wasm32-unknown-unknown
+# targets. Bump this file on purpose (and install the new toolchain on
+# every runner host first) instead of letting each machine's
+# `stable` drift: new Clippy lints otherwise fail CI on one runner and not the other.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

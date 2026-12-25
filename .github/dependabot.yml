@@ -1,0 +1,106 @@
+version: 2
+updates:
+  # Workflow actions are pinned to full commit SHAs (with the release tag in a trailing
+  # comment). Dependabot bumps the SHA and the comment together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  # Rust workspace crates (grouped by semver minor/patch to avoid PR noise while keeping
+  # breaking major bumps individually reviewable).
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    groups:
+      rust-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  # Mobile app JS/TS dependencies (mobile/package.json + mobile/bun.lock).
+  - package-ecosystem: bun
+    directory: /mobile
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    groups:
+      mobile-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # nitro-ui-cli@0.7.0 (nativeModules.ts) strictly pins
+      # nitro-core@1.0.0-alpha.nightly.137.gd4793c40b8b8 and fails
+      # `nitro-ui prepare` on any mismatch. Remove when NitroUI upgrades nitro-core.
+      - dependency-name: "nitro-core"
+      # nitro-ui-renderer@0.7.0 (and nitro-ui-glass/navigation/harness@0.7.0) pin
+      # "react": "19.3.0" as a direct dependency rather than a peerDependency. Bumping
+      # react independently installs two react copies into the Hermes bundle and crashes
+      # at boot (`Cannot read property 'useMemoCache' of null`). Remove when NitroUI
+      # upgrades its react pin or moves react to peerDependencies.
+      - dependency-name: "react"
+
+  # Android Gradle dependencies (mobile/android/).
+  - package-ecosystem: gradle
+    directory: /mobile/android
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    groups:
+      android-gradle-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # nitro-ui-cli@0.7.0 (android/gradle-plugin) hardcodes Kotlin 2.2.0 and AGP 8.13.2,
+      # and nitro-ui-runtime@0.7.0 applies `org.jetbrains.kotlin.android`, which is
+      # incompatible with Gradle 9 / AGP 9. Allow compatible 8.13.x / 2.2.x patches
+      # while blocking incompatible bumps; remove once NitroUI upgrades its Android
+      # plugin and runtime.
+      - dependency-name: "gradle-wrapper"
+        versions:
+          - ">= 8.14"
+      - dependency-name: "com.android.application"
+        versions:
+          - ">= 9.0.0"
+      - dependency-name: "com.android.library"
+        versions:
+          - ">= 9.0.0"
+      - dependency-name: "org.jetbrains.kotlin.android"
+        versions:
+          - ">= 2.3.0"
+
+  # Wrangler for the Cloudflare Pages mirror (.github/cloudflare-pages/package-lock.json).
+  - package-ecosystem: npm
+    directory: /.github/cloudflare-pages
+    schedule:
+      interval: monthly
+      time: "04:00"
+      timezone: UTC
+    open-pull-requests-limit: 1

@@ -1,0 +1,290 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSCameraUsageDescription" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku verwendet die Kamera, um den in Suzaku Desktop angezeigten QR-Code zu scannen und sofort zu koppeln."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku uses your camera to scan the QR code shown in Suzaku Desktop for instant pairing."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku usa la cámara para escanear el código QR que se muestra en Suzaku Desktop y vincularse al instante."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku utilise l'appareil photo pour scanner le code QR affiché dans Suzaku Desktop et effectuer l'association instantanément."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku usa la fotocamera per scansionare il codice QR mostrato in Suzaku Desktop e completare subito l'abbinamento."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku Desktopに表示されるQRコードをスキャンしてすぐにペアリングするために、カメラを使用します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku Desktop에 표시된 QR 코드를 스캔하여 바로 페어링하기 위해 카메라를 사용합니다."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O Suzaku usa a câmera para escanear o código QR exibido no Suzaku Desktop e parear na hora."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku использует камеру, чтобы сканировать QR-код в Suzaku Desktop для мгновенного подключения."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku 使用相机扫描 Suzaku 桌面端显示的二维码，以便快速配对。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku 會使用相機掃描 Suzaku 桌面端顯示的 QR 碼，以便快速配對。"
+          }
+        }
+      }
+    },
+    "NSLocalNetworkUsageDescription" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku verbindet sich über dein lokales Netzwerk oder Tailnet mit der Suzaku-Mediathek auf deinem Computer, um deine Fotos und Videos zu durchsuchen, zu laden und hochzuladen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku connects to the Suzaku library on your computer over your local network or tailnet to browse, download and upload your photos and videos."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku se conecta a la biblioteca de Suzaku de tu ordenador a través de la red local o la tailnet para explorar, descargar y subir tus fotos y vídeos."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku se connecte à la bibliothèque Suzaku de votre ordinateur via votre réseau local ou votre tailnet pour parcourir, télécharger et envoyer vos photos et vidéos."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku si collega alla libreria Suzaku sul tuo computer tramite la rete locale o la tailnet per sfogliare, scaricare e caricare le tue foto e i tuoi video."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写真や動画の閲覧、ダウンロード、アップロードのために、ローカルネットワークまたはtailnet経由でコンピュータのSuzakuライブラリに接続します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "사진과 동영상을 탐색, 다운로드 및 업로드하기 위해 로컬 네트워크 또는 tailnet을 통해 컴퓨터의 Suzaku 라이브러리에 연결합니다."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O Suzaku se conecta à biblioteca do Suzaku no seu computador pela rede local ou pela tailnet para navegar, baixar e enviar suas fotos e vídeos."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku подключается к библиотеке Suzaku на вашем компьютере по локальной сети или tailnet, чтобы просматривать, скачивать и отправлять ваши фото и видео."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku 通过本地网络或 tailnet 连接到电脑上的 Suzaku 资源库，以浏览、下载和上传你的照片和视频。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku 會透過區域網路或 tailnet 連接電腦上的 Suzaku 資料庫，以瀏覽、下載和上傳你的照片與影片。"
+          }
+        }
+      }
+    },
+    "NSPhotoLibraryAddUsageDescription" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku sichert die von dir ausgewählten Fotos und Videos in deiner Fotomediathek."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku saves the photos and videos you choose to your Photos library."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku guarda las fotos y los vídeos que elijas en tu fototeca."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku enregistre les photos et vidéos de votre choix dans votre photothèque."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku salva le foto e i video che scegli nella tua libreria foto."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択した写真や動画を「写真」ライブラリに保存します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택한 사진과 동영상을 사진 보관함에 저장합니다."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O Suzaku salva as fotos e os vídeos que você escolher na sua Fototeca."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku сохраняет выбранные вами фото и видео в вашу медиатеку."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku 会将你选择的照片和视频存储到“照片”图库。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku 會將你選擇的照片和影片儲存到「照片」圖庫。"
+          }
+        }
+      }
+    },
+    "NSPhotoLibraryUsageDescription" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku importiert die von dir ausgewählten Fotos und Videos in die Mediathek auf deinem Computer."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku imports the photos and videos you pick into the library on your computer."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku importa las fotos y los vídeos que elijas a la biblioteca de tu ordenador."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku importe les photos et vidéos que vous choisissez dans la bibliothèque de votre ordinateur."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku importa le foto e i video che scegli nella libreria sul tuo computer."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択した写真や動画をコンピュータのライブラリに読み込みます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택한 사진과 동영상을 컴퓨터의 라이브러리로 가져옵니다."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O Suzaku importa as fotos e os vídeos que você escolher para a biblioteca no seu computador."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku импортирует выбранные вами фото и видео в библиотеку на вашем компьютере."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku 会将你选取的照片和视频导入电脑上的资源库。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suzaku 會將你選取的照片和影片匯入電腦上的資料庫。"
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

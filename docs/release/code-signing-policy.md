@@ -1,0 +1,65 @@
+# Code signing policy
+
+> **Status:** Suzaku has not been approved by SignPath Foundation yet, and no Suzaku release is signed today. This page is the policy that will apply from the first signed release. Until then, Windows shows an unknown publisher, and [checksums](#verify-a-download) are the way to check a download.
+
+Once the project is approved, signed releases will carry this notice:
+
+> Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org)
+
+## What will be signed
+
+- The Windows executables in `suzaku-windows-x86_64.zip`: `suzaku.exe`, `suzakud.exe` and `suzaku-cli.exe`.
+- Only release builds that GitHub Actions makes from this repository's source, from a version tag (`v*`) on a commit in `main`. Local builds, pull request builds and builds of other branches are never signed.
+- Only the project's own executables. Third-party binaries are not signed with this certificate.
+
+The macOS, Linux, iOS and Android builds are outside this policy.
+
+## Team roles
+
+| Role | What they do | Members |
+| --- | --- | --- |
+| Committers | Change the source code in this repository | [Friedemann Lipphardt](https://github.com/Fredddi43) (maintainer) |
+| Reviewers | Review every change proposed by someone who is not a committer before it is merged | [Friedemann Lipphardt](https://github.com/Fredddi43) |
+| Approvers | Approve each signing request by hand after checking its tag and build | [Friedemann Lipphardt](https://github.com/Fredddi43) |
+
+Everyone with a role must use multi-factor authentication on both GitHub and SignPath. This page is updated before a role changes hands.
+
+## Privacy policy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+Suzaku has no account, telemetry, analytics or automatic update check. Your library stays on your computer, and nothing about you or your library is sent to the Suzaku project.
+
+The desktop app and its background server talk to each other on your own computer. They contact other systems only for something you set up or start:
+
+| When you… | Suzaku contacts… |
+| --- | --- |
+| turn on phone access | your local network or tailnet: it accepts connections from paired devices, and announces itself on the local network with Bonjour |
+| add an AI provider, then test it or list its models, chat, or ask for an image description | the provider you added. Chat sends your text and item details such as names, counts, ratings and folders. An image description sends a scaled-down copy of the image, and the app asks first when the provider is not on this computer |
+| download an AI or tagging model or its runtime | Hugging Face or GitHub |
+| add or refresh a plugin source, or install a plugin | the address of that source or plugin, for example GitHub |
+| save an item from a web address, for example with the browser extension | that address |
+| connect Intiface for script playback | the Intiface address you set, on this computer by default |
+| set up a Handy device for script playback | Handy's cloud service, which receives the script file and playback commands |
+| open a link | your web browser opens it |
+
+Those services handle what they receive under their own privacy policies. Plugins that run their own programs can make their own connections, so check a plugin before you install it.
+
+## Verify a download
+
+1. Download the file and `SHA256SUMS.txt` from the same [GitHub release](https://github.com/Fredddi43/suzaku/releases).
+2. Compare the checksums. In PowerShell:
+
+   ```powershell
+   Get-FileHash .\suzaku-windows-x86_64.zip -Algorithm SHA256
+   ```
+
+3. For a signed release, also check the signature of each extracted executable. `Status` must be `Valid` and the signer must be SignPath Foundation:
+
+   ```powershell
+   Get-AuthenticodeSignature .\suzaku.exe | Format-List Status, SignerCertificate
+   ```
+
+## Report a problem
+
+If a file claims to be a signed Suzaku release but the signature or checksum does not match, or a signed file behaves like malware, don't run it. Report it privately through [GitHub Security Advisories](https://github.com/Fredddi43/suzaku/security/advisories/new). Include the download address, the file's SHA-256 and what you saw. See the [security policy](../../SECURITY.md) for how reports are handled. For signed files you can also contact SignPath Foundation through [signpath.org](https://signpath.org).

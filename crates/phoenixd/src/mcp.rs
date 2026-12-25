@@ -1,0 +1,3208 @@
+//! MCP server surface exposed by `phoenixd` for external agent workflows and full Suzaku Desktop
+//! control.
+//!
+//! Three layers live here:
+//! - [`list_mcp_tools`] publishes the JSON Schema catalogue an MCP client advertises (library read
+//!   tools, ChangeSet proposal/apply/undo tools, and live Suzaku Desktop control tools).
+//! - [`dispatch_mcp_tool_with_state`] executes every tool over [`DaemonState`] and the live
+//!   loopback [`crate::state::DesktopControlBridge`].
+//! - [`handle_mcp_jsonrpc`] implements the standard MCP JSON-RPC 2.0 protocol (`initialize`,
+//!   `notifications/initialized`, `ping`, `tools/list`, `tools/call`, `resources/list`,
+//!   `resources/read`) for both Streamable HTTP (`POST /mcp`) and `phoenixd --mcp-stdio`.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use phoenix_ai::planner::{summarize_change_set, validate_change_set};
+use phoenix_core::{
+    ChangeOp, ChangeSet, ChangeSetId, ChangeSetState, Filter, FolderId, ItemId, MAX_RATING,
+    MediaKind, ParsedQuery, Query, SortDir, SortKey, TagId, TagPredicate, normalize_ext,
+};
+use phoenix_protocol::{McpToolCall, McpToolResult, RpcRequest, RpcResponse, WindowRequest};
+use serde_json::{Map, Value, json};
+
+use crate::state::DaemonState;
+
+/// Default `phoenix_search` window when the caller does not pass `limit`.
+const DEFAULT_SEARCH_LIMIT: u32 = 50;
+
+/// Hard cap on one `phoenix_search` window so a single call cannot materialize the library.
+const MAX_SEARCH_LIMIT: u32 = 200;
+
+const TOOL_STATS: &str = "suzaku_stats";
+const TOOL_LIST_FOLDERS: &str = "suzaku_list_folders";
+const TOOL_LIST_TAGS: &str = "suzaku_list_tags";
+const TOOL_SEARCH: &str = "suzaku_query";
+const TOOL_GET_ITEM: &str = "suzaku_get_item";
+const TOOL_PROPOSE_CHANGE_SET: &str = "suzaku_propose_change_set";
+const TOOL_APPLY_CHANGE_SET: &str = "suzaku_apply_change_set";
+const TOOL_UNDO_CHANGE_SET: &str = "suzaku_undo_change_set";
+const TOOL_SUZAKU_GET_APP_STATE: &str = "suzaku_get_app_state";
+const TOOL_SUZAKU_NAVIGATE: &str = "suzaku_navigate";
+const TOOL_SUZAKU_SEARCH: &str = "suzaku_search";
+const TOOL_SUZAKU_SET_FILTER: &str = "suzaku_set_filter";
+const TOOL_SUZAKU_CLEAR_FILTERS: &str = "suzaku_clear_filters";
+const TOOL_SUZAKU_SET_SORT: &str = "suzaku_set_sort";
+const TOOL_SUZAKU_SET_LAYOUT: &str = "suzaku_set_layout";
+const TOOL_SUZAKU_SET_THEME: &str = "suzaku_set_theme";
+const TOOL_SUZAKU_SET_PANELS: &str = "suzaku_set_panels";
+const TOOL_SUZAKU_SELECT_ITEMS: &str = "suzaku_select_items";
+const TOOL_SUZAKU_VIEWER_CONTROL: &str = "suzaku_viewer_control";
+const TOOL_SUZAKU_MUTATE_ITEMS: &str = "suzaku_mutate_items";
+const TOOL_SUZAKU_AUTO_TAG: &str = "suzaku_auto_tag";
+const TOOL_SUZAKU_SETTINGS: &str = "suzaku_settings";
+const TOOL_SUZAKU_PLUGINS: &str = "suzaku_plugins";
+const TOOL_SUZAKU_RUN_ACTION: &str = "suzaku_run_action";
+const TOOL_LIST_COMMENTS: &str = "suzaku_list_comments";
+const TOOL_ADD_COMMENT: &str = "suzaku_add_comment";
+const TOOL_UPDATE_COMMENT: &str = "suzaku_update_comment";
+const TOOL_REMOVE_COMMENT: &str = "suzaku_remove_comment";
+const TOOL_LIST_TOOLS: &str = "list_tools";
+
+/// Standard MCP protocol version advertised during `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// Default timeout waiting for Suzaku Desktop to execute a bridged UI action.
+const DESKTOP_BRIDGE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Monotonic counter ensuring `phoenix_apply_change_set` never collides on millisecond boundaries.
+static NEXT_MCP_CHANGESET_ID: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_mcp_change_set_id(now_ms: i64) -> ChangeSetId {
+    let base = (now_ms.max(1) as u64).saturating_mul(1_000);
+    let seq = NEXT_MCP_CHANGESET_ID.fetch_add(1, Ordering::Relaxed);
+    ChangeSetId(base.saturating_add(seq))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct McpPolicy {
+    enabled: bool,
+    full_control: bool,
+}
+
+impl McpPolicy {
+    /// What MCP gets when the user's settings cannot be read or trusted: nothing.
+    const CLOSED: Self = Self {
+        enabled: false,
+        full_control: false,
+    };
+}
+
+/// Reads the per-user `desktop_settings.json` ([`DaemonState::mcp_settings`]) so the user's
+/// Settings → MCP & Sync controls (`mcp_enabled`, `mcp_write_mode`) are strictly enforced.
+///
+/// Fails closed: no configured path, a missing or unreadable file, malformed JSON, a wrong-typed
+/// field, or an unknown write mode all refuse every MCP call. Suzaku Desktop writes the file on
+/// launch, so a missing file means the desktop has never run for this user.
+fn read_mcp_policy(state: &DaemonState) -> McpPolicy {
+    let Some(path) = state.mcp_settings.as_deref() else {
+        return McpPolicy::CLOSED;
+    };
+    match std::fs::read_to_string(path) {
+        Ok(raw) => parse_mcp_policy(&raw),
+        Err(_) => McpPolicy::CLOSED,
+    }
+}
+
+/// Parses the MCP fields of `desktop_settings.json`. A field the file leaves out takes Suzaku
+/// Desktop's own default (enabled, Direct Control), which is what its Settings screen shows; any
+/// value the desktop would not have written closes MCP. Only the exact `McpWriteMode` variants
+/// the desktop serializes count: the desktop loads any other string as its default (Direct
+/// Control), so accepting an alias here would let the two disagree.
+fn parse_mcp_policy(raw: &str) -> McpPolicy {
+    // A BOM from a hand edit, as the desktop's own loader tolerates.
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let Ok(Value::Object(settings)) = serde_json::from_str::<Value>(raw) else {
+        return McpPolicy::CLOSED;
+    };
+    let enabled = match settings.get("mcp_enabled") {
+        None => true,
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(_) => return McpPolicy::CLOSED,
+    };
+    let full_control = match settings.get("mcp_write_mode").map(Value::as_str) {
+        None => true,
+        Some(Some("DirectControl")) => true,
+        Some(Some("ReadOnly" | "ProposeChangeSet")) => false,
+        Some(_) => return McpPolicy::CLOSED,
+    };
+    McpPolicy {
+        enabled,
+        full_control,
+    }
+}
+
+const SEARCH_ARGUMENTS: [&str; 13] = [
+    "query",
+    "folder_id",
+    "include_subfolders",
+    "tags",
+    "kinds",
+    "extensions",
+    "min_rating",
+    "favourite_only",
+    "unseen_only",
+    "include_trashed",
+    "sort",
+    "offset",
+    "limit",
+];
+
+const PROPOSAL_ARGUMENTS: [&str; 5] = ["summary", "actor", "change_set_id", "created_at_ms", "ops"];
+
+/// JSON Schema catalogue advertised to MCP clients.
+///
+/// Every tool except `phoenix_propose_change_set` is read-only; the proposal tool explicitly
+/// accepts no field that would apply, commit, or otherwise mutate the library.
+pub fn list_mcp_tools() -> Vec<Value> {
+    let mut tools = vec![
+        tool_definition(
+            TOOL_STATS,
+            "Report library totals (items, folders, tags, bytes, pending AI jobs) and the current \
+             index epoch.",
+            no_argument_schema(),
+        ),
+        tool_definition(
+            TOOL_LIST_FOLDERS,
+            "List every folder with its parent, pinned state, counts, and imported metadata.",
+            no_argument_schema(),
+        ),
+        tool_definition(
+            TOOL_LIST_TAGS,
+            "List every tag with its optional tag-group membership.",
+            no_argument_schema(),
+        ),
+        tool_definition(
+            TOOL_SEARCH,
+            "Search the library with free text and structured filters. Returns one window of item \
+             summaries plus the total hit count; the temporary query handle is closed before the \
+             call returns.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Free text matched against name, annotation, URL and tags."
+                    },
+                    "folder_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": u32::MAX,
+                        "description": "Restrict results to this folder id."
+                    },
+                    "include_subfolders": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include items nested under `folder_id`."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                        "description": "Item must carry every listed tag id (AND)."
+                    },
+                    "kinds": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["image", "animated_image", "video", "other"]
+                        },
+                        "description": "Accepted media kinds (OR)."
+                    },
+                    "extensions": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "File extensions without a leading dot (OR)."
+                    },
+                    "min_rating": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": MAX_RATING,
+                        "description": "Inclusive minimum star rating."
+                    },
+                    "favourite_only": { "type": "boolean", "default": false },
+                    "unseen_only": { "type": "boolean", "default": false },
+                    "include_trashed": { "type": "boolean", "default": false },
+                    "sort": {
+                        "type": "string",
+                        "enum": ["newest", "oldest", "name", "size", "rating", "random"],
+                        "default": "newest",
+                        "description": "Result ordering."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": u32::MAX,
+                        "default": 0,
+                        "description": "Items to skip within the hit set."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SEARCH_LIMIT,
+                        "default": DEFAULT_SEARCH_LIMIT,
+                        "description": "Window size to return."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_GET_ITEM,
+            "Fetch one item by dense Suzaku id, including folders, tag assignments, palettes, and \
+             the full metadata row.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "item_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": u32::MAX,
+                        "description": "Dense Suzaku item id."
+                    }
+                },
+                "required": ["item_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_PROPOSE_CHANGE_SET,
+            "Validate a ChangeSet proposal and return it in the `Proposed` state. This call never \
+             writes to the database; the caller reviews the proposal and applies it separately.",
+            proposal_schema(),
+        ),
+        tool_definition(
+            TOOL_APPLY_CHANGE_SET,
+            "Validate and atomically apply a reversible ChangeSet (tags, folders, ratings, \
+             favourites, annotations, renames, trash/restore) directly to the library database.",
+            proposal_schema(),
+        ),
+        tool_definition(
+            TOOL_UNDO_CHANGE_SET,
+            "Undo a previously applied ChangeSet by id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "change_set_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "ChangeSet id returned by suzaku_apply_change_set."
+                    }
+                },
+                "required": ["change_set_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_LIST_COMMENTS,
+            "List an item's comments: notes on the whole item, on a region of an image (`x`, `y`, \
+             `width`, `height` in source-image pixels) or at a moment of a video (`duration`, in \
+             seconds), in Eagle's comment shape.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "integer", "minimum": 0, "maximum": u32::MAX }
+                },
+                "required": ["item_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_ADD_COMMENT,
+            "Add a comment to an item (needs Direct Control). Give a region (`x`, `y`, `width`, \
+             `height` in source-image pixels), a time (`seconds`), or neither for a note on the \
+             whole item. Undo with `suzaku_undo_change_set` and the returned `change_set_id`.",
+            comment_schema(&["item_id", "annotation"], false),
+        ),
+        tool_definition(
+            TOOL_UPDATE_COMMENT,
+            "Change a comment's text and/or its region or time (needs Direct Control); fields left \
+             out are kept. Undoable like `suzaku_add_comment`.",
+            comment_schema(&["item_id", "comment_id"], true),
+        ),
+        tool_definition(
+            TOOL_REMOVE_COMMENT,
+            "Delete one comment from an item (needs Direct Control). Undoable like \
+             `suzaku_add_comment`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                    "comment_id": { "type": "string" }
+                },
+                "required": ["item_id", "comment_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_GET_APP_STATE,
+            "Inspect live Suzaku Desktop state: active view, folder, filters, selection, viewer, \
+             loupe, theme, panels, settings, and loaded plugins.",
+            no_argument_schema(),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_NAVIGATE,
+            "Navigate Suzaku Desktop to a view or folder (`all`, `recent`, `unsorted`, `untagged`, \
+             `trash`, `duplicates`, `tags`, `back`, `forward`, `folder:<id|name>`, `smart:<id|name>`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Navigation target such as `all`, `trash`, `back`, `folder:42`, or `folder:Cosplay`."
+                    }
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_SEARCH,
+            "Set or clear the live search query in Suzaku Desktop. Supports the search DSL: \
+             `tag:<name>` / `#<name>`, `-tag:<name>` / `-#<name>`, `ext:<fmt>`, \
+             `kind:video|image|gif`, `rating:>=N|>N|<=N|<N|=N|N`, `is:fav|unseen|untagged|unsorted`, \
+             `folder:<name>`, `sort:newest|oldest|size|rating|name|random`; everything else is \
+             free text. The result echoes how the query was interpreted under `parsed`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query text with optional DSL operators (empty string clears search)."
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_SET_FILTER,
+            "Mutate live Suzaku Desktop filter criteria (tags, exclusions, rating, kinds, extensions, \
+             color bucket, orientation, favourites, unseen, include_subfolders).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "add_tags": { "type": "array", "items": { "type": "string" } },
+                    "remove_tags": { "type": "array", "items": { "type": "string" } },
+                    "exclude_tags": { "type": "array", "items": { "type": "string" } },
+                    "min_rating": { "type": ["integer", "null"], "minimum": 0, "maximum": MAX_RATING },
+                    "kinds": { "type": "array", "items": { "type": "string" } },
+                    "extensions": { "type": "array", "items": { "type": "string" } },
+                    "color": { "type": ["string", "null"] },
+                    "orientation": { "type": ["string", "null"] },
+                    "favourite_only": { "type": "boolean" },
+                    "unseen_only": { "type": "boolean" },
+                    "include_subfolders": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_CLEAR_FILTERS,
+            "Clear every active filter, search query, tag, color, orientation, and rating in Suzaku Desktop.",
+            no_argument_schema(),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_SET_SORT,
+            "Change Suzaku Desktop gallery sort key (`created`, `modified`, `name`, `size`, `rating`, `random`) and direction (`asc`/`desc`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "enum": ["created", "modified", "name", "size", "rating", "random"]
+                    },
+                    "dir": {
+                        "type": "string",
+                        "enum": ["asc", "desc"]
+                    }
+                },
+                "required": ["key"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_SET_LAYOUT,
+            "Adjust Suzaku Desktop gallery layout (`justified`, `grid`, `masonry`, `list`), column zoom, captions, and subfolder expansion.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["justified", "grid", "masonry", "list"] },
+                    "columns": { "type": "integer", "minimum": 2, "maximum": 12 },
+                    "show_captions": { "type": "boolean" },
+                    "subfolders_expanded": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_SET_THEME,
+            "Switch Suzaku Desktop between Dark and Light themes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "dark": { "type": "boolean" }
+                },
+                "required": ["dark"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_SET_PANELS,
+            "Show or hide docked Suzaku Desktop workspace panels (sidebar, inspector, assistant, filter bar).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sidebar": { "type": "boolean" },
+                    "inspector": { "type": "boolean" },
+                    "assistant": { "type": "boolean" },
+                    "filter_bar": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_SELECT_ITEMS,
+            "Drive item selection in Suzaku Desktop (`single`, `add`, `all`, `clear`, `next`, `prev`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["single", "add", "all", "clear", "next", "prev"]
+                    },
+                    "item_ids": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0, "maximum": u32::MAX }
+                    }
+                },
+                "required": ["mode"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_VIEWER_CONTROL,
+            "Control Suzaku Desktop's full-bleed Viewer (`open`, `close`, `fullscreen`, `loupe`, \
+             `loupe_zoom`, `zoom`, `fit`, `rotate`, `flip`, `slideshow`, `compare`). `rotate` and `flip` \
+             edit the open image non-destructively (saved with the item, undoable) and report an \
+             error when nothing could be edited.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["open", "close", "fullscreen", "loupe", "loupe_zoom", "zoom", "fit", "rotate", "flip", "slideshow", "compare"]
+                    },
+                    "item_id": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                    "compare_item_id": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                    "value": { "type": "number" }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_MUTATE_ITEMS,
+            "Mutate metadata, tags, folder membership, or trash state on selected or specified items in Suzaku Desktop.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "item_ids": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": u32::MAX } },
+                    "rating": { "type": "integer", "minimum": 0, "maximum": MAX_RATING },
+                    "favourite": { "type": "boolean" },
+                    "seen": { "type": "boolean" },
+                    "add_tags": { "type": "array", "items": { "type": "string" } },
+                    "remove_tags": { "type": "array", "items": { "type": "string" } },
+                    "rename": { "type": "string" },
+                    "annotation": { "type": "string" },
+                    "url": { "type": "string" },
+                    "add_folder": { "type": "string" },
+                    "trash": { "type": "boolean" },
+                    "restore": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_AUTO_TAG,
+            "Prepare a local WD3 tag review in Suzaku Desktop for selected or specified images. Saving requires review in the app.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "item_ids": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": u32::MAX } }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_SETTINGS,
+            "Open Suzaku Desktop Settings modal to a tab or update a safe persistent setting \
+             (`viewer_wheel_mode`, `viewer_preload_radius`, `loupe_shape`, `viewer_loupe_zoom`, \
+             `subfolders_expanded`, `sticky_multiselect`, `auto_tag_character_threshold`, `auto_tag_threshold`, `dark`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "open_tab": {
+                        "type": "string",
+                        "enum": ["general", "appearance", "viewer", "auto_tagging", "plugins", "mcp", "shortcuts"]
+                    },
+                    "key": { "type": "string" },
+                    "value": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_PLUGINS,
+            "List, enable, disable, or run a Suzaku Desktop plugin or plugin action.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["list", "enable", "disable", "run"] },
+                    "plugin_id": { "type": "string" },
+                    "action_id": { "type": "string" }
+                },
+                "required": ["op"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_definition(
+            TOOL_SUZAKU_RUN_ACTION,
+            "Execute any raw tagged Suzaku Desktop `AppAction` JSON payload directly.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "object",
+                        "description": "Tagged AppAction JSON object (must include `type`)."
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        ),
+    ];
+    tools.extend(crate::mcp_library::tool_definitions());
+    tools
+}
+
+/// Executes an MCP tool against daemon state (and the live Suzaku Desktop bridge for `suzaku_*` tools).
+pub fn dispatch_mcp_tool_with_state(state: &DaemonState, call: &McpToolCall) -> McpToolResult {
+    if call.name != TOOL_LIST_TOOLS {
+        let policy = read_mcp_policy(state);
+        if !policy.enabled {
+            return tool_error(
+                &call.name,
+                "disabled",
+                "MCP access is disabled in Suzaku Settings → MCP & Sync",
+            );
+        }
+    }
+    match call.name.as_str() {
+        TOOL_LIST_TOOLS => list_tools_result(),
+        TOOL_STATS | "phoenix_stats" => ok_or_error(run_stats(state, call)),
+        TOOL_LIST_FOLDERS | "phoenix_list_folders" => ok_or_error(run_list_folders(state, call)),
+        TOOL_LIST_TAGS | "phoenix_list_tags" => ok_or_error(run_list_tags(state, call)),
+        TOOL_SEARCH | "phoenix_search" => ok_or_error(run_search(state, call)),
+        TOOL_GET_ITEM | "phoenix_get_item" => ok_or_error(run_get_item(state, call)),
+        TOOL_PROPOSE_CHANGE_SET | "phoenix_propose_change_set" => {
+            ok_or_error(run_propose_change_set(call))
+        }
+        TOOL_APPLY_CHANGE_SET | "phoenix_apply_change_set" => {
+            ok_or_error(run_apply_change_set(state, call))
+        }
+        TOOL_UNDO_CHANGE_SET | "phoenix_undo_change_set" => {
+            ok_or_error(run_undo_change_set(state, call))
+        }
+        TOOL_LIST_COMMENTS => ok_or_error(run_list_comments(state, call)),
+        TOOL_ADD_COMMENT | TOOL_UPDATE_COMMENT | TOOL_REMOVE_COMMENT => ok_or_error(
+            require_full_control(state, &call.name).and_then(|()| run_write_comment(state, call)),
+        ),
+        TOOL_SUZAKU_GET_APP_STATE => ok_or_error(run_desktop_action(
+            state,
+            TOOL_SUZAKU_GET_APP_STATE,
+            json!({ "type": "get_app_state" }),
+        )),
+        TOOL_SUZAKU_NAVIGATE => ok_or_error(run_desktop_tagged(state, call, "navigate")),
+        TOOL_SUZAKU_SEARCH => ok_or_error(run_suzaku_search(state, call)),
+        TOOL_SUZAKU_SET_FILTER => ok_or_error(run_desktop_tagged(state, call, "set_filter")),
+        TOOL_SUZAKU_CLEAR_FILTERS => ok_or_error(run_desktop_action(
+            state,
+            TOOL_SUZAKU_CLEAR_FILTERS,
+            json!({ "type": "clear_filters" }),
+        )),
+        TOOL_SUZAKU_SET_SORT => ok_or_error(run_desktop_tagged(state, call, "set_sort")),
+        TOOL_SUZAKU_SET_LAYOUT => ok_or_error(run_desktop_tagged(state, call, "set_layout")),
+        TOOL_SUZAKU_SET_THEME => ok_or_error(
+            require_full_control(state, &call.name)
+                .and_then(|()| run_desktop_tagged(state, call, "set_theme")),
+        ),
+        TOOL_SUZAKU_SET_PANELS => ok_or_error(run_desktop_tagged(state, call, "set_panels")),
+        TOOL_SUZAKU_SELECT_ITEMS => ok_or_error(run_desktop_tagged(state, call, "select")),
+        TOOL_SUZAKU_VIEWER_CONTROL => ok_or_error(run_desktop_tagged(state, call, "viewer")),
+        TOOL_SUZAKU_MUTATE_ITEMS => ok_or_error(
+            require_full_control(state, &call.name)
+                .and_then(|()| run_desktop_tagged(state, call, "mutate_items")),
+        ),
+        TOOL_SUZAKU_AUTO_TAG => ok_or_error(
+            require_full_control(state, &call.name)
+                .and_then(|()| run_desktop_tagged(state, call, "auto_tag")),
+        ),
+        TOOL_SUZAKU_SETTINGS => ok_or_error(run_desktop_settings(state, call)),
+        TOOL_SUZAKU_PLUGINS => ok_or_error(
+            require_full_control(state, &call.name)
+                .and_then(|()| run_desktop_tagged(state, call, "manage_plugin")),
+        ),
+        TOOL_SUZAKU_RUN_ACTION => ok_or_error(run_desktop_raw_action(state, call)),
+        other => crate::mcp_library::dispatch(state, call).unwrap_or_else(|| {
+            tool_error(other, "unsupported", format!("unknown MCP tool `{other}`"))
+        }),
+    }
+}
+
+/// Handles one standard MCP JSON-RPC 2.0 request/notification over Streamable HTTP or stdio.
+///
+/// Returns `None` for notifications (no `id` field), or `Some(response)` for requests.
+pub fn handle_mcp_jsonrpc(state: &DaemonState, request: &Value) -> Option<Value> {
+    let id = request.get("id").cloned();
+    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // Notifications carry no `id` and expect no JSON-RPC reply.
+    if id.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+    let id = id.unwrap_or(Value::Null);
+
+    match method {
+        "initialize" => Some(jsonrpc_ok(
+            id,
+            json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": "suzaku-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "instructions": "Suzaku & live desktop MCP server. Use `suzaku_*` tools to search, inspect, and update the library database or drive the live Suzaku Desktop UI."
+            }),
+        )),
+        "ping" => Some(jsonrpc_ok(id, json!({}))),
+        "tools/list" => Some(jsonrpc_ok(id, json!({ "tools": list_mcp_tools() }))),
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(jsonrpc_err(id, -32602, "missing string `params.name`"));
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let res = dispatch_mcp_tool_with_state(
+                state,
+                &McpToolCall {
+                    name: name.to_string(),
+                    arguments,
+                },
+            );
+            let text = serde_json::to_string_pretty(&res.payload)
+                .unwrap_or_else(|_| res.payload.to_string());
+            Some(jsonrpc_ok(
+                id,
+                json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "structuredContent": res.payload,
+                    "isError": !res.ok
+                }),
+            ))
+        }
+        "resources/list" => Some(jsonrpc_ok(
+            id,
+            json!({
+                "resources": [
+                    {
+                        "uri": "suzaku://stats",
+                        "name": "Library Statistics",
+                        "description": "Item, folder, tag, byte, and index epoch totals",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "suzaku://folders",
+                        "name": "Folder Tree",
+                        "description": "Every folder with parent id, counts, and pinned status",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "suzaku://tags",
+                        "name": "Tag Catalogue",
+                        "description": "Every tag and tag-group membership",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "suzaku://desktop/state",
+                        "name": "Live Desktop State",
+                        "description": "Live Suzaku Desktop view, filters, selection, viewer, and plugins",
+                        "mimeType": "application/json"
+                    }
+                ]
+            }),
+        )),
+        "resources/read" => {
+            let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                return Some(jsonrpc_err(id, -32602, "missing string `params.uri`"));
+            };
+            let tool_name = match uri {
+                "suzaku://stats" => TOOL_STATS,
+                "suzaku://folders" => TOOL_LIST_FOLDERS,
+                "suzaku://tags" => TOOL_LIST_TAGS,
+                "suzaku://desktop/state" => TOOL_SUZAKU_GET_APP_STATE,
+                _ => {
+                    return Some(jsonrpc_err(
+                        id,
+                        -32002,
+                        &format!("unknown resource URI `{uri}`"),
+                    ));
+                }
+            };
+            let res = dispatch_mcp_tool_with_state(
+                state,
+                &McpToolCall {
+                    name: tool_name.to_string(),
+                    arguments: json!({}),
+                },
+            );
+            let text = serde_json::to_string_pretty(&res.payload)
+                .unwrap_or_else(|_| res.payload.to_string());
+            Some(jsonrpc_ok(
+                id,
+                json!({
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": text
+                    }]
+                }),
+            ))
+        }
+        other => Some(jsonrpc_err(
+            id,
+            -32601,
+            &format!("unsupported MCP method `{other}`"),
+        )),
+    }
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+fn jsonrpc_err(id: Value, code: i32, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+/// Stateless dispatch kept for callers that only need the catalogue.
+///
+/// `list_tools` works without daemon state; any library tool returns a structured `unsupported`
+/// error pointing at [`dispatch_mcp_tool_with_state`].
+pub fn dispatch_mcp_tool(call: &McpToolCall) -> McpToolResult {
+    if call.name == TOOL_LIST_TOOLS {
+        return list_tools_result();
+    }
+    McpToolResult {
+        ok: false,
+        payload: json!({
+            "error": "unsupported",
+            "tool": call.name,
+            "detail": "tool requires daemon state; use dispatch_mcp_tool_with_state",
+        }),
+    }
+}
+
+fn list_tools_result() -> McpToolResult {
+    McpToolResult {
+        ok: true,
+        payload: json!({ "tools": list_mcp_tools() }),
+    }
+}
+
+fn run_stats(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_no_arguments()?;
+
+    let stats = match rpc_request(state, TOOL_STATS, RpcRequest::GetStats)? {
+        RpcResponse::Stats(stats) => stats,
+        _ => return Err(unexpected_response(TOOL_STATS, "library stats")),
+    };
+    Ok(json!({ "stats": serialize(TOOL_STATS, "library stats", &stats)? }))
+}
+
+fn run_list_folders(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_no_arguments()?;
+
+    let mut folders = match rpc_request(state, TOOL_LIST_FOLDERS, RpcRequest::ListFolders)? {
+        RpcResponse::Folders(folders) => folders,
+        _ => return Err(unexpected_response(TOOL_LIST_FOLDERS, "folder list")),
+    };
+    let locked_set = {
+        let db =
+            crate::api::read_db(state).map_err(|err| comment_api_error(TOOL_LIST_FOLDERS, err))?;
+        state
+            .locked_folder_set_for(&db, None)
+            .map_err(|err| tool_error(TOOL_LIST_FOLDERS, "storage", err.to_string()))?
+    };
+    for folder in &mut folders {
+        if locked_set.contains(&folder.id) {
+            folder.item_count = 0;
+            folder.unseen_count = 0;
+            folder.cover_item_id = None;
+        }
+        // Never expose raw `eagle_extra_json` (which stores Eagle password verifiers) over MCP.
+        folder.eagle_extra_json = None;
+    }
+    let count = folders.len();
+    Ok(json!({
+        "folders": serialize(TOOL_LIST_FOLDERS, "folder list", &folders)?,
+        "count": count,
+    }))
+}
+
+fn run_list_tags(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_no_arguments()?;
+
+    let tags = match rpc_request(state, TOOL_LIST_TAGS, RpcRequest::ListTags)? {
+        RpcResponse::Tags(tags) => tags,
+        _ => return Err(unexpected_response(TOOL_LIST_TAGS, "tag list")),
+    };
+    let count = tags.len();
+    Ok(json!({
+        "tags": serialize(TOOL_LIST_TAGS, "tag list", &tags)?,
+        "count": count,
+    }))
+}
+
+fn run_search(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let (query, offset, limit) = search_query(TOOL_SEARCH, &call.arguments)?;
+
+    let handle = match rpc_request(state, TOOL_SEARCH, RpcRequest::OpenQuery { query })? {
+        RpcResponse::QueryOpened { handle, .. } => handle,
+        _ => return Err(unexpected_response(TOOL_SEARCH, "opened query")),
+    };
+
+    let window = rpc_request(
+        state,
+        TOOL_SEARCH,
+        RpcRequest::FetchWindow(WindowRequest {
+            handle,
+            offset,
+            limit,
+        }),
+    );
+    // Read-only tools must not leak the bounded snapshot cache: close the temporary handle on
+    // both the success and the error path, then surface the fetch result.
+    state.handle_rpc(RpcRequest::CloseQuery { handle });
+
+    let window = match window? {
+        RpcResponse::Window(window) => window,
+        _ => return Err(unexpected_response(TOOL_SEARCH, "query window")),
+    };
+    Ok(json!({
+        "items": serialize(TOOL_SEARCH, "search window", &window.items)?,
+        "total_count": window.total_count,
+        "epoch": window.epoch,
+        "offset": window.offset,
+        "limit": limit,
+    }))
+}
+
+fn run_get_item(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_only(&["item_id"])?;
+    let item_id = args.required_u32("item_id")?;
+    {
+        let db = crate::api::read_db(state).map_err(|err| comment_api_error(TOOL_GET_ITEM, err))?;
+        crate::api::ensure_item_unlocked(state, &db, None, ItemId(item_id))
+            .map_err(|err| comment_api_error(TOOL_GET_ITEM, err))?;
+    }
+
+    let item = match rpc_request(
+        state,
+        TOOL_GET_ITEM,
+        RpcRequest::GetItem {
+            id: ItemId(item_id),
+        },
+    )? {
+        RpcResponse::Item(item) => item,
+        _ => return Err(unexpected_response(TOOL_GET_ITEM, "single item")),
+    };
+    Ok(json!({ "item": serialize(TOOL_GET_ITEM, "item", &item)? }))
+}
+
+fn run_propose_change_set(call: &McpToolCall) -> ToolOutcome {
+    // Deliberately state-free: a proposal is data for the caller to review without mutating the DB.
+    let change_set = proposal_from_call(&call.name, &call.arguments)?;
+    let summary = summarize_change_set(&change_set);
+    Ok(json!({
+        "state": serialize(TOOL_PROPOSE_CHANGE_SET, "change set state", &change_set.state)?,
+        "applied": false,
+        "change_set": serialize(TOOL_PROPOSE_CHANGE_SET, "change set", &change_set)?,
+        "summary": serialize(TOOL_PROPOSE_CHANGE_SET, "change set summary", &summary)?,
+    }))
+}
+
+fn run_apply_change_set(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let policy = read_mcp_policy(state);
+    if !policy.full_control {
+        return Err(tool_error(
+            TOOL_APPLY_CHANGE_SET,
+            "forbidden",
+            "Direct MCP writes require `Full Control` in Suzaku Settings → MCP & Sync; use `suzaku_propose_change_set` instead.",
+        ));
+    }
+    crate::api::require_writable(state)
+        .map_err(|err| comment_api_error(TOOL_APPLY_CHANGE_SET, err))?;
+    let mut change_set = proposal_from_call(&call.name, &call.arguments)?;
+    {
+        let db = crate::api::read_db(state)
+            .map_err(|err| comment_api_error(TOOL_APPLY_CHANGE_SET, err))?;
+        let locked_folders = state
+            .locked_folder_set_for(&db, None)
+            .map_err(|err| tool_error(TOOL_APPLY_CHANGE_SET, "storage", err.to_string()))?;
+        if !locked_folders.is_empty() {
+            let mut item_ids = Vec::with_capacity(change_set.ops.len());
+            for op in &change_set.ops {
+                let (item_id, folder_opt) = match op {
+                    ChangeOp::AddTag { item_id, .. }
+                    | ChangeOp::RemoveTag { item_id, .. }
+                    | ChangeOp::AcceptSuggestedTag { item_id, .. }
+                    | ChangeOp::SetRating { item_id, .. }
+                    | ChangeOp::SetContentRating { item_id, .. }
+                    | ChangeOp::SetFavourite { item_id, .. }
+                    | ChangeOp::SetSeen { item_id, .. }
+                    | ChangeOp::SetAnnotation { item_id, .. }
+                    | ChangeOp::RenameItem { item_id, .. }
+                    | ChangeOp::MoveToTrash { item_id }
+                    | ChangeOp::RestoreFromTrash { item_id }
+                    | ChangeOp::DeleteComment { item_id, .. } => (*item_id, None),
+                    ChangeOp::UpsertComment { comment } => (comment.item_id, None),
+                    ChangeOp::AddToFolder { item_id, folder_id }
+                    | ChangeOp::RemoveFromFolder { item_id, folder_id } => {
+                        (*item_id, Some(*folder_id))
+                    }
+                };
+                if let Some(fid) = folder_opt
+                    && locked_folders.contains(&fid)
+                {
+                    return Err(tool_error(
+                        TOOL_APPLY_CHANGE_SET,
+                        "forbidden",
+                        crate::api::FORBID_LOCKED_FOLDER,
+                    ));
+                }
+                item_ids.push(item_id);
+            }
+            crate::api::ensure_items_unlocked(state, &db, None, &item_ids)
+                .map_err(|err| comment_api_error(TOOL_APPLY_CHANGE_SET, err))?;
+        }
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    if change_set.id.0 == 0 {
+        change_set.id = allocate_mcp_change_set_id(now_ms);
+    }
+    if change_set.created_at_ms == 0 {
+        change_set.created_at_ms = now_ms;
+    }
+    let summary = summarize_change_set(&change_set);
+    let applied = match rpc_request(
+        state,
+        TOOL_APPLY_CHANGE_SET,
+        RpcRequest::ApplyChangeSet { change_set },
+    )? {
+        RpcResponse::ChangeSetApplied {
+            id,
+            epoch,
+            applied_ops,
+        } => json!({
+            "applied": true,
+            "change_set_id": id.0,
+            "epoch": epoch,
+            "applied_ops": applied_ops,
+            "summary": serialize(TOOL_APPLY_CHANGE_SET, "change set summary", &summary)?,
+        }),
+        _ => {
+            return Err(unexpected_response(
+                TOOL_APPLY_CHANGE_SET,
+                "change set applied",
+            ));
+        }
+    };
+    Ok(applied)
+}
+
+fn run_undo_change_set(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let policy = read_mcp_policy(state);
+    if !policy.full_control {
+        return Err(tool_error(
+            TOOL_UNDO_CHANGE_SET,
+            "forbidden",
+            "Direct MCP undo requires `Full Control` in Suzaku Settings → MCP & Sync.",
+        ));
+    }
+    crate::api::require_writable(state)
+        .map_err(|err| comment_api_error(TOOL_UNDO_CHANGE_SET, err))?;
+    let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_only(&["change_set_id"])?;
+    let id = args.optional_u64("change_set_id")?.ok_or_else(|| {
+        field_error(
+            TOOL_UNDO_CHANGE_SET,
+            "change_set_id",
+            "`change_set_id` is required",
+        )
+    })?;
+    if id == 0 {
+        return Err(field_error(
+            TOOL_UNDO_CHANGE_SET,
+            "change_set_id",
+            "`change_set_id` must be >= 1",
+        ));
+    }
+    match state.undo_change_set_for_session(ChangeSetId(id), None, None) {
+        Ok(RpcResponse::ChangeSetUndone {
+            id,
+            epoch,
+            undone_ops,
+        }) => Ok(json!({
+            "undone": true,
+            "change_set_id": id.0,
+            "epoch": epoch,
+            "undone_ops": undone_ops,
+        })),
+        Ok(_) => Err(unexpected_response(
+            TOOL_UNDO_CHANGE_SET,
+            "change set undone",
+        )),
+        Err(phoenix_core::PhoenixError::Unauthorized(detail)) => {
+            Err(tool_error(TOOL_UNDO_CHANGE_SET, "forbidden", detail))
+        }
+        Err(phoenix_core::PhoenixError::ReadOnly(detail)) => {
+            Err(tool_error(TOOL_UNDO_CHANGE_SET, "read_only", detail))
+        }
+        Err(phoenix_core::PhoenixError::NotFound(detail)) => {
+            Err(tool_error(TOOL_UNDO_CHANGE_SET, "not_found", detail))
+        }
+        Err(phoenix_core::PhoenixError::InvalidInput(detail)) => Err(tool_error(
+            TOOL_UNDO_CHANGE_SET,
+            "invalid_arguments",
+            detail,
+        )),
+        Err(err) => Err(tool_error(TOOL_UNDO_CHANGE_SET, "storage", err.to_string())),
+    }
+}
+
+fn comment_schema(required: &[&str], with_id: bool) -> Value {
+    let mut properties = json!({
+        "item_id": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+        "annotation": { "type": "string", "description": "The comment text." },
+        "kind": { "type": "string", "enum": ["item", "region", "time"] },
+        "x": { "type": "number", "minimum": 0 },
+        "y": { "type": "number", "minimum": 0 },
+        "width": { "type": "number", "exclusiveMinimum": 0 },
+        "height": { "type": "number", "exclusiveMinimum": 0 },
+        "seconds": { "type": "number", "minimum": 0 }
+    });
+    if with_id {
+        properties["comment_id"] = json!({ "type": "string" });
+    }
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
+const COMMENT_ARGUMENTS: [&str; 9] = [
+    "item_id",
+    "comment_id",
+    "annotation",
+    "kind",
+    "x",
+    "y",
+    "width",
+    "height",
+    "seconds",
+];
+
+/// Actor stamped on comment change sets written over MCP.
+const MCP_COMMENT_ACTOR: &str = "mcp";
+
+fn comment_api_error(tool: &str, error: crate::api::ApiError) -> McpToolResult {
+    tool_error(tool, crate::comment_api::error_code(&error), error.message)
+}
+
+fn run_list_comments(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_only(&["item_id"])?;
+    let item_id = args.required_u32("item_id")?;
+    let mut listed = crate::comment_api::list(state, ItemId(item_id))
+        .map_err(|error| comment_api_error(TOOL_LIST_COMMENTS, error))?;
+    let count = listed["comments"].as_array().map_or(0, Vec::len);
+    listed["count"] = json!(count);
+    Ok(listed)
+}
+
+fn run_write_comment(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let tool = call.name.as_str();
+    let mut args = ToolArgs::parse(tool, &call.arguments)?;
+    let allowed = if tool == TOOL_REMOVE_COMMENT {
+        &COMMENT_ARGUMENTS[..2]
+    } else {
+        &COMMENT_ARGUMENTS[..]
+    };
+    args.ensure_only(allowed)?;
+    if tool == TOOL_ADD_COMMENT && args.map.contains_key("comment_id") {
+        return Err(field_error(
+            tool,
+            "comment_id",
+            "unknown argument `comment_id`: a new comment gets a fresh id",
+        ));
+    }
+    let item_id = ItemId(args.required_u32("item_id")?);
+    // The comment layer reads Eagle's field names.
+    let mut body = std::mem::take(&mut args.map);
+    if let Some(id) = body.remove("comment_id") {
+        body.insert("commentId".into(), id);
+    }
+    let outcome = match tool {
+        TOOL_ADD_COMMENT => crate::comment_api::add(state, MCP_COMMENT_ACTOR, item_id, &body),
+        TOOL_UPDATE_COMMENT => crate::comment_api::update(state, MCP_COMMENT_ACTOR, item_id, &body),
+        _ => crate::comment_api::remove(state, MCP_COMMENT_ACTOR, item_id, &body),
+    };
+    let mut payload = outcome.map_err(|error| comment_api_error(tool, error))?;
+    // MCP payloads use snake_case for the undo handle, as `suzaku_apply_change_set` does.
+    if let Some(id) = payload
+        .as_object_mut()
+        .and_then(|map| map.remove("changeSetId"))
+    {
+        payload["change_set_id"] = id;
+    }
+    Ok(payload)
+}
+
+/// Defense-in-depth MCP-strict folder-lock check before forwarding a desktop bridge action:
+/// rejects explicit locked item IDs and protected folder targets at the daemon boundary in
+/// addition to Suzaku Desktop's own `app_control` enforcement.
+fn enforce_mcp_desktop_action_locks(
+    state: &DaemonState,
+    tool: &str,
+    action: &Value,
+) -> Result<(), McpToolResult> {
+    let Some(obj) = action.as_object() else {
+        return Ok(());
+    };
+    let db = crate::api::read_db(state).map_err(|err| comment_api_error(tool, err))?;
+    let locked_folders = state
+        .locked_folder_set_for(&db, None)
+        .map_err(|err| tool_error(tool, "storage", err.to_string()))?;
+    if locked_folders.is_empty() {
+        return Ok(());
+    }
+    let resolve_folder_for_lock = |raw: &str| -> Result<Option<FolderId>, McpToolResult> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Some(id) = crate::api::resolve_folder_id(&db, trimmed)
+            .map_err(|err| comment_api_error(tool, err))?
+        {
+            return Ok(Some(FolderId(id)));
+        }
+        let needle = trimmed.to_ascii_lowercase();
+        let mut stmt = db
+            .conn()
+            .prepare_cached("SELECT id, name FROM folders")
+            .map_err(|e| tool_error(tool, "storage", format!("scan folders: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| tool_error(tool, "storage", format!("query folders: {e}")))?;
+        let mut partial = None;
+        for row in rows {
+            let (id, name) =
+                row.map_err(|e| tool_error(tool, "storage", format!("read folder: {e}")))?;
+            let lower = name.to_ascii_lowercase();
+            if lower == needle {
+                return Ok(Some(FolderId(id)));
+            }
+            if partial.is_none() && lower.contains(&needle) {
+                partial = Some(FolderId(id));
+            }
+        }
+        Ok(partial)
+    };
+
+    let mut check_items: Vec<ItemId> = Vec::new();
+    let collect_u32 = |val: &Value, out: &mut Vec<ItemId>| {
+        if let Some(id) = val.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            out.push(ItemId(id));
+        }
+    };
+    if let Some(arr) = obj.get("item_ids").and_then(Value::as_array) {
+        for v in arr {
+            collect_u32(v, &mut check_items);
+        }
+    }
+    if let Some(v) = obj.get("item_id") {
+        collect_u32(v, &mut check_items);
+    }
+    if let Some(v) = obj.get("compare_item_id") {
+        collect_u32(v, &mut check_items);
+    }
+    if !check_items.is_empty() {
+        crate::api::ensure_items_unlocked(state, &db, None, &check_items)
+            .map_err(|err| comment_api_error(tool, err))?;
+    }
+
+    let action_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    if action_type == "mutate_items"
+        && let Some(folder_str) = obj.get("add_folder").and_then(Value::as_str)
+        && let Some(fid) = resolve_folder_for_lock(folder_str)?
+        && locked_folders.contains(&fid)
+    {
+        return Err(tool_error(
+            tool,
+            "forbidden",
+            crate::api::FORBID_LOCKED_FOLDER,
+        ));
+    }
+    if action_type == "navigate"
+        && let Some(target) = obj.get("target").and_then(Value::as_str)
+    {
+        let t = target.trim();
+        let lower = t.to_ascii_lowercase();
+        let is_builtin = matches!(
+            lower.as_str(),
+            "all"
+                | "all_items"
+                | "all items"
+                | "root"
+                | "home"
+                | "recent"
+                | "unsorted"
+                | "untagged"
+                | "trash"
+                | "duplicates"
+                | "tags"
+                | "all_tags"
+                | "back"
+                | "forward"
+        ) || lower.starts_with("smart:");
+        if !is_builtin {
+            let folder_query = t
+                .strip_prefix("folder:")
+                .or_else(|| t.strip_prefix("FOLDER:"))
+                .unwrap_or(t);
+            if let Some(fid) = resolve_folder_for_lock(folder_query)?
+                && locked_folders.contains(&fid)
+            {
+                return Err(tool_error(
+                    tool,
+                    "forbidden",
+                    crate::api::FORBID_LOCKED_FOLDER,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_desktop_action(state: &DaemonState, tool: &str, action: Value) -> ToolOutcome {
+    enforce_mcp_desktop_action_locks(state, tool, &action)?;
+    match state
+        .desktop_bridge
+        .enqueue_and_wait(action, DESKTOP_BRIDGE_TIMEOUT)
+    {
+        Ok(result) => Ok(result),
+        Err(detail) => Err(tool_error(tool, "desktop_unavailable", detail)),
+    }
+}
+
+fn run_desktop_tagged(state: &DaemonState, call: &McpToolCall, action_type: &str) -> ToolOutcome {
+    let mut obj = match &call.arguments {
+        Value::Object(map) => map.clone(),
+        Value::Null => Map::new(),
+        _ => {
+            return Err(tool_error(
+                &call.name,
+                "invalid_arguments",
+                "tool arguments must be a JSON object",
+            ));
+        }
+    };
+    obj.insert("type".to_string(), Value::String(action_type.to_string()));
+    run_desktop_action(state, &call.name, Value::Object(obj))
+}
+
+/// `suzaku_search`: interprets the query with the shared DSL parser (the same lenient parse
+/// Suzaku Desktop applies to its search box), forwards it, and echoes the interpretation.
+fn run_suzaku_search(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_only(&["query"])?;
+    let query = args.required_string("query")?;
+    let parsed = parsed_query_json(&ParsedQuery::parse_lenient(&query));
+    let result = run_desktop_action(
+        state,
+        TOOL_SUZAKU_SEARCH,
+        json!({ "type": "set_search", "query": query }),
+    )?;
+    Ok(match result {
+        Value::Object(mut map) => {
+            map.insert("parsed".to_string(), parsed);
+            Value::Object(map)
+        }
+        other => json!({ "result": other, "parsed": parsed }),
+    })
+}
+
+/// JSON echo of a parsed search string: the operators applied structurally and the residual
+/// free text sent to full-text search.
+fn parsed_query_json(parsed: &ParsedQuery) -> Value {
+    let sort = parsed.sort.map(|(key, dir)| {
+        let key = match key {
+            SortKey::CreatedAt => "created",
+            SortKey::ModifiedAt => "modified",
+            SortKey::Name => "name",
+            SortKey::SizeBytes => "size",
+            SortKey::Rating => "rating",
+            SortKey::Random(_) => "random",
+            SortKey::ManualFolderOrder => "manual",
+        };
+        let dir = match dir {
+            SortDir::Asc => "asc",
+            SortDir::Desc => "desc",
+        };
+        json!({ "key": key, "dir": dir })
+    });
+    json!({
+        "include_tags": parsed.include_tags,
+        "exclude_tags": parsed.exclude_tags,
+        "extensions": parsed.extensions,
+        "kinds": parsed.kinds.iter().map(|kind| kind.as_str()).collect::<Vec<_>>(),
+        "min_rating": parsed.min_rating,
+        "max_rating": parsed.max_rating,
+        "favourite_only": parsed.favourite_only,
+        "unseen_only": parsed.unseen_only,
+        "untagged_only": parsed.untagged_only,
+        "unsorted_only": parsed.unsorted_only,
+        "shape": parsed.shape,
+        "after_ms": parsed.effective_after_ms(),
+        "before_ms": parsed.before_ms,
+        "folder": parsed.folder,
+        "sort": sort,
+        "text": parsed.text,
+    })
+}
+
+/// Refuses a desktop tool that always writes (items, theme, settings, plugins, tag reviews)
+/// unless the user's settings allow Direct Control. Suzaku Desktop enforces the same policy; this
+/// answers at once (even with the desktop closed) and follows the file as it is now.
+pub(crate) fn require_full_control(state: &DaemonState, tool: &str) -> Result<(), McpToolResult> {
+    if read_mcp_policy(state).full_control {
+        return Ok(());
+    }
+    Err(tool_error(
+        tool,
+        "forbidden",
+        "This tool changes Suzaku and requires `Direct Control` in Settings → MCP & Sync.",
+    ))
+}
+
+fn run_desktop_settings(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let obj = call.arguments.as_object().cloned().unwrap_or_default();
+    if let (Some(key), Some(value)) = (
+        obj.get("key").and_then(Value::as_str),
+        obj.get("value").and_then(Value::as_str),
+    ) {
+        require_full_control(state, TOOL_SUZAKU_SETTINGS)?;
+        return run_desktop_action(
+            state,
+            TOOL_SUZAKU_SETTINGS,
+            json!({
+                "type": "update_setting",
+                "key": key,
+                "value": value,
+            }),
+        );
+    }
+    let tab = obj.get("open_tab").and_then(Value::as_str);
+    run_desktop_action(
+        state,
+        TOOL_SUZAKU_SETTINGS,
+        json!({
+            "type": "open_settings",
+            "tab": tab,
+        }),
+    )
+}
+
+fn run_desktop_raw_action(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let Some(action) = call.arguments.get("action").filter(|v| v.is_object()) else {
+        return Err(field_error(
+            TOOL_SUZAKU_RUN_ACTION,
+            "action",
+            "`action` must be a tagged AppAction JSON object",
+        ));
+    };
+    run_desktop_action(state, TOOL_SUZAKU_RUN_ACTION, action.clone())
+}
+
+/// Parses and validates `phoenix_search` arguments into a [`Query`] plus the requested window.
+fn search_query(tool: &str, arguments: &Value) -> Result<(Query, u32, u32), McpToolResult> {
+    let mut args = ToolArgs::parse(tool, arguments)?;
+    args.ensure_only(&SEARCH_ARGUMENTS)?;
+
+    let text_query = match args.optional_string("query")? {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(field_error(tool, "query", "`query` must not be empty"));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let folder_id = args.optional_u32("folder_id")?.map(FolderId);
+    let include_subfolders = args.optional_bool("include_subfolders")?.unwrap_or(false);
+
+    let tags: Vec<TagPredicate> = args
+        .optional_u32_array("tags")?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| TagPredicate::Has(TagId(id)))
+        .collect();
+
+    let kinds_raw = args.optional_string_array("kinds")?.unwrap_or_default();
+    let mut kinds = Vec::with_capacity(kinds_raw.len());
+    for (index, raw) in kinds_raw.iter().enumerate() {
+        let kind = MediaKind::from_canonical_str(raw).ok_or_else(|| {
+            field_error(
+                tool,
+                format!("kinds[{index}]"),
+                format!("unknown media kind `{raw}`"),
+            )
+        })?;
+        kinds.push(kind);
+    }
+
+    let extensions_raw = args
+        .optional_string_array("extensions")?
+        .unwrap_or_default();
+    let mut extensions = Vec::with_capacity(extensions_raw.len());
+    for (index, raw) in extensions_raw.iter().enumerate() {
+        let ext = normalize_ext(raw);
+        if ext.is_empty() {
+            return Err(field_error(
+                tool,
+                format!("extensions[{index}]"),
+                "extension must not be empty",
+            ));
+        }
+        extensions.push(ext);
+    }
+
+    let min_rating = match args.optional_u32("min_rating")? {
+        Some(rating) if rating > u32::from(MAX_RATING) => {
+            return Err(field_error(
+                tool,
+                "min_rating",
+                format!("`min_rating` must be between 0 and {MAX_RATING}"),
+            ));
+        }
+        rating => rating.map(|rating| rating as u8),
+    };
+
+    let favourite_only = args.optional_bool("favourite_only")?.unwrap_or(false);
+    let unseen_only = args.optional_bool("unseen_only")?.unwrap_or(false);
+    let include_trashed = args.optional_bool("include_trashed")?.unwrap_or(false);
+
+    let sort = args
+        .optional_string("sort")?
+        .unwrap_or_else(|| "newest".to_string());
+    let (sort_key, sort_dir) = sort_from_arg(&sort, text_query.as_deref())
+        .ok_or_else(|| field_error(tool, "sort", format!("unknown sort order `{sort}`")))?;
+
+    let offset = args.optional_u32("offset")?.unwrap_or(0);
+    let limit = args.optional_u32("limit")?.unwrap_or(DEFAULT_SEARCH_LIMIT);
+    if limit == 0 || limit > MAX_SEARCH_LIMIT {
+        return Err(field_error(
+            tool,
+            "limit",
+            format!("`limit` must be between 1 and {MAX_SEARCH_LIMIT}"),
+        ));
+    }
+
+    let query = Query {
+        filter: Filter {
+            folder_id,
+            include_subfolders,
+            tags,
+            kinds,
+            extensions,
+            min_rating,
+            favourite_only,
+            unseen_only,
+            include_trashed,
+            text_query,
+            ..Filter::default()
+        },
+        sort_key,
+        sort_dir,
+    };
+    Ok((query, offset, limit))
+}
+
+/// Parses and validates `phoenix_propose_change_set` arguments into an unapplied proposal.
+fn proposal_from_call(tool: &str, arguments: &Value) -> Result<ChangeSet, McpToolResult> {
+    let mut args = ToolArgs::parse(tool, arguments)?;
+    args.ensure_only(&PROPOSAL_ARGUMENTS)?;
+
+    let summary = args.required_string("summary")?;
+    let summary = summary.trim();
+    if summary.is_empty() {
+        return Err(field_error(tool, "summary", "`summary` must not be empty"));
+    }
+
+    let actor = match args.optional_string("actor")? {
+        Some(actor) => {
+            let actor = actor.trim();
+            if actor.is_empty() {
+                return Err(field_error(tool, "actor", "`actor` must not be empty"));
+            }
+            actor.to_string()
+        }
+        None => "mcp".to_string(),
+    };
+    let id = args.optional_u64("change_set_id")?.unwrap_or(0);
+    let created_at_ms = args.optional_i64("created_at_ms")?.unwrap_or(0);
+
+    let ops_value = args.required_array("ops")?;
+    if ops_value.is_empty() {
+        return Err(field_error(
+            tool,
+            "ops",
+            "`ops` must contain at least one operation",
+        ));
+    }
+    let ops: Vec<ChangeOp> = serde_json::from_value(Value::Array(ops_value))
+        .map_err(|error| field_error(tool, "ops", format!("invalid change operation: {error}")))?;
+
+    let change_set = ChangeSet {
+        id: ChangeSetId(id),
+        summary: summary.to_string(),
+        actor,
+        created_at_ms,
+        state: ChangeSetState::Proposed,
+        ops,
+    };
+    validate_change_set(&change_set)
+        .map_err(|error| field_error(tool, "ops", error.to_string()))?;
+    Ok(change_set)
+}
+
+/// Maps the `sort` enum onto `(SortKey, SortDir)`; `random` seeds from the query text so the same
+/// call keeps a stable order.
+fn sort_from_arg(raw: &str, seed_source: Option<&str>) -> Option<(SortKey, SortDir)> {
+    let order = match raw {
+        "newest" => (SortKey::CreatedAt, SortDir::Desc),
+        "oldest" => (SortKey::CreatedAt, SortDir::Asc),
+        "name" => (SortKey::Name, SortDir::Asc),
+        "size" => (SortKey::SizeBytes, SortDir::Desc),
+        "rating" => (SortKey::Rating, SortDir::Desc),
+        "random" => {
+            let mut hasher = DefaultHasher::new();
+            seed_source.unwrap_or_default().hash(&mut hasher);
+            (SortKey::Random(hasher.finish()), SortDir::Desc)
+        }
+        _ => return None,
+    };
+    Some(order)
+}
+
+/// Outcome of a tool handler: a successful payload or a fully-formed MCP error.
+type ToolOutcome = Result<Value, McpToolResult>;
+
+fn ok_or_error(outcome: ToolOutcome) -> McpToolResult {
+    match outcome {
+        Ok(payload) => McpToolResult { ok: true, payload },
+        Err(error) => error,
+    }
+}
+
+fn rpc_request(
+    state: &DaemonState,
+    tool: &str,
+    request: RpcRequest,
+) -> Result<RpcResponse, McpToolResult> {
+    match state.handle_rpc(request) {
+        RpcResponse::Error { code, message } => Err(tool_error(tool, &code, message)),
+        response => Ok(response),
+    }
+}
+
+fn serialize<T: serde::Serialize>(
+    tool: &str,
+    what: &str,
+    value: &T,
+) -> Result<Value, McpToolResult> {
+    serde_json::to_value(value)
+        .map_err(|error| tool_error(tool, "internal", format!("serialize {what}: {error}")))
+}
+
+fn unexpected_response(tool: &str, expected: &str) -> McpToolResult {
+    tool_error(
+        tool,
+        "internal",
+        format!("daemon returned an unexpected response; expected {expected}"),
+    )
+}
+
+pub(crate) fn tool_error(tool: &str, code: &str, message: impl Into<String>) -> McpToolResult {
+    McpToolResult {
+        ok: false,
+        payload: json!({
+            "error": code,
+            "tool": tool,
+            "message": message.into(),
+        }),
+    }
+}
+
+fn field_error(tool: &str, field: impl Into<String>, message: impl Into<String>) -> McpToolResult {
+    McpToolResult {
+        ok: false,
+        payload: json!({
+            "error": "invalid_input",
+            "tool": tool,
+            "field": field.into(),
+            "message": message.into(),
+        }),
+    }
+}
+
+/// Strict, typed view over one tool call's arguments.
+///
+/// Unknown keys are rejected by [`Self::ensure_only`], getters reject wrong JSON types, and every
+/// failure carries the offending field name in the MCP error payload.
+struct ToolArgs {
+    tool: String,
+    map: Map<String, Value>,
+}
+
+impl ToolArgs {
+    fn parse(tool: &str, arguments: &Value) -> Result<Self, McpToolResult> {
+        match arguments {
+            Value::Object(map) => Ok(Self {
+                tool: tool.to_string(),
+                map: map.clone(),
+            }),
+            Value::Null => Ok(Self {
+                tool: tool.to_string(),
+                map: Map::new(),
+            }),
+            _ => Err(tool_error(
+                tool,
+                "invalid_input",
+                "arguments must be a JSON object",
+            )),
+        }
+    }
+
+    fn ensure_no_arguments(mut self) -> Result<(), McpToolResult> {
+        self.ensure_only(&[])
+    }
+
+    fn ensure_only(&mut self, allowed: &[&str]) -> Result<(), McpToolResult> {
+        if let Some(unknown) = self
+            .map
+            .keys()
+            .find(|key| !allowed.contains(&key.as_str()))
+            .cloned()
+        {
+            return Err(field_error(
+                &self.tool,
+                unknown.clone(),
+                format!("unknown argument `{unknown}`"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn optional_string(&mut self, key: &str) -> Result<Option<String>, McpToolResult> {
+        match self.map.remove(key) {
+            Some(Value::String(value)) => Ok(Some(value)),
+            Some(Value::Null) | None => Ok(None),
+            Some(_) => Err(field_error(
+                &self.tool,
+                key,
+                format!("argument `{key}` must be a string"),
+            )),
+        }
+    }
+
+    fn required_string(&mut self, key: &str) -> Result<String, McpToolResult> {
+        self.optional_string(key)?.ok_or_else(|| {
+            field_error(
+                &self.tool,
+                key,
+                format!("missing required argument `{key}`"),
+            )
+        })
+    }
+
+    fn optional_bool(&mut self, key: &str) -> Result<Option<bool>, McpToolResult> {
+        match self.map.remove(key) {
+            Some(Value::Bool(value)) => Ok(Some(value)),
+            Some(Value::Null) | None => Ok(None),
+            Some(_) => Err(field_error(
+                &self.tool,
+                key,
+                format!("argument `{key}` must be a boolean"),
+            )),
+        }
+    }
+
+    fn optional_u32(&mut self, key: &str) -> Result<Option<u32>, McpToolResult> {
+        match self.map.remove(key) {
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .map(Some)
+                .ok_or_else(|| {
+                    field_error(
+                        &self.tool,
+                        key,
+                        format!("argument `{key}` must be a non-negative integer that fits in u32"),
+                    )
+                }),
+            Some(Value::Null) | None => Ok(None),
+            Some(_) => Err(field_error(
+                &self.tool,
+                key,
+                format!("argument `{key}` must be a non-negative integer that fits in u32"),
+            )),
+        }
+    }
+
+    fn required_u32(&mut self, key: &str) -> Result<u32, McpToolResult> {
+        self.optional_u32(key)?.ok_or_else(|| {
+            field_error(
+                &self.tool,
+                key,
+                format!("missing required argument `{key}`"),
+            )
+        })
+    }
+
+    fn optional_u64(&mut self, key: &str) -> Result<Option<u64>, McpToolResult> {
+        match self.map.remove(key) {
+            Some(Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
+                field_error(
+                    &self.tool,
+                    key,
+                    format!("argument `{key}` must be a non-negative integer"),
+                )
+            }),
+            Some(Value::Null) | None => Ok(None),
+            Some(_) => Err(field_error(
+                &self.tool,
+                key,
+                format!("argument `{key}` must be a non-negative integer"),
+            )),
+        }
+    }
+
+    fn optional_i64(&mut self, key: &str) -> Result<Option<i64>, McpToolResult> {
+        match self.map.remove(key) {
+            Some(Value::Number(number)) => number.as_i64().map(Some).ok_or_else(|| {
+                field_error(
+                    &self.tool,
+                    key,
+                    format!("argument `{key}` must be an integer"),
+                )
+            }),
+            Some(Value::Null) | None => Ok(None),
+            Some(_) => Err(field_error(
+                &self.tool,
+                key,
+                format!("argument `{key}` must be an integer"),
+            )),
+        }
+    }
+
+    fn optional_array(&mut self, key: &str) -> Result<Option<Vec<Value>>, McpToolResult> {
+        match self.map.remove(key) {
+            Some(Value::Array(values)) => Ok(Some(values)),
+            Some(Value::Null) | None => Ok(None),
+            Some(_) => Err(field_error(
+                &self.tool,
+                key,
+                format!("argument `{key}` must be an array"),
+            )),
+        }
+    }
+
+    fn required_array(&mut self, key: &str) -> Result<Vec<Value>, McpToolResult> {
+        self.optional_array(key)?.ok_or_else(|| {
+            field_error(
+                &self.tool,
+                key,
+                format!("missing required argument `{key}`"),
+            )
+        })
+    }
+
+    fn optional_u32_array(&mut self, key: &str) -> Result<Option<Vec<u32>>, McpToolResult> {
+        let Some(values) = self.optional_array(key)? else {
+            return Ok(None);
+        };
+        let mut parsed = Vec::with_capacity(values.len());
+        for (index, value) in values.into_iter().enumerate() {
+            let parsed_value = value
+                .as_u64()
+                .and_then(|number| u32::try_from(number).ok())
+                .ok_or_else(|| {
+                    field_error(
+                        &self.tool,
+                        format!("{key}[{index}]"),
+                        "must be a non-negative integer that fits in u32",
+                    )
+                })?;
+            parsed.push(parsed_value);
+        }
+        Ok(Some(parsed))
+    }
+
+    fn optional_string_array(&mut self, key: &str) -> Result<Option<Vec<String>>, McpToolResult> {
+        let Some(values) = self.optional_array(key)? else {
+            return Ok(None);
+        };
+        let mut parsed = Vec::with_capacity(values.len());
+        for (index, value) in values.into_iter().enumerate() {
+            match value {
+                Value::String(text) => parsed.push(text),
+                _ => {
+                    return Err(field_error(
+                        &self.tool,
+                        format!("{key}[{index}]"),
+                        "must be a string",
+                    ));
+                }
+            }
+        }
+        Ok(Some(parsed))
+    }
+}
+
+fn no_argument_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    })
+}
+
+fn proposal_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "summary": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Short description shown on the review card."
+            },
+            "actor": {
+                "type": "string",
+                "minLength": 1,
+                "default": "mcp",
+                "description": "Producer recorded on the proposal."
+            },
+            "change_set_id": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Proposal id recorded on the ChangeSet; defaults to 0. A caller that \
+                                later applies it must pass a unique id."
+            },
+            "created_at_ms": {
+                "type": "integer",
+                "description": "Unix timestamp in milliseconds; defaults to 0."
+            },
+            "ops": {
+                "type": "array",
+                "minItems": 1,
+                "items": change_op_schema(),
+                "description": "Operations to validate. Nothing is applied by this tool."
+            }
+        },
+        "required": ["summary", "ops"],
+        "additionalProperties": false
+    })
+}
+
+fn change_op_schema() -> Value {
+    let item_id = |description: &str| {
+        json!({
+            "type": "integer",
+            "minimum": 0,
+            "maximum": u32::MAX,
+            "description": description
+        })
+    };
+    let variants = vec![
+        op_variant(
+            "AddTag",
+            json!({
+                "item_id": item_id("Affected item id."),
+                "tag_id": item_id("Tag id to assign."),
+                "suggested": { "type": "boolean" },
+                "provenance": provenance_schema()
+            }),
+            &["item_id", "tag_id", "suggested", "provenance"],
+        ),
+        op_variant(
+            "RemoveTag",
+            json!({
+                "item_id": item_id("Affected item id."),
+                "tag_id": item_id("Tag id to unassign.")
+            }),
+            &["item_id", "tag_id"],
+        ),
+        op_variant(
+            "AcceptSuggestedTag",
+            json!({
+                "item_id": item_id("Affected item id."),
+                "tag_id": item_id("Suggested tag id to accept.")
+            }),
+            &["item_id", "tag_id"],
+        ),
+        op_variant(
+            "AddToFolder",
+            json!({
+                "item_id": item_id("Affected item id."),
+                "folder_id": item_id("Destination folder id.")
+            }),
+            &["item_id", "folder_id"],
+        ),
+        op_variant(
+            "RemoveFromFolder",
+            json!({
+                "item_id": item_id("Affected item id."),
+                "folder_id": item_id("Folder id to leave.")
+            }),
+            &["item_id", "folder_id"],
+        ),
+        op_variant(
+            "SetRating",
+            json!({
+                "item_id": item_id("Affected item id."),
+                "rating": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_RATING
+                }
+            }),
+            &["item_id", "rating"],
+        ),
+        op_variant(
+            "SetContentRating",
+            json!({
+                "item_id": item_id("Affected item id."),
+                "rating": {
+                    "type": "string",
+                    "enum": ["Unrated", "Safe", "Suggestive", "Explicit"]
+                }
+            }),
+            &["item_id", "rating"],
+        ),
+        op_variant(
+            "SetFavourite",
+            json!({
+                "item_id": item_id("Affected item id."),
+                "favourite": { "type": "boolean" }
+            }),
+            &["item_id", "favourite"],
+        ),
+        op_variant(
+            "SetSeen",
+            json!({
+                "item_id": item_id("Affected item id."),
+                "seen": { "type": "boolean" }
+            }),
+            &["item_id", "seen"],
+        ),
+        op_variant(
+            "SetAnnotation",
+            json!({
+                "item_id": item_id("Affected item id."),
+                "annotation": { "type": ["string", "null"] }
+            }),
+            &["item_id", "annotation"],
+        ),
+        op_variant(
+            "RenameItem",
+            json!({
+                "item_id": item_id("Affected item id."),
+                "name": { "type": "string", "minLength": 1 }
+            }),
+            &["item_id", "name"],
+        ),
+        op_variant(
+            "MoveToTrash",
+            json!({
+                "item_id": item_id("Item id to move to the trash.")
+            }),
+            &["item_id"],
+        ),
+        op_variant(
+            "RestoreFromTrash",
+            json!({
+                "item_id": item_id("Item id to restore from the trash.")
+            }),
+            &["item_id"],
+        ),
+    ];
+    json!({
+        "type": "object",
+        "description": "One ChangeOp in its canonical externally-tagged serde form, e.g. \
+                        {\"SetRating\": {\"item_id\": 3, \"rating\": 5}}.",
+        "oneOf": variants
+    })
+}
+
+fn op_variant(name: &str, properties: Value, required: &[&str]) -> Value {
+    let body = json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false
+    });
+    let mut wrapper = Map::new();
+    wrapper.insert(name.to_string(), body);
+    json!({
+        "type": "object",
+        "properties": wrapper,
+        "required": [name],
+        "additionalProperties": false
+    })
+}
+
+fn provenance_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "source": { "type": "string", "minLength": 1 },
+            "updated_at_ms": { "type": "integer" },
+            "confidence_bps": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "maximum": 10000
+            }
+        },
+        "required": ["source", "updated_at_ms"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn tool_definition(name: &str, description: &str, input_schema: Value) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": input_schema
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use phoenix_db::items::ItemRepository;
+    use phoenix_db::op_log::OpLogRepository;
+    use std::fs;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    fn write_file(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create fixture directory");
+        }
+        fs::write(path, body).expect("write fixture file");
+    }
+
+    /// Synthetic Eagle library: two nested folders, one tag group, two valid items.
+    fn synthetic_library() -> TempDir {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+
+        write_file(
+            &root.join("metadata.json"),
+            r##"{
+                "folders": [
+                    {
+                        "id": "FOLDERROOT01",
+                        "name": "Root",
+                        "children": [{ "id": "FOLDERSUB002", "name": "Sub" }]
+                    }
+                ],
+                "tagsGroups": [
+                    { "id": "GROUPGRP0001", "name": "Genre", "tags": ["cat", "dog"], "color": "#FF0000" }
+                ],
+                "modificationTime": 1234,
+                "applicationVersion": "4.0.0"
+            }"##,
+        );
+
+        write_file(
+            &root.join("images/A1.info/metadata.json"),
+            r##"{
+                "id": "A1",
+                "name": "白猫メイド",
+                "ext": "jpg",
+                "size": 2048,
+                "width": 800,
+                "height": 600,
+                "btime": 1000,
+                "mtime": 2000,
+                "star": 3,
+                "tags": ["cat"],
+                "folders": ["FOLDERROOT01"],
+                "palettes": [{ "color": [255, 0, 0], "ratio": 0.6 }]
+            }"##,
+        );
+        fs::write(root.join("images/A1.info/白猫メイド.jpg"), b"jpeg-bytes")
+            .expect("write item asset");
+
+        write_file(
+            &root.join("images/A2.info/metadata.json"),
+            r##"{
+                "id": "A2",
+                "name": "sunset",
+                "ext": "png",
+                "size": 1024,
+                "width": 1024,
+                "height": 512,
+                "btime": 500,
+                "mtime": 500,
+                "tags": ["dog"],
+                "folders": ["FOLDERSUB002"]
+            }"##,
+        );
+        fs::write(root.join("images/A2.info/sunset.png"), b"png-bytes").expect("write item asset");
+
+        dir
+    }
+
+    fn adopted_state() -> (TempDir, DaemonState) {
+        let library = synthetic_library();
+        let state = DaemonState::open_in_memory().expect("open state");
+        state
+            .adopt_eagle_library(library.path())
+            .expect("adopt library");
+        // MCP fails closed without the user's settings file: grant Direct Control explicitly.
+        let settings = library.path().join("desktop_settings.json");
+        fs::write(
+            &settings,
+            r#"{ "mcp_enabled": true, "mcp_write_mode": "DirectControl" }"#,
+        )
+        .expect("write settings");
+        (library, state.with_mcp_settings(settings))
+    }
+
+    fn call(name: &str, arguments: Value) -> McpToolCall {
+        McpToolCall {
+            name: name.to_string(),
+            arguments,
+        }
+    }
+
+    fn cached_queries(state: &DaemonState) -> usize {
+        state.queries.read().expect("query cache lock").len()
+    }
+
+    fn item_row(state: &DaemonState, id: ItemId) -> phoenix_core::Item {
+        let db = state.db.lock().expect("db lock");
+        db.get_item(id)
+            .expect("read item")
+            .unwrap_or_else(|| panic!("item {} missing", id.0))
+    }
+
+    fn op_log_is_empty(state: &DaemonState) -> bool {
+        let db = state.db.lock().expect("db lock");
+        db.list_op_log_since(0, 10).expect("op log").is_empty()
+    }
+
+    fn assert_ok(result: &McpToolResult) -> &Value {
+        assert!(result.ok, "expected success, got {:?}", result.payload);
+        &result.payload
+    }
+
+    fn assert_tool_error<'a>(result: &'a McpToolResult, code: &str) -> &'a Value {
+        assert!(!result.ok, "expected failure, got {:?}", result.payload);
+        assert_eq!(result.payload["error"], code, "{}", result.payload);
+        &result.payload
+    }
+
+    /// Recursively checks that every declared property carries a type (or a nested schema shape).
+    fn assert_typed_schema(schema: &Value) {
+        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            for (name, property) in properties {
+                assert!(
+                    property.get("type").is_some()
+                        || property.get("oneOf").is_some()
+                        || property.get("properties").is_some(),
+                    "property `{name}` is missing a type: {property}"
+                );
+                assert_typed_schema(property);
+            }
+        }
+        if let Some(items) = schema.get("items") {
+            assert_typed_schema(items);
+        }
+        if let Some(variants) = schema.get("oneOf").and_then(Value::as_array) {
+            for variant in variants {
+                assert_typed_schema(variant);
+            }
+        }
+    }
+
+    #[test]
+    fn list_mcp_tools_publishes_clean_json_schemas() {
+        let tools = list_mcp_tools();
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("tool name"))
+            .collect();
+        assert_eq!(
+            &names[..6],
+            &[
+                TOOL_STATS,
+                TOOL_LIST_FOLDERS,
+                TOOL_LIST_TAGS,
+                TOOL_SEARCH,
+                TOOL_GET_ITEM,
+                TOOL_PROPOSE_CHANGE_SET,
+            ]
+        );
+        assert!(names.contains(&TOOL_APPLY_CHANGE_SET));
+        assert!(names.contains(&TOOL_UNDO_CHANGE_SET));
+        assert!(names.contains(&TOOL_SUZAKU_GET_APP_STATE));
+        assert!(names.contains(&TOOL_SUZAKU_NAVIGATE));
+        assert!(names.contains(&TOOL_SUZAKU_VIEWER_CONTROL));
+        assert!(names.contains(&TOOL_SUZAKU_SETTINGS));
+        assert!(names.contains(&TOOL_SUZAKU_PLUGINS));
+        assert!(names.contains(&TOOL_SUZAKU_RUN_ACTION));
+
+        for tool in &tools {
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .is_some_and(|description| !description.is_empty())
+            );
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object");
+            assert_eq!(schema["additionalProperties"], false);
+            if let Some(required) = schema["required"].as_array() {
+                let properties = schema["properties"].as_object().expect("properties object");
+                for field in required {
+                    let field = field.as_str().expect("required field name");
+                    assert!(
+                        properties.contains_key(field),
+                        "required arg `{field}` is not declared"
+                    );
+                }
+            }
+            assert_typed_schema(schema);
+        }
+
+        let search = &tools[3]["inputSchema"];
+        assert_eq!(search["properties"]["limit"]["maximum"], MAX_SEARCH_LIMIT);
+        assert_eq!(search["properties"]["limit"]["minimum"], 1);
+        assert_eq!(
+            search["properties"]["limit"]["default"],
+            DEFAULT_SEARCH_LIMIT
+        );
+        let sort_enum = search["properties"]["sort"]["enum"]
+            .as_array()
+            .expect("sort enum");
+        assert!(sort_enum.contains(&json!("newest")));
+
+        let get_item = &tools[4]["inputSchema"];
+        assert_eq!(get_item["required"], json!(["item_id"]));
+        assert_eq!(get_item["properties"]["item_id"]["type"], "integer");
+
+        let proposal = &tools[5]["inputSchema"];
+        assert_eq!(proposal["required"], json!(["summary", "ops"]));
+        assert_eq!(proposal["properties"]["ops"]["minItems"], 1);
+        let variants = proposal["properties"]["ops"]["items"]["oneOf"]
+            .as_array()
+            .expect("operation variants");
+        assert_eq!(variants.len(), 13);
+        for variant in variants {
+            let required = variant["required"].as_array().expect("variant tag");
+            assert_eq!(required.len(), 1);
+            let tag = required[0].as_str().expect("variant name");
+            assert_eq!(variant["additionalProperties"], false);
+            assert!(variant["properties"][tag].is_object());
+        }
+    }
+
+    #[test]
+    fn stats_tool_reports_library_counts() {
+        let (_library, state) = adopted_state();
+        let result = dispatch_mcp_tool_with_state(&state, &call(TOOL_STATS, json!({})));
+        let payload = assert_ok(&result);
+        let stats = &payload["stats"];
+        assert_eq!(stats["epoch"], state.current_epoch());
+        assert_eq!(stats["total_items"], 2);
+        assert_eq!(stats["total_folders"], 2);
+        assert_eq!(stats["total_tags"], 2);
+        assert_eq!(stats["total_bytes"], 2048 + 1024);
+        assert_eq!(stats["pending_ai_jobs"], 0);
+    }
+
+    #[test]
+    fn list_folders_and_tags_tools_return_metadata() {
+        let (_library, state) = adopted_state();
+
+        let result = dispatch_mcp_tool_with_state(&state, &call(TOOL_LIST_FOLDERS, json!({})));
+        let payload = assert_ok(&result);
+        assert_eq!(payload["count"], 2);
+        let folders = payload["folders"].as_array().expect("folder array");
+        assert!(folders.iter().any(|folder| folder["name"] == "Root"));
+        let sub = folders
+            .iter()
+            .find(|folder| folder["name"] == "Sub")
+            .expect("sub folder");
+        assert_eq!(sub["parent_id"], 1);
+        assert_eq!(sub["item_count"], 1);
+
+        let result = dispatch_mcp_tool_with_state(&state, &call(TOOL_LIST_TAGS, json!({})));
+        let payload = assert_ok(&result);
+        assert_eq!(payload["count"], 2);
+        let tags = payload["tags"].as_array().expect("tag array");
+        assert!(tags.iter().all(|tag| tag["group_id"] == 1));
+        assert!(tags.iter().any(|tag| tag["name"] == "cat"));
+        assert!(tags.iter().any(|tag| tag["name"] == "dog"));
+    }
+
+    #[test]
+    fn search_returns_window_and_releases_query_handles() {
+        let (_library, state) = adopted_state();
+        assert_eq!(cached_queries(&state), 0);
+
+        let result =
+            dispatch_mcp_tool_with_state(&state, &call(TOOL_SEARCH, json!({ "query": "白猫" })));
+        let payload = assert_ok(&result);
+        assert_eq!(payload["total_count"], 1);
+        assert_eq!(payload["offset"], 0);
+        assert_eq!(payload["limit"], DEFAULT_SEARCH_LIMIT);
+        assert_eq!(payload["epoch"], state.current_epoch());
+        let items = payload["items"].as_array().expect("item array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["name"], "白猫メイド");
+        assert_eq!(items[0]["rating"], 3);
+        assert_eq!(cached_queries(&state), 0);
+
+        // Structured filters and sorting still release their temporary snapshots.
+        let result = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SEARCH,
+                json!({
+                    "tags": [1],
+                    "kinds": ["image"],
+                    "extensions": [".JPG"],
+                    "min_rating": 3,
+                    "favourite_only": false,
+                    "include_trashed": false,
+                    "sort": "name"
+                }),
+            ),
+        );
+        let payload = assert_ok(&result);
+        assert_eq!(payload["total_count"], 1);
+        assert_eq!(payload["items"][0]["name"], "白猫メイド");
+        assert_eq!(cached_queries(&state), 0);
+
+        // A filter with no hits returns an empty window, not an error.
+        let result = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_SEARCH, json!({ "min_rating": 4, "sort": "rating" })),
+        );
+        let payload = assert_ok(&result);
+        assert_eq!(payload["total_count"], 0);
+        assert!(payload["items"].as_array().expect("items").is_empty());
+        assert_eq!(cached_queries(&state), 0);
+
+        // Paging past the first item keeps the reported total and releases the handle.
+        let result = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SEARCH,
+                json!({ "offset": 1, "limit": 1, "sort": "name", "query": "白猫" }),
+            ),
+        );
+        let payload = assert_ok(&result);
+        assert_eq!(payload["total_count"], 1);
+        assert_eq!(payload["offset"], 1);
+        assert_eq!(payload["limit"], 1);
+        assert!(payload["items"].as_array().expect("items").is_empty());
+        assert_eq!(cached_queries(&state), 0);
+    }
+
+    #[test]
+    fn invalid_search_arguments_return_structured_errors() {
+        let (_library, state) = adopted_state();
+        let cases = [
+            (json!({ "limit": 0 }), "limit"),
+            (json!({ "limit": 201 }), "limit"),
+            (json!({ "limit": "10" }), "limit"),
+            (json!({ "offset": -1 }), "offset"),
+            (json!({ "kinds": ["document"] }), "kinds[0]"),
+            (json!({ "tags": ["1"] }), "tags[0]"),
+            (json!({ "extensions": ["."] }), "extensions[0]"),
+            (json!({ "min_rating": 9 }), "min_rating"),
+            (json!({ "sort": "hot" }), "sort"),
+            (json!({ "query": "   " }), "query"),
+            (json!({ "folder": "Root" }), "folder"),
+        ];
+        for (arguments, field) in cases {
+            let result = dispatch_mcp_tool_with_state(&state, &call(TOOL_SEARCH, arguments));
+            let payload = assert_tool_error(&result, "invalid_input");
+            assert_eq!(payload["field"], field, "{}", payload);
+            assert_eq!(payload["tool"], TOOL_SEARCH);
+        }
+        assert_eq!(cached_queries(&state), 0);
+    }
+
+    #[test]
+    fn get_item_tool_returns_item_or_structured_not_found() {
+        let (_library, state) = adopted_state();
+
+        let result =
+            dispatch_mcp_tool_with_state(&state, &call(TOOL_GET_ITEM, json!({ "item_id": 1 })));
+        let payload = assert_ok(&result);
+        assert_eq!(payload["item"]["id"], 1);
+        assert_eq!(payload["item"]["name"], "白猫メイド");
+        assert_eq!(payload["item"]["rating"], 3);
+        assert_eq!(payload["item"]["ext"], "jpg");
+        assert_eq!(payload["item"]["folders"], json!([1]));
+
+        let result =
+            dispatch_mcp_tool_with_state(&state, &call(TOOL_GET_ITEM, json!({ "item_id": 404 })));
+        let payload = assert_tool_error(&result, "not_found");
+        assert_eq!(payload["tool"], TOOL_GET_ITEM);
+
+        for arguments in [
+            json!({}),
+            json!({ "item_id": "1" }),
+            json!({ "item_id": 1.5 }),
+            json!({ "item_id": -1 }),
+            json!({ "id": 1 }),
+        ] {
+            let result = dispatch_mcp_tool_with_state(&state, &call(TOOL_GET_ITEM, arguments));
+            let payload = assert_tool_error(&result, "invalid_input");
+            assert!(payload["field"].is_string(), "{}", payload);
+        }
+    }
+
+    #[test]
+    fn malformed_argument_envelopes_are_rejected() {
+        let (_library, state) = adopted_state();
+        for arguments in [json!([1, 2]), json!("stats"), json!(true), json!(7)] {
+            let result = dispatch_mcp_tool_with_state(&state, &call(TOOL_STATS, arguments));
+            assert_tool_error(&result, "invalid_input");
+        }
+
+        // Unknown arguments are rejected even on the no-argument tools.
+        for tool in [TOOL_STATS, TOOL_LIST_FOLDERS, TOOL_LIST_TAGS] {
+            let result =
+                dispatch_mcp_tool_with_state(&state, &call(tool, json!({ "verbose": true })));
+            let payload = assert_tool_error(&result, "invalid_input");
+            assert_eq!(payload["field"], "verbose");
+            assert_eq!(payload["tool"], tool);
+        }
+    }
+
+    #[test]
+    fn propose_change_set_returns_proposal_without_mutating_library() {
+        let (_library, state) = adopted_state();
+        let epoch_before = state.current_epoch();
+        let before = item_row(&state, ItemId(1));
+        assert_eq!(before.rating, 3);
+        assert_eq!(before.name, "白猫メイド");
+
+        let result = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_PROPOSE_CHANGE_SET,
+                json!({
+                    "summary": "rate and rename",
+                    "ops": [
+                        { "SetRating": { "item_id": 1, "rating": 5 } },
+                        { "RenameItem": { "item_id": 1, "name": "pretty cat" } }
+                    ]
+                }),
+            ),
+        );
+        let payload = assert_ok(&result);
+        assert_eq!(payload["state"], "Proposed");
+        assert_eq!(payload["applied"], false);
+        assert_eq!(payload["change_set"]["state"], "Proposed");
+        assert_eq!(payload["change_set"]["id"], 0);
+        assert_eq!(payload["change_set"]["actor"], "mcp");
+        assert_eq!(payload["change_set"]["summary"], "rate and rename");
+        assert_eq!(payload["change_set"]["created_at_ms"], 0);
+        assert_eq!(
+            payload["change_set"]["ops"]
+                .as_array()
+                .expect("ops array")
+                .len(),
+            2
+        );
+        assert_eq!(payload["summary"]["total_ops"], 2);
+        assert_eq!(payload["summary"]["affected_items"], 1);
+        assert_eq!(payload["summary"]["has_destructive_ops"], false);
+
+        // Proposal-only: epoch, item row, and op log are untouched.
+        assert_eq!(state.current_epoch(), epoch_before);
+        let after = item_row(&state, ItemId(1));
+        assert_eq!(after.rating, 3);
+        assert_eq!(after.name, "白猫メイド");
+        assert!(op_log_is_empty(&state));
+    }
+
+    #[test]
+    fn propose_change_set_honours_explicit_metadata_and_destructive_ops() {
+        let (_library, state) = adopted_state();
+        let epoch_before = state.current_epoch();
+
+        let result = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_PROPOSE_CHANGE_SET,
+                json!({
+                    "summary": "trash duplicate",
+                    "actor": "ai:assistant",
+                    "change_set_id": 42,
+                    "created_at_ms": 1234,
+                    "ops": [{ "MoveToTrash": { "item_id": 2 } }]
+                }),
+            ),
+        );
+        let payload = assert_ok(&result);
+        assert_eq!(payload["state"], "Proposed");
+        assert_eq!(payload["change_set"]["id"], 42);
+        assert_eq!(payload["change_set"]["actor"], "ai:assistant");
+        assert_eq!(payload["change_set"]["created_at_ms"], 1234);
+        assert_eq!(payload["summary"]["has_destructive_ops"], true);
+
+        assert_eq!(state.current_epoch(), epoch_before);
+        assert_eq!(item_row(&state, ItemId(2)).trashed_at_ms, None);
+        assert!(op_log_is_empty(&state));
+    }
+
+    #[test]
+    fn propose_change_set_rejects_invalid_operations() {
+        let (_library, state) = adopted_state();
+        let epoch_before = state.current_epoch();
+        let cases = [
+            json!({ "summary": "x", "ops": [] }),
+            json!({ "summary": "   ", "ops": [{ "SetRating": { "item_id": 1, "rating": 3 } }] }),
+            json!({ "ops": [{ "SetRating": { "item_id": 1, "rating": 3 } }] }),
+            json!({ "summary": "x" }),
+            json!({ "summary": "x", "ops": [{ "SetRating": { "item_id": 1, "rating": 9 } }] }),
+            json!({
+                "summary": "x",
+                "ops": [
+                    { "SetRating": { "item_id": 1, "rating": 3 } },
+                    { "SetRating": { "item_id": 1, "rating": 4 } }
+                ]
+            }),
+            json!({ "summary": "x", "ops": [{ "RenameItem": { "item_id": 1, "name": "   " } }] }),
+            json!({ "summary": "x", "ops": [{ "Nope": { "item_id": 1 } }] }),
+            json!({ "summary": "x", "ops": [{ "SetRating": { "item_id": "1", "rating": 3 } }] }),
+            json!({
+                "summary": "x",
+                "ops": [{ "SetRating": { "item_id": 1, "rating": 3 } }],
+                "unknown": true
+            }),
+        ];
+        for arguments in cases {
+            let result =
+                dispatch_mcp_tool_with_state(&state, &call(TOOL_PROPOSE_CHANGE_SET, arguments));
+            assert_tool_error(&result, "invalid_input");
+        }
+        assert_eq!(state.current_epoch(), epoch_before);
+        assert_eq!(item_row(&state, ItemId(1)).rating, 3);
+        assert!(op_log_is_empty(&state));
+    }
+
+    #[test]
+    fn stateless_dispatch_lists_tools_and_rejects_stateful_calls() {
+        let expected_count = list_mcp_tools().len();
+        assert!(expected_count >= 20);
+
+        let listed = dispatch_mcp_tool(&call(TOOL_LIST_TOOLS, json!({})));
+        let payload = assert_ok(&listed);
+        assert_eq!(
+            payload["tools"].as_array().expect("tools").len(),
+            expected_count
+        );
+
+        let stateful = dispatch_mcp_tool(&call(TOOL_STATS, json!({})));
+        let payload = assert_tool_error(&stateful, "unsupported");
+        assert_eq!(payload["tool"], TOOL_STATS);
+        assert!(
+            payload["detail"]
+                .as_str()
+                .expect("detail")
+                .contains("dispatch_mcp_tool_with_state")
+        );
+
+        let state = DaemonState::open_in_memory().expect("open state");
+        let listed =
+            dispatch_mcp_tool_with_state(&state, &call(TOOL_LIST_TOOLS, json!({ "ignored": 1 })));
+        let payload = assert_ok(&listed);
+        assert_eq!(
+            payload["tools"].as_array().expect("tools").len(),
+            expected_count
+        );
+    }
+
+    #[test]
+    fn mcp_jsonrpc_initialize_list_call_and_resources_work() {
+        let (_library, state) = adopted_state();
+        let init = handle_mcp_jsonrpc(
+            &state,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        )
+        .expect("init response");
+        assert_eq!(init["jsonrpc"], "2.0");
+        assert_eq!(init["id"], 1);
+        assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert_eq!(init["result"]["serverInfo"]["name"], "suzaku-mcp");
+
+        // Notifications must return None.
+        assert!(
+            handle_mcp_jsonrpc(
+                &state,
+                &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+            )
+            .is_none()
+        );
+
+        // tools/list returns full catalogue.
+        let list = handle_mcp_jsonrpc(
+            &state,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        )
+        .expect("list response");
+        assert_eq!(
+            list["result"]["tools"].as_array().expect("tools").len(),
+            list_mcp_tools().len()
+        );
+
+        // tools/call dispatches phoenix_stats.
+        let stats = handle_mcp_jsonrpc(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "phoenix_stats", "arguments": {} }
+            }),
+        )
+        .expect("stats response");
+        assert_eq!(stats["result"]["isError"], false);
+        assert_eq!(
+            stats["result"]["structuredContent"]["stats"]["total_items"],
+            2
+        );
+
+        // resources/read returns JSON stats.
+        let res = handle_mcp_jsonrpc(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "resources/read",
+                "params": { "uri": "suzaku://stats" }
+            }),
+        )
+        .expect("resource response");
+        let text = res["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("resource text");
+        assert!(text.contains("\"total_items\": 2"));
+    }
+
+    #[test]
+    fn desktop_control_bridge_round_trips_commands() {
+        let (_library, state) = adopted_state();
+        let bridge = state.desktop_bridge.clone();
+        // Prime the bridge as connected before enqueueing (fail-fast when no desktop polls).
+        assert!(bridge.drain_pending().is_empty());
+        let worker = std::thread::spawn(move || {
+            let mut waited = 0;
+            while waited < 200 {
+                let cmds = bridge.drain_pending();
+                if let Some((id, action)) = cmds.into_iter().next() {
+                    bridge.complete(
+                        &id,
+                        json!({
+                            "ok": true,
+                            "summary": format!("handled {}", action["type"].as_str().unwrap_or("?")),
+                            "data": action,
+                        }),
+                    );
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                waited += 1;
+            }
+        });
+        let result = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_SUZAKU_NAVIGATE, json!({ "target": "trash" })),
+        );
+        worker.join().expect("bridge worker");
+        let payload = assert_ok(&result);
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["data"]["type"], "navigate");
+        assert_eq!(payload["data"]["target"], "trash");
+    }
+
+    #[test]
+    fn suzaku_search_forwards_the_query_and_echoes_the_shared_dsl_parse() {
+        let (_library, state) = adopted_state();
+        let bridge = state.desktop_bridge.clone();
+        assert!(bridge.drain_pending().is_empty());
+        let worker = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some((id, action)) = bridge.drain_pending().into_iter().next() {
+                    bridge.complete(&id, json!({ "ok": true, "data": action }));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let query = "tag:vermilion -#blur ext:WEBP rating:<=4 is:fav sort:name 白猫";
+        let result = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_SUZAKU_SEARCH, json!({ "query": query })),
+        );
+        worker.join().expect("bridge worker");
+        let payload = assert_ok(&result);
+        assert_eq!(payload["data"]["type"], "set_search");
+        assert_eq!(
+            payload["data"]["query"], query,
+            "the raw query reaches the desktop"
+        );
+        let parsed = &payload["parsed"];
+        assert_eq!(parsed["include_tags"], json!(["vermilion"]));
+        assert_eq!(parsed["exclude_tags"], json!(["blur"]));
+        assert_eq!(parsed["extensions"], json!(["webp"]));
+        assert_eq!(parsed["max_rating"], 4);
+        assert_eq!(parsed["min_rating"], Value::Null);
+        assert_eq!(parsed["favourite_only"], true);
+        assert_eq!(parsed["sort"], json!({ "key": "name", "dir": "asc" }));
+        assert_eq!(parsed["text"], "白猫");
+
+        // An empty query still forwards (it clears the desktop search).
+        let bridge = state.desktop_bridge.clone();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some((id, action)) = bridge.drain_pending().into_iter().next() {
+                    bridge.complete(&id, json!({ "ok": true, "data": action }));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let cleared =
+            dispatch_mcp_tool_with_state(&state, &call(TOOL_SUZAKU_SEARCH, json!({ "query": "" })));
+        worker.join().expect("bridge worker");
+        let payload = assert_ok(&cleared);
+        assert_eq!(payload["data"]["query"], "");
+        assert_eq!(payload["parsed"]["text"], Value::Null);
+
+        // Arguments are validated before anything is forwarded.
+        let bad =
+            dispatch_mcp_tool_with_state(&state, &call(TOOL_SUZAKU_SEARCH, json!({ "query": 3 })));
+        assert!(!bad.ok);
+        let extra = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_SUZAKU_SEARCH, json!({ "query": "x", "nope": 1 })),
+        );
+        assert!(!extra.ok);
+    }
+
+    #[test]
+    fn mcp_policy_enforces_disabled_and_read_only_settings() {
+        let (_library, state) = adopted_state();
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let settings = data_dir.path().join("desktop_settings.json");
+        let state = state.with_mcp_settings(settings.clone());
+
+        // ProposeChangeSet blocks direct phoenix_apply_change_set while allowing phoenix_stats.
+        fs::write(
+            &settings,
+            r#"{ "mcp_enabled": true, "mcp_write_mode": "ProposeChangeSet" }"#,
+        )
+        .expect("write settings");
+        let stats = dispatch_mcp_tool_with_state(&state, &call(TOOL_STATS, json!({})));
+        assert!(stats.ok);
+        let apply = dispatch_mcp_tool_with_state(&state, &call(TOOL_APPLY_CHANGE_SET, rate_one()));
+        assert_tool_error(&apply, "forbidden");
+        let undo = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_UNDO_CHANGE_SET, json!({ "change_set_id": 1 })),
+        );
+        assert_tool_error(&undo, "forbidden");
+
+        // ReadOnly blocks direct writes too.
+        fs::write(
+            &settings,
+            r#"{ "mcp_enabled": true, "mcp_write_mode": "ReadOnly" }"#,
+        )
+        .expect("write settings");
+        let apply = dispatch_mcp_tool_with_state(&state, &call(TOOL_APPLY_CHANGE_SET, rate_one()));
+        assert_tool_error(&apply, "forbidden");
+
+        // mcp_enabled: false blocks tools outright.
+        fs::write(
+            &settings,
+            r#"{ "mcp_enabled": false, "mcp_write_mode": "DirectControl" }"#,
+        )
+        .expect("write settings");
+        let stats_disabled = dispatch_mcp_tool_with_state(&state, &call(TOOL_STATS, json!({})));
+        assert_tool_error(&stats_disabled, "disabled");
+        assert_eq!(item_row(&state, ItemId(1)).rating, 3);
+    }
+
+    fn rate_one() -> Value {
+        json!({
+            "summary": "rate",
+            "ops": [{ "SetRating": { "item_id": 1, "rating": 5 } }]
+        })
+    }
+
+    /// Settings that are absent or cannot be trusted refuse every MCP call: reads, resources and
+    /// writes. Only `list_tools` (the static catalogue) still answers.
+    #[test]
+    fn mcp_policy_fails_closed_on_missing_or_untrusted_settings() {
+        let (_library, state) = adopted_state();
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let settings = data_dir.path().join("desktop_settings.json");
+
+        let assert_closed = |state: &DaemonState, case: &str| {
+            let stats = dispatch_mcp_tool_with_state(state, &call(TOOL_STATS, json!({})));
+            assert!(!stats.ok, "{case}: stats must be refused");
+            assert_eq!(stats.payload["error"], "disabled", "{case}");
+            let apply =
+                dispatch_mcp_tool_with_state(state, &call(TOOL_APPLY_CHANGE_SET, rate_one()));
+            assert!(!apply.ok, "{case}: apply must be refused");
+            let resource = handle_mcp_jsonrpc(
+                state,
+                &json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                    "params": { "uri": "suzaku://stats" }
+                }),
+            )
+            .expect("reply");
+            assert!(
+                resource.to_string().contains("disabled"),
+                "{case}: resource read must be refused: {resource}"
+            );
+            let listed = dispatch_mcp_tool_with_state(state, &call(TOOL_LIST_TOOLS, json!({})));
+            assert!(listed.ok, "{case}: the catalogue stays readable");
+            assert_eq!(item_row(state, ItemId(1)).rating, 3, "{case}");
+        };
+
+        // No settings path configured at all.
+        let mut unconfigured = state.clone();
+        unconfigured.mcp_settings = None;
+        assert_closed(&unconfigured, "no path");
+
+        let state = state.with_mcp_settings(settings.clone());
+        // Missing file (also: a daemon whose runtime dir moved with an explicit --db).
+        assert_closed(&state, "missing file");
+
+        // Unreadable: a directory where the file should be.
+        fs::create_dir(&settings).expect("dir in place of file");
+        assert_closed(&state, "unreadable");
+        fs::remove_dir(&settings).expect("remove dir");
+
+        for (case, body) in [
+            ("malformed", "{ not json"),
+            ("empty", ""),
+            ("not an object", "[]"),
+            ("enabled wrong type", r#"{ "mcp_enabled": "yes" }"#),
+            ("enabled null", r#"{ "mcp_enabled": null }"#),
+            (
+                "unknown write mode",
+                r#"{ "mcp_enabled": true, "mcp_write_mode": "Everything" }"#,
+            ),
+            (
+                "write mode wrong type",
+                r#"{ "mcp_enabled": true, "mcp_write_mode": 2 }"#,
+            ),
+            // Aliases the desktop does not know: it would load them as Direct Control.
+            (
+                "alias FullControl",
+                r#"{ "mcp_enabled": true, "mcp_write_mode": "FullControl" }"#,
+            ),
+            (
+                "alias ProposeOnly",
+                r#"{ "mcp_enabled": true, "mcp_write_mode": "ProposeOnly" }"#,
+            ),
+            (
+                "lowercase variant",
+                r#"{ "mcp_enabled": true, "mcp_write_mode": "readonly" }"#,
+            ),
+        ] {
+            fs::write(&settings, body).expect("write settings");
+            assert_closed(&state, case);
+        }
+    }
+
+    /// Fields the file leaves out take the desktop's defaults (enabled, Direct Control): that is
+    /// what Suzaku Desktop itself loads and shows for them.
+    #[test]
+    fn mcp_policy_parser_uses_desktop_defaults_for_absent_fields() {
+        let open = McpPolicy {
+            enabled: true,
+            full_control: true,
+        };
+        assert_eq!(parse_mcp_policy("{}"), open);
+        assert_eq!(parse_mcp_policy(r#"{ "dark": true }"#), open);
+        assert_eq!(
+            parse_mcp_policy(r#"{ "mcp_write_mode": "ReadOnly" }"#),
+            McpPolicy {
+                enabled: true,
+                full_control: false,
+            }
+        );
+        assert_eq!(
+            parse_mcp_policy(r#"{ "mcp_enabled": false }"#),
+            McpPolicy {
+                enabled: false,
+                full_control: true,
+            }
+        );
+        assert_eq!(parse_mcp_policy("null"), McpPolicy::CLOSED);
+        // A BOM from a hand edit is tolerated, like the desktop's loader does.
+        assert_eq!(
+            parse_mcp_policy("\u{feff}{ \"mcp_write_mode\": \"ProposeChangeSet\" }"),
+            McpPolicy {
+                enabled: true,
+                full_control: false,
+            }
+        );
+    }
+
+    /// Desktop tools that always write are refused by the daemon itself outside Direct Control,
+    /// at once and without the desktop; view tools still go to the desktop, which applies the
+    /// same policy per action.
+    #[test]
+    fn always_writing_desktop_tools_need_direct_control_in_the_daemon_too() {
+        let (_library, state) = adopted_state();
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let settings = data_dir.path().join("desktop_settings.json");
+        let state = state.with_mcp_settings(settings.clone());
+        let writes = [
+            call(
+                TOOL_SUZAKU_MUTATE_ITEMS,
+                json!({ "item_ids": [1], "rating": 5 }),
+            ),
+            call(TOOL_SUZAKU_SET_THEME, json!({ "dark": true })),
+            call(TOOL_SUZAKU_AUTO_TAG, json!({ "item_ids": [1] })),
+            call(TOOL_SUZAKU_PLUGINS, json!({ "action": "list" })),
+            call(
+                TOOL_SUZAKU_SETTINGS,
+                json!({ "key": "dark", "value": "true" }),
+            ),
+            call(
+                TOOL_ADD_COMMENT,
+                json!({ "item_id": 1, "annotation": "no" }),
+            ),
+            call(
+                TOOL_UPDATE_COMMENT,
+                json!({ "item_id": 1, "comment_id": "X", "annotation": "no" }),
+            ),
+            call(
+                TOOL_REMOVE_COMMENT,
+                json!({ "item_id": 1, "comment_id": "X" }),
+            ),
+        ];
+        for mode in ["ReadOnly", "ProposeChangeSet"] {
+            fs::write(
+                &settings,
+                format!(r#"{{ "mcp_enabled": true, "mcp_write_mode": "{mode}" }}"#),
+            )
+            .expect("write settings");
+            for write in &writes {
+                let res = dispatch_mcp_tool_with_state(&state, write);
+                let payload = assert_tool_error(&res, "forbidden");
+                assert_eq!(payload["tool"], write.name.as_str(), "{mode}");
+            }
+            // Nothing reached the desktop queue.
+            assert!(state.desktop_bridge.drain_pending().is_empty(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn comment_tools_write_undoable_change_sets_and_reads_stay_open_read_only() {
+        let (_library, state) = adopted_state();
+        let added = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_ADD_COMMENT,
+                json!({ "item_id": 1, "annotation": "collar", "x": 1, "y": 2, "width": 3, "height": 4 }),
+            ),
+        );
+        let payload = assert_ok(&added).clone();
+        assert_eq!(payload["comment"]["kind"], "region");
+        let comment_id = payload["comment"]["id"].as_str().expect("id").to_string();
+        let change_set_id = payload["change_set_id"].as_u64().expect("change set id");
+
+        let updated = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_UPDATE_COMMENT,
+                json!({ "item_id": 1, "comment_id": comment_id, "seconds": 3.5, "kind": "time" }),
+            ),
+        );
+        assert_eq!(assert_ok(&updated)["comment"]["duration"], 3.5);
+
+        // Bad input and unknown ids are reported, not written.
+        let bad = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_ADD_COMMENT,
+                json!({ "item_id": 1, "annotation": "x", "x": 1 }),
+            ),
+        );
+        assert_tool_error(&bad, "invalid_input");
+        let missing = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_REMOVE_COMMENT,
+                json!({ "item_id": 1, "comment_id": "NOPE" }),
+            ),
+        );
+        assert_tool_error(&missing, "not_found");
+        let fixed_id = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_ADD_COMMENT,
+                json!({ "item_id": 1, "annotation": "x", "comment_id": "MINE" }),
+            ),
+        );
+        assert_tool_error(&fixed_id, "invalid_input");
+
+        // ReadOnly still lists, but refuses writes.
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let settings = data_dir.path().join("desktop_settings.json");
+        fs::write(&settings, r#"{ "mcp_write_mode": "ReadOnly" }"#).expect("settings");
+        let read_only = state.clone().with_mcp_settings(settings);
+        let listed = dispatch_mcp_tool_with_state(
+            &read_only,
+            &call(TOOL_LIST_COMMENTS, json!({ "item_id": 1 })),
+        );
+        let listed = assert_ok(&listed);
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["comments"][0]["kind"], "time");
+        let refused = dispatch_mcp_tool_with_state(
+            &read_only,
+            &call(
+                TOOL_REMOVE_COMMENT,
+                json!({ "item_id": 1, "comment_id": comment_id }),
+            ),
+        );
+        assert_tool_error(&refused, "forbidden");
+
+        // Undo the remove, then the update: the region comment is back as it was added.
+        let update_id = assert_ok(&updated)["change_set_id"].as_u64().expect("id");
+        let removed = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_REMOVE_COMMENT,
+                json!({ "item_id": 1, "comment_id": comment_id }),
+            ),
+        );
+        let removed_id = assert_ok(&removed)["change_set_id"].as_u64().expect("id");
+        for id in [removed_id, update_id] {
+            let undo = dispatch_mcp_tool_with_state(
+                &state,
+                &call(TOOL_UNDO_CHANGE_SET, json!({ "change_set_id": id })),
+            );
+            assert_ok(&undo);
+        }
+        let listed = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_LIST_COMMENTS, json!({ "item_id": 1 })),
+        );
+        let listed = assert_ok(&listed);
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["comments"][0]["kind"], "region");
+        assert_eq!(listed["comments"][0]["annotation"], "collar");
+
+        // Undoing the add removes it.
+        let undo = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_UNDO_CHANGE_SET,
+                json!({ "change_set_id": change_set_id }),
+            ),
+        );
+        assert_ok(&undo);
+        let listed = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_LIST_COMMENTS, json!({ "item_id": 1 })),
+        );
+        assert_eq!(assert_ok(&listed)["count"], 0);
+    }
+
+    #[test]
+    fn unknown_tools_are_reported_as_unsupported() {
+        let (_library, state) = adopted_state();
+        let result = dispatch_mcp_tool_with_state(&state, &call("phoenix_nope", json!({})));
+        let payload = assert_tool_error(&result, "unsupported");
+        assert_eq!(payload["tool"], "phoenix_nope");
+        assert!(
+            payload["message"]
+                .as_str()
+                .expect("message")
+                .contains("phoenix_nope")
+        );
+    }
+}

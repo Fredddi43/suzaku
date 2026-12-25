@@ -1,0 +1,20 @@
+{
+  "id": "catppuccin-mocha-theme",
+  "repo": "Fredddi43/suzaku-plugins",
+  "name": "Catppuccin Mocha Theme",
+  "summary": "Original warm espresso palette with lavender accents and mauve fills, inspired by pastel-on-dark coffeehouse themes. Pure declarative theme override.",
+  "category": "Themes & UI",
+  "tags": ["theme", "dark", "catppuccin", "mocha", "pastel"],
+  "capabilities": ["ThemeOverride"],
+  "permissions": ["theme:override"],
+  "author": "Friedemann Lipphardt",
+  "version": "1.0.0",
+  "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/catppuccin-mocha-theme",
+  "manifestPath": "plugins/catppuccin-mocha-theme/plugin.json",
+  "branch": "main",
+  "minSuzakuVersion": "0.1.0",
+  "license": "MIT",
+  "verified": true,
+  "featured": true,
+  "updatedAt": "2026-12-25T20:35:36Z"
+}

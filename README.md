@@ -1,0 +1,247 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="crates/phoenix-desktop/assets/suzaku-icon-dark-256.png">
+  <source media="(prefers-color-scheme: light)" srcset="crates/phoenix-desktop/assets/suzaku-icon-256.png">
+  <img alt="Suzaku" src="crates/phoenix-desktop/assets/suzaku-icon-256.png" width="112" height="112">
+</picture>
+
+# Suzaku
+
+**Local-first, GPU-accelerated visual library for artists, designers, and collectors.**<br>
+Built in Rust for 1.5M+ file libraries — with non-destructive Eagle `.library` adoption, native iOS & Android companion apps, and an MV3 browser clipper.
+
+[![CI](https://github.com/Fredddi43/suzaku/actions/workflows/ci.yml/badge.svg)](https://github.com/Fredddi43/suzaku/actions/workflows/ci.yml)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/Fredddi43/suzaku?label=release)](https://github.com/Fredddi43/suzaku/releases)
+[![Website](https://img.shields.io/badge/website-suzaku-E04A2A.svg)](https://fredddi43.github.io/suzaku/)
+[![GitHub Stars](https://img.shields.io/github/stars/Fredddi43/suzaku?style=flat)](https://github.com/Fredddi43/suzaku/stargazers)
+[![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-DEA584.svg)](Cargo.toml)
+
+[Website](https://fredddi43.github.io/suzaku/) · [Downloads](#downloads) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Plugin Registry](registry/README.md) · [Contributing](CONTRIBUTING.md)
+
+</div>
+
+---
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/suzaku-desktop-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/suzaku-desktop-light.webp">
+    <img alt="Suzaku Desktop browsing a studio reference library" src="docs/screenshots/suzaku-desktop-dark.webp" width="100%">
+  </picture>
+</p>
+
+<details>
+<summary><strong>Preview: Suzaku Mobile Companion (iOS & Android)</strong></summary>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/suzaku-mobile-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/suzaku-mobile-light.webp">
+    <img alt="Suzaku Mobile companion browsing library grid" src="docs/screenshots/suzaku-mobile-dark.webp" width="300">
+  </picture>
+</p>
+</details>
+
+---
+
+## Downloads
+
+Suzaku is **local-first with zero accounts, zero cloud lock-in, and zero telemetry**.
+
+| Platform | Package / Distribution | Link |
+| --- | --- | --- |
+| **macOS** (Apple Silicon, 13+) | `.dmg` installer & CLI `.tar.gz` | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest) |
+| **Windows** (x64) | Portable `.zip` (`suzaku.exe`, `suzakud.exe`, `suzaku-cli.exe`) | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest) |
+| **Linux** (x64) | `.tar.gz` archive (`suzaku`, `suzakud`, `suzaku-cli`) | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest) |
+| **iOS** (iPhone & iPad) | App Store (`$3.99` one-time, includes Safari Web Extension — supports open-source dev; no subscription) · Free AltStore / SideStore & source builds | [GitHub Releases (`.ipa`)](https://github.com/Fredddi43/suzaku/releases/latest) · [AltStore Source JSON](https://fredddi43.github.io/suzaku/altstore-source.json) |
+| **Android** (8.0+, arm64) | Free signed `.apk` via GitHub Releases / Obtainium *(IzzyOnDroid planned; no Google Play)* | [GitHub Releases (`.apk`)](https://github.com/Fredddi43/suzaku/releases/latest) · [Obtainium Config](https://fredddi43.github.io/suzaku/obtainium-config.json) |
+| **Safari (macOS 13+)** | Free **Suzaku Clipper for Safari** (Mac App Store Safari Web Extension) | [`extensions/safari-macos/`](extensions/safari-macos/) |
+| **Chrome / Brave / Chromium** | Free **Suzaku Clipper** (Manifest V3) | [Chrome Web Store](https://chromewebstore.google.com/detail/fllbbkeecmpkjfdpfjkbaklhfclpebhn) *(in review / sideload via [`extensions/browser/`](extensions/browser/README.md))* |
+| **Microsoft Edge** | Free **Suzaku Clipper** (CRX ID `clmdefoepemipoogookdoacbpbpbcjid`, Store ID `0RDCKBSHDXNV`) | [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid) *(in review / sideload via [`extensions/browser/`](extensions/browser/README.md))* |
+| **Firefox** (128+) | Free **Suzaku Clipper** (AMO) | [Firefox Setup (`extensions/browser/`)](extensions/browser/README.md) *(AMO in review)* |
+
+> **Pricing & open-source note:** Suzaku Desktop (Windows, macOS, Linux), Android, Chrome/Firefox/Edge extensions, **macOS Safari Clipper**, AltStore/SideStore iOS sideloads, and building from source are **100% free**. The iOS App Store build is a **$3.99 USD one-time purchase** (no subscription, no IAP, includes the iOS/iPadOS Safari Web Extension) that directly supports ongoing open-source development.
+
+> **Mobile companion note:** Suzaku Mobile pairs with Suzaku Desktop over your local network or private VPN/Tailscale via QR code and also includes a built-in demo library so you can explore the app before pairing.
+
+---
+
+## Why Suzaku?
+
+| Capability | Suzaku | Eagle | PureRef | Cloud DAMs |
+| --- | :---: | :---: | :---: | :---: |
+| **Open source (`AGPL-3.0-only`)** | Yes | No | No | Rarely |
+| **Native Rust + GPU desktop engine (Metal / DX12 / Vulkan)** | Yes | Electron | Qt | Web |
+| **Windows, macOS & Linux desktop** | Yes | Win / macOS | Yes | Web |
+| **1.5M+ item library scale (SQLite WAL + Roaring bitmaps)** | Yes | Slows at scale | Board-only | Subscription |
+| **Non-destructive Eagle `.library` adopt & previewed sync** | Yes | Native | No | No |
+| **PureRef-style moodboards + full library DAM** | Yes | No | Boards only | Rare |
+| **Native iOS & Android companion (LAN / offline pinning)** | Yes | No | No | Cloud-only |
+| **Local ONNX auto-tagging + bring-your-own AI provider** | Yes | Plugin | No | Vendor cloud |
+| **Sandboxed WebAssembly plugins** | Yes | JS plugins | No | Varies |
+| **Zero account / zero telemetry** | Yes | License check | License check | No |
+
+---
+
+## Feature Highlights
+
+- **Built for massive libraries (1.5M+ files):** Pure Rust core (`phoenix-index` + SQLite WAL + Roaring bitmaps) paired with the GPU-accelerated Rune desktop UI (Metal on macOS, DX12 on Windows, Vulkan on Linux) keeps scrolling, filtering, and search responsive on huge collections.
+- **Non-destructive Eagle `.library` adoption & outgoing sync:** Adopt existing Eagle libraries in place without copying gigabytes of originals (`<library>/suzaku/` holds Suzaku's own index and data; keep the working database on a local SSD with portable snapshots for external drives). Preview and write edits back with `Sync to Another App… → Eagle` and automatic backups.
+- **Moodboards & visual reference workflows:** Arrange spatial moodboards (`Boards`) alongside justified/masonry/grid views, smart folders, color-palette search, perceptual similarity & BLAKE3 exact deduplication, and side-by-side comparison.
+- **Precision video study:** Variable playback speed, A–B repeat loops, frame-by-frame stepping, picture-in-picture on mobile, and optional Funscript playback (`docs/design/funscript.md`).
+- **Creative formats out of the box:** Standard & animated images (PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, SVG), pure-Rust HEIC/HEIF/AVIF decoding, Camera RAW previews (`DNG`, `CR2`, `CR3`, `NEF`, `ARW`, `PEF`, `SRW`, `ORF`, `RW2`, `RAF`), PSD v1 composites, 3D models (`GLB`/glTF 2.0, `OBJ`, `STL`), fonts (`TTF`, `OTF`, `TTC`, `WOFF`, `WOFF2`), PDFs, video (`ffmpeg`/`ffprobe`), and `.url` web bookmarks.
+- **Non-destructive edits & undoable history:** Rotate, flip, and crop items without touching originals; export edited copies with preserved ICC profiles and orientation-normalized EXIF.
+- **Password-locked folders:** Salted Argon2id folder locks enforced consistently across desktop, daemon, mobile companion, and browser extension boundaries.
+- **Local-first AI & WD v3 ONNX auto-tagging:** Run local WD v3 ONNX auto-tagging (on-demand SHA-256 verified runtime/model downloads) or connect local `llama.cpp` / Ollama / LM Studio and remote LLM/vision providers. API keys stay in the OS keychain; nothing leaves your computer unless you explicitly enable a remote provider.
+- **Sandboxed WASM plugin ecosystem:** Extend Suzaku with sandboxed WebAssembly modules (`wasmi`), themes, actions, and managed background jobs via the in-app Plugin Store and [Community Plugin Registry](registry/README.md).
+- **Zero-config browser clipper ([`Suzaku Clipper`](extensions/browser/README.md)):** Floating Shadow DOM drag-and-drop collector, batch page image/video saver, area/viewport/full-page screenshots, and one-click bookmarks with automatic local daemon detection (`127.0.0.1:47120`) for Chrome, Edge, Firefox, free macOS Safari ([`extensions/safari-macos/`](extensions/safari-macos/)), and iOS/iPadOS Safari.
+- **Native iOS & Android companion:** NitroUI native views with Liquid Glass styling, QR code LAN/Tailscale pairing, offline folder pinning, iOS Share Extension, iOS/iPadOS Safari Web Extension (`SuzakuSafari`), Android share imports, and offline edit sync.
+
+---
+
+## Quick Start
+
+### Using a Desktop Build
+
+Keep `suzaku`, `suzakud`, and `suzaku-cli` together (`.exe` on Windows) and launch **Suzaku**:
+
+1. **Adopt an existing Eagle library:** Choose **Import from Another App… → Eagle**. Suzaku keeps originals in place and stores its own data under `<library>/suzaku/`. On slow or removable drives, keep the working SQLite database on a local SSD with a portable snapshot inside the library.
+2. **Import folders:** Open a destination folder and drag-and-drop directories onto the grid — nested hierarchy and empty folders are preserved, and matching sibling folders are reused.
+3. **Inspect & manage originals:** Right-click any item for **Open In…**, **Show in Finder / Explorer / Folder**, or undoable **Move to Trash**.
+4. **Sync edits back to Eagle (optional):** Close Eagle first, choose **Sync to Another App… → Eagle**, and review the diff before confirming. See [library storage and Eagle sync](docs/design/library-storage-and-eagle-sync.md).
+5. **Pair Suzaku Mobile:** Open **Pair Suzaku Mobile** in Suzaku Desktop, pick a reachable LAN or Tailscale address, and scan the QR code in the mobile app's **Desktop Sync** screen.
+
+---
+
+## Build from Source
+
+### Prerequisites
+
+- **Rust 1.89+** (edition 2024; exact CI toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml)) with `rustfmt` and `clippy`.
+- **Linux system libraries:** `libxkbcommon-dev`, `libwayland-dev`, `libfontconfig1-dev`, and `mesa-vulkan-drivers` (for software Vulkan headless rendering).
+- **Media tools (recommended):** `ffmpeg` and `ffprobe` on `PATH` for video metadata and frame extraction.
+- **Mobile (optional):** [Bun](https://bun.sh/), Node.js 22+, Xcode (iOS), Android SDK + JDK (Android).
+
+### Compile & Run
+
+```bash
+# Build the entire Rust workspace
+cargo build --workspace
+
+# Launch the interactive desktop app
+cargo run -p phoenix-desktop
+
+# Render a headless demo scene snapshot (debug build or `rune/tooling` feature)
+cargo run -p phoenix-desktop -- --snap desktop.png --scene viewer --size 1100x800 --scale 1
+```
+
+### Run Local Checks
+
+```bash
+# Rust formatting, lints, and tests
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Browser extension & store packager tests
+node --test extensions/browser/tests/*.test.mjs
+node --test scripts/test_publish_extensions.mjs
+node --test scripts/test_sync_safari_extension_resources.mjs
+
+# Plugin registry validation & tests
+node scripts/build_plugin_registry.mjs --validate
+node --test scripts/test_plugin_registry.mjs
+```
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for mobile, Android, website, and workflow lint commands, and [`docs/ci-self-hosted.md`](docs/ci-self-hosted.md) for CI sandbox architecture.
+
+---
+
+## CLI (`suzaku-cli`) & Background Server (`suzakud`)
+
+### `suzaku-cli`
+
+```bash
+suzaku-cli --db /path/to/suzaku.db status
+suzaku-cli --db /path/to/suzaku.db storage status
+suzaku-cli --db /path/to/suzaku.db --json audit --limit 100
+suzaku-cli --db /path/to/suzaku.db query 'ext:png' --limit 10
+suzaku-cli --db /path/to/suzaku.db dedupe --max-hamming 6
+suzaku-cli --db /path/to/suzaku.db sync-to-eagle --dry-run
+suzaku-cli --daemon-url http://127.0.0.1:47120 status
+```
+
+Key subcommands: `adopt` (`--link`, `--cache`), `audit`, `storage` (`status`, `migrate`, `set-db-location`, `snapshot`, `restore-snapshot`), `query`, `dedupe`, `sync-to-eagle` (`--dry-run`), `export` (`--mode in-place|copy|hardlink`), and `pair`.
+
+### `suzakud`
+
+```bash
+cargo run -p phoenixd -- --db suzaku.db --listen 127.0.0.1:47120
+```
+
+- Listens on loopback by default. `/health` is open; RPC (`/rpc`, `/rpc/bin`), MCP (`/mcp`), pairing, and mutating `/api/*` routes require a per-run bearer token (`rpc.token`) even on loopback.
+- Enabling LAN access (`--lan` or `server.json`) enforces authentication on all library routes while keeping RPC, MCP, desktop bridge, local-path capture, and permanent trash deletion strictly loopback-only.
+- Exposes Eagle-compatible capture and library management endpoints (`/api/item/addFromURL`, `addFromURLs`, `addFromPath`, `addBookmark`, `moveToTrash`, `/api/folder/*`, `/api/tag/*`, `/api/smartFolder/*`) with SSRF protection (public HTTP/HTTPS IPs only, header allowlist, size/timeout caps, credential stripping) and strict extension origin isolation. See [`docs/design/library-api.md`](docs/design/library-api.md).
+
+---
+
+## Architecture Overview
+
+The Rust crates retain their internal `phoenix-*` package names while shipping user-facing `suzaku`, `suzakud`, and `suzaku-cli` binaries.
+
+| Component | Path | Responsibility |
+| --- | --- | --- |
+| **`suzaku`** | `crates/phoenix-desktop` | GPU-accelerated Rune desktop app (grid, viewer, moodboards, inspector, plugin store) |
+| **`suzakud`** | `crates/phoenixd` | Background HTTP/RPC/MCP server and mobile/extension API |
+| **`suzaku-cli`** | `crates/phoenix-cli` | CLI for adoption, storage migration, auditing, querying, dedupe, sync, and pairing |
+| **`phoenix-core`** | `crates/phoenix-core` | Core domain types, query parser, error model, password lock primitives |
+| **`phoenix-db`** | `crates/phoenix-db` | SQLite WAL storage: items, folders, tags, smart folders, boards, op-log & undo |
+| **`phoenix-index`** | `crates/phoenix-index` | Bulk index build, incremental updates, Roaring bitmap filtering & ordering |
+| **`phoenix-eagle`** | `crates/phoenix-eagle` | Eagle `.library` scanner, parser, exporter, and incremental outgoing sync |
+| **`phoenix-media`** | `crates/phoenix-media` | Decoders (RAW, HEIC/AVIF, PSD, 3D, Fonts, SVG, video), thumbnails, palettes, pHash |
+| **`phoenix-ai`** | `crates/phoenix-ai` | AI provider registry, streaming chat, vision requests, verified local model downloads |
+| **`phoenix-remote`** | `crates/phoenix-remote` | Remote access, QR pairing tickets, and device allowlist |
+| **`phoenix-protocol`** | `crates/phoenix-protocol` | Shared RPC protocol types across daemon, desktop, CLI, and mobile |
+| **`phoenix-watch`** | `crates/phoenix-watch` | Debounced filesystem watching for watched inbox folders |
+| **`phoenix-wasm`** | `crates/phoenix-wasm` | Sandboxed WebAssembly plugin runtime (`wasmi`) |
+| **`phoenix-proc`** | `crates/phoenix-proc` | Managed process-tree runner for long-running plugin jobs |
+| **`phoenix-crash`** | `crates/phoenix-crash` | Opt-in, allowlist-filtered crash reporting (off by default) |
+| **Mobile App** | `mobile/` | Native iOS & Android companion built with NitroUI + React (includes `SuzakuShare` & `SuzakuSafari` iOS extensions) |
+| **Browser Extension** | `extensions/browser/` | Zero-dependency Manifest V3 **Suzaku Clipper** for Chrome, Edge, Firefox, and Safari |
+| **macOS Safari Extension** | `extensions/safari-macos/` | Free standalone Mac App Store **Suzaku Clipper for Safari** wrapper + extension |
+
+### Additional Documentation
+
+- [Library storage, folder imports, and Eagle sync](docs/design/library-storage-and-eagle-sync.md)
+- [Library HTTP & MCP API](docs/design/library-api.md)
+- [AI providers and local models](docs/architecture/ai-providers.md)
+- [Plugin runner & WASM host](docs/architecture/plugin-runner.md)
+- [Video player controls](docs/design/video-player.md) & [Funscript playback](docs/design/funscript.md)
+- [Settings file format](docs/architecture/settings-file.md)
+- [Self-hosted CI & runner sandbox](docs/ci-self-hosted.md)
+- [Code signing policy](docs/release/code-signing-policy.md)
+
+---
+
+## Contributing & Security
+
+- **Contributing:** Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for development setup, test suites, clean-room guidelines, and the Contributor License Agreement (CLA).
+- **Security:** Please report vulnerabilities privately via [GitHub Private Security Advisories](https://github.com/Fredddi43/suzaku/security/advisories/new). See [`SECURITY.md`](SECURITY.md) for our security boundaries and disclosure process.
+- **Release verification:** Every GitHub release publishes `SHA256SUMS.txt`. See our [Code signing policy](docs/release/code-signing-policy.md) for verification instructions and signing status.
+
+---
+
+## Clean-Room & Trademark Notice
+
+Suzaku is an independent, clean-room open-source project. All interoperability with Eagle `.library` directories operates exclusively on user-owned data files and publicly documented JSON/filesystem layouts, without inspecting or reusing proprietary code, assets, or binaries.
+
+Eagle, PureRef, Apple, App Store, TestFlight, Chrome, Firefox, Microsoft Edge, Android, and other product names are trademarks of their respective owners and are referenced solely for compatibility and distribution clarity.
+
+---
+
+## License
+
+Suzaku's full source code and sideloadable desktop, iOS (`.ipa`), and Android (`.apk`) builds are licensed under the **GNU Affero General Public License v3.0 only** ([`LICENSE`](LICENSE)).
+
+Official storefront builds (such as the Apple App Store, whose terms are incompatible with `AGPL-3.0-only`) may be distributed by the maintainer under commercial/storefront terms to fund ongoing development, as detailed in the lightweight CLA in [`CONTRIBUTING.md`](CONTRIBUTING.md#contributor-license-agreement-cla).

@@ -1,0 +1,23 @@
+[package]
+name = "phoenix-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+phoenix-core.workspace = true
+roaring.workspace = true
+rayon.workspace = true
+serde.workspace = true
+
+[[bench]]
+name = "scale_2m"
+path = "benches/scale_2m.rs"
+harness = false
+test = false
+
+[lints]
+workspace = true

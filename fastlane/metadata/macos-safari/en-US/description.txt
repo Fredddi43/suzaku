@@ -1,0 +1,20 @@
+Suzaku Clipper for Safari is the free, open-source Safari Web Extension for Suzaku Desktop—a local-first visual reference library built for artists, designers, and collectors.
+
+Capture images, videos, screenshots, and web bookmarks straight from Safari into your local Suzaku library with zero cloud storage, zero accounts, and zero tracking.
+
+ZERO-CONFIG LOCAL CONNECTION
+• Automatically detects Suzaku Desktop running on your Mac (127.0.0.1:47120) with no login or token setup required
+• Optional LAN / remote connection mode to clip directly into a Suzaku workstation on your private network
+
+EFFORTLESS WEB CAPTURE
+• In-page drag-and-drop collector: drag any image or video straight into your chosen folder—or create a new folder on the spot
+• Batch Save: inspect every image and video on the current page, filter by type or dimensions, tag, and save in one click
+• Precision Screenshots: capture a selected marquee area, visible viewport, or full scrolling page in PNG or JPEG (with Retina 2x support)
+• One-Click Bookmarks: save web pages as rich visual bookmarks with source URLs and viewport thumbnails
+• Right-Click Context Menus: save images, videos, or page bookmarks directly from Safari's context menu
+• Optional "Download through the browser" mode preserves authenticated page sessions when saving reference images
+
+PRIVATE, FREE, AND OPEN SOURCE
+• 100% free on the Mac App Store and open source (AGPL-3.0-only)
+• No accounts, no subscriptions, no ads, no analytics, and no third-party tracking
+• Works exclusively with your own local or self-hosted Suzaku Desktop library

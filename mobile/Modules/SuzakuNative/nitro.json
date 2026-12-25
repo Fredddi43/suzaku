@@ -1,0 +1,22 @@
+{
+  "environment": "bare",
+  "cxxNamespace": [
+    "app",
+    "suzakunative"
+  ],
+  "apple": {
+    "moduleName": "SuzakuNative"
+  },
+  "android": {
+    "namespace": [
+      "app",
+      "suzakunative"
+    ],
+    "cxxLibName": "SuzakuNative"
+  },
+  "ignorePaths": [
+    "**/node_modules",
+    "**/.build",
+    "**/.swiftpm"
+  ]
+}

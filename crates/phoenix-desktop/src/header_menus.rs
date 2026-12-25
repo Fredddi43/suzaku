@@ -1,0 +1,1514 @@
+//! The toolbar's own popovers: the search-scope dropdown, the image-search panel and the
+//! View & Layout popover, plus the Always on Top pin.
+//!
+//! One `Option<HeaderMenu>` (`FilterUi::menu`) says which of them is open, so each place that
+//! gates on "a popover is open" gains one condition. Every control reuses the setters the old
+//! scattered controls used (`choose_sort`, `set_include_subfolders`, `set_show_captions`,
+//! `toggle_inspector`, …), so their shortcuts and persistence keep working.
+
+use std::sync::Arc;
+
+use phoenix_core::{SortDir, SortKey};
+use rune::{
+    Align, Color, Cx, El, FileDialogOptions, ScrollSpec, Side, Transition, Tx, col, el, icon, row,
+    text,
+};
+
+use crate::assets;
+use crate::filter_ui::{CLIPBOARD, IMAGE_SEARCH, PIN_TOP};
+use crate::filters::{ScopeField, SearchScope};
+use crate::image_search::ImageSource;
+use crate::state::{ActiveView, DesktopState, LayoutMode};
+use crate::theme as ui;
+use crate::theme::{
+    PhoenixTheme, TYPE_BODY_MEDIUM, TYPE_CONTROL, TYPE_CONTROL_MEDIUM, TYPE_META, TYPE_MICRO,
+    TYPE_MICRO_CONTROL, TYPE_MICRO_SEMIBOLD, rgba,
+};
+use crate::view_options::{InfoField, ThumbnailMode};
+
+/// Which toolbar popover is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderMenu {
+    /// The search-scope checklist under the search box.
+    Scope,
+    /// Pick, drop or paste an image to search by.
+    ImageSearch,
+    /// Layout, thumbnails, sort and what each tile shows.
+    View,
+}
+
+impl DesktopState {
+    /// Opens `menu` (closing the other toolbar popovers), or closes it when it is already open.
+    pub fn toggle_header_menu(&mut self, menu: HeaderMenu) {
+        if self.filter_ui.menu == Some(menu) {
+            self.filter_ui.menu = None;
+            return;
+        }
+        self.filter_ui.menu = Some(menu);
+        self.filter_popover_open = false;
+        self.crumb_popover_open = false;
+        self.search_autocomplete_open = false;
+        self.plugin_toolbar_menu_open = false;
+        if menu == HeaderMenu::ImageSearch {
+            self.filter_ui.image_note = None;
+        }
+    }
+
+    pub fn close_header_menu(&mut self) {
+        self.filter_ui.menu = None;
+    }
+
+    /// Replaces the search scope, persists it and re-runs a non-empty search under it.
+    pub fn set_search_scope(&mut self, scope: SearchScope) {
+        if self.extra.scope == scope {
+            return;
+        }
+        self.extra.scope = scope;
+        self.prefs.search_scope = scope;
+        self.save_prefs();
+        if !self.search_query.trim().is_empty() {
+            self.refresh_live_query();
+        }
+    }
+
+    /// Flips one scope field (the last checked one stays on).
+    pub fn toggle_scope_field(&mut self, field: ScopeField) {
+        let mut scope = self.extra.scope;
+        scope.toggle(field);
+        self.set_search_scope(scope);
+    }
+
+    /// Edits one view option, persists it and repaints.
+    pub fn edit_view_options(&mut self, edit: impl FnOnce(&mut crate::view_options::ViewOptions)) {
+        let before = self.prefs.view;
+        edit(&mut self.prefs.view);
+        if self.prefs.view != before {
+            self.save_prefs();
+        }
+    }
+
+    /// Starts an image search from a clipboard read: an image first, then a copied image file.
+    pub fn image_search_from_clipboard(&mut self, content: &rune::ClipboardContent) {
+        if let Some(image) = content.image() {
+            self.start_image_search(ImageSource::Png(Arc::<[u8]>::from(image.png())));
+        } else if let Some(path) = content.files().iter().find(|p| is_image_path(p)) {
+            self.start_image_search(ImageSource::File(path.clone()));
+        } else {
+            self.filter_ui.image_note = Some("The clipboard holds no image".to_string());
+        }
+    }
+}
+
+/// Whether `path` looks like an image file the decoder may read.
+pub fn is_image_path(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        phoenix_core::ingest::is_raw_ext(e)
+            || matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "gif"
+                    | "bmp"
+                    | "tif"
+                    | "tiff"
+                    | "avif"
+                    | "heic"
+                    | "heif"
+                    | "ico"
+            )
+    })
+}
+
+// ── Chrome ──────────────────────────────────────────────────────────────────────────────
+
+fn shadow_color(theme: &PhoenixTheme) -> Color {
+    if theme.dark {
+        rgba(0, 0, 0, 0.30)
+    } else {
+        rgba(15, 23, 42, 0.12)
+    }
+}
+
+/// The glass panel shared by the toolbar popovers, anchored under `anchor`.
+fn menu_panel(
+    key: &'static str,
+    width: f32,
+    anchor: &'static str,
+    align: Align,
+    theme: &PhoenixTheme,
+) -> El {
+    col()
+        .key(key)
+        .w(width)
+        .padding(10.0)
+        .gap(ui::GAP_ROW)
+        .radius(ui::RADIUS_PANEL)
+        .continuous_corners()
+        .clip_rounded(ui::RADIUS_PANEL)
+        .fill(theme.menu_surface())
+        .backdrop_blur(22.0)
+        .border_gradient(
+            1.0,
+            if theme.dark {
+                rgba(255, 255, 255, 0.14)
+            } else {
+                rgba(0, 0, 0, 0.08)
+            },
+            theme.border,
+        )
+        .shadow(12.0, 32.0, shadow_color(theme))
+        .anchored_fit(anchor, Side::Bottom, align, 6.0)
+        .modal(true, |s: &mut DesktopState| s.close_header_menu())
+        .on_escape(|s: &mut DesktopState, _tx| s.close_header_menu())
+        .transition(Transition::opacity())
+        .transition_motion(ui::APPEAR, ui::DISMISS)
+}
+
+fn title(label: &str, theme: &PhoenixTheme) -> El {
+    text(label.to_string())
+        .font(TYPE_BODY_MEDIUM)
+        .color(theme.text_primary)
+}
+
+fn section(label: &str, theme: &PhoenixTheme) -> El {
+    text(label.to_string())
+        .font(TYPE_MICRO_SEMIBOLD)
+        .color(theme.text_tertiary)
+}
+
+fn divider(theme: &PhoenixTheme) -> El {
+    el().w_full().h(1.0).fill(theme.border)
+}
+
+/// A full-width checkbox / switch row.
+fn check_row(key: String, label: &str, on: bool, role: &'static str, theme: &PhoenixTheme) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .gap(ui::GAP_ROW)
+        .radius(ui::RADIUS_SMALL)
+        .continuous_corners()
+        .center_y()
+        .role(role)
+        .label(label.to_string())
+        .focusable(true)
+        .checked(on)
+        .press_scale(0.98)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(theme.hover)
+        .focus_ring(2.0, 1.0, theme.selection)
+        .child(
+            el().size(16.0, 16.0)
+                .radius(4.0)
+                .center()
+                .fill(if on {
+                    theme.accent_fill
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    1.5,
+                    if on {
+                        theme.accent
+                    } else {
+                        theme.border_strong
+                    },
+                )
+                .child(if on {
+                    icon(&assets::CHECK, 11.0).color(theme.on_accent)
+                } else {
+                    el().size(11.0, 11.0)
+                }),
+        )
+        .child(
+            text(label.to_string())
+                .font(TYPE_CONTROL)
+                .color(theme.text_primary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+fn small_button(key: &'static str, label: &str, theme: &PhoenixTheme, primary: bool) -> El {
+    small_button_with_icon(key, label, None, theme, primary)
+}
+
+/// [`small_button`] with a leading icon: icon first, a 6 pt gap, then the label — the order and
+/// spacing of every other icon button in the app.
+fn small_button_with_icon(
+    key: &'static str,
+    label: &str,
+    glyph: Option<&'static rune::Icon>,
+    theme: &PhoenixTheme,
+    primary: bool,
+) -> El {
+    el().key(key)
+        .h(28.0)
+        .px(12.0)
+        .gap(ui::GAP_INLINE)
+        .center()
+        .role("button")
+        .label(label.to_string())
+        .focusable(true)
+        .radius(ui::RADIUS_SMALL)
+        .fill(if primary {
+            theme.accent_fill
+        } else {
+            theme.ctl
+        })
+        .hover_fill(if primary {
+            theme.accent
+        } else {
+            theme.ctl_strong
+        })
+        .border(
+            1.0,
+            if primary {
+                Color::TRANSPARENT
+            } else {
+                theme.border
+            },
+        )
+        .press_scale(0.97)
+        .focus_ring(2.0, 1.0, theme.selection)
+        .children(glyph.map(|glyph| {
+            icon(glyph, 13.0)
+                .key(format!("{key}-icon"))
+                .color(if primary {
+                    theme.on_accent
+                } else {
+                    theme.text_secondary
+                })
+        }))
+        .child(
+            text(label.to_string())
+                .font(TYPE_CONTROL_MEDIUM)
+                .color(if primary {
+                    theme.on_accent
+                } else {
+                    theme.text_primary
+                }),
+        )
+}
+
+// ── Search scope ────────────────────────────────────────────────────────────────────────
+
+/// The small caret button inside the search box that opens the scope checklist. `compact` drops
+/// the caret (a field too narrow for it): the magnifier alone opens the checklist.
+pub fn scope_button(state: &DesktopState, theme: &PhoenixTheme, compact: bool) -> El {
+    let open = state.filter_ui.menu == Some(HeaderMenu::Scope);
+    let custom = !state.extra.scope.is_default();
+    let label = format!("Search in: {}", state.extra.scope.summary());
+    let button = el()
+        .key("header-search-scope")
+        .h(20.0)
+        .px(3.0)
+        .gap(1.0)
+        .radius(5.0)
+        .center()
+        .role("button")
+        .label(label.clone())
+        .help(label)
+        .focusable(true)
+        .checked(open)
+        .press_scale(0.94)
+        .fill(if open {
+            theme.selrow
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(theme.hover)
+        .focus_ring(2.0, 1.0, theme.selection)
+        .on_press(|s: &mut DesktopState| s.toggle_header_menu(HeaderMenu::Scope))
+        .child(icon(&assets::SEARCH, 15.0).color(if open || custom {
+            theme.accent
+        } else {
+            theme.text_tertiary
+        }));
+    if compact {
+        button
+    } else {
+        button.child(icon(&assets::CARET_DOWN, 9.0).color(theme.text_tertiary))
+    }
+}
+
+/// The scope checklist: which fields the search text is matched against.
+pub fn scope_popover(state: &DesktopState, theme: &PhoenixTheme) -> El {
+    let scope = state.extra.scope;
+    let mut panel = menu_panel(
+        "search-scope-menu",
+        248.0,
+        "header-search",
+        Align::Start,
+        theme,
+    )
+    .child(title("Search in", theme));
+    for field in ScopeField::ALL {
+        let on = scope.get(field);
+        panel = panel.child(
+            check_row(
+                format!("scope-{}", field.key()),
+                field.label(),
+                on,
+                "checkbox",
+                theme,
+            )
+            .on_press(move |s: &mut DesktopState| s.toggle_scope_field(field)),
+        );
+    }
+    panel
+        .child(divider(theme))
+        .child(
+            text("Enter at least 3 characters to search notes and URLs.")
+                .font(TYPE_MICRO)
+                .color(theme.text_tertiary)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(ui::GAP_INLINE)
+                .child(
+                    small_button("scope-all", "Select all", theme, false).on_press(
+                        |s: &mut DesktopState| {
+                            s.set_search_scope(SearchScope {
+                                name: true,
+                                folder_name: true,
+                                folder_description: true,
+                                extension: true,
+                                tags: true,
+                                url: true,
+                                notes: true,
+                            })
+                        },
+                    ),
+                )
+                .child(
+                    small_button("scope-reset", "Reset", theme, false).on_press(
+                        |s: &mut DesktopState| s.set_search_scope(SearchScope::default()),
+                    ),
+                ),
+        )
+}
+
+// ── Image search ────────────────────────────────────────────────────────────────────────
+
+/// The image-search button inside the search box.
+pub fn image_search_button(state: &DesktopState, theme: &PhoenixTheme) -> El {
+    let open = state.filter_ui.menu == Some(HeaderMenu::ImageSearch);
+    let active = state.image_search_active() || state.filter_ui.image_busy;
+    el().key("header-image-search")
+        .size(20.0, 20.0)
+        .radius(5.0)
+        .center()
+        .role("button")
+        .label("Search by image")
+        .help("Search by image")
+        .focusable(true)
+        .checked(open || active)
+        .press_scale(0.94)
+        .fill(if open {
+            theme.selrow
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(theme.hover)
+        .focus_ring(2.0, 1.0, theme.selection)
+        .on_press(|s: &mut DesktopState| s.toggle_header_menu(HeaderMenu::ImageSearch))
+        .child(icon(&IMAGE_SEARCH, 15.0).color(if open || active {
+            theme.accent
+        } else {
+            theme.text_tertiary
+        }))
+}
+
+fn pick_image_file(state: &mut DesktopState, tx: &mut Tx) {
+    if state.live_library.is_none() {
+        state.filter_ui.image_note = Some("Open a Suzaku library to search by image".to_string());
+        return;
+    }
+    let options = FileDialogOptions {
+        title: "Choose an image to search by".to_string(),
+        filters: vec![(
+            "Images".to_string(),
+            [
+                "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "avif", "heic", "heif",
+                "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "pef", "raf", "srw",
+            ]
+            .iter()
+            .map(|e| (*e).to_string())
+            .collect(),
+        )],
+        ..FileDialogOptions::default()
+    };
+    tx.open_files(options, |s: &mut DesktopState, result, _tx| {
+        if let Ok(Some(paths)) = result
+            && let Some(first) = paths.into_iter().next()
+        {
+            s.start_image_search(ImageSource::File(first));
+        }
+    });
+}
+
+/// The image-search panel: choose a file, drop one on it, or paste from the clipboard.
+pub fn image_search_popover(state: &DesktopState, theme: &PhoenixTheme) -> El {
+    let ui = &state.filter_ui;
+    let dropping = state.drop_hover;
+    let zone = col()
+        .key("image-search-drop")
+        .w_full()
+        .h(96.0)
+        .gap(4.0)
+        .center()
+        .radius(10.0)
+        .continuous_corners()
+        .fill(if dropping {
+            theme.accent.alpha(0.14)
+        } else {
+            theme.sidebar
+        })
+        .border(
+            1.5,
+            if dropping {
+                theme.accent
+            } else {
+                theme.border_strong
+            },
+        )
+        .child(icon(&IMAGE_SEARCH, 24.0).color(theme.text_secondary))
+        .child(
+            text("Drop an image here")
+                .font(TYPE_CONTROL_MEDIUM)
+                .color(theme.text_primary),
+        )
+        .child(
+            text("or paste one with Ctrl+V")
+                .font(TYPE_META)
+                .color(theme.text_tertiary),
+        )
+        .on_drop_files(|s: &mut DesktopState, files, _tx| {
+            s.drop_hover = false;
+            if let Some(path) = files.iter().find(|p| is_image_path(p)) {
+                s.start_image_search(ImageSource::File(path.clone()));
+            } else {
+                s.filter_ui.image_note = Some("That is not an image file".to_string());
+            }
+        })
+        .on_drop_hover(|s: &mut DesktopState, over, _tx| s.drop_hover = over);
+    let mut panel = menu_panel(
+        "image-search-menu",
+        300.0,
+        // The search field itself, which is always on screen: its image button only exists when
+        // the field is wide enough, and an anchor that is not drawn would show no panel at all.
+        "header-search",
+        Align::End,
+        theme,
+    )
+    .child(title("Search by image", theme))
+    .child(zone)
+    .child(
+        row()
+            .w_full()
+            .gap(ui::GAP_INLINE)
+            .child(
+                small_button("image-search-choose", "Choose file…", theme, true)
+                    .grow(1.0)
+                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| pick_image_file(s, tx)),
+            )
+            .child(
+                small_button_with_icon(
+                    "image-search-paste",
+                    "Paste",
+                    Some(&CLIPBOARD),
+                    theme,
+                    false,
+                )
+                .on_press_tx(|_s: &mut DesktopState, tx: &mut Tx| {
+                    tx.read_clipboard(|s: &mut DesktopState, content, _tx| {
+                        s.image_search_from_clipboard(content);
+                    });
+                }),
+            ),
+    );
+    if let Some(id) = state.selected_item {
+        panel = panel.child(
+            small_button(
+                "image-search-selected",
+                "Find similar to the selected item",
+                theme,
+                false,
+            )
+            .on_press(move |s: &mut DesktopState| s.start_image_search(ImageSource::Item(id))),
+        );
+    }
+    if ui.image_busy {
+        panel = panel.child(
+            text("Comparing against the library…")
+                .key("image-search-status")
+                .font(TYPE_META)
+                .color(theme.text_secondary),
+        );
+    }
+    if let Some(note) = &ui.image_note {
+        panel = panel.child(
+            text(note.clone())
+                .key("image-search-note")
+                .font(TYPE_META)
+                .color(theme.destructive)
+                .w_full()
+                .wrap(),
+        );
+    }
+    if let Some(sim) = &state.extra.similar {
+        panel = panel
+            .child(divider(theme))
+            .child(
+                text(format!(
+                    "Showing {} items similar to {}",
+                    sim.ids.len(),
+                    sim.label
+                ))
+                .key("image-search-result")
+                .font(TYPE_META)
+                .color(theme.text_secondary)
+                .w_full()
+                .wrap(),
+            )
+            .child(
+                small_button("image-search-clear", "Clear image search", theme, false).on_press(
+                    |s: &mut DesktopState| {
+                        s.clear_image_search();
+                        s.close_header_menu();
+                    },
+                ),
+            );
+    }
+    panel.child(
+        text("Matches preview colors, layout and shape.")
+            .font(TYPE_MICRO)
+            .color(theme.text_tertiary)
+            .w_full()
+            .wrap(),
+    )
+}
+
+// ── View & Layout ───────────────────────────────────────────────────────────────────────
+
+/// The single toolbar button that opens the View & Layout popover.
+pub fn view_button(state: &DesktopState, theme: &PhoenixTheme) -> El {
+    let open = state.filter_ui.menu == Some(HeaderMenu::View);
+    let glyph = match state.layout_mode {
+        LayoutMode::Grid => &assets::GRID_LAYOUT,
+        LayoutMode::Masonry => &assets::MASONRY_LAYOUT,
+        LayoutMode::List => &assets::LIST_LAYOUT,
+        LayoutMode::Justified => &assets::JUSTIFIED_VIEW,
+    };
+    el().key("header-view")
+        .h(30.0)
+        .px(8.0)
+        .gap(5.0)
+        .radius(ui::RADIUS_CONTROL)
+        .continuous_corners()
+        .center()
+        .role("button")
+        .label("View and layout")
+        .help("View and layout")
+        .focusable(true)
+        .checked(open)
+        .press_scale(0.96)
+        .fill(if open { theme.selrow } else { theme.ctl })
+        .hover_fill(theme.ctl_strong)
+        .border(
+            1.0,
+            if open {
+                theme.accent.alpha(0.45)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .focus_ring(2.0, 1.0, theme.selection)
+        .on_press(|s: &mut DesktopState| s.toggle_header_menu(HeaderMenu::View))
+        .child(icon(glyph, ui::ICON_TOOL).color(if open {
+            theme.accent
+        } else {
+            theme.text_secondary
+        }))
+        .child(icon(&assets::CARET_DOWN, 10.0).color(theme.text_tertiary))
+}
+
+fn segment(key: &'static str, label: &'static str, on: bool, theme: &PhoenixTheme) -> El {
+    el().key(key)
+        .grow(1.0)
+        .h(26.0)
+        .radius(ui::RADIUS_SMALL)
+        .continuous_corners()
+        .center()
+        .role("radio")
+        .label(label)
+        .focusable(true)
+        .checked(on)
+        .press_scale(0.97)
+        .fill(if on {
+            theme.accent.alpha(0.20)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if on {
+                theme.accent.alpha(0.55)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover_fill(if on {
+            theme.accent.alpha(0.20)
+        } else {
+            theme.hover
+        })
+        .focus_ring(2.0, 1.0, theme.selection)
+}
+
+/// Layout, thumbnails, sort and the per-tile display options, edited in place.
+pub fn view_popover(state: &DesktopState, theme: &PhoenixTheme, cx: &mut Cx<DesktopState>) -> El {
+    let (_, window_h) = cx.window_size();
+    let view = state.prefs.view;
+    let in_folder = state.active_view == ActiveView::SetDetail && state.active_folder.is_some();
+    let item_grid = !matches!(
+        state.active_view,
+        ActiveView::SetsGrid | ActiveView::Duplicates | ActiveView::Board
+    );
+
+    // Layout.
+    let layouts: [(&str, &rune::Icon, &str, LayoutMode); 4] = [
+        (
+            "layout-justified",
+            &assets::JUSTIFIED_VIEW,
+            state.tr("layout.justified"),
+            LayoutMode::Justified,
+        ),
+        (
+            "layout-grid",
+            &assets::GRID_LAYOUT,
+            state.tr("layout.grid"),
+            LayoutMode::Grid,
+        ),
+        (
+            "layout-masonry",
+            &assets::MASONRY_LAYOUT,
+            "Masonry",
+            LayoutMode::Masonry,
+        ),
+        (
+            "layout-list",
+            &assets::LIST_LAYOUT,
+            state.tr("layout.list"),
+            LayoutMode::List,
+        ),
+    ];
+    let mut layout_row = row()
+        .key("view-layouts")
+        .w_full()
+        .gap(3.0)
+        .padding(2.0)
+        .radius(9.0)
+        .fill(theme.ctl);
+    for (key, glyph, label, mode) in layouts {
+        let on = state.layout_mode == mode;
+        layout_row = layout_row.child(
+            segment(key, label, on, theme)
+                .gap(5.0)
+                .child(icon(glyph, 15.0).color(if on {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                }))
+                .child(text(label).font(TYPE_MICRO_CONTROL).color(if on {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                }))
+                .on_press(move |s: &mut DesktopState| s.layout_mode = mode),
+        );
+    }
+
+    // Thumbnails: Speed | Quality.
+    let thumbs = row()
+        .key("view-thumbs")
+        .w_full()
+        .gap(3.0)
+        .padding(2.0)
+        .radius(9.0)
+        .fill(theme.ctl)
+        .child(
+            segment(
+                "view-thumbs-speed",
+                state.tr("layout.speed"),
+                view.thumbnails == ThumbnailMode::Speed,
+                theme,
+            )
+            .child(
+                text(state.tr("layout.speed"))
+                    .font(TYPE_MICRO_CONTROL)
+                    .color(theme.text_primary),
+            )
+            .on_press(|s: &mut DesktopState| {
+                s.edit_view_options(|v| v.thumbnails = ThumbnailMode::Speed)
+            }),
+        )
+        .child(
+            segment(
+                "view-thumbs-quality",
+                state.tr("layout.quality"),
+                view.thumbnails == ThumbnailMode::Quality,
+                theme,
+            )
+            .child(
+                text(state.tr("layout.quality"))
+                    .font(TYPE_MICRO_CONTROL)
+                    .color(theme.text_primary),
+            )
+            .on_press(|s: &mut DesktopState| {
+                s.edit_view_options(|v| v.thumbnails = ThumbnailMode::Quality)
+            }),
+        );
+
+    // Sort.
+    let sorts: [(&str, &str, SortKey, SortDir); 6] = [
+        (
+            "sort-opt-created",
+            "Date added",
+            SortKey::CreatedAt,
+            SortDir::Desc,
+        ),
+        (
+            "sort-opt-modified",
+            "Date modified",
+            SortKey::ModifiedAt,
+            SortDir::Desc,
+        ),
+        ("sort-opt-name", "File name", SortKey::Name, SortDir::Asc),
+        ("sort-opt-rating", "Rating", SortKey::Rating, SortDir::Desc),
+        (
+            "sort-opt-size",
+            "File size",
+            SortKey::SizeBytes,
+            SortDir::Desc,
+        ),
+        (
+            "sort-opt-random",
+            "Random",
+            SortKey::Random(42),
+            SortDir::Desc,
+        ),
+    ];
+    let mut sort_row = row().key("view-sorts").w_full().flex_wrap().gap(4.0);
+    for (key, label, sort_key, default_dir) in sorts {
+        let on = std::mem::discriminant(&state.sort_key) == std::mem::discriminant(&sort_key);
+        sort_row = sort_row.child(
+            el().key(key)
+                .h(24.0)
+                .px(9.0)
+                .center()
+                .radius(ui::RADIUS_PANEL)
+                .role("radio")
+                .label(label)
+                .focusable(true)
+                .checked(on)
+                .press_scale(0.97)
+                .fill(if on {
+                    theme.accent.alpha(0.16)
+                } else {
+                    theme.ctl
+                })
+                .border(
+                    1.0,
+                    if on {
+                        theme.accent.alpha(0.45)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .hover_fill(if on {
+                    theme.accent.alpha(0.16)
+                } else {
+                    theme.ctl_strong
+                })
+                .focus_ring(2.0, 1.0, theme.selection)
+                .child(text(label).font(TYPE_MICRO_CONTROL).color(if on {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                }))
+                .on_press(move |s: &mut DesktopState| s.choose_sort(sort_key, default_dir)),
+        );
+    }
+    let asc = state.sort_dir == SortDir::Asc;
+    let direction = row()
+        .key("view-sort-dir")
+        .w_full()
+        .gap(3.0)
+        .padding(2.0)
+        .radius(9.0)
+        .fill(theme.ctl)
+        .child(
+            segment("sort-dir-desc", state.tr("sort.descending"), !asc, theme)
+                .gap(5.0)
+                .child(icon(&assets::SORT_DESC, ui::ICON_INLINE).color(if !asc {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                }))
+                .child(
+                    text(state.tr("sort.descending"))
+                        .font(TYPE_MICRO_CONTROL)
+                        .color(theme.text_primary),
+                )
+                .on_press(|s: &mut DesktopState| set_sort_dir(s, SortDir::Desc)),
+        )
+        .child(
+            segment("sort-dir-asc", state.tr("sort.ascending"), asc, theme)
+                .gap(5.0)
+                .child(icon(&assets::SORT_ASC, ui::ICON_INLINE).color(if asc {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                }))
+                .child(
+                    text(state.tr("sort.ascending"))
+                        .font(TYPE_MICRO_CONTROL)
+                        .color(theme.text_primary),
+                )
+                .on_press(|s: &mut DesktopState| set_sort_dir(s, SortDir::Asc)),
+        );
+
+    // What each tile shows.
+    let mut show = col().key("view-show").w_full().gap(1.0);
+    show = show.child(
+        check_row(
+            "view-show-name".into(),
+            state.tr("inspector.name"),
+            state.show_captions,
+            "switch",
+            theme,
+        )
+        .on_press(|s: &mut DesktopState| {
+            let next = !s.show_captions;
+            s.set_show_captions(next);
+        }),
+    );
+    show = show.child(
+        check_row(
+            "view-show-info".into(),
+            "Item info",
+            view.show_item_info,
+            "switch",
+            theme,
+        )
+        .on_press(|s: &mut DesktopState| {
+            s.edit_view_options(|v| v.show_item_info = !v.show_item_info)
+        }),
+    );
+    if view.show_item_info {
+        let mut fields = row()
+            .key("view-info-fields")
+            .w_full()
+            .flex_wrap()
+            .gap(4.0)
+            .pl(32.0)
+            .pb(2.0);
+        for field in crate::view_options::InfoFields::ALL {
+            let on = view.info.get(field);
+            fields = fields.child(info_pill(field, on, theme));
+        }
+        show = show.child(fields);
+    }
+    show = show
+        .child(
+            check_row(
+                "view-show-extension".into(),
+                "Extension in the name",
+                view.show_extension,
+                "switch",
+                theme,
+            )
+            .on_press(|s: &mut DesktopState| {
+                s.edit_view_options(|v| v.show_extension = !v.show_extension)
+            }),
+        )
+        .child(
+            check_row(
+                "view-show-ext-label".into(),
+                "Extension label",
+                view.show_extension_label,
+                "switch",
+                theme,
+            )
+            .on_press(|s: &mut DesktopState| {
+                s.edit_view_options(|v| v.show_extension_label = !v.show_extension_label)
+            }),
+        )
+        .child(
+            check_row(
+                "view-show-annotation".into(),
+                "Annotation",
+                view.show_annotation,
+                "switch",
+                theme,
+            )
+            .on_press(|s: &mut DesktopState| {
+                s.edit_view_options(|v| v.show_annotation = !v.show_annotation)
+            }),
+        );
+    if in_folder {
+        show = show.child(
+            check_row(
+                "view-show-subfolders".into(),
+                "Include subfolder items",
+                state.include_subfolders,
+                "switch",
+                theme,
+            )
+            .on_press(|s: &mut DesktopState| {
+                let next = !s.include_subfolders;
+                s.set_include_subfolders(next);
+            }),
+        );
+    }
+
+    // Panels and refresh.
+    let panels = col()
+        .key("view-panels")
+        .w_full()
+        .gap(1.0)
+        .child(
+            check_row(
+                "view-show-sidebar".into(),
+                "Sidebar",
+                !state.sidebar_collapsed,
+                "switch",
+                theme,
+            )
+            .on_press(|s: &mut DesktopState| s.sidebar_collapsed = !s.sidebar_collapsed),
+        )
+        .child(
+            check_row(
+                "view-show-inspector".into(),
+                "Inspector",
+                state.inspector_open,
+                "switch",
+                theme,
+            )
+            .on_press(|s: &mut DesktopState| s.toggle_inspector()),
+        );
+
+    let max_h = (window_h - 90.0).max(240.0);
+    let mut panel = menu_panel("view-menu", 352.0, "header-view", Align::End, theme)
+        .max_h(max_h)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(14.0)
+        .child(title("View & Layout", theme));
+    if item_grid {
+        panel = panel
+            .child(section("Layout", theme))
+            .child(layout_row)
+            .child(section("Thumbnails", theme))
+            .child(thumbs);
+    }
+    panel = panel
+        .child(section("Sort by", theme))
+        .child(sort_row)
+        .child(direction);
+    if item_grid {
+        panel = panel
+            .child(divider(theme))
+            .child(section("Show", theme))
+            .child(show);
+    }
+    panel
+        .child(divider(theme))
+        .child(section("Panels", theme))
+        .child(panels)
+        .child(divider(theme))
+        .child(
+            small_button_with_icon(
+                "view-refresh",
+                "Refresh",
+                Some(&assets::REFRESH),
+                theme,
+                false,
+            )
+            .on_press(|s: &mut DesktopState| {
+                s.last_query = None;
+                s.refresh_live_query();
+                s.close_header_menu();
+            }),
+        )
+}
+
+fn set_sort_dir(state: &mut DesktopState, dir: SortDir) {
+    state.sort_dir = dir;
+    state.remember_folder_sort();
+    state.refresh_live_query();
+}
+
+fn info_pill(field: InfoField, on: bool, theme: &PhoenixTheme) -> El {
+    let label = field.label();
+    el().key(format!("view-info-{}", field.key()))
+        .h(22.0)
+        .px(8.0)
+        .center()
+        .radius(11.0)
+        .role("checkbox")
+        .label(label)
+        .focusable(true)
+        .checked(on)
+        .press_scale(0.97)
+        .fill(if on {
+            theme.accent.alpha(0.16)
+        } else {
+            theme.ctl
+        })
+        .border(
+            1.0,
+            if on {
+                theme.accent.alpha(0.40)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover_fill(if on {
+            theme.accent.alpha(0.16)
+        } else {
+            theme.ctl_strong
+        })
+        .focus_ring(2.0, 1.0, theme.selection)
+        .child(text(label).font(TYPE_MICRO_CONTROL).color(if on {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        }))
+        .on_press(move |s: &mut DesktopState| s.edit_view_options(|v| v.info.toggle(field)))
+}
+
+// ── Always on top ───────────────────────────────────────────────────────────────────────
+
+/// The pin in the title bar: keeps the window above every other window while on.
+pub fn always_on_top_button(state: &DesktopState, theme: &PhoenixTheme) -> El {
+    let on = state.prefs.always_on_top;
+    let label = if on {
+        "Always on top: on"
+    } else {
+        "Always on top"
+    };
+    el().key("header-always-on-top")
+        .size(30.0, 30.0)
+        .radius(ui::RADIUS_CONTROL)
+        .continuous_corners()
+        .center()
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .checked(on)
+        .press_scale(0.96)
+        .fill(if on {
+            theme.accent.alpha(0.18)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if on {
+                theme.accent.alpha(0.50)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover_fill(if on {
+            theme.accent.alpha(0.26)
+        } else {
+            theme.hover
+        })
+        .press_fill(theme.ctl_strong)
+        .focus_ring(2.0, 1.0, theme.selection)
+        .on_press(|s: &mut DesktopState| {
+            let next = !s.prefs.always_on_top;
+            s.set_always_on_top(next);
+        })
+        .child(icon(&PIN_TOP, ui::ICON_TOOL).color(if on {
+            theme.accent
+        } else {
+            theme.text_secondary
+        }))
+}
+
+impl DesktopState {
+    /// Turns Always on Top on or off: remembers it and asks the window (once it exists; a
+    /// window created later picks the saved choice up in `crate::window_pin`).
+    pub fn set_always_on_top(&mut self, on: bool) {
+        self.prefs.always_on_top = on;
+        self.save_prefs();
+        crate::window_pin::apply(on);
+        self.status_toast = Some(if on {
+            "Window stays on top".to_string()
+        } else {
+            "Window no longer stays on top".to_string()
+        });
+    }
+}
+
+impl DesktopState {
+    /// Fetches the notes tiles asked for while drawing (call from the poll hook). Returns `true`
+    /// when new notes arrived and the grid should repaint.
+    pub fn drain_annotations(&mut self) -> bool {
+        let changed = self.annotations.take_dirty();
+        if !self.prefs.view.show_annotation {
+            return changed;
+        }
+        let ids = self.annotations.take_wanted();
+        if ids.is_empty() {
+            return changed;
+        }
+        let Some(lib) = self.live_library.clone() else {
+            self.annotations.fill(&ids, Vec::new());
+            return true;
+        };
+        let cache = Arc::clone(&self.annotations);
+        // The fetch is stale if a note is written (cache cleared) before it lands.
+        let generation = cache.generation();
+        match self.waker.clone() {
+            Some(waker) => {
+                let fetch_cache = Arc::clone(&cache);
+                let spawned = std::thread::Builder::new()
+                    .name("suzaku-annotations".to_string())
+                    .spawn(move || {
+                        let rows = lib.annotations_for(&ids);
+                        cache.fill_at(generation, &ids, rows);
+                        waker();
+                    });
+                if spawned.is_err() {
+                    // Without this the cache would wait for a fetch that never runs.
+                    fetch_cache.abort_fetch();
+                }
+            }
+            None => {
+                let rows = lib.annotations_for(&ids);
+                cache.fill_at(generation, &ids, rows);
+                return true;
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn test_view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
+        let theme = crate::theme::PhoenixTheme::for_mode(state.dark);
+        let mut root = col().key("test-root").w_full().h_full().fill(theme.bg);
+        // Stand-ins for the toolbar buttons the popovers anchor to.
+        root = root.child(
+            row()
+                .w_full()
+                .h(42.0)
+                .gap(8.0)
+                .px(8.0)
+                .center_y()
+                .child(el().key("header-search").w(300.0).h(30.0))
+                .child(el().grow(1.0))
+                .child(el().key("header-image-search").size(20.0, 20.0))
+                .child(el().key("header-view").size(40.0, 30.0)),
+        );
+        match state.filter_ui.menu {
+            Some(HeaderMenu::Scope) => root = root.child(scope_popover(state, &theme)),
+            Some(HeaderMenu::ImageSearch) => root = root.child(image_search_popover(state, &theme)),
+            Some(HeaderMenu::View) => root = root.child(view_popover(state, &theme, cx)),
+            None => {}
+        }
+        root
+    }
+
+    fn runtime(state: DesktopState) -> Runtime<DesktopState> {
+        Runtime::new(state, test_view, (1200.0, 800.0), Env::new(true, 2.0))
+    }
+
+    fn open(menu: HeaderMenu) -> Runtime<DesktopState> {
+        let mut state = DesktopState {
+            active_view: ActiveView::AllItems,
+            ..DesktopState::default()
+        };
+        state.filter_ui.menu = Some(menu);
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn click(rt: &mut Runtime<DesktopState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is presented"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn the_scope_menu_lists_every_field_and_the_choice_sticks() {
+        let mut rt = open(HeaderMenu::Scope);
+        for field in ScopeField::ALL {
+            assert!(
+                rt.presented(&format!("scope-{}", field.key())).is_some(),
+                "{field:?}"
+            );
+        }
+        assert!(rt.state.extra.scope.is_default());
+        click(&mut rt, "scope-extension");
+        assert!(rt.state.extra.scope.extension);
+        assert!(
+            rt.state.prefs.search_scope.extension,
+            "persisted in the preferences"
+        );
+        click(&mut rt, "scope-notes");
+        assert!(!rt.state.extra.scope.notes);
+        click(&mut rt, "scope-reset");
+        assert!(rt.state.extra.scope.is_default());
+        click(&mut rt, "scope-all");
+        assert_eq!(rt.state.extra.scope.count(), ScopeField::ALL.len());
+        // Escape closes the menu.
+        let mut state = rt.state.clone();
+        state.close_header_menu();
+        assert_eq!(state.filter_ui.menu, None);
+    }
+
+    #[test]
+    fn a_saved_scope_is_restored_at_startup() {
+        let mut state = DesktopState::default();
+        let mut prefs = state.prefs.clone();
+        prefs.search_scope.folder_name = true;
+        state.apply_loaded_prefs(prefs);
+        assert!(state.extra.scope.folder_name);
+    }
+
+    #[test]
+    fn icon_buttons_put_the_icon_before_the_label_with_a_gap() {
+        let rt = open(HeaderMenu::ImageSearch);
+        let icon = rt
+            .presented("image-search-paste-icon")
+            .expect("paste icon")
+            .0;
+        let label = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some("Paste") && e.rect[0] >= icon[0])
+            .expect("paste label");
+        assert!(
+            icon[0] + icon[2] + 4.0 <= label.rect[0],
+            "icon {icon:?} label {:?}",
+            label.rect
+        );
+        let rt = open(HeaderMenu::View);
+        let icon = rt.presented("view-refresh-icon").expect("refresh icon").0;
+        let button = rt.presented("view-refresh").expect("refresh").0;
+        assert!(
+            icon[0] < button[0] + button[2] / 2.0,
+            "the icon leads the label"
+        );
+    }
+
+    #[test]
+    fn the_image_search_panel_offers_file_drop_paste_and_the_selection() {
+        let rt = open(HeaderMenu::ImageSearch);
+        for key in [
+            "image-search-drop",
+            "image-search-choose",
+            "image-search-paste",
+        ] {
+            assert!(rt.presented(key).is_some(), "{key}");
+        }
+        assert!(
+            rt.presented("image-search-selected").is_none(),
+            "nothing selected"
+        );
+        let mut state = DesktopState::default();
+        state.filter_ui.menu = Some(HeaderMenu::ImageSearch);
+        state.selected_item = Some(phoenix_core::ItemId(7));
+        state.filter_ui.image_note = Some("That is not an image file".to_string());
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        assert!(rt.presented("image-search-selected").is_some());
+        assert!(rt.presented("image-search-note").is_some());
+        // A paste with no image says so instead of doing nothing.
+        rt.update(|s, _| s.image_search_from_clipboard(&rune::ClipboardContent::new("just text")));
+        assert_eq!(
+            rt.state.filter_ui.image_note.as_deref(),
+            Some("The clipboard holds no image")
+        );
+        assert!(is_image_path(std::path::Path::new("/x/Photo.JPG")));
+        assert!(!is_image_path(std::path::Path::new("/x/clip.mp4")));
+    }
+
+    #[test]
+    fn the_view_popover_edits_layout_thumbnails_sort_and_what_tiles_show() {
+        let mut rt = open(HeaderMenu::View);
+        for key in [
+            "layout-justified",
+            "layout-grid",
+            "layout-masonry",
+            "layout-list",
+            "view-thumbs-speed",
+            "view-thumbs-quality",
+            "sort-opt-created",
+            "sort-opt-name",
+            "sort-dir-asc",
+            "sort-dir-desc",
+            "view-show-name",
+            "view-show-info",
+            "view-show-extension",
+            "view-show-ext-label",
+            "view-show-annotation",
+            "view-show-sidebar",
+            "view-show-inspector",
+            "view-refresh",
+        ] {
+            assert!(rt.presented(key).is_some(), "{key} is drawn");
+        }
+        assert!(
+            rt.presented("view-show-subfolders").is_none(),
+            "only inside a folder"
+        );
+        for (key, mode) in [
+            ("layout-grid", LayoutMode::Grid),
+            ("layout-masonry", LayoutMode::Masonry),
+            ("layout-list", LayoutMode::List),
+            ("layout-justified", LayoutMode::Justified),
+        ] {
+            click(&mut rt, key);
+            assert_eq!(rt.state.layout_mode, mode);
+        }
+        click(&mut rt, "view-thumbs-speed");
+        assert_eq!(rt.state.prefs.view.thumbnails, ThumbnailMode::Speed);
+        click(&mut rt, "view-thumbs-quality");
+        assert_eq!(rt.state.prefs.view.thumbnails, ThumbnailMode::Quality);
+        click(&mut rt, "sort-opt-name");
+        assert_eq!(rt.state.sort_key, SortKey::Name);
+        click(&mut rt, "sort-dir-desc");
+        assert_eq!(rt.state.sort_dir, SortDir::Desc);
+        click(&mut rt, "sort-dir-asc");
+        assert_eq!(rt.state.sort_dir, SortDir::Asc);
+        assert!(rt.state.show_captions);
+        click(&mut rt, "view-show-name");
+        assert!(!rt.state.show_captions);
+        click(&mut rt, "view-show-extension");
+        click(&mut rt, "view-show-annotation");
+        click(&mut rt, "view-show-ext-label");
+        let v = rt.state.prefs.view;
+        assert!(v.show_extension && v.show_annotation && !v.show_extension_label);
+        click(&mut rt, "view-show-info");
+        assert!(!rt.state.prefs.view.show_item_info);
+        click(&mut rt, "view-show-info");
+        click(&mut rt, "view-info-size");
+        assert!(rt.state.prefs.view.info.size);
+        click(&mut rt, "view-info-dimensions");
+        assert!(!rt.state.prefs.view.info.dimensions);
+        click(&mut rt, "view-info-size");
+        assert!(
+            rt.state.prefs.view.info.size,
+            "the last info field cannot be turned off"
+        );
+        let inspector = rt.state.inspector_open;
+        click(&mut rt, "view-show-inspector");
+        assert_ne!(rt.state.inspector_open, inspector);
+        let sidebar = rt.state.sidebar_collapsed;
+        click(&mut rt, "view-show-sidebar");
+        assert_ne!(rt.state.sidebar_collapsed, sidebar);
+        click(&mut rt, "view-refresh");
+        assert_eq!(rt.state.filter_ui.menu, None, "refresh closes the popover");
+    }
+
+    #[test]
+    fn subfolder_contents_shows_inside_a_folder() {
+        let mut state = DesktopState {
+            active_view: ActiveView::SetDetail,
+            active_folder: Some(phoenix_core::FolderId(1)),
+            ..DesktopState::default()
+        };
+        state.filter_ui.menu = Some(HeaderMenu::View);
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        assert!(rt.state.include_subfolders);
+        click(&mut rt, "view-show-subfolders");
+        assert!(!rt.state.include_subfolders);
+    }
+
+    #[test]
+    fn menus_replace_each_other_and_close_the_other_popovers() {
+        let mut s = DesktopState {
+            crumb_popover_open: true,
+            ..DesktopState::default()
+        };
+        s.toggle_header_menu(HeaderMenu::Scope);
+        assert_eq!(s.filter_ui.menu, Some(HeaderMenu::Scope));
+        assert!(!s.crumb_popover_open);
+        s.toggle_header_menu(HeaderMenu::View);
+        assert_eq!(s.filter_ui.menu, Some(HeaderMenu::View));
+        s.toggle_header_menu(HeaderMenu::View);
+        assert_eq!(s.filter_ui.menu, None);
+    }
+
+    #[test]
+    fn always_on_top_is_a_persisted_toggle_with_a_visible_state() {
+        let mut state = DesktopState::default();
+        assert!(!state.prefs.always_on_top);
+        let mut rt = Runtime::new(
+            state.clone(),
+            |s: &DesktopState, _cx: &mut Cx<DesktopState>| {
+                let theme = crate::theme::PhoenixTheme::for_mode(s.dark);
+                row()
+                    .key("test-root")
+                    .child(always_on_top_button(s, &theme))
+            },
+            (200.0, 60.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let label = |rt: &Runtime<DesktopState>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("header-always-on-top"))
+                .and_then(|e| e.label)
+                .unwrap_or_default()
+        };
+        assert_eq!(label(&rt), "Always on top");
+        click(&mut rt, "header-always-on-top");
+        assert!(rt.state.prefs.always_on_top, "saved in the preferences");
+        assert_eq!(
+            label(&rt),
+            "Always on top: on",
+            "the pin shows its active state"
+        );
+        click(&mut rt, "header-always-on-top");
+        assert!(!rt.state.prefs.always_on_top);
+        // The preference round-trips through its JSON file format and old files default to off.
+        state.prefs.always_on_top = true;
+        let json = serde_json::to_string(&state.prefs).unwrap();
+        assert!(
+            serde_json::from_str::<crate::state::DesktopPreferences>(&json)
+                .unwrap()
+                .always_on_top
+        );
+        assert!(
+            !serde_json::from_str::<crate::state::DesktopPreferences>("{}")
+                .unwrap()
+                .always_on_top
+        );
+    }
+}

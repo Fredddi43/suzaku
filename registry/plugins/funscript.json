@@ -1,0 +1,20 @@
+{
+  "id": "funscript",
+  "repo": "Fredddi43/suzaku-plugins",
+  "name": "Funscript Player & Devices",
+  "summary": "Plays .funscript files with videos in the viewer (heatmap, live graph, sync offset), lets you load a script from anywhere, and drives The Handy or Intiface devices in sync.",
+  "category": "Integrations",
+  "tags": ["funscript", "video", "devices", "handy", "intiface"],
+  "capabilities": ["InspectorPanel", "DeviceControl", "RunnerPanel"],
+  "permissions": ["library:read", "ui:panel", "network:local", "network:https"],
+  "author": "Friedemann Lipphardt",
+  "version": "1.0.0",
+  "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/funscript",
+  "manifestPath": "plugins/funscript/plugin.json",
+  "branch": "main",
+  "minSuzakuVersion": "0.1.0",
+  "license": "MIT",
+  "verified": true,
+  "featured": true,
+  "updatedAt": "2026-12-25T20:35:36Z"
+}

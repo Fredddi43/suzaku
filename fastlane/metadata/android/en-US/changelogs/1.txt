@@ -1,0 +1,9 @@
+First public release.
+
+• Browse, search and filter your Suzaku Desktop library
+• Rate, tag, comment on and organize files, also offline
+• Video with A-B repeat, frame stepping and picture in picture
+• Keep folders on the phone and import from other apps
+• Password-protected folders
+
+Requires Suzaku Desktop on your computer.

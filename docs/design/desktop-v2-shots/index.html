@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Suzaku desktop · Design review</title>
+<style>
+:root{color-scheme:dark;font:14px/1.5 system-ui,sans-serif;color:#f9f8f6;background:#131315;--accent:#ff8564}
+body{max-width:1800px;margin:auto;padding:1.25rem}
+header,nav,label{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}
+h1{font-size:1.45rem;letter-spacing:-.025em;margin:0 auto 0 0}
+h1 span,figure[data-version="after"] figcaption{color:var(--accent)}
+header{padding-bottom:1rem;border-bottom:1px solid #ffffff1f}
+output{font-variant-numeric:tabular-nums}
+button[aria-pressed=true]{color:#fff}
+nav{margin:1rem 0}
+button,select{font:inherit;color:inherit;padding:.4rem .72rem;background:#242426;border:1px solid #3e424e;border-radius:.5rem;cursor:pointer}
+button:hover,select:hover{background:#32353e}
+button[aria-pressed=true]{background:#542a20;border-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,540px),1fr));gap:1rem}
+figure{margin:0;min-width:0}figcaption,small,output,label{color:#c6c5c9;font-size:.91rem}figcaption{margin-bottom:.65rem;font-weight:600}
+img{display:block;width:100%;height:auto;box-shadow:0 6px 14px #0003}a{display:block;cursor:zoom-in}
+small{display:block;margin:1rem 0}
+[hidden]{display:none}
+</style>
+<header><h1><span>Suzaku</span> desktop review</h1><output aria-live="polite"></output>
+<button id="prev" aria-label="Previous scene">←</button><label>Scene <select id="scene"></select></label><button id="next" aria-label="Next scene">→</button></header>
+<nav aria-label="Compare screenshots">
+<label>Appearance <select id="theme"><option>dark</option><option>light</option><option value="oled">OLED</option></select></label>
+<label>Window <select id="size"><option>1440x900</option><option>1100x800</option><option>960x640</option></select></label>
+<button data-mode="both">Side by side</button><button data-mode="before">Before</button><button data-mode="after">After</button>
+</nav>
+<main></main>
+<small>Press 1, 2 or 3 for the creator, set or viewer studies. Use ← and → to change scenes. Press B to flip between versions. Open either image at its original size. Appearance overrides the scene’s default theme. The full-screen viewer always uses a dark background.</small>
+<script>
+const scenes = [
+  "sets",
+  "set",
+  "sets-light",
+  "set-light",
+  "assistant",
+  "viewer",
+  "palette",
+  "settings-general",
+  "settings-appearance",
+  "settings-viewer",
+  "settings-autotag",
+  "settings-plugins",
+  "settings-mcp",
+  "settings-shortcuts",
+  "settings-light",
+  "pairing",
+  "multiselect",
+  "viewer-loupe",
+  "viewer-pane",
+  "viewer-video",
+  "viewer-pane-video",
+  "viewer-video-portrait",
+  "set-oled",
+  "list",
+  "prefs-ai-models",
+  "prefs-password-oled",
+  "prefs-sidebar-light",
+  "prefs-controls",
+  "prefs-auto-import",
+  "app-menu",
+  "app-menu-edit",
+  "app-menu-find",
+  "app-menu-light",
+  "app-menu-collapsed",
+  "locked",
+  "library-preparing",
+  "library-switching",
+  "library-open-failed",
+  "about",
+  "quick-switcher",
+  "quick-switcher-filter",
+  "quick-switcher-tags",
+  "quick-switcher-tags-light",
+  "quick-switcher-smart",
+  "actions",
+  "actions-empty",
+  "actions-editor",
+  "viewer-crop",
+  "viewer-edited",
+  "viewer-transform",
+  "filter-tags",
+  "filter-color",
+  "filter-add",
+  "filter-shape",
+  "view-menu",
+  "view-menu-light",
+  "search-scope",
+  "image-search",
+  "creator-library",
+  "photo-set",
+  "photo-viewer"
+]
+const el = id => document.getElementById(id)
+const scene = el('scene'), theme = el('theme'), size = el('size')
+for (const name of scenes) scene.add(new Option(name,name))
+scene.value = "creator-library"
+const buttons = [...document.querySelectorAll('[data-mode]')]
+let mode = 'both'
+function draw() {
+  const main = document.querySelector('main')
+  main.replaceChildren()
+  document.querySelector('output').value = (scene.selectedIndex+1)+' / '+scenes.length
+  for (const button of buttons) button.setAttribute('aria-pressed',button.dataset.mode===mode)
+  for (const version of ['before','after']) {
+    if (mode!=='both' && mode!==version) continue
+    const figure = document.createElement('figure'), link = document.createElement('a'), caption = document.createElement('figcaption')
+    const img = new Image()
+    figure.setAttribute('data-version',version)
+    caption.textContent = version==='before' ? 'Before · 019f9e0' : 'After · 1ab5783'
+    const originalViewer = version==='before' && scene.value==='viewer-transform'
+    if (originalViewer) caption.textContent += ' · Original viewer controls'
+    const source = originalViewer ? 'photo-viewer' : scene.value
+    img.alt = [caption.textContent, source, theme.value, size.value].join(' · ')
+    link.href = img.src = [version,source,theme.value,size.value].join('-')+'.webp'
+    link.append(img)
+    figure.append(caption,link)
+    main.append(figure)
+  }
+  location.replace('#'+[scene.value,theme.value,size.value,mode].join('/'))
+}
+function move(n) { scene.selectedIndex = (scene.selectedIndex+n+scenes.length)%scenes.length; draw() }
+el('prev').onclick = () => move(-1)
+el('next').onclick = () => move(1)
+for (const input of [scene,theme,size]) input.onchange=draw
+for (const button of buttons) button.onclick=()=>{mode=button.dataset.mode;draw()}
+onkeydown = e => {
+  if (e.target.tagName==='SELECT'||e.metaKey||e.ctrlKey||e.altKey) return
+  if (['1','2','3'].includes(e.key)) {
+    scene.value = ['creator-library','photo-set','photo-viewer'][Number(e.key)-1]
+    draw()
+  }
+  if (e.key==='ArrowLeft') move(-1)
+  if (e.key==='ArrowRight') move(1)
+  if (e.key==='b'){mode=mode==='before'?'after':'before'; draw()}
+}
+const params = location.hash.slice(1).split('/')
+;[scene,theme,size].forEach((select,i)=>{if([...select.options].some(o=>o.value===params[i]))select.value=params[i]})
+if(buttons.some(b=>b.dataset.mode===params[3])) mode=params[3]
+draw()
+</script>
+</html>

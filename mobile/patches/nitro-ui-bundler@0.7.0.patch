@@ -1,0 +1,48 @@
+diff --git a/src/plainExports.ts b/src/plainExports.ts
+index e2385190176fbe9f702e2f1dd21119112ad596ea..0d2ceeddccfa278cc58deb1450fb1a555f85bb7a 100644
+--- a/src/plainExports.ts
++++ b/src/plainExports.ts
+@@ -186,7 +186,7 @@ function chunkScopes(program: ESTree.Program, tracked: ReadonlySet<string>) {
+   const lexical: ESTree.Node[] = []
+   const varScopes: ESTree.Node[] = []
+ 
+-  function declare(name: string, scope: ESTree.Node | undefined) {
++  function declareBinding(name: string, scope: ESTree.Node | undefined) {
+     if (!tracked.has(name)) return
+     if (scope === undefined) {
+       declared.add(name)
+@@ -200,7 +200,7 @@ function chunkScopes(program: ESTree.Program, tracked: ReadonlySet<string>) {
+   function pattern(target: ESTree.Node, scope: ESTree.Node | undefined) {
+     const names = targetNames(target)
+     if (names === undefined) throw new Error('Unknown binding pattern in framework chunk.')
+-    for (const name of names) declare(name, scope)
++    for (const name of names) declareBinding(name, scope)
+   }
+ 
+   walk(program, {
+@@ -209,9 +209,9 @@ function chunkScopes(program: ESTree.Program, tracked: ReadonlySet<string>) {
+         case 'FunctionDeclaration':
+         case 'FunctionExpression':
+         case 'ArrowFunctionExpression':
+-          if (node.type === 'FunctionDeclaration' && node.id !== null) declare(node.id.name, lexical.at(-1))
+-          if (node.type === 'FunctionExpression' && node.id !== null) declare(node.id.name, node)
+-          if (node.type !== 'ArrowFunctionExpression') declare('arguments', node)
++          if (node.type === 'FunctionDeclaration' && node.id !== null) declareBinding(node.id.name, lexical.at(-1))
++          if (node.type === 'FunctionExpression' && node.id !== null) declareBinding(node.id.name, node)
++          if (node.type !== 'ArrowFunctionExpression') declareBinding('arguments', node)
+           for (const param of node.params) pattern(param, node)
+           // Body vars are invisible to parameter initializers, including closures created there.
+           if (node.body !== null) varScopes.push(node.body)
+@@ -231,10 +231,10 @@ function chunkScopes(program: ESTree.Program, tracked: ReadonlySet<string>) {
+           if (node.param !== null) pattern(node.param, node)
+           break
+         case 'ClassDeclaration':
+-          if (node.id !== null) declare(node.id.name, lexical.at(-1))
++          if (node.id !== null) declareBinding(node.id.name, lexical.at(-1))
+           break
+         case 'ClassExpression':
+-          if (node.id !== null) declare(node.id.name, node)
++          if (node.id !== null) declareBinding(node.id.name, node)
+           break
+         case 'VariableDeclaration': {
+           const scope = node.kind === 'var' ? varScopes.at(-1) : lexical.at(-1)

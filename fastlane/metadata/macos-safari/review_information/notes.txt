@@ -1,0 +1,16 @@
+Thank you for reviewing Suzaku Clipper for Safari.
+
+OVERVIEW
+Suzaku Clipper for Safari is the free, open-source (AGPL-3.0-only) macOS Safari Web Extension companion for Suzaku Desktop (https://github.com/Fredddi43/suzaku). It lets users capture images, videos, screenshots, and web bookmarks from Safari directly into their local Suzaku Desktop library over loopback (127.0.0.1:47120) or an optional user-configured LAN address. There are no user accounts, no cloud servers, no subscriptions or in-app purchases, no ads, and no analytics or tracking SDKs.
+
+HOW TO TEST
+1. Launch "Suzaku Clipper for Safari" from Applications. The host window shows the live Safari extension status and provides an "Open Safari Extensions Settings…" button.
+2. Click "Open Safari Extensions Settings…" and enable "Suzaku Clipper" in Safari → Settings → Extensions. Return to the host app to verify the status updates to enabled.
+3. Open any webpage in Safari and click the Suzaku Clipper toolbar icon to inspect the extension popup, preferences (Theme, Language, Screenshot format, Drag overlay mode, Connection Settings), and Batch Save / Capture Area / Capture Visible / Capture Page actions.
+4. Drag an image on any webpage to verify the floating drag-and-drop collector overlay.
+5. (Optional live save test) To test saving directly into a library, run the free open-source Suzaku Desktop app from https://github.com/Fredddi43/suzaku on the same Mac. Suzaku Clipper automatically detects local Suzaku Desktop on http://127.0.0.1:47120 with no login or token required.
+
+SANDBOX, ENTITLEMENTS & PRIVACY
+• Both the host app (com.lipphardt.suzaku.safari-mac) and the embedded Safari Web Extension (com.lipphardt.suzaku.safari-mac.extension) run with App Sandbox enabled (com.apple.security.app-sandbox = true) and Outgoing Connections (com.apple.security.network.client = true) solely to connect to the user's local or user-configured Suzaku Desktop server.
+• Both bundles include PrivacyInfo.xcprivacy declaring NSPrivacyTracking = false and zero collected data types.
+• ITSAppUsesNonExemptEncryption is set to false.

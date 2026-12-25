@@ -1,0 +1,20 @@
+{
+  "id": "nord-arctic-theme",
+  "repo": "Fredddi43/suzaku-plugins",
+  "name": "Nord Arctic Theme",
+  "summary": "Original polar-slate palette with frost-cyan accents, inspired by Nordic winter light. Applies to the dark appearance with accent colors in both modes.",
+  "category": "Themes & UI",
+  "tags": ["theme", "dark", "nord", "arctic", "cyan"],
+  "capabilities": ["ThemeOverride"],
+  "permissions": ["theme:override"],
+  "author": "Friedemann Lipphardt",
+  "version": "1.1.0",
+  "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/nord-arctic-theme",
+  "manifestPath": "plugins/nord-arctic-theme/plugin.json",
+  "branch": "main",
+  "minSuzakuVersion": "0.1.0",
+  "license": "MIT",
+  "verified": true,
+  "featured": false,
+  "updatedAt": "2026-12-25T20:35:36Z"
+}

@@ -1,0 +1,10 @@
+<resources>
+  <bool name="light_system_bars">true</bool>
+  <style name="BaseNitroUITheme" parent="Theme.Material3.DayNight.NoActionBar">
+    <item name="android:windowLightStatusBar">@bool/light_system_bars</item>
+  </style>
+  <style name="NitroUITheme" parent="BaseNitroUITheme">
+    <!-- Android 8.0 always draws white navigation buttons. -->
+    <item name="android:navigationBarColor">@android:color/black</item>
+  </style>
+</resources>

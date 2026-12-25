@@ -1,0 +1,1320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phoenix Browse</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/regular/style.css">
+<link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/fill/style.css">
+<style>
+/* ---------- design tokens ----------
+   Type scale: strictly 3 sizes across the entire desktop app (13px meta/labels/chips,
+   15px body/rows/titles, 18px inspector item name). Hierarchy uses weight (400/500/600)
+   and ink (primary/secondary/tertiary) instead of proliferating font sizes.
+   Longhand role classes preserve font-variant-numeric: tabular-nums everywhere.
+   Icons: 20px chrome (--ic), 16px inline (--ic-s), 1em inside 13px pills/chips.
+   Liquid Glass: restrained translucent surfaces (0.74-0.78 opacity, blur 24px, subtle
+   specular top rim) reserved for floating chrome (toolbar capsules, nav pill, palette pill).
+   Content panels and inspector cards stay solid for effortless readability.
+   Gridlines:
+     - All three column headers centre on y = 35px from window top.
+     - Sidebar (256px): box line x = 12, icon col x = 20..40 (centre 30), label line x = 52,
+       d1 icon x = 52 (label 84), d2 label x = 84, trailing line x = 236.
+     - Main panel: content leading edge x = 20, trailing glyph edge w - 20.
+     - Inspector (348px panel): content leading edge x = 16, trailing glyph edge w - 16.
+*/
+:root {
+  --font-ui: "Geist", "Segoe UI", system-ui, sans-serif;
+
+  /* Strict 3-size desktop type scale (no 11px/12px micro-text) */
+  --fs-meta: 13px; --lh-meta: 1.38;
+  --fs-body: 15px; --lh-body: 1.4;
+  --fs-name: 18px; --lh-name: 1.25; --ls-name: -0.015em;
+
+  --fw-reg: 400;
+  --fw-med: 500;
+  --fw-semi: 600;
+
+  --ic: 20px;
+  --ic-s: 16px;
+
+  /* Light theme — warm alabaster frame + pure white solid panels + restrained Liquid Glass */
+  --win: #f4f4f2;
+  --panel: #ffffff;
+  --well: #f5f5f3;
+  --chip: #ffffff;
+  --ctl: rgba(0, 0, 0, 0.045);
+  --ctl-strong: rgba(0, 0, 0, 0.08);
+  --hair: rgba(0, 0, 0, 0.075);
+  --img-outline: rgba(0, 0, 0, 0.1);
+
+  --text: #18181b;
+  --text-2: #484850;
+  --text-3: #5f5f68;
+  --on-scrim: #ffffff;
+
+  --hover: rgba(0, 0, 0, 0.045);
+  --selrow: rgba(0, 0, 0, 0.065);
+
+  --accent: #2563eb;
+  --accent-fill: #2563eb;
+  --on-accent: #ffffff;
+  --star: #b47b08;
+  --heart: #e11d48;
+  --mark-bg: #18181b;
+  --mark-fg: #ffffff;
+
+  --gc-clothing: #0d9488;
+  --gc-hair: #4f46e5;
+
+  /* Restrained Liquid Glass (light) */
+  --glass-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.84) 0%, rgba(248, 248, 250, 0.74) 100%);
+  --glass-border: rgba(255, 255, 255, 0.72);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.9), inset 0 -1px 0 rgba(0, 0, 0, 0.04);
+  --glass-shadow: 0 0 0 1px rgba(0, 0, 0, 0.075), 0 4px 14px rgba(0, 0, 0, 0.07), 0 12px 28px rgba(0, 0, 0, 0.09);
+  --glass-pill-active: rgba(255, 255, 255, 0.92);
+  --glass-text-2: #484850;
+
+  --cell: #ebebea;
+  --scrim: rgba(16, 16, 20, 0.68);
+  --panel-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 2px 6px rgba(0, 0, 0, 0.03), 0 8px 24px rgba(0, 0, 0, 0.035);
+  --chip-shadow: 0 0 0 1px rgba(0, 0, 0, 0.075), 0 1px 1px rgba(0, 0, 0, 0.03);
+  --fade-rgb: 255, 255, 255;
+}
+
+:root[data-theme="dark"] {
+  /* Dark theme — near-black frame + deep charcoal solid panels + restrained Liquid Glass */
+  --win: #0b0b0d;
+  --panel: #131316;
+  --well: #1b1b1f;
+  --chip: #25252b;
+  --ctl: rgba(255, 255, 255, 0.065);
+  --ctl-strong: rgba(255, 255, 255, 0.11);
+  --hair: rgba(255, 255, 255, 0.08);
+  --img-outline: rgba(255, 255, 255, 0.1);
+
+  --text: #f4f4f6;
+  --text-2: #b8b8c2;
+  --text-3: #92929c;
+  --on-scrim: #ffffff;
+
+  --hover: rgba(255, 255, 255, 0.055);
+  --selrow: rgba(255, 255, 255, 0.09);
+
+  --accent: #5294ff;
+  --accent-fill: #2563eb;
+  --on-accent: #ffffff;
+  --star: #f0be4a;
+  --heart: #fb4f68;
+  --mark-bg: #f4f4f6;
+  --mark-fg: #0b0b0d;
+
+  --gc-clothing: #2dd4bf;
+  --gc-hair: #818cf8;
+
+  /* Restrained Liquid Glass (dark) — holds >= 4.5:1 even over pure-white thumbnails */
+  --glass-bg: linear-gradient(180deg, rgba(32, 32, 38, 0.9) 0%, rgba(18, 18, 22, 0.88) 100%);
+  --glass-border: rgba(255, 255, 255, 0.16);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.2), inset 0 -1px 0 rgba(0, 0, 0, 0.32);
+  --glass-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 8px 24px rgba(0, 0, 0, 0.52);
+  --glass-pill-active: rgba(255, 255, 255, 0.08);
+  --glass-text-2: #d2d2dc;
+
+  --cell: #1e1e23;
+  --scrim: rgba(10, 10, 14, 0.72);
+  --panel-shadow: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 8px 28px rgba(0, 0, 0, 0.44);
+  --chip-shadow: 0 0 0 1px rgba(255, 255, 255, 0.075);
+  --fade-rgb: 19, 19, 22;
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+body {
+  background: var(--win);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
+  font-weight: var(--fw-reg);
+  line-height: var(--lh-body);
+  font-variant-numeric: tabular-nums;
+}
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Strictly 3-size longhand type roles */
+.r-sec {
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-semi);
+  line-height: var(--lh-meta);
+  color: var(--text-3);
+}
+.r-meta {
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-reg);
+  line-height: var(--lh-meta);
+}
+.r-meta-m {
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-med);
+  line-height: var(--lh-meta);
+}
+.r-body-m {
+  font-size: var(--fs-body);
+  font-weight: var(--fw-med);
+  line-height: var(--lh-body);
+}
+.r-title {
+  font-size: var(--fs-body);
+  font-weight: var(--fw-semi);
+  line-height: var(--lh-body);
+}
+.r-name {
+  font-size: var(--fs-name);
+  font-weight: var(--fw-semi);
+  line-height: var(--lh-name);
+  letter-spacing: var(--ls-name);
+}
+
+.ph, .ph-fill {
+  font-size: var(--ic);
+  line-height: 1;
+  flex: none;
+  display: block;
+}
+.ic-s { font-size: var(--ic-s); }
+
+/* Reusable Liquid Glass surface mixin */
+.glass {
+  background: var(--glass-bg);
+  backdrop-filter: blur(24px) saturate(1.85);
+  -webkit-backdrop-filter: blur(24px) saturate(1.85);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-rim), var(--glass-shadow);
+}
+
+.screen {
+  width: 1440px;
+  height: 900px;
+  display: grid;
+  grid-template-columns: 256px minmax(0, 1fr);
+  background: var(--win);
+  overflow: hidden;
+  position: relative;
+}
+.screen.with-insp {
+  grid-template-columns: 256px minmax(0, 1fr) 364px;
+}
+.screen + .screen { margin-top: 32px; }
+
+/* ---------- shared controls ---------- */
+.ib {
+  width: 32px;
+  height: 32px;
+  border-radius: 16px;
+  border: 1px solid transparent;
+  display: grid;
+  place-items: center;
+  color: var(--text-2);
+  flex: none;
+}
+.ib.on {
+  background: var(--glass-pill-active);
+  color: var(--text);
+}
+.tb {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 10px;
+  border-radius: 16px;
+  border: 1px solid transparent;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.tb .ph, .tb .ph-fill { font-size: var(--ic-s); }
+.tb .caret { color: var(--text-3); }
+
+@media (hover: hover) {
+  .ib:hover, .tb:hover, .row:hover, .nav .b:hover { background: var(--hover); }
+  .pal button:hover { filter: brightness(1.08); }
+}
+
+/* ---------- sidebar ----------
+   padding: 9px 12px 12px -> header centre y = 9 + 26 = 35px
+   box line x=12, icon col x=20..40 (centre 30), label line x=52, trailing line x=236
+*/
+.side {
+  display: flex;
+  flex-direction: column;
+  padding-block: 9px 12px;
+  padding-inline: 12px;
+  min-height: 0;
+  overflow: hidden;
+}
+.side-top {
+  height: 52px;
+  display: flex;
+  align-items: center;
+  padding-block: 0;
+  padding-inline: 8px 2px;
+  flex: none;
+}
+.brand-mark {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--mark-bg);
+  color: var(--mark-fg);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.brand-mark svg { width: 12px; height: 12px; display: block; }
+.side-top .brand-name {
+  margin-inline-start: 12px;
+  flex: 1;
+}
+
+.find {
+  height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-inline: 7px;
+  border-radius: 10px;
+  border: 1px solid var(--hair);
+  background: var(--ctl);
+  color: var(--text-3);
+  margin-block: 0 12px;
+  flex: none;
+}
+.find .k {
+  margin-inline-start: auto;
+  color: var(--text-3);
+}
+
+.row {
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-inline: 8px;
+  border-radius: 8px;
+  color: var(--text-2);
+  white-space: nowrap;
+  flex: none;
+}
+.row .ph, .row .ph-fill { color: var(--text-3); }
+.row .n {
+  margin-inline-start: auto;
+  color: var(--text-3);
+}
+.row.on {
+  background: var(--selrow);
+  color: var(--text);
+  font-weight: var(--fw-med);
+}
+.row.on .ph, .row.on .ph-fill { color: var(--text); }
+.row.on .n { color: var(--text-2); }
+
+.ico {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.av {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background-size: cover;
+  background-position: 50% 15%;
+  flex: none;
+  box-shadow: inset 0 0 0 1px var(--img-outline);
+}
+
+.lbl {
+  height: 30px;
+  display: flex;
+  align-items: flex-end;
+  padding-block: 0 4px;
+  padding-inline: 8px;
+  margin-top: 12px;
+  flex: none;
+}
+
+.tree {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
+}
+.d1 { padding-inline-start: 40px; }
+.d2 { padding-inline-start: 72px; }
+.d2.more { color: var(--text-3); }
+
+.foot {
+  height: 32px;
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-inline: 8px;
+  color: var(--text-3);
+  flex: none;
+}
+.foot .ph { font-size: var(--ic-s); color: var(--text-3); }
+
+/* ---------- main panel ----------
+   margin: 8px top/bottom/end; 1px border; radius 14px
+   floating header row (36px glass capsules) centred on y = 35px (8 + 1 + 8 + 18 = 35px)
+*/
+.main {
+  margin-block: 8px;
+  margin-inline: 0 8px;
+  background: var(--panel);
+  border-radius: 14px;
+  border: 1px solid transparent;
+  box-shadow: var(--panel-shadow);
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.with-insp .main { margin-inline-end: 0; }
+
+.head {
+  position: absolute;
+  inset-block: 0 auto;
+  inset-inline: 0;
+  height: 68px;
+  z-index: 3;
+  display: flex;
+  align-items: flex-start;
+  padding-block: 8px 0;
+  padding-inline: 20px;
+  background: linear-gradient(to bottom, rgba(var(--fade-rgb), 0.94) 64%, rgba(var(--fade-rgb), 0));
+}
+.hl {
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+}
+.crumb { color: var(--text-3); }
+.crumb + .ph { color: var(--text-3); font-size: var(--ic-s); }
+.hl .meta {
+  color: var(--text-3);
+  margin-inline-start: 8px;
+}
+.hr {
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Liquid Glass floating toolbar capsule (macOS 26 / Muse style) */
+.glass-bar {
+  height: 36px;
+  padding: 2px;
+  border-radius: 18px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.vsep {
+  width: 1px;
+  height: 16px;
+  background: var(--hair);
+  margin-inline: 4px;
+}
+
+.seg {
+  display: flex;
+  height: 36px;
+  padding: 2px;
+  border-radius: 18px;
+  gap: 2px;
+}
+.seg button {
+  display: flex;
+  align-items: center;
+  padding-inline: 12px;
+  border-radius: 15px;
+  border: 1px solid transparent;
+  color: var(--glass-text-2);
+}
+.seg button.on {
+  background: var(--glass-pill-active);
+  color: var(--text);
+  font-weight: var(--fw-med);
+  border: 1px solid transparent;
+  box-shadow: var(--chip-shadow);
+}
+
+.slider {
+  width: 92px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-3);
+  padding-inline: 8px;
+}
+.slider .t {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--ctl-strong);
+  position: relative;
+}
+.slider .t::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline: 0 auto;
+  width: var(--v);
+  border-radius: 2px;
+  background: var(--text-2);
+}
+.slider .t::after {
+  content: "";
+  position: absolute;
+  top: -6px;
+  inset-inline-start: calc(var(--v) - 8px);
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--on-scrim);
+  border: 1px solid transparent;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+
+/* Scrollable grid viewport */
+.scroll-area {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding-block: 60px 80px;
+  padding-inline: 20px;
+  overscroll-behavior: contain;
+}
+.grid {
+  display: grid;
+  align-content: start;
+}
+
+/* Screen 1: Sets grid (8 columns) */
+.sets {
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 20px 16px;
+}
+.card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.cv {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--cell);
+  position: relative;
+}
+/* Direct-child only: thumbnail images fill cover without affecting nested pill icons */
+.cv > i, .it > i {
+  position: absolute;
+  inset: 0;
+  background-repeat: no-repeat;
+}
+.cv::after, .it::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--img-outline);
+  pointer-events: none;
+}
+.unseen-mark {
+  position: absolute;
+  top: 8px;
+  inset-inline-start: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--panel);
+  z-index: 2;
+}
+.pill {
+  position: absolute;
+  bottom: 8px;
+  inset-inline-end: 8px;
+  height: 22px;
+  padding-inline: 7px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--on-scrim);
+  background: var(--scrim);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  z-index: 2;
+}
+.pill.l { inset-inline-end: auto; inset-inline-start: 8px; }
+.pill .ph-fill { font-size: 1em; }
+
+.card .t {
+  margin-top: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-2);
+}
+.card.new .t { color: var(--text); font-weight: var(--fw-med); }
+.card .s {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-3);
+  margin-top: 2px;
+}
+.card .s .ph-fill {
+  font-size: 1em;
+  color: var(--star);
+}
+.card.hover .cv {
+  outline: 2px solid var(--accent);
+  outline-offset: 0;
+}
+.scrub {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  padding: 20px 8px 8px;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.56), transparent);
+  display: flex;
+  gap: 2px;
+  z-index: 2;
+}
+.scrub b {
+  flex: 1;
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.45);
+}
+.scrub b.on { background: var(--on-scrim); }
+
+/* Screen 2: Dense items grid (8 columns with docked inspector; 10 when collapsed) */
+.items {
+  grid-template-columns: repeat(10, minmax(0, 1fr));
+  gap: 8px;
+}
+.with-insp .items {
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+}
+.it {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--cell);
+  position: relative;
+}
+.it.sel::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 8px;
+  border: 2px solid var(--accent);
+  box-shadow: inset 0 0 0 2px var(--panel);
+  z-index: 2;
+  pointer-events: none;
+}
+.ck {
+  position: absolute;
+  inset-inline-start: 6px;
+  top: 6px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--accent-fill);
+  color: var(--on-accent);
+  display: grid;
+  place-items: center;
+  z-index: 3;
+  box-shadow: 0 0 0 2px var(--panel);
+}
+.ck .ph { font-size: var(--ic-s); }
+
+/* Floating bottom Liquid Glass navigator */
+.nav {
+  position: absolute;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 44px;
+  padding-inline: 6px;
+  border-radius: 22px;
+  white-space: nowrap;
+}
+.nav .b {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 12px;
+  border-radius: 16px;
+  color: var(--glass-text-2);
+}
+.nav .b[disabled] {
+  color: var(--text-3);
+  cursor: default;
+}
+.nav .b .ph { font-size: var(--ic-s); }
+.nav .b.cur {
+  background: var(--glass-pill-active);
+  color: var(--text);
+  font-weight: var(--fw-med);
+  box-shadow: var(--chip-shadow);
+}
+.nav .b.cur span {
+  color: var(--glass-text-2);
+  margin-inline-start: 4px;
+}
+.nav .hint {
+  color: var(--glass-text-2);
+  padding-inline: 4px 8px;
+}
+
+/* ---------- inspector panel ----------
+   margin: 8px; width: 348px border-box -> 314px inner width
+   header: 52px tall -> centre y = 8 + 1 + 26 = 35px
+*/
+.insp {
+  margin: 8px;
+  background: var(--panel);
+  border-radius: 14px;
+  border: 1px solid transparent;
+  box-shadow: var(--panel-shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 0;
+}
+.ihead {
+  height: 52px;
+  display: flex;
+  align-items: center;
+  padding-block: 0;
+  padding-inline: 16px 10px;
+  flex: none;
+}
+.ihead .hl { flex: 1; }
+.ihead .pos {
+  color: var(--text-3);
+  margin-inline-end: 4px;
+}
+
+.iscroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  padding-block: 0 12px;
+  padding-inline: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overscroll-behavior: contain;
+}
+.iscroll::-webkit-scrollbar { display: none; }
+
+/* Preview card — ambient stage + Liquid Glass proportional palette pill */
+.stage {
+  position: relative;
+  height: 156px;
+  border-radius: 12px;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  isolation: isolate;
+  flex: none;
+  background: var(--well);
+}
+.stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--img-outline);
+  pointer-events: none;
+  z-index: 3;
+}
+.stage .amb {
+  position: absolute;
+  inset: -32px;
+  background-size: cover;
+  background-position: center;
+  filter: blur(28px) saturate(1.1) brightness(1.08);
+  opacity: 0.55;
+  z-index: -1;
+}
+:root[data-theme="dark"] .stage .amb {
+  filter: blur(28px) saturate(1.15) brightness(0.45);
+  opacity: 0.75;
+}
+.stage .img {
+  height: 136px;
+  aspect-ratio: 2 / 3;
+  border-radius: 8px;
+  background-size: cover;
+  background-position: 50% 8%;
+  box-shadow: inset 0 0 0 1px var(--img-outline), 0 6px 20px rgba(0, 0, 0, 0.22);
+  margin-top: -12px;
+}
+.stage .fmt-badge {
+  position: absolute;
+  top: 8px;
+  inset-inline-start: 8px;
+  height: 24px;
+  padding-inline: 8px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--on-scrim);
+  background: var(--scrim);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  z-index: 2;
+}
+.stage .expand {
+  position: absolute;
+  top: 8px;
+  inset-inline-end: 8px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: var(--on-scrim);
+  background: var(--scrim);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  z-index: 2;
+}
+.stage .expand .ph { font-size: var(--ic-s); }
+
+/* Liquid Glass proportional palette pill (D34) */
+.pal {
+  position: absolute;
+  left: 50%;
+  bottom: 8px;
+  transform: translateX(-50%);
+  padding: 4px;
+  border-radius: 10px;
+  z-index: 2;
+}
+.pal-bar {
+  width: 156px;
+  height: 12px;
+  border-radius: 6px;
+  overflow: hidden;
+  display: flex;
+  box-shadow: inset 0 0 0 1px var(--img-outline);
+}
+.pal button {
+  height: 100%;
+  min-width: 8px;
+  display: block;
+}
+.pal button:focus-visible {
+  outline-offset: -2px;
+}
+
+.sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: none;
+}
+.sec.tight { gap: 2px; }
+
+.sh {
+  height: 20px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sh .ct { color: var(--text-3); }
+.sh .r {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--text-2);
+}
+
+.sim {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+.sim i {
+  aspect-ratio: 2 / 3;
+  border-radius: 8px;
+  background-size: cover;
+  background-position: 50% 10%;
+  box-shadow: inset 0 0 0 1px var(--img-outline);
+}
+
+.name { color: var(--text); }
+.fm { color: var(--text-3); }
+
+/* Grouped detail card — concentric: 6px inner + 4px pad + 1px border = 11px outer */
+.kv-card {
+  background: var(--well);
+  border-radius: 11px;
+  border: 1px solid var(--hair);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+}
+.kvr {
+  height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 8px;
+  border-radius: 6px;
+}
+.kvr .k {
+  width: 82px;
+  color: var(--text-3);
+  flex: none;
+}
+.kvr .v {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+}
+.kvr .av { width: 18px; height: 18px; border-radius: 4px; }
+.kvr .c { color: var(--text-3); }
+.kvr .go { color: var(--text-3); font-size: var(--ic-s); }
+.kvr.hov { background: var(--selrow); }
+.kvr.hov .k, .kvr.hov .c, .kvr.hov .go { color: var(--text-2); }
+
+.rate {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--ctl);
+  color: var(--text-2);
+}
+
+.acc {
+  height: 24px;
+  padding-inline: 10px;
+  border-radius: 12px;
+  background: var(--accent-fill);
+  color: var(--on-accent);
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Grouped tags card — concentric: 5px inner chip + 8px pad + 1px border = 14px outer */
+.tags {
+  background: var(--well);
+  border-radius: 14px;
+  border: 1px solid var(--hair);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tg {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tg .gn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-3);
+}
+.tg .gn i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--gc);
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chips b {
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline: 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: var(--chip);
+  box-shadow: var(--chip-shadow);
+  color: var(--text);
+}
+.chips b.s {
+  background: transparent;
+  box-shadow: none;
+  border: 1px dashed color-mix(in oklab, var(--gc) 70%, var(--text-3));
+  color: var(--text-2);
+}
+.chips b.s.h {
+  padding-inline-end: 2px;
+  background: var(--chip);
+}
+.chips b.s .y, .chips b.s .x {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: grid;
+  place-items: center;
+}
+.chips b.s .y { background: var(--accent-fill); color: var(--on-accent); }
+.chips b.s .x { color: var(--text-3); }
+.chips b.s .ph { font-size: 1em; }
+
+.more-row {
+  height: 22px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+}
+.more-row .ph { font-size: var(--ic-s); color: var(--text-3); }
+.prov { color: var(--text-3); }
+
+/* Inspector footer: padding-inline 8px + 8px glyph inset in 36px .ib -> glyphs at x=16..w-16 */
+.acts {
+  flex: none;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-inline: 8px;
+  border-top: 1px solid var(--hair);
+}
+.acts .ib { width: 36px; height: 36px; border-radius: 10px; }
+.acts .heart { color: var(--heart); }
+@media (forced-colors: active) {
+  .seg button.on, .nav .b.cur {
+    background: Highlight;
+    color: HighlightText;
+  }
+  .nav .b.cur span {
+    color: HighlightText;
+  }
+}
+</style>
+</head>
+<body>
+
+<!-- ============ SCREEN 1: creator -> sets ============ -->
+<div class="screen" id="sets">
+  <aside class="side" data-sel="mira tanaka"></aside>
+  <section class="main">
+    <div class="head">
+      <div class="hl">
+        <span class="crumb">Cosplay</span>
+        <i class="ph ph-caret-right"></i>
+        <h1 class="r-title">mira tanaka</h1>
+        <span class="meta r-meta">138 sets · 5,214 items</span>
+      </div>
+      <div class="hr">
+        <div class="seg glass" role="tablist" aria-label="View mode">
+          <button class="on r-meta-m" role="tab" aria-selected="true">Sets</button>
+          <button class="r-meta" role="tab" aria-selected="false">All items</button>
+        </div>
+        <div class="glass-bar glass">
+          <button class="tb r-meta-m" aria-pressed="false" title="Filter to unseen sets">Unseen 12</button>
+          <div class="vsep"></div>
+          <button class="tb r-meta-m" aria-haspopup="menu" title="Sort sets"><i class="ph ph-sort-descending"></i>Newest<i class="ph ph-caret-down caret"></i></button>
+          <div class="vsep"></div>
+          <div class="slider" title="Thumbnail size"><i class="ph ph-image ic-s"></i><div class="t" style="--v:45%"></div></div>
+          <button class="ib" title="Info panel" aria-label="Info panel"><i class="ph ph-sidebar-simple" style="transform:scaleX(-1)"></i></button>
+          <button class="ib" title="More" aria-label="More"><i class="ph ph-dots-three"></i></button>
+        </div>
+      </div>
+    </div>
+    <div class="scroll-area">
+      <div class="grid sets" data-sets></div>
+    </div>
+    <nav class="nav glass" aria-label="Creator navigation">
+      <button class="b r-meta-m" title="Previous creator (Shift+[)" aria-label="Previous creator: minaduki rei"><i class="ph ph-caret-left"></i>minaduki rei</button>
+      <div class="b cur r-meta-m">mira tanaka <span class="r-meta">6 / 609</span></div>
+      <button class="b r-meta-m" title="Next creator (Shift+])" aria-label="Next creator: momo lune">momo lune<i class="ph ph-caret-right"></i></button>
+      <span class="hint r-meta" aria-hidden="true">⇧[ ]</span>
+    </nav>
+  </section>
+</div>
+
+<!-- ============ SCREEN 2: one set -> items + docked inspector ============ -->
+<div class="screen with-insp" id="set">
+  <aside class="side" data-sel="mira tanaka" data-set="maid cat"></aside>
+  <section class="main">
+    <div class="head">
+      <div class="hl">
+        <span class="crumb">mira tanaka</span>
+        <i class="ph ph-caret-right"></i>
+        <h1 class="r-title">maid cat</h1>
+        <span class="meta r-meta">64 photos · 2 videos</span>
+      </div>
+      <div class="hr">
+        <div class="glass-bar glass">
+          <button class="tb r-meta-m" aria-haspopup="menu" title="Sort items"><i class="ph ph-sort-ascending"></i>File name<i class="ph ph-caret-down caret"></i></button>
+          <div class="vsep"></div>
+          <div class="slider" title="Thumbnail size"><i class="ph ph-image ic-s"></i><div class="t" style="--v:38%"></div></div>
+          <button class="ib on" title="Info panel" aria-label="Info panel" aria-pressed="true"><i class="ph ph-sidebar-simple" style="transform:scaleX(-1)"></i></button>
+          <button class="ib" title="More" aria-label="More"><i class="ph ph-dots-three"></i></button>
+        </div>
+      </div>
+    </div>
+    <div class="scroll-area">
+      <div class="grid items" data-items="56"></div>
+    </div>
+    <nav class="nav glass" aria-label="Set navigation">
+      <button class="b r-meta-m" disabled title="First set in creator" aria-label="No previous set"><i class="ph ph-caret-left"></i>Previous</button>
+      <div class="b cur r-meta-m">maid cat <span class="r-meta">1 / 138</span></div>
+      <button class="b r-meta-m" title="Next set (])" aria-label="Next set: 2b">2b<i class="ph ph-caret-right"></i></button>
+      <span class="hint r-meta" aria-hidden="true">[ ]</span>
+    </nav>
+  </section>
+
+  <aside class="insp">
+    <div class="ihead">
+      <div class="hl"><h1 class="r-title">Info</h1></div>
+      <div class="hr">
+        <span class="pos r-meta">15 / 66</span>
+        <button class="ib" title="Previous item" aria-label="Previous item"><i class="ph ph-caret-left"></i></button>
+        <button class="ib" title="Next item" aria-label="Next item"><i class="ph ph-caret-right"></i></button>
+      </div>
+    </div>
+
+    <div class="iscroll">
+      <div class="stage">
+        <div class="amb" style="background-image:url(img/c01.jpg)"></div>
+        <div class="img" style="background-image:url(img/c01.jpg)"></div>
+        <span class="fmt-badge r-meta-m">JPG</span>
+        <button class="expand" title="Open viewer" aria-label="Open viewer"><i class="ph ph-arrows-out-simple"></i></button>
+        <div class="pal glass" role="group" aria-label="Proportional colour palette">
+          <div class="pal-bar">
+            <button style="background:#d9d7d4;flex:34" title="Find similar to #d9d7d4 (34%)" aria-label="Filter by #d9d7d4, 34%"></button>
+            <button style="background:#b9b6b2;flex:24" title="Find similar to #b9b6b2 (24%)" aria-label="Filter by #b9b6b2, 24%"></button>
+            <button style="background:#263254;flex:16" title="Find similar to #263254 (16%)" aria-label="Filter by #263254, 16%"></button>
+            <button style="background:#e3c1ae;flex:12" title="Find similar to #e3c1ae (12%)" aria-label="Filter by #e3c1ae, 12%"></button>
+            <button style="background:#3a3130;flex:8"  title="Find similar to #3a3130 (8%)"  aria-label="Filter by #3a3130, 8%"></button>
+            <button style="background:#141418;flex:6"  title="Find similar to #141418 (6%)"  aria-label="Filter by #141418, 6%"></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sec">
+        <div class="sh r-sec">Find similar<span class="r r-meta">45 more<i class="ph ph-caret-right ic-s"></i></span></div>
+        <div class="sim">
+          <i style="background-image:url(img/c16.jpg)"></i>
+          <i style="background-image:url(img/c06.jpg)"></i>
+          <i style="background-image:url(img/c03.jpg)"></i>
+          <i style="background-image:url(img/c11.jpg)"></i>
+          <i style="background-image:url(img/c15.jpg)"></i>
+        </div>
+      </div>
+
+      <div class="sec tight">
+        <div class="name r-name">mira_maidcat_015</div>
+        <div class="fm r-meta">2160 × 3840 · 15.6 MB · 30 Nov 2026</div>
+      </div>
+
+      <div class="sec">
+        <div class="sh r-sec">Details</div>
+        <div class="kv-card">
+          <div class="kvr"><span class="k r-meta">Performer</span><span class="v r-meta-m"><span class="av" style="background-image:url(img/c01.jpg)"></span>mira tanaka</span><span class="c r-meta">5,214</span><i class="ph ph-caret-right go"></i></div>
+          <div class="kvr hov"><span class="k r-meta">Character</span><span class="v r-meta-m">Chocola</span><span class="c r-meta">1,902</span><i class="ph ph-caret-right go"></i></div>
+          <div class="kvr"><span class="k r-meta">Series</span><span class="v r-meta-m">Nekopara</span><span class="c r-meta">6,377</span><i class="ph ph-caret-right go"></i></div>
+          <div class="kvr"><span class="k r-meta">Set</span><span class="v r-meta-m">maid cat</span><span class="c r-meta">66</span><i class="ph ph-caret-right go"></i></div>
+          <div class="kvr"><span class="k r-meta">Rating</span><span class="v"><span class="rate r-meta-m">Safe</span></span></div>
+        </div>
+      </div>
+
+      <div class="sec">
+        <div class="sh r-sec">Tags<span class="ct r-meta">34</span><span class="r"><button class="acc r-meta-m">Accept 2</button></span></div>
+        <div class="tags">
+          <div class="tg" style="--gc:var(--gc-clothing)">
+            <span class="gn r-meta"><i></i>Clothing</span>
+            <div class="chips">
+              <b class="r-meta-m">maid</b><b class="r-meta-m">headdress</b><b class="r-meta-m">thighhighs</b><b class="r-meta-m">bow</b>
+              <b class="s h r-meta-m">apron<button class="y" aria-label="Accept apron"><i class="ph ph-check"></i></button><button class="x" aria-label="Reject apron"><i class="ph ph-x"></i></button></b>
+              <b class="s r-meta-m">frills</b>
+            </div>
+          </div>
+          <div class="tg" style="--gc:var(--gc-hair)">
+            <span class="gn r-meta"><i></i>Hair &amp; eyes</span>
+            <div class="chips"><b class="r-meta-m">long hair</b><b class="r-meta-m">black hair</b><b class="r-meta-m">cat ears</b></div>
+          </div>
+          <button class="more-row r-meta" aria-expanded="false"><i class="ph ph-caret-right"></i>Other (Pose, Setting, Medium) · 27</button>
+        </div>
+        <div class="prov r-meta">wd3-v1 · 2 Dec 2026</div>
+      </div>
+    </div>
+
+    <div class="acts">
+      <button class="ib" title="Zoom" aria-label="Zoom"><i class="ph ph-magnifying-glass-plus"></i></button>
+      <button class="ib" title="Copy" aria-label="Copy"><i class="ph ph-copy"></i></button>
+      <button class="ib" title="Show in folder" aria-label="Show in folder"><i class="ph ph-folder-simple"></i></button>
+      <button class="ib" title="Share" aria-label="Share"><i class="ph ph-export"></i></button>
+      <button class="ib heart" title="Favourite" aria-label="Favourite" aria-pressed="true"><i class="ph-fill ph-heart"></i></button>
+      <button class="ib" title="Delete" aria-label="Delete"><i class="ph ph-trash"></i></button>
+    </div>
+  </aside>
+</div>
+
+<script>
+const q = new URLSearchParams(location.search);
+if (q.get('theme') === 'dark') document.documentElement.dataset.theme = 'dark';
+
+const IMG = n => `img/c${String(n).padStart(2, '0')}.jpg`;
+const creators = [
+  ['mia rose', 44], ['miharu', 12], ['mikan sora', 91], ['mimsy', 28],
+  ['minaduki rei', 22], ['mira tanaka', 138], ['momo lune', 176], ['minty', 34],
+  ['miorin', 10], ['misaki sai', 38], ['miyoki', 31], ['mochi doll', 13],
+  ['monaka', 51], ['nagisa', 97]
+];
+
+const logoSvg = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5C5.5 5 4.2 7.2 4.2 9.4a3.8 3.8 0 0 0 7.6 0c0-2.2-1.3-4.4-3.8-6.9Z"/><path d="M8 7.5v5.5"/></svg>`;
+
+document.querySelectorAll('.side').forEach(s => {
+  const sel = s.dataset.sel;
+  const st = s.dataset.set;
+  const av = i => `<span class="av" style="background-image:url(${IMG(i)})"></span>`;
+  s.innerHTML = `
+    <div class="side-top">
+      <span class="brand-mark">${logoSvg}</span>
+      <span class="brand-name r-title">Phoenix</span>
+      <button class="ib" title="Hide sidebar" aria-label="Hide sidebar"><i class="ph ph-sidebar-simple"></i></button>
+    </div>
+    <div class="find r-meta" role="search" title="Search or jump to any creator or set (Ctrl K)"><span class="ico"><i class="ph ph-magnifying-glass"></i></span>Search or jump…<span class="k r-meta">Ctrl K</span></div>
+    <div class="row"><span class="ico"><i class="ph ph-squares-four"></i></span>All<span class="n r-meta">1,502,652</span></div>
+    <div class="row"><span class="ico"><i class="ph ph-clock-counter-clockwise"></i></span>Recent<span class="n r-meta">3,410</span></div>
+    <div class="row"><span class="ico"><i class="ph ph-tray"></i></span>Unsorted<span class="n r-meta">12,077</span></div>
+    <div class="row"><span class="ico"><i class="ph ph-star"></i></span>Favourites<span class="n r-meta">2,904</span></div>
+    <div class="row"><span class="ico"><i class="ph ph-shuffle"></i></span>Random set</div>
+    <div class="lbl r-sec">Pinned</div>
+    <div class="row">${av(7)}momo lune<span class="n r-meta">176</span></div>
+    <div class="row">${av(10)}nagisa<span class="n r-meta">97</span></div>
+    <div class="lbl r-sec">Folders</div>
+    <div class="tree" role="tree" aria-label="Folders (type to jump)" title="Type to jump to any folder or creator">
+      <div class="row" role="treeitem" aria-expanded="true"><span class="ico"><i class="ph ph-caret-down ic-s"></i></span>Cosplay<span class="n r-meta">609</span></div>
+      ${creators.map(([n, c], i) => {
+        const open = n === sel && st;
+        const activeCreator = n === sel && !st;
+        return `<div class="row d1${activeCreator ? ' on' : ''}" role="treeitem">${av(n === sel ? 1 : (i % 16 + 1))}${n}<span class="n r-meta">${c}</span></div>` +
+          (open ? `${['maid cat', '2b', 'school uniform', 'qipao'].map(t => `<div class="row d2${t === st ? ' on' : ''}" role="treeitem">${t}</div>`).join('')}<div class="row d2 more">Show all 138</div>` : '');
+      }).join('')}
+      <div class="row" role="treeitem" aria-expanded="false"><span class="ico"><i class="ph ph-caret-right ic-s"></i></span>Artists<span class="n r-meta">133</span></div>
+    </div>
+    <div class="foot r-meta" data-job="active"><span class="ico"><i class="ph ph-circle-notch"></i></span>Tagging · 41k left</div>`;
+});
+
+const sets = [
+  ['maid cat', 1, 66], ['2b', 2, 48], ['school uniform', 3, 41], ['qipao', 4, 37],
+  ['forest archer', 5, 52], ['bunny', 6, 88], ['idol stage', 7, 45], ['beach', 8, 73],
+  ['knight', 9, 29], ['kimono fox', 10, 58], ['sailor', 11, 40], ['witch', 12, 34],
+  ['bodysuit', 13, 61], ['convention day 2', 14, 112], ['nun', 15, 39], ['sweater wolf', 16, 47],
+  ['maid cat bonus', 1, 18], ['2b bunny', 2, 44], ['school uniform 2', 3, 36], ['qipao red', 4, 30],
+  ['bunny white', 6, 55], ['idol encore', 7, 27], ['beach day 2', 8, 64], ['kimono', 10, 42]
+];
+
+document.querySelectorAll('[data-sets]').forEach(g => {
+  g.innerHTML = sets.map(([n, k, c], i) => {
+    const hov = i === 10;
+    const nw = [0, 1, 5, 7, 13, 16, 21, 23].includes(i);
+    const d = new Date(2026, 10, 30 - i * 9).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+    const r = ['', '5', '4', '', '3'][i % 5];
+    const vid = (i === 0 || i === 7 || i === 17) ? `<span class="pill l r-meta-m"><i class="ph-fill ph-play"></i>${i === 0 ? 2 : 1}</span>` : '';
+    const over = hov
+      ? `<span class="scrub">${Array.from({ length: 12 }, (_, j) => `<b class="${j === 4 ? 'on' : ''}"></b>`).join('')}</span>`
+      : `${vid}<span class="pill r-meta-m">${c}</span>`;
+    const unseen = nw ? '<span class="unseen-mark" title="Unseen"></span>' : '';
+    const sub = hov
+      ? `14 / ${c}`
+      : `${d}${r ? ` · <i class="ph-fill ph-star"></i>${r}` : ''}`;
+    return `<div class="card${hov ? ' hover' : ''}${nw ? ' new' : ''}"><div class="cv"><i style="background-image:url(${IMG(k)});background-size:cover;background-position:50% 10%"></i>${unseen}${over}</div><div class="t">${n}</div><div class="s r-meta">${sub}</div></div>`;
+  }).join('');
+});
+
+const framings = [
+  { z: 102, x: 50, y: 10, f: false, fl: 'brightness(1.00)' },
+  { z: 145, x: 50, y: 6,  f: false, fl: 'brightness(1.03) contrast(1.02)' },
+  { z: 210, x: 52, y: 5,  f: true,  fl: 'brightness(0.98)' },
+  { z: 120, x: 46, y: 18, f: false, fl: 'brightness(1.02) saturate(1.04)' },
+  { z: 175, x: 48, y: 8,  f: true,  fl: 'brightness(0.97) contrast(1.04)' },
+  { z: 112, x: 54, y: 28, f: false, fl: 'brightness(1.01)' },
+  { z: 160, x: 50, y: 14, f: false, fl: 'brightness(0.96)' },
+  { z: 235, x: 50, y: 6,  f: false, fl: 'brightness(1.04)' },
+  { z: 132, x: 48, y: 38, f: true,  fl: 'brightness(0.99)' },
+  { z: 190, x: 52, y: 12, f: false, fl: 'brightness(1.01) saturate(0.96)' },
+  { z: 108, x: 50, y: 15, f: true,  fl: 'brightness(1.02)' },
+  { z: 155, x: 47, y: 24, f: false, fl: 'brightness(0.98) contrast(1.03)' },
+];
+
+document.querySelectorAll('[data-items]').forEach(g => {
+  const n = +g.dataset.items;
+  let h = '';
+  for (let i = 0; i < n; i++) {
+    const fr = i === 14 ? framings[0] : framings[(i * 7 + 3) % framings.length];
+    const vb = (i === 5 || i === 29) ? `<span class="pill r-meta-m"><i class="ph-fill ph-play"></i>0:${21 + i}</span>` : '';
+    const tf = fr.f ? 'transform:scaleX(-1);' : '';
+    h += `<div class="it${i === 14 ? ' sel' : ''}"><i style="background-image:url(${IMG(1)});background-size:${fr.z}% auto;background-position:${fr.x}% ${fr.y}%;${tf}filter:${fr.fl}"></i>${i === 14 ? '<span class="ck"><i class="ph ph-check"></i></span>' : ''}${vb}</div>`;
+  }
+  g.innerHTML = h;
+});
+
+const only = q.get('only');
+if (only) document.querySelectorAll('.screen').forEach(s => { if (s.id !== only) s.remove(); });
+</script>
+</body>
+</html>

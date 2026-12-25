@@ -1,0 +1,200 @@
+diff --git a/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift b/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift
+index ae6269b9a2ffd72fe18a7b5c1457e7e21317ff98..a74954f321a6a3fdc06db76a0f87b9b26b0e2e06 100644
+--- a/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift
++++ b/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift
+@@ -94,13 +94,16 @@ final class HybridImageView: HybridImageViewSpec, ViewLifecycleDelegate {
+     } else if let previousLoader {
+       try previousLoader.dropImage(forView: self)
+     }
+-    let clearOnMiss = previousLoader != nil || resetImageBeforeLoad
++    let recycled = resetImageBeforeLoad
+     resetImageBeforeLoad = false
+ 
+     switch image {
+     case .first(let image):
+       view.image = image.uiImage
+     case .second(let loader):
++      // Keep the current pixels during a resize or zoom of the same media.
++      // A different loader or recycling key must never show the previous file.
++      let clearOnMiss = recycled || previousLoader !== loader
+       imageLoader = loader
+       if let loader = loader as? HybridImageLoader, view.window != nil {
+         loader.requestImage(forView: self, clearOnMiss: clearOnMiss)
+diff --git a/Sources/NitroUIRenderer/Components/List/HybridListView.swift b/Sources/NitroUIRenderer/Components/List/HybridListView.swift
+index 53dfc469d625904c225b52d1612d515994efc24c..4107b968119ac84e85d1131c38d3e67987fdaca7 100644
+--- a/Sources/NitroUIRenderer/Components/List/HybridListView.swift
++++ b/Sources/NitroUIRenderer/Components/List/HybridListView.swift
+@@ -1,3 +1,4 @@
++internal import Dispatch
+ internal import NitroModules
+ internal import NitroModulesCxx
+ internal import NitroUIErrorReporting
+@@ -155,8 +156,15 @@ final class HybridListView: HybridListViewSpec {
+   }
+ 
+   private func applyPendingUpdates() {
+-    isApplyScheduled = false
+     let collectionView = view.collectionView
++    // A synchronous React cell render can commit navigation and drain its
++    // microtasks inside UIKit's request for a cell. Leave the current snapshot
++    // intact until that pass returns, even when the pending update is a clear.
++    if collectionView.isRenderingCells {
++      DispatchQueue.main.async { [weak self] in self?.applyPendingUpdates() }
++      return
++    }
++    isApplyScheduled = false
+     let crossAxisChanged = collectionView.updateFrame(
+       view.bounds, estimatedItemSize: estimatedItemSize, contentPadding: contentPadding
+     )
+diff --git a/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift b/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
+index a5d863272275844679d21c6aa49af497813c85b3..0cd4f309d6685f9fb03f5fcfedbb8593b171894f 100644
+--- a/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
++++ b/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
+@@ -20,6 +20,8 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+   private var onApplied: (any Callback<(), Void>)?
+   private var applyGeneration = 0
+   private weak var bindingCell: NativeListCell?
++  private var layoutDepth = 0
++  var isRenderingCells: Bool { layoutDepth > 0 || bindingCell != nil }
+   private var hasScheduledLayoutInvalidation = false
+   private(set) var crossAxisSize: CGFloat = 0
+   var onScroll: (any Callback<ScrollEvent, Void>)?
+@@ -32,6 +34,7 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+     super.init(frame: .zero, collectionViewLayout: layout)
+     backgroundColor = .clear
+     contentInsetAdjustmentBehavior = .never
++    automaticallyAdjustsScrollIndicatorInsets = false
+     delegate = self
+     diffableDataSource = UICollectionViewDiffableDataSource<Int, String>(collectionView: self) { [weak self] _, indexPath, itemId in
+       return self?.makeCell(at: indexPath, itemId: itemId)
+@@ -74,6 +77,8 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+   // the anchor's frame can move without another snapshot. Read the frame after UIKit lays out
+   // the cells so the anchor stays aligned through those later size changes.
+   override func layoutSubviews() {
++    layoutDepth += 1
++    defer { layoutDepth -= 1 }
+     super.layoutSubviews()
+     guard let anchorId, bounds.width > 0, bounds.height > 0,
+           let indexPath = diffableDataSource.indexPath(for: anchorId),
+@@ -128,6 +133,15 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+     if flowLayout.sectionInset != contentPadding {
+       flowLayout.sectionInset = contentPadding
+     }
++    let indicatorInsets = UIEdgeInsets(
++      top: contentPadding.top,
++      left: 0,
++      bottom: contentPadding.bottom,
++      right: 0
++    )
++    if verticalScrollIndicatorInsets != indicatorInsets {
++      verticalScrollIndicatorInsets = indicatorInsets
++    }
+     let previousEstimate = flowLayout.estimatedItemSize
+     if crossAxisChanged || previousEstimate != .zero {
+       let estimate = isHorizontal
+diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridImageView.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridImageView.kt
+index 510d7fce58ac3bd841ef4d2746cc6c5223886d44..468d220a184627b2281c1fb7b3197e263445df36 100644
+--- a/android/src/main/java/com/margelo/nitro/renderer/HybridImageView.kt
++++ b/android/src/main/java/com/margelo/nitro/renderer/HybridImageView.kt
+@@ -103,12 +103,15 @@ private constructor(private val imageView: VisibleImageView, override val native
+     loader = null
+     if (previous is HybridImageLoader) previous.cancelRequest(this)
+     else previous?.dropImage(this)
+-    val clearOnMiss = previous != null || clearBeforeLoad
++    val recycled = clearBeforeLoad
+     clearBeforeLoad = false
+     when (val source = image) {
+       is Variant_HybridImageSpec_HybridImageLoaderSpec.First -> setLoadedImage(source.value)
+       is Variant_HybridImageSpec_HybridImageLoaderSpec.Second -> {
+         val next = source.value
++        // Keep the current pixels during a resize or zoom of the same media.
++        // A different loader or recycling key must never show the previous file.
++        val clearOnMiss = recycled || previous !== next
+         loader = next
+         if (visible && next is HybridImageLoader) {
+           next.requestImage(this, clearOnMiss)
+diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt
+index b38f65776d8faac08b842a01ab800d0b009e712f..1b00dbc3a95acff5fef4e2960b274081b3eee82b 100644
+--- a/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt
++++ b/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt
+@@ -3,7 +3,7 @@ package com.margelo.nitro.renderer
+ import android.content.Context
+ import android.graphics.Color
+ import android.graphics.Typeface
+-import android.text.Layout
++import android.graphics.text.LineBreaker
+ import android.text.SpannableString
+ import android.text.Spanned
+ import android.text.TextUtils
+@@ -141,8 +141,13 @@ private constructor(
+       label.typeface = Typeface.DEFAULT
+       return
+     }
+-    check(android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+-      "Non-regular system font weights require Android 9 or later."
++    if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.P) {
++      label.typeface = if (fontWeight == FontWeight.MEDIUM) {
++        Typeface.create("sans-serif-medium", Typeface.NORMAL)
++      } else {
++        Typeface.DEFAULT_BOLD
++      }
++      return
+     }
+     val weight = when (fontWeight) {
+       FontWeight.REGULAR -> 400
+@@ -201,6 +206,8 @@ private constructor(
+   }
+ }
+ 
++// NitroUI manages these platform views directly and targets Android 8 or newer.
++@android.annotation.SuppressLint("AppCompatCustomView")
+ private class ParagraphTextView(context: Context) : TextView(context) {
+   private val defaultGravity = gravity and Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK
+   private val defaultAlignment = textAlignment
+@@ -210,7 +217,7 @@ private class ParagraphTextView(context: Context) : TextView(context) {
+       field = value
+       // TextView resolves textAlignment to GRAVITY in apps without Android RTL support.
+       textAlignment = if (value == null) defaultAlignment else AndroidView.TEXT_ALIGNMENT_GRAVITY
+-      justificationMode = if (value == TextAlignment.JUSTIFY) Layout.JUSTIFICATION_MODE_INTER_WORD else Layout.JUSTIFICATION_MODE_NONE
++      justificationMode = if (value == TextAlignment.JUSTIFY) LineBreaker.JUSTIFICATION_MODE_INTER_WORD else LineBreaker.JUSTIFICATION_MODE_NONE
+       updateHorizontalGravity(layoutDirection)
+     }
+ 
+diff --git a/android/src/main/java/com/margelo/nitro/renderer/ImagePixels.kt b/android/src/main/java/com/margelo/nitro/renderer/ImagePixels.kt
+index 5f1800d030a73686e4a79dc2b5646d5b1c1719a5..9fe7010ea13390dcd46c80c2ec831f2905b30582 100644
+--- a/android/src/main/java/com/margelo/nitro/renderer/ImagePixels.kt
++++ b/android/src/main/java/com/margelo/nitro/renderer/ImagePixels.kt
+@@ -57,6 +57,7 @@ internal object ImagePixels {
+   }
+ 
+   /** Whether an image of this size can move into a graphics buffer. */
++  @androidx.annotation.ChecksSdkIntAtLeast(api = Build.VERSION_CODES.Q)
+   fun fitsGraphicsBuffer(width: Long, height: Long): Boolean {
+     // Bitmap.wrapHardwareBuffer needs Android 10.
+     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+diff --git a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
+index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..f2a140ebb35069dcf0974a08d890b59bba51659a 100644
+--- a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
++++ b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
+@@ -11,6 +11,8 @@ import android.view.inputmethod.InputConnection
+ import android.widget.EditText
+ import android.widget.TextView
+ 
++// NitroUI manages these platform views directly and targets Android 8 or newer.
++@android.annotation.SuppressLint("AppCompatCustomView")
+ internal class NativeTextInputView(context: Context) : EditText(context) {
+   var decideEdit: ((String, String) -> String)? = null
+   var onNativeChange: (() -> Unit)? = null
+diff --git a/android/src/main/java/com/margelo/nitro/renderer/VisibleImageView.kt b/android/src/main/java/com/margelo/nitro/renderer/VisibleImageView.kt
+index 4f2fbccc95e69a4c6bd74996388b1dfc46f5dc87..c63a6fbe696cb2ae90eb3324c1894dcf3e339817 100644
+--- a/android/src/main/java/com/margelo/nitro/renderer/VisibleImageView.kt
++++ b/android/src/main/java/com/margelo/nitro/renderer/VisibleImageView.kt
+@@ -9,6 +9,8 @@ import android.view.ViewTreeObserver
+ import android.widget.ImageView
+ import androidx.annotation.RequiresApi
+ 
++// NitroUI manages these platform views directly and targets Android 8 or newer.
++@android.annotation.SuppressLint("AppCompatCustomView")
+ internal class VisibleImageView(context: Context) :
+   ImageView(context),
+   ViewTreeObserver.OnScrollChangedListener,

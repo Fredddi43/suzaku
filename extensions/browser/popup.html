@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Suzaku Clipper</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <!-- VIEW 1: ACTION-FIRST MAIN MENU -->
+    <div id="view-main" class="view">
+      <header class="top-bar">
+        <div class="brand">
+          <img class="brand-icon" src="icons/icon-32.png" alt="" width="22" height="22" />
+          <span class="brand-name">Suzaku</span>
+        </div>
+        <button id="status-pill" type="button" class="status-pill" data-state="checking" title="Click to refresh or configure connection">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-text" class="status-text">Connecting…</span>
+        </button>
+      </header>
+
+      <div id="offline-banner" class="offline-banner" hidden>
+        <span id="offline-banner-text">Start Suzaku Desktop to connect</span>
+        <button id="offline-retry-btn" type="button" class="btn-link">Retry</button>
+      </div>
+
+      <nav class="action-menu" aria-label="Capture actions">
+        <button id="act-save-url" type="button" class="menu-row">
+          <span class="menu-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M8.5 11.5a3.5 3.5 0 0 0 5 0l2-2a3.5 3.5 0 0 0-5-5l-1 1" />
+              <path d="M11.5 8.5a3.5 3.5 0 0 0-5 0l-2 2a3.5 3.5 0 1 0 5 5l1-1" />
+            </svg>
+          </span>
+          <span class="menu-label" data-i18n="action.saveUrl">Save URL</span>
+          <kbd id="kbd-saveBookmark" class="menu-kbd">Alt+0</kbd>
+        </button>
+
+        <button id="act-batch-save" type="button" class="menu-row">
+          <span class="menu-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="6" height="6" rx="1.2" />
+              <rect x="11" y="3" width="6" height="6" rx="1.2" />
+              <rect x="3" y="11" width="6" height="6" rx="1.2" />
+              <rect x="11" y="11" width="6" height="6" rx="1.2" />
+            </svg>
+          </span>
+          <span class="menu-label" data-i18n="action.batchSave">Batch Save</span>
+          <kbd id="kbd-batchSave" class="menu-kbd">Alt+1</kbd>
+        </button>
+
+        <button id="act-capture-area" type="button" class="menu-row">
+          <span class="menu-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 7V4.5A1.5 1.5 0 0 1 4.5 3H7" />
+              <path d="M13 3h2.5A1.5 1.5 0 0 1 17 4.5V7" />
+              <path d="M17 13v2.5a1.5 1.5 0 0 1-1.5 1.5H13" />
+              <path d="M7 17H4.5A1.5 1.5 0 0 1 3 15.5V13" />
+              <rect x="6.5" y="6.5" width="7" height="7" rx="1" stroke-dasharray="2 1.5" />
+            </svg>
+          </span>
+          <span class="menu-label" data-i18n="action.captureArea">Capture Area</span>
+          <kbd id="kbd-captureArea" class="menu-kbd">Alt+2</kbd>
+        </button>
+
+        <button id="act-capture-visible" type="button" class="menu-row">
+          <span class="menu-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.5" y="4" width="15" height="12" rx="2" />
+              <circle cx="10" cy="10" r="2.5" />
+            </svg>
+          </span>
+          <span class="menu-label" data-i18n="action.captureVisible">Capture Visible</span>
+          <kbd id="kbd-captureVisible" class="menu-kbd">Alt+3</kbd>
+        </button>
+
+        <button id="act-capture-page" type="button" class="menu-row">
+          <span class="menu-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="2.5" width="12" height="15" rx="1.8" />
+              <path d="M7 6.5h6M7 10h6M7 13.5h4" />
+            </svg>
+          </span>
+          <span class="menu-label" data-i18n="action.capturePage">Capture Page</span>
+          <kbd id="kbd-capturePage" class="menu-kbd">Alt+4</kbd>
+        </button>
+      </nav>
+
+      <div class="divider"></div>
+
+      <div class="menu-footer">
+        <div class="menu-row static-row">
+          <span class="menu-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 3v10m0 0-3-3m3 3 3-3" />
+              <path d="M4 14.5v1A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5v-1" />
+            </svg>
+          </span>
+          <span class="menu-label" data-i18n="action.dragFeature">Drag Feature</span>
+          <select id="inline-drag-mode" class="inline-select" aria-label="Drag Feature Mode">
+            <option value="popup" data-i18n="drag.popup">Popup</option>
+            <option value="bottom" data-i18n="drag.bottom">Bottom</option>
+            <option value="disabled" data-i18n="drag.disabled">Disabled</option>
+          </select>
+        </div>
+
+        <button id="open-prefs-btn" type="button" class="menu-row">
+          <span class="menu-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10" cy="10" r="2.6" />
+              <path d="M10 2.5v2M10 15.5v2M3.5 10h2M14.5 10h2M5.2 5.2l1.4 1.4M13.4 13.4l1.4 1.4M14.8 5.2l-1.4 1.4M6.6 13.4l-1.4 1.4" />
+            </svg>
+          </span>
+          <span class="menu-label" data-i18n="action.preferences">Preferences</span>
+          <span class="chevron" aria-hidden="true">›</span>
+        </button>
+      </div>
+
+      <div id="main-feedback" class="feedback" role="status" aria-live="polite" hidden></div>
+    </div>
+
+    <!-- VIEW 2: BATCH SAVE VIEW -->
+    <div id="view-batch" class="view" hidden>
+      <header class="sub-header">
+        <button id="batch-back-btn" type="button" class="back-btn" aria-label="Back">←</button>
+        <h2 class="sub-title" data-i18n="action.batchSave">Batch Save</h2>
+        <button id="batch-rescan-btn" type="button" class="btn-link">Rescan</button>
+      </header>
+
+      <div class="sub-body">
+        <div class="batch-controls">
+          <div class="filter-group" role="group" aria-label="Filter media type">
+            <button type="button" class="chip active" data-filter="all">
+              All (<span id="count-all">0</span>)
+            </button>
+            <button type="button" class="chip" data-filter="image">
+              Images (<span id="count-image">0</span>)
+            </button>
+            <button type="button" class="chip" data-filter="video">
+              Videos (<span id="count-video">0</span>)
+            </button>
+          </div>
+          <div class="batch-right-controls">
+            <select id="batch-size-filter" class="compact-select" aria-label="Minimum dimension">
+              <option value="0">Any size</option>
+              <option value="200">≥ 200px</option>
+              <option value="500">≥ 500px</option>
+              <option value="1000">≥ 1000px</option>
+            </select>
+            <button id="select-all-btn" type="button" class="btn-link">All</button>
+            <span class="sep">·</span>
+            <button id="select-none-btn" type="button" class="btn-link">None</button>
+          </div>
+        </div>
+
+        <div class="batch-meta-row">
+          <select id="batch-folder-select" class="input-field" aria-label="Destination Folder">
+            <option value="">(Library Root / Unfiled)</option>
+          </select>
+          <button id="batch-new-folder-btn" type="button" class="btn-ghost btn-compact" title="Create folder">
+            + New
+          </button>
+        </div>
+
+        <div id="batch-new-folder-row" class="input-row" hidden>
+          <input id="batch-new-folder-input" type="text" class="input-field" placeholder="New folder name…" />
+          <button id="batch-new-folder-save" type="button" class="btn-primary btn-compact">Create</button>
+        </div>
+
+        <input
+          id="batch-tags-input"
+          type="text"
+          class="input-field"
+          placeholder="Tags (comma-separated)"
+          autocomplete="off"
+        />
+
+        <p id="batch-blob-note" class="hint" hidden></p>
+        <div id="batch-feedback" class="feedback" role="status" aria-live="polite" hidden></div>
+
+        <div id="batch-grid" class="batch-grid"></div>
+
+        <div class="batch-footer">
+          <span id="batch-summary" class="batch-summary">0 selected</span>
+          <button id="batch-submit-btn" type="button" class="btn-primary" disabled>
+            Save Selected (0)
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- VIEW 3: PREFERENCES VIEW -->
+    <div id="view-prefs" class="view" hidden>
+      <header class="sub-header">
+        <button id="prefs-back-btn" type="button" class="back-btn" aria-label="Back">←</button>
+        <h2 class="sub-title" data-i18n="prefs.title">Preferences</h2>
+      </header>
+
+      <div class="sub-body prefs-body">
+        <!-- Interface Settings -->
+        <section class="pref-section">
+          <h3 class="pref-heading" data-i18n="prefs.interface">Interface Settings</h3>
+
+          <div class="pref-group">
+            <span class="pref-label" data-i18n="prefs.theme">Theme</span>
+            <div class="preview-cards" role="radiogroup" aria-label="Theme">
+              <button type="button" class="preview-card" data-theme-choice="light">
+                <span class="preview-thumb theme-light-thumb">
+                  <span class="thumb-bar"></span>
+                  <span class="thumb-lines"></span>
+                </span>
+                <span data-i18n="prefs.theme.light">Light</span>
+              </button>
+              <button type="button" class="preview-card" data-theme-choice="dark">
+                <span class="preview-thumb theme-dark-thumb">
+                  <span class="thumb-bar"></span>
+                  <span class="thumb-lines"></span>
+                </span>
+                <span data-i18n="prefs.theme.dark">Dark</span>
+              </button>
+              <button type="button" class="preview-card" data-theme-choice="system">
+                <span class="preview-thumb theme-system-thumb">
+                  <span class="thumb-bar"></span>
+                  <span class="thumb-lines"></span>
+                </span>
+                <span data-i18n="prefs.theme.system">System</span>
+              </button>
+            </div>
+          </div>
+
+          <label class="pref-row">
+            <span class="pref-label" data-i18n="prefs.language">Language</span>
+            <select id="pref-language" class="compact-select">
+              <option value="auto" data-i18n="prefs.language.auto">Browser Language</option>
+              <option value="en">English</option>
+              <option value="ja">日本語</option>
+              <option value="zh">中文</option>
+              <option value="de">Deutsch</option>
+            </select>
+          </label>
+        </section>
+
+        <!-- Collect Settings -->
+        <section class="pref-section">
+          <h3 class="pref-heading" data-i18n="prefs.collect">Collect Settings</h3>
+
+          <div class="pref-group">
+            <span class="pref-label" data-i18n="prefs.dragMode">Drag Mode</span>
+            <div class="preview-cards" role="radiogroup" aria-label="Drag Mode">
+              <button type="button" class="preview-card" data-drag-choice="popup">
+                <span class="preview-thumb drag-popup-thumb">
+                  <span class="mini-popup"></span>
+                </span>
+                <span data-i18n="drag.popup">Popup</span>
+              </button>
+              <button type="button" class="preview-card" data-drag-choice="bottom">
+                <span class="preview-thumb drag-bottom-thumb">
+                  <span class="mini-dock"></span>
+                </span>
+                <span data-i18n="drag.bottom">Bottom</span>
+              </button>
+              <button type="button" class="preview-card" data-drag-choice="disabled">
+                <span class="preview-thumb drag-disabled-thumb">
+                  <span class="mini-slash"></span>
+                </span>
+                <span data-i18n="drag.disabled">Disabled</span>
+              </button>
+            </div>
+          </div>
+
+          <label class="toggle-row">
+            <span class="toggle-copy">
+              <span class="toggle-title" data-i18n="prefs.askWhereToSave">Ask where to save when saving images</span>
+              <span class="toggle-desc" data-i18n="prefs.askWhereToSaveDesc">
+                Categorize, tag, and rate images immediately upon saving.
+              </span>
+            </span>
+            <input id="pref-ask-where" type="checkbox" class="switch" />
+          </label>
+
+          <label class="toggle-row">
+            <span class="toggle-copy">
+              <span class="toggle-title" data-i18n="prefs.downloadViaBrowser">Download through the browser</span>
+              <span class="toggle-desc" data-i18n="prefs.downloadViaBrowserDesc">
+                Once enabled, all downloads will go through the browser, allowing you to download images that require login access.
+              </span>
+            </span>
+            <input id="pref-download-browser" type="checkbox" class="switch" />
+          </label>
+        </section>
+
+        <!-- Screenshot Settings -->
+        <section class="pref-section">
+          <h3 class="pref-heading" data-i18n="prefs.screenshot">Screenshot Settings</h3>
+
+          <div class="pref-row">
+            <span class="pref-label" data-i18n="prefs.screenshotFormat">Screenshot Format</span>
+            <div class="segmented" role="radiogroup" aria-label="Screenshot Format">
+              <button type="button" class="seg-btn" data-format-choice="png">PNG</button>
+              <button type="button" class="seg-btn" data-format-choice="jpeg">JPEG</button>
+            </div>
+          </div>
+
+          <label class="toggle-row">
+            <span class="toggle-copy">
+              <span class="toggle-title" data-i18n="prefs.retina">
+                Apply Retina Display resolution (2x) when available
+              </span>
+            </span>
+            <input id="pref-retina" type="checkbox" class="switch" />
+          </label>
+
+          <label class="pref-row">
+            <span class="pref-label" data-i18n="prefs.scrollDelay">Scroll delay</span>
+            <div class="delay-wrap">
+              <input
+                id="pref-scroll-delay"
+                type="number"
+                class="delay-input"
+                min="0.1"
+                max="5.0"
+                step="0.1"
+                value="0.5"
+              />
+              <span class="unit">s</span>
+            </div>
+          </label>
+        </section>
+
+        <!-- Connection Settings -->
+        <section class="pref-section">
+          <h3 class="pref-heading" data-i18n="prefs.connection">Connection Settings</h3>
+
+          <div class="segmented full-width" role="radiogroup" aria-label="Connection Mode">
+            <button type="button" class="seg-btn" data-conn-mode="local" data-i18n="prefs.modeLocal">
+              Local (Auto-detect)
+            </button>
+            <button type="button" class="seg-btn" data-conn-mode="remote" data-i18n="prefs.modeRemote">
+              Remote / LAN
+            </button>
+          </div>
+
+          <div id="conn-local-box" class="conn-box">
+            <div class="conn-status-row">
+              <span id="conn-local-status" class="hint">Auto-detecting http://127.0.0.1:47120…</span>
+              <button id="conn-local-reconnect" type="button" class="btn-ghost btn-compact" data-i18n="prefs.reconnect">
+                Reconnect
+              </button>
+            </div>
+            <p class="hint">
+              Works automatically with Suzaku Desktop on this computer — no bearer token required.
+            </p>
+          </div>
+
+          <form id="conn-remote-form" class="conn-box stack-sm" novalidate hidden>
+            <label class="field">
+              <span class="pref-label" data-i18n="prefs.serverUrl">Server URL</span>
+              <input
+                id="pref-server-url"
+                type="url"
+                class="input-field"
+                placeholder="http://192.168.1.5:47120"
+                autocomplete="off"
+                spellcheck="false"
+                required
+              />
+            </label>
+            <label class="field">
+              <span class="pref-label" data-i18n="prefs.bearerToken">Bearer Token</span>
+              <div class="input-row">
+                <input
+                  id="pref-bearer-token"
+                  type="password"
+                  class="input-field"
+                  placeholder="Paste Mobile Access Code or rpc.token"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button id="toggle-token-btn" type="button" class="btn-ghost btn-compact">Show</button>
+              </div>
+            </label>
+            <div class="row-end">
+              <button id="save-remote-btn" type="submit" class="btn-primary" data-i18n="prefs.saveAndTest">
+                Save &amp; Test
+              </button>
+            </div>
+          </form>
+
+          <div id="prefs-conn-feedback" class="feedback" role="status" aria-live="polite" hidden></div>
+
+          <div class="field">
+            <div class="field-header">
+              <label for="pref-folder-select" class="pref-label" data-i18n="prefs.defaultFolder">Default Folder</label>
+              <div class="inline-actions">
+                <button id="pref-new-folder-btn" type="button" class="btn-link">+ New</button>
+                <span class="sep">·</span>
+                <button id="refresh-folders-btn" type="button" class="btn-link">Refresh</button>
+              </div>
+            </div>
+            <select id="pref-folder-select" class="input-field">
+              <option value="">(Library Root / Unfiled)</option>
+            </select>
+            <div id="pref-new-folder-row" class="input-row" hidden>
+              <input id="pref-new-folder-input" type="text" class="input-field" placeholder="New folder name…" />
+              <button id="pref-new-folder-save" type="button" class="btn-primary btn-compact">Create</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="pref-label" data-i18n="prefs.defaultTags">Default Tags</span>
+            <input
+              id="pref-default-tags"
+              type="text"
+              class="input-field"
+              placeholder="reference, web, inspiration"
+              autocomplete="off"
+            />
+          </label>
+        </section>
+
+        <!-- Shortcuts Settings -->
+        <section class="pref-section">
+          <div class="section-head-row">
+            <h3 class="pref-heading" data-i18n="prefs.shortcuts">Shortcuts Settings</h3>
+            <button id="reset-shortcuts-btn" type="button" class="btn-link" data-i18n="prefs.resetShortcuts">
+              Reset Defaults
+            </button>
+          </div>
+
+          <div id="shortcuts-list" class="shortcuts-list"></div>
+
+          <button id="open-browser-shortcuts-btn" type="button" class="btn-secondary btn-block" data-i18n="prefs.browserShortcuts">
+            Browser Shortcuts…
+          </button>
+        </section>
+
+        <!-- Support & Others -->
+        <section class="pref-section">
+          <h3 class="pref-heading" data-i18n="prefs.support">Support &amp; Others</h3>
+          <button id="download-debug-btn" type="button" class="btn-secondary btn-block" data-i18n="prefs.debugReport">
+            Download Debug Report
+          </button>
+        </section>
+      </div>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

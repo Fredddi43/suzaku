@@ -1,0 +1,12 @@
+# cargo-nextest settings. CI runs `cargo nextest run --profile ci` (see .github/workflows/ci.yml);
+# the default profile is nextest's own defaults, for local use.
+[profile.ci]
+# Report every failing test, not just the first.
+fail-fast = false
+# Flag tests slower than 30 s, and kill one that hangs after 5 min so the job reports it
+# instead of hitting the job timeout.
+slow-timeout = { period = "30s", terminate-after = 10 }
+# Print a failing test's output once, in the summary at the end.
+failure-output = "final"
+status-level = "fail"
+final-status-level = "slow"

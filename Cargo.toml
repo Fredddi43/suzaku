@@ -1,0 +1,116 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/phoenix-core",
+    "crates/phoenix-protocol",
+    "crates/phoenix-db",
+    "crates/phoenix-index",
+    "crates/phoenix-eagle",
+    "crates/phoenix-media",
+    "crates/phoenix-ai",
+    "crates/phoenix-remote",
+    "crates/phoenix-watch",
+    "crates/phoenixd",
+    "crates/phoenix-cli",
+    "crates/phoenix-desktop",
+    "crates/phoenix-wasm",
+    "crates/phoenix-proc",
+    "crates/phoenix-crash",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "AGPL-3.0-only"
+publish = false
+repository = "https://github.com/Fredddi43/suzaku"
+homepage = "https://fredddi43.github.io/suzaku/"
+
+[workspace.dependencies]
+# Internal crates
+phoenix-core = { path = "crates/phoenix-core" }
+phoenix-protocol = { path = "crates/phoenix-protocol" }
+phoenix-db = { path = "crates/phoenix-db" }
+phoenix-index = { path = "crates/phoenix-index" }
+phoenix-eagle = { path = "crates/phoenix-eagle" }
+phoenix-media = { path = "crates/phoenix-media" }
+phoenix-ai = { path = "crates/phoenix-ai" }
+phoenix-remote = { path = "crates/phoenix-remote" }
+phoenix-watch = { path = "crates/phoenix-watch" }
+phoenixd = { path = "crates/phoenixd" }
+phoenix-wasm = { path = "crates/phoenix-wasm" }
+phoenix-proc = { path = "crates/phoenix-proc" }
+phoenix-crash = { path = "crates/phoenix-crash" }
+
+# Core / async / serialization / media / net
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["alloc"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = ["full"] }
+rayon = "1"
+bytes = "1"
+base64 = "0.22"
+blake3 = "1"
+# Model downloads: sha256 verification of GGUF files and llama.cpp release archives
+sha2 = "0.10"
+# Password lock: salted argon2id hashes (Preferences → Password)
+argon2 = "0.5"
+getrandom = "0.2"
+roaring = "0.10"
+rusqlite = { version = "0.32", features = ["bundled", "functions", "hooks"] }
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico"] }
+zune-heic = "0.5.1"
+heifer = { version = "1.9", default-features = false, features = ["avif"] }
+ttf-parser = "0.25"
+ab_glyph_rasterizer = "0.1"
+wuff = { version = "0.2.10", default-features = false }
+resvg = { version = "0.51", default-features = false }
+notify = "7"
+axum = "0.8"
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "compression-br"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+clap = { version = "4", features = ["derive"] }
+qrcode = { version = "0.15", default-features = false }
+tempfile = "3"
+zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
+# Sandboxed WASM plugin runtime (pure Rust interpreter, MIT/Apache-2.0)
+wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate", "stable", "auto-dispatch"] }
+
+# Desktop UI: Rune (MIT, pinned dev rev fa6790b3, D5)
+rune = { git = "https://github.com/anomalyco/rune", rev = "fa6790b3e96cff65ebb8271625ba9e6cf38b7771", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fa6790b3e96cff65ebb8271625ba9e6cf38b7771" }
+
+# Required by Rune (Cargo does not inherit [patch.crates-io] from git deps)
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "fa6790b3e96cff65ebb8271625ba9e6cf38b7771" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "fa6790b3e96cff65ebb8271625ba9e6cf38b7771" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "fa6790b3e96cff65ebb8271625ba9e6cf38b7771" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "fa6790b3e96cff65ebb8271625ba9e6cf38b7771" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "fa6790b3e96cff65ebb8271625ba9e6cf38b7771" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "fa6790b3e96cff65ebb8271625ba9e6cf38b7771" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "fa6790b3e96cff65ebb8271625ba9e6cf38b7771" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "fa6790b3e96cff65ebb8271625ba9e6cf38b7771" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "fa6790b3e96cff65ebb8271625ba9e6cf38b7771" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "warn"
+
+# Optimize third-party dependencies in dev/test builds while keeping workspace crates at
+# opt-level = 0 for fast incremental rebuilds. Layout/text-shaping crates (rune, parley,
+# harfrust, taffy) and crypto/image crates run 10-20x slower unoptimized, which otherwise
+# makes phoenix-desktop's headless UI tests dominate workspace test runtime.
+# Uses opt-level = 2 (not 1) to match Rune's workspace profile and avoid rustc 1.99 aarch64
+# opt-level = 1 miscompilations.
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,496 @@
+{
+  "version": 1,
+  "name": "Suzaku Community Registry",
+  "description": "Community-submitted plugins for Suzaku, automatically indexed from GitHub.",
+  "homepage": "https://fredddi43.github.io/suzaku/plugins.html",
+  "generatedAt": "2026-12-25T20:43:46.480Z",
+  "plugins": [
+    {
+      "id": "batch-tag-cleanup",
+      "name": "Batch Tag Cleanup",
+      "version": "2.0.0",
+      "description": "Strips retired tags from the selection and marks cleaned items using a sandboxed WebAssembly rule set. Remove-only, never trashes, renames, or rates.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/batch-tag-cleanup",
+      "category": "Workflow",
+      "tags": [
+        "tags",
+        "cleanup",
+        "batch",
+        "wasm",
+        "curation"
+      ],
+      "capabilities": [
+        "ContextMenu",
+        "InspectorPanel",
+        "WasmModule"
+      ],
+      "permissions": [
+        "library:read",
+        "tags:write",
+        "ui:panel",
+        "wasm:sandbox"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/batch-tag-cleanup/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/batch-tag-cleanup/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "catppuccin-mocha-theme",
+      "name": "Catppuccin Mocha Theme",
+      "version": "1.0.0",
+      "description": "Original warm espresso palette with lavender accents and mauve fills, inspired by pastel-on-dark coffeehouse themes. Pure declarative theme override.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/catppuccin-mocha-theme",
+      "category": "Themes & UI",
+      "tags": [
+        "theme",
+        "dark",
+        "catppuccin",
+        "mocha",
+        "pastel"
+      ],
+      "capabilities": [
+        "ThemeOverride"
+      ],
+      "permissions": [
+        "theme:override"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/catppuccin-mocha-theme/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/catppuccin-mocha-theme/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "comfyui-prompt-extractor",
+      "name": "ComfyUI & A1111 Prompt Extractor",
+      "version": "1.2.0",
+      "description": "Preview words from positive ComfyUI and Automatic1111 prompts in PNG, JPEG, or WebP files. Review suggestions before saving selected tags.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/comfyui-prompt-extractor",
+      "category": "AI & Tagging",
+      "tags": [
+        "comfyui",
+        "a1111",
+        "prompts",
+        "metadata",
+        "tagging"
+      ],
+      "capabilities": [
+        "InspectorPanel",
+        "AutoTagger",
+        "RunnerPanel"
+      ],
+      "permissions": [
+        "library:read",
+        "metadata:read",
+        "tags:write",
+        "ui:panel"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/comfyui-prompt-extractor/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/comfyui-prompt-extractor/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "funscript",
+      "name": "Funscript Player & Devices",
+      "version": "1.0.0",
+      "description": "Plays .funscript files with videos in the viewer (heatmap, live graph, sync offset), lets you load a script from anywhere, and drives The Handy or Intiface devices in sync.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/funscript",
+      "category": "Integrations",
+      "tags": [
+        "funscript",
+        "video",
+        "devices",
+        "handy",
+        "intiface"
+      ],
+      "capabilities": [
+        "InspectorPanel",
+        "DeviceControl",
+        "RunnerPanel"
+      ],
+      "permissions": [
+        "library:read",
+        "ui:panel",
+        "network:local",
+        "network:https"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/funscript/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/funscript/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "library-stats-exporter",
+      "name": "Library Stats",
+      "version": "2.0.0",
+      "description": "Reads the live view snapshot inside a sandboxed WebAssembly module for view summaries, filter breakdowns, selection reports, empty-view fixes, and quick viewer jumps.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/library-stats-exporter",
+      "category": "Media & Formats",
+      "tags": [
+        "stats",
+        "analytics",
+        "wasm",
+        "selection",
+        "filters"
+      ],
+      "capabilities": [
+        "ToolbarAction",
+        "WasmModule"
+      ],
+      "permissions": [
+        "library:read",
+        "ui:toolbar",
+        "wasm:sandbox"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/library-stats-exporter/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/library-stats-exporter/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "quick-triage-macros",
+      "name": "Quick Triage Macros",
+      "version": "2.0.0",
+      "description": "Toolbar shortcuts for daily triage: untagged items, an unseen queue sorted lowest-rated first, 4★+ favorites, videos by size, portrait reference pack, and unsorted inbox.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/quick-triage-macros",
+      "category": "Workflow",
+      "tags": [
+        "triage",
+        "macros",
+        "inbox",
+        "favorites",
+        "workflow"
+      ],
+      "capabilities": [
+        "BatchMacro",
+        "ToolbarAction"
+      ],
+      "permissions": [
+        "library:read",
+        "ui:toolbar"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/quick-triage-macros/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/quick-triage-macros/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "wd3-auto-tagger",
+      "name": "Suzaku Autotagger",
+      "version": "2.0.0",
+      "description": "Tags your library locally with WD v3, SigLIP2, and PixAI models: run passes over images and videos, tune thresholds, label policy, and folder rules, and roll runs back.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/wd3-auto-tagger",
+      "category": "AI & Tagging",
+      "tags": [
+        "autotagger",
+        "wd3",
+        "siglip2",
+        "pixai",
+        "ai"
+      ],
+      "capabilities": [
+        "AutoTagger",
+        "BatchMacro",
+        "RunnerPanel"
+      ],
+      "permissions": [
+        "library:read",
+        "tags:write",
+        "ui:panel",
+        "process:exec",
+        "network:https"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/wd3-auto-tagger/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/wd3-auto-tagger/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "batch-curation-macros",
+      "name": "Batch Curation Macros",
+      "version": "1.1.0",
+      "description": "Adds one-click curation workflows: jump to untagged triage or filter 4★+ favorites across the library.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/batch-curation-macros",
+      "category": "Workflow",
+      "tags": [
+        "curation",
+        "batch",
+        "macros",
+        "triage",
+        "favorites"
+      ],
+      "capabilities": [
+        "BatchMacro",
+        "ToolbarAction"
+      ],
+      "permissions": [
+        "library:read",
+        "ui:toolbar"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/batch-curation-macros/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/batch-curation-macros/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    },
+    {
+      "id": "color-mood-filters",
+      "name": "Color & Mood Filters",
+      "version": "2.0.0",
+      "description": "Visual mood shortcuts: high-rating portraits, landscape cinematography, GIF loop deck, recent imports, and dominant-color moods (golden hour, deep blue, noir).",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/color-mood-filters",
+      "category": "Workflow",
+      "tags": [
+        "color",
+        "mood",
+        "filters",
+        "macros",
+        "portraits"
+      ],
+      "capabilities": [
+        "ToolbarAction",
+        "BatchMacro"
+      ],
+      "permissions": [
+        "library:read",
+        "ui:toolbar"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/color-mood-filters/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/color-mood-filters/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    },
+    {
+      "id": "comfyui-prompt-tagger",
+      "name": "ComfyUI & SD Prompt Tagger",
+      "version": "1.1.0",
+      "description": "Runs Suzaku's prompt-metadata extractor and auto-tagger on the selection (ComfyUI workflows and Stable Diffusion parameters), and lets you flag items for manual prompt review.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/comfyui-prompt-tagger",
+      "category": "AI & Tagging",
+      "tags": [
+        "comfyui",
+        "stable-diffusion",
+        "prompts",
+        "autotagger",
+        "tagging"
+      ],
+      "capabilities": [
+        "AutoTagger",
+        "InspectorPanel",
+        "ContextMenu"
+      ],
+      "permissions": [
+        "library:read",
+        "metadata:read",
+        "tags:write",
+        "ui:panel"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/comfyui-prompt-tagger/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/comfyui-prompt-tagger/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    },
+    {
+      "id": "curation-sprint",
+      "name": "Curation Sprint",
+      "version": "2.0.0",
+      "description": "Review-session shortcuts: unseen videos, unseen images, favorite images by file size, one-click mark reviewed for the selection, and a full workspace reset.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/curation-sprint",
+      "category": "Workflow",
+      "tags": [
+        "curation",
+        "review",
+        "unseen",
+        "macros",
+        "workflow"
+      ],
+      "capabilities": [
+        "BatchMacro",
+        "ToolbarAction",
+        "ContextMenu"
+      ],
+      "permissions": [
+        "library:read",
+        "library:write",
+        "ui:toolbar"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/curation-sprint/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/curation-sprint/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    },
+    {
+      "id": "nord-arctic-theme",
+      "name": "Nord Arctic Theme",
+      "version": "1.1.0",
+      "description": "Original polar-slate palette with frost-cyan accents, inspired by Nordic winter light. Applies to the dark appearance with accent colors in both modes.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/nord-arctic-theme",
+      "category": "Themes & UI",
+      "tags": [
+        "theme",
+        "dark",
+        "nord",
+        "arctic",
+        "cyan"
+      ],
+      "capabilities": [
+        "ThemeOverride"
+      ],
+      "permissions": [
+        "theme:override"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/nord-arctic-theme/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/nord-arctic-theme/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    },
+    {
+      "id": "solarized-studio-theme",
+      "name": "Solarized Studio Theme",
+      "version": "1.0.0",
+      "description": "Original low-fatigue deep-teal palette with amber accents and teal fills, inspired by precision terminal color schemes. Pure declarative theme override.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/solarized-studio-theme",
+      "category": "Themes & UI",
+      "tags": [
+        "theme",
+        "dark",
+        "solarized",
+        "teal",
+        "amber"
+      ],
+      "capabilities": [
+        "ThemeOverride"
+      ],
+      "permissions": [
+        "theme:override"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/solarized-studio-theme/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/solarized-studio-theme/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    },
+    {
+      "id": "tokyo-night-theme",
+      "name": "Tokyo Night Theme",
+      "version": "1.0.0",
+      "description": "Original deep indigo-ink palette with electric sakura-pink accents and cyan fills, inspired by neon city nights. Pure declarative theme override.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/tokyo-night-theme",
+      "category": "Themes & UI",
+      "tags": [
+        "theme",
+        "dark",
+        "tokyo-night",
+        "indigo",
+        "neon"
+      ],
+      "capabilities": [
+        "ThemeOverride"
+      ],
+      "permissions": [
+        "theme:override"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/tokyo-night-theme/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/tokyo-night-theme/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    }
+  ]
+}

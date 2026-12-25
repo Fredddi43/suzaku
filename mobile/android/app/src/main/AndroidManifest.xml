@@ -1,0 +1,53 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.INTERNET" />
+  <!-- Desktop discovery (_suzaku._tcp over NsdManager). -->
+  <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+  <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+  <!-- Saving to the gallery on Android 8-9; Android 10+ uses MediaStore without a permission. -->
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+  <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:theme="@style/NitroUITheme" android:usesCleartextTraffic="true">
+    <activity
+      android:name=".MainActivity"
+      android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation"
+      android:enableOnBackInvokedCallback="true"
+      android:exported="true"
+      android:launchMode="singleTask"
+      android:supportsPictureInPicture="true">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+      <!-- suzaku://pair?... (primary) and phoenix://pair?... (legacy) pairing links. -->
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="suzaku" />
+        <data android:scheme="phoenix" />
+      </intent-filter>
+      <!-- Share target: photos, videos and PDFs from other apps land in the Servers inbox. -->
+      <intent-filter>
+        <action android:name="android.intent.action.SEND" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:mimeType="image/*" />
+        <data android:mimeType="video/*" />
+        <data android:mimeType="application/pdf" />
+      </intent-filter>
+      <intent-filter>
+        <action android:name="android.intent.action.SEND_MULTIPLE" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:mimeType="image/*" />
+        <data android:mimeType="video/*" />
+        <data android:mimeType="application/pdf" />
+      </intent-filter>
+    </activity>
+    <!-- Shares cached and downloaded files with other apps (SuzakuNative.presentShareSheet). -->
+    <provider
+      android:name="androidx.core.content.FileProvider"
+      android:authorities="${applicationId}.suzaku.files"
+      android:exported="false"
+      android:grantUriPermissions="true">
+      <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/suzaku_file_paths" />
+    </provider>
+  </application>
+</manifest>

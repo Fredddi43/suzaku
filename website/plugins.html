@@ -1,0 +1,863 @@
+<!doctype html>
+<html lang="en" data-page-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0c0b0e">
+  <title>Suzaku Community Plugin Directory — PR-Driven Extensions Registry</title>
+  <meta name="description" content="Discover, inspect, and submit community plugins for Suzaku. Auto-indexed from GitHub via Pull Request with transparent capability and permission audits.">
+  <link rel="canonical" href="https://fredddi43.github.io/suzaku/plugins.html">
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-dark-32.png" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/png" sizes="192x192" href="./assets/favicon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('suzaku-page-theme');
+        var theme = saved === 'light' || saved === 'dark'
+          ? saved
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+        document.documentElement.dataset.pageTheme = theme;
+        document.documentElement.style.colorScheme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'light' ? '#f7f4ee' : '#0c0b0e');
+        if (localStorage.getItem('suzaku-motion-paused') === 'true') {
+          document.documentElement.dataset.motionPaused = 'true';
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./src/plugins-directory.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <!-- Floating Island Header -->
+  <header id="top" class="site-nav-wrap">
+    <nav class="site-nav" aria-label="Primary navigation">
+      <a class="nav-brand" href="./index.html">
+        <span class="brand-icon-wrap" aria-hidden="true">
+          <img class="brand-icon-light" src="./assets/suzaku-icon-light-64.png" alt="" width="28" height="28">
+          <img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28">
+        </span>
+        <span class="nav-title">Suzaku</span>
+        <span class="nav-pill-tag">Plugins</span>
+      </a>
+      <div class="nav-links">
+        <a href="./index.html">Home</a>
+        <a href="./index.html#demo">Live Demo</a>
+        <a href="./index.html#downloads">Downloads</a>
+        <a href="#directory" class="is-active">Plugin Directory</a>
+        <a href="#submit">Submit a Plugin</a>
+      </div>
+      <div class="nav-actions">
+        <button
+          type="button"
+          class="theme-toggle-btn"
+          data-theme-toggle
+          aria-pressed="false"
+          aria-label="Switch to light theme"
+          title="Switch to light theme"
+        >
+          <svg class="theme-icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4.2"/>
+            <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/>
+          </svg>
+          <svg class="theme-icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.2 14.4A8.2 8.2 0 0 1 9.6 3.8a8.2 8.2 0 1 0 10.6 10.6Z"/>
+          </svg>
+        </button>
+
+        <a
+          class="gh-star-btn"
+          href="https://github.com/Fredddi43/suzaku"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="Suzaku on GitHub"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2.5a9.5 9.5 0 0 0-3 18.5c.48.09.65-.2.65-.46v-1.7c-2.66.58-3.22-1.13-3.22-1.13-.44-1.1-1.06-1.4-1.06-1.4-.87-.59.06-.58.06-.58.96.07 1.47.99 1.47.99.85 1.46 2.24 1.04 2.79.8.09-.62.34-1.04.61-1.28-2.12-.24-4.36-1.06-4.36-4.72 0-1.04.37-1.9.98-2.56-.1-.24-.43-1.22.09-2.53 0 0 .8-.26 2.62.98a9.1 9.1 0 0 1 4.78 0c1.82-1.24 2.62-.98 2.62-.98.52 1.31.19 2.29.09 2.53.61.66.98 1.52.98 2.56 0 3.67-2.24 4.48-4.38 4.71.35.3.65.89.65 1.79v2.66c0 .26.17.56.66.46A9.5 9.5 0 0 0 12 2.5Z"/>
+          </svg>
+          <span>GitHub</span>
+          <span class="gh-star-count" data-gh-stars hidden></span>
+        </a>
+
+        <a class="btn btn-primary btn-sm" href="#submit">
+          Submit a Plugin via PR
+        </a>
+        <button
+          type="button"
+          id="mobile-nav-toggle"
+          class="nav-menu-btn"
+          aria-expanded="false"
+          aria-controls="mobile-nav-drawer"
+          aria-label="Toggle navigation menu"
+        >
+          <span class="hamburger-lines" aria-hidden="true">
+            <span></span>
+            <span></span>
+          </span>
+        </button>
+      </div>
+    </nav>
+    <nav id="mobile-nav-drawer" class="mobile-nav-drawer" aria-label="Mobile navigation" hidden>
+      <a href="./index.html">Home</a>
+      <a href="./index.html#demo">Live Demo</a>
+      <a href="./index.html#downloads">Downloads</a>
+      <a href="#directory">Plugin Directory</a>
+      <a href="#submit">Submit a Plugin</a>
+      <a href="./privacy.html">Privacy Policy</a>
+      <div class="mobile-nav-drawer-actions">
+        <a class="btn btn-outline btn-sm" href="https://github.com/Fredddi43/suzaku" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="#submit">Submit a Plugin via PR</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main-content" tabindex="-1">
+    <!-- Hero -->
+    <section class="plugins-hero" aria-labelledby="plugins-hero-heading">
+      <div class="container hero-inner">
+        <div class="glass-pill">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span>Community Registry · Auto-Populated from GitHub</span>
+        </div>
+
+        <h1 id="plugins-hero-heading" class="hero-headline">
+          Extend Suzaku with<br>
+          <span class="text-ember">community plugins.</span>
+        </h1>
+
+        <p class="hero-lead">
+          Browse community-submitted themes, WASM exporters, inspector panels, AI taggers, and workflow bridges.
+          Every listing is submitted via Pull Request, validated automatically, and synced from its GitHub repository.
+        </p>
+
+        <!-- Multi-Source Plugin Store Quick-Add Bar -->
+        <div class="source-feed-bar glass-card">
+          <div class="source-feed-top">
+            <div class="source-feed-label">
+              <span class="source-feed-kicker">Suzaku Multi-Source Plugin Store Feed</span>
+              <code id="source-feed-url" class="source-feed-url">https://fredddi43.github.io/suzaku/plugins-source.json</code>
+            </div>
+            <div class="source-feed-actions">
+              <button type="button" id="copy-source-hero" class="btn btn-glass btn-sm">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                <span data-copy-label>Copy Source JSON URL</span>
+              </button>
+              <a id="open-in-suzaku-hero" class="btn btn-primary btn-sm" href="suzaku://add-plugin-source?url=https%3A%2F%2Ffredddi43.github.io%2Fsuzaku%2Fplugins-source.json">
+                <span>Add Source to Suzaku</span>
+              </a>
+            </div>
+          </div>
+          <p class="source-feed-note">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+            <span>Adding a source URL in <strong>Settings → Plugins → Plugin Sources</strong> only lists plugins in your catalog — Suzaku never auto-installs anything.</span>
+          </p>
+        </div>
+
+        <!-- Live Stats -->
+        <dl class="stats-strip">
+          <div class="stat-card glass-card">
+            <dt>Indexed Plugins</dt>
+            <dd><strong id="stat-total">14</strong> ready to explore</dd>
+          </div>
+          <div class="stat-card glass-card">
+            <dt>Categories</dt>
+            <dd><strong id="stat-categories">5</strong> studio workflows</dd>
+          </div>
+          <div class="stat-card glass-card">
+            <dt>Verified / Starters</dt>
+            <dd><strong id="stat-verified">14</strong> audited listings</dd>
+          </div>
+          <div class="stat-card glass-card">
+            <dt>Last Indexed</dt>
+            <dd><strong id="stat-synced">—</strong> UTC</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <!-- Searchable, Filterable Plugin Directory -->
+    <section id="directory" class="directory-section" aria-labelledby="directory-heading">
+      <div class="container">
+        <h2 id="directory-heading" class="sr-only">Browse Community Plugins</h2>
+        <div class="directory-controls glass-card">
+          <div class="controls-top-row">
+            <div class="search-field">
+              <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3" stroke-linecap="round"/></svg>
+              <label for="plugin-search" class="sr-only">Search community plugins</label>
+              <input
+                id="plugin-search"
+                class="search-input"
+                type="search"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Search by name, tag, author, capability, or permission… (Press /)"
+              >
+              <button type="button" id="plugin-search-clear" class="search-clear-btn" aria-label="Clear search" hidden>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" stroke-linecap="round"/></svg>
+              </button>
+            </div>
+
+            <div class="sort-wrap">
+              <label for="plugin-sort">Sort</label>
+              <select id="plugin-sort" class="sort-select">
+                <option value="featured">Featured</option>
+                <option value="stars">Most Stars</option>
+                <option value="updated">Recently Updated</option>
+                <option value="az">A–Z</option>
+              </select>
+            </div>
+
+            <button
+              type="button"
+              id="shortcuts-toggle"
+              class="btn btn-outline btn-sm shortcuts-toggle-btn"
+              aria-pressed="true"
+            >
+              Single-key shortcuts
+            </button>
+          </div>
+
+          <div id="category-pills" class="category-pills" role="group" aria-label="Filter by category"></div>
+        </div>
+
+        <div class="results-bar">
+          <span id="results-summary">Loading plugins…</span>
+          <button type="button" id="results-reset" class="btn btn-outline btn-sm results-reset" hidden>
+            Reset filters
+          </button>
+        </div>
+
+        <div id="directory-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
+        <div id="plugin-grid" class="plugin-grid"></div>
+
+        <div id="empty-state" class="empty-state glass-card" hidden>
+          <h3>No matching plugins found</h3>
+          <p>Try a broader keyword, switch categories, or submit your own extension to the community registry.</p>
+          <button type="button" id="empty-reset-btn" class="btn btn-glass btn-sm">
+            Clear search &amp; filters
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Add Your Plugin in 2 Minutes Callout -->
+    <section id="submit" class="submit-section" aria-labelledby="submit-heading">
+      <div class="container">
+        <div class="submit-card glass-card">
+          <div class="submit-grid">
+            <div>
+              <span class="section-kicker">Open Ecosystem · Zero Gatekeeping</span>
+              <h2 id="submit-heading" class="section-title">Add Your Plugin in 2 Minutes</h2>
+              <p class="section-sub">
+                Built a Suzaku theme, WASM exporter, inspector panel, or script hook? Publish it with a single JSON file Pull Request.
+                GitHub Actions automatically syncs releases, stars, and manifest SHA-256 hashes from your repo.
+              </p>
+
+              <ol class="submit-steps">
+                <li class="submit-step">
+                  <span class="step-num" aria-hidden="true">1</span>
+                  <div>
+                    <strong>Publish <code>plugin.json</code> in your GitHub repo</strong>
+                    <p>Keep your manifest at the repository root or set a custom relative <code>manifestPath</code>.</p>
+                  </div>
+                </li>
+                <li class="submit-step">
+                  <span class="step-num" aria-hidden="true">2</span>
+                  <div>
+                    <strong>Open a 1-file Pull Request in <code>registry/plugins/</code></strong>
+                    <p>Create <code>registry/plugins/&lt;your-id&gt;.json</code> using the template on the right.</p>
+                  </div>
+                </li>
+                <li class="submit-step">
+                  <span class="step-num" aria-hidden="true">3</span>
+                  <div>
+                    <strong>Auto-validated on PR, auto-indexed daily</strong>
+                    <p>CI checks schema, safe URLs, and duplicate IDs offline. Once merged, your plugin appears here and in <code>plugins-source.json</code>.</p>
+                  </div>
+                </li>
+              </ol>
+
+              <div class="submit-actions">
+                <a
+                  class="btn btn-primary"
+                  href="https://github.com/Fredddi43/suzaku/new/main/registry/plugins?filename=my-plugin.json"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Open Submission PR on GitHub
+                </a>
+                <a
+                  class="btn btn-outline"
+                  href="https://github.com/Fredddi43/suzaku/blob/main/registry/README.md"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Read Registry Guide
+                </a>
+              </div>
+            </div>
+
+            <div class="template-box">
+              <div class="template-header">
+                <span><code>registry/plugins/my-awesome-plugin.json</code></span>
+                <button type="button" id="copy-template-btn" class="btn btn-glass btn-sm">
+                  <span data-copy-label>Copy JSON Template</span>
+                </button>
+              </div>
+              <pre class="template-pre" tabindex="0" role="region" aria-label="Plugin registry submission JSON template"><code id="submission-template-code"></code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Plugin Detail Modal -->
+  <div id="plugin-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-plugin-title" aria-describedby="modal-plugin-desc" hidden>
+    <div id="plugin-modal-body" class="modal-dialog glass-surface"></div>
+  </div>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-inner">
+        <span>Suzaku Community Plugin Registry · Local-First Visual Library in Rust</span>
+        <nav class="footer-links" aria-label="Footer navigation">
+          <a href="./index.html">Home</a>
+          <a href="./index.html#demo">Live Demo</a>
+          <a href="./index.html#downloads">Downloads</a>
+          <a href="./privacy.html">Privacy Policy</a>
+          <a href="./plugins-source.json">plugins-source.json</a>
+          <a href="https://github.com/Fredddi43/suzaku" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </nav>
+      </div>
+      <div class="footer-legal">
+        <p class="trademark-disclaimer">
+          All third-party product names, logos, and brands mentioned in community listings are property of their respective owners. Suzaku is an independent open-source project not affiliated with, endorsed by, or sponsored by any third-party application vendor.
+        </p>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Bottom-Right Fixed Motion Control -->
+  <button
+    type="button"
+    id="hero-motion-toggle"
+    class="motion-toggle-fab"
+    aria-pressed="false"
+  >
+    <span class="motion-fab-dot" aria-hidden="true"></span>
+    <span data-motion-label>Pause animation</span>
+  </button>
+
+  <!-- Offline fallback snapshot for local file:// viewing -->
+  <script id="plugins-source-fallback" type="application/json">
+{
+  "version": 1,
+  "name": "Suzaku Community Registry",
+  "description": "Community-submitted plugins for Suzaku, automatically indexed from GitHub.",
+  "homepage": "https://fredddi43.github.io/suzaku/plugins.html",
+  "generatedAt": "2026-12-25T20:43:46.480Z",
+  "plugins": [
+    {
+      "id": "batch-tag-cleanup",
+      "name": "Batch Tag Cleanup",
+      "version": "2.0.0",
+      "description": "Strips retired tags from the selection and marks cleaned items using a sandboxed WebAssembly rule set. Remove-only, never trashes, renames, or rates.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/batch-tag-cleanup",
+      "category": "Workflow",
+      "tags": [
+        "tags",
+        "cleanup",
+        "batch",
+        "wasm",
+        "curation"
+      ],
+      "capabilities": [
+        "ContextMenu",
+        "InspectorPanel",
+        "WasmModule"
+      ],
+      "permissions": [
+        "library:read",
+        "tags:write",
+        "ui:panel",
+        "wasm:sandbox"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/batch-tag-cleanup/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/batch-tag-cleanup/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "catppuccin-mocha-theme",
+      "name": "Catppuccin Mocha Theme",
+      "version": "1.0.0",
+      "description": "Original warm espresso palette with lavender accents and mauve fills, inspired by pastel-on-dark coffeehouse themes. Pure declarative theme override.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/catppuccin-mocha-theme",
+      "category": "Themes & UI",
+      "tags": [
+        "theme",
+        "dark",
+        "catppuccin",
+        "mocha",
+        "pastel"
+      ],
+      "capabilities": [
+        "ThemeOverride"
+      ],
+      "permissions": [
+        "theme:override"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/catppuccin-mocha-theme/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/catppuccin-mocha-theme/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "comfyui-prompt-extractor",
+      "name": "ComfyUI & A1111 Prompt Extractor",
+      "version": "1.2.0",
+      "description": "Preview words from positive ComfyUI and Automatic1111 prompts in PNG, JPEG, or WebP files. Review suggestions before saving selected tags.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/comfyui-prompt-extractor",
+      "category": "AI & Tagging",
+      "tags": [
+        "comfyui",
+        "a1111",
+        "prompts",
+        "metadata",
+        "tagging"
+      ],
+      "capabilities": [
+        "InspectorPanel",
+        "AutoTagger",
+        "RunnerPanel"
+      ],
+      "permissions": [
+        "library:read",
+        "metadata:read",
+        "tags:write",
+        "ui:panel"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/comfyui-prompt-extractor/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/comfyui-prompt-extractor/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "funscript",
+      "name": "Funscript Player & Devices",
+      "version": "1.0.0",
+      "description": "Plays .funscript files with videos in the viewer (heatmap, live graph, sync offset), lets you load a script from anywhere, and drives The Handy or Intiface devices in sync.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/funscript",
+      "category": "Integrations",
+      "tags": [
+        "funscript",
+        "video",
+        "devices",
+        "handy",
+        "intiface"
+      ],
+      "capabilities": [
+        "InspectorPanel",
+        "DeviceControl",
+        "RunnerPanel"
+      ],
+      "permissions": [
+        "library:read",
+        "ui:panel",
+        "network:local",
+        "network:https"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/funscript/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/funscript/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "library-stats-exporter",
+      "name": "Library Stats",
+      "version": "2.0.0",
+      "description": "Reads the live view snapshot inside a sandboxed WebAssembly module for view summaries, filter breakdowns, selection reports, empty-view fixes, and quick viewer jumps.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/library-stats-exporter",
+      "category": "Media & Formats",
+      "tags": [
+        "stats",
+        "analytics",
+        "wasm",
+        "selection",
+        "filters"
+      ],
+      "capabilities": [
+        "ToolbarAction",
+        "WasmModule"
+      ],
+      "permissions": [
+        "library:read",
+        "ui:toolbar",
+        "wasm:sandbox"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/library-stats-exporter/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/library-stats-exporter/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "quick-triage-macros",
+      "name": "Quick Triage Macros",
+      "version": "2.0.0",
+      "description": "Toolbar shortcuts for daily triage: untagged items, an unseen queue sorted lowest-rated first, 4★+ favorites, videos by size, portrait reference pack, and unsorted inbox.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/quick-triage-macros",
+      "category": "Workflow",
+      "tags": [
+        "triage",
+        "macros",
+        "inbox",
+        "favorites",
+        "workflow"
+      ],
+      "capabilities": [
+        "BatchMacro",
+        "ToolbarAction"
+      ],
+      "permissions": [
+        "library:read",
+        "ui:toolbar"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/quick-triage-macros/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/quick-triage-macros/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "wd3-auto-tagger",
+      "name": "Suzaku Autotagger",
+      "version": "2.0.0",
+      "description": "Tags your library locally with WD v3, SigLIP2, and PixAI models: run passes over images and videos, tune thresholds, label policy, and folder rules, and roll runs back.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/wd3-auto-tagger",
+      "category": "AI & Tagging",
+      "tags": [
+        "autotagger",
+        "wd3",
+        "siglip2",
+        "pixai",
+        "ai"
+      ],
+      "capabilities": [
+        "AutoTagger",
+        "BatchMacro",
+        "RunnerPanel"
+      ],
+      "permissions": [
+        "library:read",
+        "tags:write",
+        "ui:panel",
+        "process:exec",
+        "network:https"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/wd3-auto-tagger/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/wd3-auto-tagger/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": true,
+      "starterTemplate": false
+    },
+    {
+      "id": "batch-curation-macros",
+      "name": "Batch Curation Macros",
+      "version": "1.1.0",
+      "description": "Adds one-click curation workflows: jump to untagged triage or filter 4★+ favorites across the library.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/batch-curation-macros",
+      "category": "Workflow",
+      "tags": [
+        "curation",
+        "batch",
+        "macros",
+        "triage",
+        "favorites"
+      ],
+      "capabilities": [
+        "BatchMacro",
+        "ToolbarAction"
+      ],
+      "permissions": [
+        "library:read",
+        "ui:toolbar"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/batch-curation-macros/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/batch-curation-macros/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    },
+    {
+      "id": "color-mood-filters",
+      "name": "Color & Mood Filters",
+      "version": "2.0.0",
+      "description": "Visual mood shortcuts: high-rating portraits, landscape cinematography, GIF loop deck, recent imports, and dominant-color moods (golden hour, deep blue, noir).",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/color-mood-filters",
+      "category": "Workflow",
+      "tags": [
+        "color",
+        "mood",
+        "filters",
+        "macros",
+        "portraits"
+      ],
+      "capabilities": [
+        "ToolbarAction",
+        "BatchMacro"
+      ],
+      "permissions": [
+        "library:read",
+        "ui:toolbar"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/color-mood-filters/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/color-mood-filters/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    },
+    {
+      "id": "comfyui-prompt-tagger",
+      "name": "ComfyUI & SD Prompt Tagger",
+      "version": "1.1.0",
+      "description": "Runs Suzaku's prompt-metadata extractor and auto-tagger on the selection (ComfyUI workflows and Stable Diffusion parameters), and lets you flag items for manual prompt review.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/comfyui-prompt-tagger",
+      "category": "AI & Tagging",
+      "tags": [
+        "comfyui",
+        "stable-diffusion",
+        "prompts",
+        "autotagger",
+        "tagging"
+      ],
+      "capabilities": [
+        "AutoTagger",
+        "InspectorPanel",
+        "ContextMenu"
+      ],
+      "permissions": [
+        "library:read",
+        "metadata:read",
+        "tags:write",
+        "ui:panel"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/comfyui-prompt-tagger/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/comfyui-prompt-tagger/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    },
+    {
+      "id": "curation-sprint",
+      "name": "Curation Sprint",
+      "version": "2.0.0",
+      "description": "Review-session shortcuts: unseen videos, unseen images, favorite images by file size, one-click mark reviewed for the selection, and a full workspace reset.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/curation-sprint",
+      "category": "Workflow",
+      "tags": [
+        "curation",
+        "review",
+        "unseen",
+        "macros",
+        "workflow"
+      ],
+      "capabilities": [
+        "BatchMacro",
+        "ToolbarAction",
+        "ContextMenu"
+      ],
+      "permissions": [
+        "library:read",
+        "library:write",
+        "ui:toolbar"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/curation-sprint/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/curation-sprint/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    },
+    {
+      "id": "nord-arctic-theme",
+      "name": "Nord Arctic Theme",
+      "version": "1.1.0",
+      "description": "Original polar-slate palette with frost-cyan accents, inspired by Nordic winter light. Applies to the dark appearance with accent colors in both modes.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/nord-arctic-theme",
+      "category": "Themes & UI",
+      "tags": [
+        "theme",
+        "dark",
+        "nord",
+        "arctic",
+        "cyan"
+      ],
+      "capabilities": [
+        "ThemeOverride"
+      ],
+      "permissions": [
+        "theme:override"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/nord-arctic-theme/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/nord-arctic-theme/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    },
+    {
+      "id": "solarized-studio-theme",
+      "name": "Solarized Studio Theme",
+      "version": "1.0.0",
+      "description": "Original low-fatigue deep-teal palette with amber accents and teal fills, inspired by precision terminal color schemes. Pure declarative theme override.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/solarized-studio-theme",
+      "category": "Themes & UI",
+      "tags": [
+        "theme",
+        "dark",
+        "solarized",
+        "teal",
+        "amber"
+      ],
+      "capabilities": [
+        "ThemeOverride"
+      ],
+      "permissions": [
+        "theme:override"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/solarized-studio-theme/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/solarized-studio-theme/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    },
+    {
+      "id": "tokyo-night-theme",
+      "name": "Tokyo Night Theme",
+      "version": "1.0.0",
+      "description": "Original deep indigo-ink palette with electric sakura-pink accents and cyan fills, inspired by neon city nights. Pure declarative theme override.",
+      "author": "Friedemann Lipphardt",
+      "repo": "Fredddi43/suzaku-plugins",
+      "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/tokyo-night-theme",
+      "category": "Themes & UI",
+      "tags": [
+        "theme",
+        "dark",
+        "tokyo-night",
+        "indigo",
+        "neon"
+      ],
+      "capabilities": [
+        "ThemeOverride"
+      ],
+      "permissions": [
+        "theme:override"
+      ],
+      "stars": 0,
+      "updatedAt": "2026-12-25T20:35:36.000Z",
+      "manifestUrl": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/tokyo-night-theme/plugin.json",
+      "manifest_url": "https://raw.githubusercontent.com/Fredddi43/suzaku-plugins/main/plugins/tokyo-night-theme/plugin.json",
+      "min_suzaku_version": "0.1.0",
+      "license": "MIT",
+      "verified": true,
+      "featured": false,
+      "starterTemplate": false
+    }
+  ]
+}
+  </script>
+
+  <script type="module" src="./src/plugins-directory.mjs"></script>
+</body>
+</html>

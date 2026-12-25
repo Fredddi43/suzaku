@@ -1,0 +1,31 @@
+// NitroUI compiles app modules into :runtime, which also provides JUnit and Robolectric.
+android.sourceSets.main.res.srcDir(rootProject.file("../Modules/SuzakuNative/android/src/main/res"))
+android.sourceSets.test.java.srcDir(rootProject.file("../Modules/SuzakuNative/android/src/test/java"))
+// Keep NitroUI's base manifest. Add the components here, where the libraries are on the classpath.
+def suzakuManifest = rootProject.file("../Modules/SuzakuNative/android/src/main/AndroidManifest.xml")
+android.sourceSets.debug.manifest.srcFile(suzakuManifest)
+android.sourceSets.release.manifest.srcFile(suzakuManifest)
+
+// The runtime supplies Android 14. Keep the minimum SDK in a separate configuration so
+// Gradle doesn't select only the newer version of the same Robolectric artifact.
+def android8TestSdk = configurations.create("suzakuAndroid8Sdk") { transitive = false }
+tasks.named("prepareRobolectricSdk") { from(android8TestSdk) }
+
+dependencies {
+  suzakuAndroid8Sdk("org.robolectric:android-all-instrumented:8.0.0_r4-robolectric-r1-i7")
+  implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+  // A bundled SQLite: FTS5 with the trigram tokenizer and JSON1 on every supported Android version.
+  implementation("androidx.sqlite:sqlite-bundled:2.5.2")
+  // Resumable uploads that survive process death.
+  implementation("androidx.work:work-runtime-ktx:2.10.1")
+  testImplementation("androidx.work:work-testing:2.10.1")
+  testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+  // Only the streaming BLAKE3 digest is used. The desktop verifies the full file on receipt.
+  implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+  implementation("androidx.exifinterface:exifinterface:1.4.1")
+  // The player: playback rate and accurate position reporting.
+  implementation("androidx.media3:media3-exoplayer:1.8.0")
+  implementation("androidx.media3:media3-ui:1.8.0")
+  // In-process media session: lock screen, notification and Bluetooth controls.
+  implementation("androidx.media3:media3-session:1.8.0")
+}

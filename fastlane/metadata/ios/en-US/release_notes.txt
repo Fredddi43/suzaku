@@ -1,0 +1,8 @@
+Initial App Store release of Suzaku for iPhone and iPad.
+
+• Browse your Suzaku Desktop library in justified, grid, masonry, and list layouts, or explore the built-in sample library immediately
+• Search and filter by tags, color, rating, media type, shape, size, and date, plus Smart Folders and duplicate detection
+• Build and view Reference Moodboards on an infinite canvas and compare two items side by side in 2-up Compare
+• Study videos with playback speed, A–B repeat, frame stepping, timestamp notes, and Picture in Picture
+• Pin folders for offline use, queue offline edits, capture from Safari via the included Suzaku Clipper Safari Web Extension, and save files via the iOS Share Extension
+• Localized in 11 languages with QR code and local network pairing

@@ -1,0 +1,825 @@
+//! Funscript views: the heat strip on the seek bar, the live position graph, the Funscript panel
+//! (script choice, sync, devices) and the settings card for the Handy keys and Intiface address.
+
+use phoenix_core::MediaKind;
+use phoenix_media::funscript::heat_color;
+use phoenix_protocol::ItemSummary;
+use rune::{El, Tx, col, el, icon, row, text};
+
+use super::engine::{Cmd, Link, ScriptState, Status};
+use super::{Load, settings, with_session};
+use crate::assets;
+use crate::state::DesktopState;
+use crate::theme as ui;
+use crate::theme::{
+    PhoenixTheme, TYPE_BODY_SEMIBOLD, TYPE_META, TYPE_META_MEDIUM, TYPE_MICRO, TYPE_MICRO_TABULAR,
+    TYPE_TITLE, rgba,
+};
+
+/// Text fields of the settings card; `seeded` once they hold the saved values.
+#[derive(Clone)]
+pub struct FunscriptUi {
+    pub app_id: rune::TextEdit,
+    pub key: rune::TextEdit,
+    pub url: rune::TextEdit,
+    pub latency: rune::TextEdit,
+    seeded: bool,
+    saving: bool,
+    notice: Option<Result<(), String>>,
+}
+
+impl Default for FunscriptUi {
+    fn default() -> Self {
+        Self {
+            app_id: rune::TextEdit::new(""),
+            key: rune::TextEdit::new(""),
+            url: rune::TextEdit::new(""),
+            latency: rune::TextEdit::new(""),
+            seeded: false,
+            saving: false,
+            notice: None,
+        }
+    }
+}
+
+impl FunscriptUi {
+    /// Fills the fields from the saved settings once they have been read.
+    pub fn seed(&mut self) {
+        if self.seeded || !settings::loaded() {
+            return;
+        }
+        self.fill(settings::get());
+    }
+
+    pub(crate) fn fill(&mut self, s: settings::Settings) {
+        self.app_id.replace_text(s.handy_application_id);
+        self.key.replace_text(s.handy_connection_key);
+        self.url.replace_text(s.intiface_url);
+        self.latency.replace_text(s.latency_ms.to_string());
+        self.seeded = true;
+    }
+
+    fn validated(&self) -> Result<settings::Settings, String> {
+        let latency = self
+            .latency
+            .text
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|n| n.unsigned_abs() <= settings::MAX_LATENCY_MS as u32)
+            .ok_or("Enter a delay between −1000 and 1000 ms.")?;
+        let next = settings::Settings {
+            handy_application_id: self.app_id.text.clone(),
+            handy_connection_key: self.key.text.clone(),
+            intiface_url: self.url.text.clone(),
+            latency_ms: latency,
+        }
+        .normalized();
+        if !next.handy_connection_key.is_empty()
+            && !super::handy::valid_connection_key(&next.handy_connection_key)
+        {
+            return Err("Use the 5–64 letters and digits shown on the Handy.".into());
+        }
+        super::ws::parse_url(&next.intiface_url)?;
+        Ok(next)
+    }
+
+    fn save(&mut self) {
+        if self.saving || !self.seeded {
+            return;
+        }
+        match self.validated() {
+            Ok(next) => {
+                settings::set(next);
+                self.saving = true;
+                self.notice = None;
+            }
+            Err(error) => self.notice = Some(Err(error)),
+        }
+    }
+
+    pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        if !self.seeded {
+            self.seed();
+            if self.seeded {
+                return true;
+            }
+        }
+        if self.saving
+            && let Some(ok) = settings::write_result()
+        {
+            self.saving = false;
+            self.notice = Some(if ok {
+                Ok(())
+            } else {
+                Err("Could not save device settings to disk.".into())
+            });
+            return true;
+        }
+        if self.saving || !self.seeded {
+            tx.wake_after(std::time::Duration::from_millis(80));
+        }
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Heat strip and graph
+// ---------------------------------------------------------------------------
+
+/// Height of the heat strip at the top of the seek bar's hit area.
+pub const HEAT_H: f32 = 4.0;
+
+/// Speed-coloured slices for the seek bar, `width` wide, or nothing without a script.
+pub fn heat_segments(dur_ms: u64, width: f32) -> Vec<El> {
+    let bins = with_session(|s| s.active.as_ref().map(|a| a.heat(dur_ms)));
+    let Some(bins) = bins.filter(|b| !b.is_empty() && width > 8.0) else {
+        return Vec::new();
+    };
+    let slices = ((width / 2.0) as usize)
+        .clamp(16, 240)
+        .min(bins.len().max(1));
+    let seg_w = width / slices as f32;
+    (0..slices)
+        .map(|i| {
+            let (from, to) = (
+                i * bins.len() / slices,
+                ((i + 1) * bins.len() / slices).max(i * bins.len() / slices + 1),
+            );
+            let speed = bins[from..to.min(bins.len())]
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max);
+            let (r, g, b) = heat_color(speed);
+            el().key(format!("funscript-heat-{i}"))
+                .pin(Some(i as f32 * seg_w), Some(1.0), None, None)
+                .w(seg_w + 0.6)
+                .h(HEAT_H)
+                .fill(rgba(r, g, b, 1.0))
+        })
+        .collect()
+}
+
+const GRAPH_W: f32 = 168.0;
+const GRAPH_H: f32 = 46.0;
+const GRAPH_BARS: usize = 42;
+/// Script time shown before and after the playhead.
+const GRAPH_BEHIND_MS: i64 = 2_000;
+const GRAPH_AHEAD_MS: i64 = 4_000;
+
+/// Position of the script at video position `video_ms`, as 0–100 after offset and inversion.
+fn position_now(video_ms: i64) -> Option<f32> {
+    with_session(|s| {
+        let a = s.active.as_ref()?;
+        let p = a.script.position_at(video_ms + i64::from(a.offset_ms))?;
+        Some(if a.effective_invert() { 100.0 - p } else { p })
+    })
+}
+
+/// The live graph: a window of the script around the playhead as bars, with the current position
+/// marked and a vertical gauge. Bars are heights of the (offset, inverted) script.
+pub fn graph(video_ms: i64, theme: &PhoenixTheme) -> Option<El> {
+    let current = position_now(video_ms)?;
+    let step = (GRAPH_BEHIND_MS + GRAPH_AHEAD_MS) / GRAPH_BARS as i64;
+    let bar_w = (GRAPH_W - 14.0) / GRAPH_BARS as f32;
+    let playhead_x =
+        GRAPH_BEHIND_MS as f32 / (GRAPH_BEHIND_MS + GRAPH_AHEAD_MS) as f32 * (GRAPH_W - 14.0);
+    let mut bars = el()
+        .key("funscript-graph-bars")
+        .w(GRAPH_W - 14.0)
+        .h(GRAPH_H - 12.0);
+    for i in 0..GRAPH_BARS {
+        let t = video_ms - GRAPH_BEHIND_MS + i as i64 * step;
+        let pos = position_now(t).unwrap_or(0.0);
+        let h = ((pos / 100.0) * (GRAPH_H - 14.0)).max(1.5);
+        let (r, g, b) = heat_color(0.0);
+        let behind = t < video_ms;
+        let alpha = if behind { 0.5 } else { 0.95 };
+        let color = if behind {
+            rgba(
+                r.saturating_add(60),
+                g.saturating_add(60),
+                b.saturating_add(60),
+                alpha,
+            )
+        } else {
+            theme.accent
+        };
+        bars = bars.child(
+            el().pin(Some(i as f32 * bar_w), None, None, Some(0.0))
+                .w((bar_w - 1.0).max(1.0))
+                .h(h)
+                .radius(1.0)
+                .fill(color),
+        );
+    }
+    bars = bars.child(
+        el().pin(Some(playhead_x), Some(0.0), None, Some(0.0))
+            .w(1.0)
+            .fill(rgba(255, 255, 255, 0.85)),
+    );
+    let gauge_h = GRAPH_H - 12.0;
+    let gauge = el()
+        .key("funscript-gauge")
+        .w(5.0)
+        .h(gauge_h)
+        .radius(2.5)
+        .clip_rounded(2.5)
+        .fill(rgba(255, 255, 255, 0.18))
+        .child(
+            el().pin(Some(0.0), None, None, Some(0.0))
+                .w(5.0)
+                .h((current / 100.0 * gauge_h).max(1.0))
+                .fill(theme.accent),
+        );
+    Some(
+        row()
+            .key("funscript-graph")
+            .w(GRAPH_W)
+            .h(GRAPH_H)
+            .px(6.0)
+            .gap(4.0)
+            .center_y()
+            .radius(8.0)
+            .continuous_corners()
+            .fill(rgba(14, 15, 20, 0.78))
+            .border(1.0, rgba(255, 255, 255, 0.10))
+            .backdrop_blur(16.0)
+            .child(bars)
+            .child(gauge),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Panel
+// ---------------------------------------------------------------------------
+
+const PANEL_W: f32 = 300.0;
+
+fn glass() -> El {
+    col()
+        .w(PANEL_W)
+        .px(12.0)
+        .pt(12.0)
+        .pb(12.0)
+        .gap(8.0)
+        .fill(rgba(16, 17, 22, 0.94))
+        .border_gradient(1.0, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.05))
+        .backdrop_blur(24.0)
+        .radius(12.0)
+        .continuous_corners()
+        .clip_rounded(12.0)
+        .shadow(10.0, 28.0, rgba(0, 0, 0, 0.45))
+        .on_press(|_s: &mut DesktopState| {})
+}
+
+fn small_button(key: String, label: &str, theme: &PhoenixTheme, accent: bool) -> El {
+    row()
+        .key(key)
+        .h(26.0)
+        .px(8.0)
+        .center()
+        .radius(ui::RADIUS_SMALL)
+        .continuous_corners()
+        .role("button")
+        .label(label.to_string())
+        .focusable(true)
+        .press_scale(0.96)
+        .fill(if accent {
+            theme.accent
+        } else {
+            rgba(255, 255, 255, 0.10)
+        })
+        .hover_fill(if accent {
+            theme.accent
+        } else {
+            rgba(255, 255, 255, 0.18)
+        })
+        .child(
+            text(label.to_string())
+                .font(TYPE_META_MEDIUM)
+                .color(if accent {
+                    theme.on_accent
+                } else {
+                    theme.glass_text_primary
+                }),
+        )
+}
+
+fn caption(label: &str, theme: &PhoenixTheme) -> El {
+    text(label.to_string())
+        .font(TYPE_MICRO)
+        .color(theme.glass_text_secondary)
+}
+
+fn heading(label: &str, theme: &PhoenixTheme) -> El {
+    text(label.to_string())
+        .font(TYPE_META_MEDIUM)
+        .color(theme.glass_text_primary)
+}
+
+fn link_text(link: &Link) -> (String, bool) {
+    match link {
+        Link::Off => ("Not connected".to_string(), false),
+        Link::Connecting => ("Connecting…".to_string(), false),
+        Link::Ready => ("Connected".to_string(), true),
+        Link::Failed(why) => (why.clone(), false),
+    }
+}
+
+/// The Funscript panel, anchored above the dock's right edge.
+pub fn panel(
+    state: &DesktopState,
+    theme: &PhoenixTheme,
+    item: &ItemSummary,
+    stage: (f32, f32),
+) -> Option<El> {
+    if !with_session(|s| s.panel_open) || item.kind != MediaKind::Video {
+        return None;
+    }
+    let status = super::engine_status();
+    let (load, name, origin, source, offset, invert, axes, has_choice, picker) =
+        with_session(|s| {
+            (
+                s.load.clone(),
+                s.active.as_ref().map(|a| a.name.clone()),
+                s.active.as_ref().map(|a| a.origin.clone()),
+                s.active.as_ref().map(|a| a.source),
+                s.active.as_ref().map_or(0, |a| a.offset_ms),
+                s.active.as_ref().is_some_and(|a| a.user_invert),
+                s.active
+                    .as_ref()
+                    .map(|a| a.axes.clone())
+                    .unwrap_or_default(),
+                s.has_choice,
+                s.picker.clone(),
+            )
+        });
+    let mut body = glass().key("funscript-panel");
+    body = body.child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(icon(&assets::BOLT, 15.0).color(theme.accent))
+            .child(
+                text("Funscript")
+                    .font(TYPE_BODY_SEMIBOLD)
+                    .color(theme.glass_text_primary),
+            )
+            .child(el().grow(1.0))
+            .child(
+                small_button("funscript-setup".into(), "Device settings…", theme, false)
+                    .on_press_tx(|s: &mut DesktopState, tx| {
+                        crate::viewer::leave_for_panel(s, tx);
+                        s.open_runner_panel(super::PLUGIN_ID);
+                    }),
+            ),
+    );
+
+    // Script and where it came from.
+    let summary = match (&load, &name) {
+        (Load::Error(why), _) => why.clone(),
+        (Load::Resolving, _) => "Looking for a script…".to_string(),
+        (_, Some(name)) => name.clone(),
+        _ => "No script found for this video".to_string(),
+    };
+    body = body.child(heading(&summary, theme));
+    if let (Some(source), Some(origin)) = (source, origin) {
+        let detail = if origin.is_empty() {
+            source.label().to_string()
+        } else {
+            format!("{} · {origin}", source.label())
+        };
+        body = body.child(caption(&detail, theme));
+    }
+    if axes.len() > 1 {
+        let list: Vec<String> = axes.iter().map(|(a, n)| format!("{a} ({n})")).collect();
+        body = body
+            .child(caption(&format!("Axes: {}", list.join(", ")), theme))
+            .child(caption("The main axis drives devices.", theme));
+    }
+    body = body.child(
+        row()
+            .gap(6.0)
+            .child(
+                small_button("funscript-load".into(), "Load funscript…", theme, false)
+                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| super::begin_load_file(s, tx)),
+            )
+            .child(
+                small_button("funscript-pick".into(), "From library", theme, false)
+                    .on_press(|s: &mut DesktopState| super::toggle_picker(s)),
+            )
+            .child(if has_choice {
+                small_button("funscript-clear".into(), "Clear", theme, false)
+                    .on_press(|s: &mut DesktopState| super::clear_choice(s))
+            } else {
+                el()
+            }),
+    );
+    if let Some(list) = picker {
+        let mut rows = col()
+            .gap(1.0)
+            .max_h(150.0)
+            .scroll(rune::ScrollSpec::default());
+        if list.is_empty() {
+            rows = rows.child(caption("No funscript items in this library", theme));
+        }
+        for script in list {
+            let label = format!("{}.funscript", script.name);
+            let picked = script.clone();
+            rows = rows.child(
+                row()
+                    .key(format!("funscript-pick-{}", script.id.0))
+                    .h(24.0)
+                    .px(8.0)
+                    .items_center()
+                    .radius(ui::RADIUS_SMALL)
+                    .role("button")
+                    .label(label.clone())
+                    .focusable(true)
+                    .hover_fill(rgba(255, 255, 255, 0.10))
+                    .child(
+                        text(label)
+                            .font(TYPE_META)
+                            .color(theme.glass_text_primary)
+                            .truncate(),
+                    )
+                    .on_press(move |s: &mut DesktopState| {
+                        super::pick_library_script(s, picked.clone())
+                    }),
+            );
+        }
+        body = body.child(rows);
+    }
+
+    // Sync.
+    if name.is_some() {
+        body = body.child(heading("Sync", theme)).child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    small_button("funscript-offset-m100".into(), "−100", theme, false).on_press(
+                        |s: &mut DesktopState| super::nudge_offset(s.viewer_clock_s, Some(-100)),
+                    ),
+                )
+                .child(
+                    small_button("funscript-offset-m10".into(), "−10", theme, false).on_press(
+                        |s: &mut DesktopState| super::nudge_offset(s.viewer_clock_s, Some(-10)),
+                    ),
+                )
+                .child(
+                    el().w(62.0).center().child(
+                        text(format!("{offset:+} ms"))
+                            .key("funscript-offset-value")
+                            .font(TYPE_MICRO_TABULAR)
+                            .color(theme.glass_text_primary),
+                    ),
+                )
+                .child(
+                    small_button("funscript-offset-p10".into(), "+10", theme, false).on_press(
+                        |s: &mut DesktopState| super::nudge_offset(s.viewer_clock_s, Some(10)),
+                    ),
+                )
+                .child(
+                    small_button("funscript-offset-p100".into(), "+100", theme, false).on_press(
+                        |s: &mut DesktopState| super::nudge_offset(s.viewer_clock_s, Some(100)),
+                    ),
+                )
+                .child(
+                    small_button("funscript-offset-reset".into(), "0", theme, false).on_press(
+                        |s: &mut DesktopState| super::nudge_offset(s.viewer_clock_s, None),
+                    ),
+                ),
+        );
+        body = body
+            .child(caption(
+                "A positive offset makes the device act earlier.",
+                theme,
+            ))
+            .child(
+                row().gap(6.0).items_center().child(
+                    small_button(
+                        "funscript-invert".into(),
+                        if invert {
+                            "Inverted: on"
+                        } else {
+                            "Invert positions"
+                        },
+                        theme,
+                        invert,
+                    )
+                    .on_press(|s: &mut DesktopState| super::toggle_invert(s, s.viewer_clock_s)),
+                ),
+            );
+    }
+
+    body = body.child(heading("Devices", theme));
+    body = body.child(handy_row(state, theme, &status));
+    body = body.child(intiface_rows(state, theme, &status));
+    body = body.child(
+        small_button(
+            "funscript-stop-all".into(),
+            "Stop all devices",
+            theme,
+            false,
+        )
+        .on_press(|_s: &mut DesktopState| super::stop_all_devices()),
+    );
+    let bottom = crate::viewer::dock_clearance(stage.1) + 4.0;
+    Some(
+        el().key("funscript-panel-anchor")
+            .pin(
+                None,
+                None,
+                Some(crate::viewer::DOCK_INSET_PUB + 6.0),
+                Some(bottom),
+            )
+            .raise()
+            .child(body),
+    )
+}
+
+fn handy_row(state: &DesktopState, theme: &PhoenixTheme, status: &Status) -> El {
+    let s = settings::get();
+    let (text_, ok) = link_text(&status.handy);
+    let mut lines = col().gap(3.0).child(
+        row()
+            .gap(8.0)
+            .items_center()
+            .child(heading("The Handy", theme))
+            .child(el().grow(1.0))
+            .child(if matches!(status.handy, Link::Ready) {
+                small_button("funscript-handy-off".into(), "Disconnect", theme, false)
+                    .on_press(|s: &mut DesktopState| super::disconnect_handy(s))
+            } else {
+                small_button("funscript-handy-on".into(), "Connect", theme, true)
+                    .on_press(|s: &mut DesktopState| super::connect_handy(s))
+            }),
+    );
+    if !s.handy_ready() {
+        lines = lines
+            .child(caption("Add your connection key and Application ID", theme))
+            .child(caption("in Device settings first.", theme));
+    }
+    let mut detail = text_;
+    if ok && let Some(rtd) = status.handy_rtd_ms {
+        detail = format!("Connected · {rtd} ms to the Handy service");
+    }
+    lines = lines.child(caption(&detail, theme));
+    match &status.handy_script {
+        ScriptState::Sending => {
+            lines = lines.child(caption("Sending the script to the Handy…", theme))
+        }
+        ScriptState::Ready => lines = lines.child(caption("Script ready on the Handy", theme)),
+        ScriptState::Failed(why) => lines = lines.child(caption(why, theme)),
+        ScriptState::None => {}
+    }
+    let _ = state;
+    lines
+}
+
+fn intiface_rows(state: &DesktopState, theme: &PhoenixTheme, status: &Status) -> El {
+    let (text_, ok) = link_text(&status.intiface);
+    let mut lines = col().gap(3.0).child(
+        row()
+            .gap(8.0)
+            .items_center()
+            .child(heading("Intiface", theme))
+            .child(el().grow(1.0))
+            .child(if matches!(status.intiface, Link::Ready) {
+                small_button("funscript-intiface-off".into(), "Disconnect", theme, false)
+                    .on_press(|s: &mut DesktopState| super::disconnect_intiface(s))
+            } else {
+                small_button("funscript-intiface-on".into(), "Connect", theme, true)
+                    .on_press(|s: &mut DesktopState| super::connect_intiface(s))
+            }),
+    );
+    lines = lines.child(caption(&text_, theme));
+    if ok {
+        if status.devices.is_empty() {
+            lines = lines.child(caption(
+                if status.scanning {
+                    "Scanning for devices…"
+                } else {
+                    "No devices found"
+                },
+                theme,
+            ));
+        }
+        for d in &status.devices {
+            let selected = status.selected == Some(d.index);
+            let index = d.index;
+            let kind = if d.linear {
+                "linear"
+            } else if d.drivable {
+                "vibration"
+            } else {
+                "not supported"
+            };
+            let mut r = row()
+                .key(format!("funscript-device-{index}"))
+                .h(24.0)
+                .px(8.0)
+                .gap(6.0)
+                .items_center()
+                .radius(ui::RADIUS_SMALL)
+                .role("button")
+                .label(d.name.clone())
+                .focusable(true)
+                .hover_fill(rgba(255, 255, 255, 0.10))
+                .child(el().w(12.0).h(12.0).center().child(if selected {
+                    icon(&assets::CHECK, 12.0).color(theme.accent)
+                } else {
+                    el()
+                }))
+                .child(
+                    text(d.name.clone())
+                        .font(TYPE_META)
+                        .color(theme.glass_text_primary)
+                        .truncate(),
+                )
+                .child(el().grow(1.0))
+                .child(caption(kind, theme));
+            if d.drivable {
+                r = r.on_press(move |s: &mut DesktopState| {
+                    super::engine::engine(s.waker.clone()).send_intiface(Cmd::Select(Some(index)));
+                });
+            }
+            lines = lines.child(r);
+        }
+        lines = lines.child(
+            row()
+                .gap(6.0)
+                .child(
+                    small_button(
+                        "funscript-scan".into(),
+                        if status.scanning { "Stop scan" } else { "Scan" },
+                        theme,
+                        false,
+                    )
+                    .on_press({
+                        let scanning = status.scanning;
+                        move |s: &mut DesktopState| {
+                            super::engine::engine(s.waker.clone())
+                                .send_intiface(Cmd::Scan(!scanning))
+                        }
+                    }),
+                )
+                .child(
+                    small_button("funscript-test".into(), "Test stroke", theme, false).on_press(
+                        |s: &mut DesktopState| {
+                            super::engine::engine(s.waker.clone()).send_intiface(Cmd::TestStroke);
+                        },
+                    ),
+                ),
+        );
+    }
+    let _ = state;
+    lines
+}
+
+/// The plugin button in the dock: lit while a script is active.
+pub fn dock_active() -> bool {
+    with_session(|s| s.active.is_some())
+}
+
+/// The graph overlay (above the dock's left edge) for the current video.
+pub fn graph_overlay(video_ms: i64, theme: &PhoenixTheme, stage: (f32, f32)) -> Option<El> {
+    let g = graph(video_ms, theme)?;
+    Some(
+        el().key("funscript-graph-anchor")
+            .pin(
+                Some(crate::viewer::DOCK_INSET_PUB + 6.0),
+                None,
+                None,
+                Some(crate::viewer::dock_clearance(stage.1) + 4.0),
+            )
+            .child(g),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Settings card
+// ---------------------------------------------------------------------------
+
+/// The device form is private to the plugin panel. General preferences only
+/// manage the plugin and never receive these credentials.
+pub fn settings_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
+    let form = &state.funscript_ui;
+    let hint = |t: &str| {
+        text(t.to_string())
+            .font(TYPE_META)
+            .color(theme.text_secondary)
+            .w_full()
+            .wrap()
+    };
+    if !form.seeded {
+        return hint("Loading device settings…");
+    }
+    let mut card = crate::settings::card(theme)
+        .key("settings-funscript")
+        .child(text("The Handy").font(TYPE_TITLE).color(theme.text_primary))
+        .child(hint(
+            "Connecting sends the script to the Handy service. Your video stays on this computer.",
+        ))
+        .child(crate::settings_sections::password_field(
+            "Connection key shown on the Handy",
+            "set-funscript-key",
+            &form.key,
+            |s| {
+                s.funscript_ui.notice = None;
+                &mut s.funscript_ui.key
+            },
+            theme,
+        ))
+        .child(crate::settings_sections::password_field(
+            "Handy Application ID",
+            "set-funscript-app-id",
+            &form.app_id,
+            |s| {
+                s.funscript_ui.notice = None;
+                &mut s.funscript_ui.app_id
+            },
+            theme,
+        ))
+        .child(hint(
+            "Sign in at user.handyfeeling.com and create an Application ID under API tokens.",
+        ))
+        .child(el().w_full().h(1.0).fill(theme.border))
+        .child(
+            text("Intiface Central")
+                .font(TYPE_TITLE)
+                .color(theme.text_primary),
+        )
+        .child(crate::settings_sections::form_field(
+            "Intiface address",
+            "set-funscript-url",
+            "ws://127.0.0.1:12345",
+            &form.url,
+            |s| {
+                s.funscript_ui.notice = None;
+                &mut s.funscript_ui.url
+            },
+            theme,
+        ))
+        .child(crate::settings_sections::form_field(
+            "Device delay (ms)",
+            "set-funscript-latency",
+            "0",
+            &form.latency,
+            |s| {
+                s.funscript_ui.notice = None;
+                &mut s.funscript_ui.latency
+            },
+            theme,
+        ))
+        .child(hint(
+            "A positive delay sends commands earlier to compensate for device response time.",
+        ));
+    if let Some(result) = &form.notice {
+        let note = match result {
+            Ok(()) => hint("Saved. Connect from the player’s Funscript menu.").color(theme.accent),
+            Err(msg) => hint(msg).color(theme.destructive),
+        };
+        card = card.child(note.key("funscript-save-notice"));
+    }
+    card.child(
+        row().w_full().child(el().grow(1.0)).child(
+            small_button(
+                "set-funscript-save".into(),
+                if form.saving {
+                    "Saving…"
+                } else {
+                    "Save settings"
+                },
+                theme,
+                true,
+            )
+            .disabled(form.saving)
+            .on_press(|s: &mut DesktopState| s.funscript_ui.save()),
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_form_validates_before_saving_and_allows_intiface_alone() {
+        let mut ui = FunscriptUi::default();
+        ui.fill(settings::Settings::default());
+        assert_eq!(ui.validated().unwrap(), settings::Settings::default());
+        ui.latency.replace_text("12345");
+        assert!(ui.validated().is_err());
+        ui.latency.replace_text("-15");
+        ui.key.replace_text("!");
+        assert!(ui.validated().is_err());
+        ui.key.replace_text("");
+        ui.url.replace_text("http://typo");
+        assert!(ui.validated().is_err());
+        ui.url.replace_text("ws://localhost:12345");
+        assert_eq!(ui.validated().unwrap().latency_ms, -15);
+    }
+}

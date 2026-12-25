@@ -1,0 +1,91 @@
+{
+  "manifest_version": 3,
+  "name": "Suzaku Clipper",
+  "version": "0.2.0",
+  "description": "Capture images, videos, screenshots, and page bookmarks directly into your Suzaku library.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Suzaku Clipper",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["icons/icon-32.png", "icons/icon-128.png"],
+      "matches": ["http://*/*", "https://*/*"]
+    }
+  ],
+  "commands": {
+    "save-bookmark": {
+      "description": "Save Current Page Bookmark"
+    },
+    "batch-save": {
+      "suggested_key": {
+        "default": "Alt+1"
+      },
+      "description": "Batch Save Images & Videos on Page"
+    },
+    "capture-area": {
+      "suggested_key": {
+        "default": "Alt+2"
+      },
+      "description": "Capture Selected Area"
+    },
+    "capture-visible": {
+      "suggested_key": {
+        "default": "Alt+3"
+      },
+      "description": "Capture Visible Viewport"
+    },
+    "capture-page": {
+      "suggested_key": {
+        "default": "Alt+4"
+      },
+      "description": "Capture Full Page"
+    }
+  },
+  "permissions": [
+    "contextMenus",
+    "storage",
+    "activeTab",
+    "scripting",
+    "notifications"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "minimum_chrome_version": "121",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "suzaku-clipper@suzaku.local",
+      "strict_min_version": "128.0"
+    }
+  }
+}

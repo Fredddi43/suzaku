@@ -1,0 +1,72 @@
+[package]
+name = "phoenix-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "suzaku"
+path = "src/main.rs"
+
+[dependencies]
+argon2.workspace = true
+base64.workspace = true
+crc32fast = "1"
+flate2 = "1"
+getrandom.workspace = true
+image.workspace = true
+kamadak-exif = "0.6"
+# The CPU runtime is downloaded on request and verified before loading.
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-23"] }
+phoenix-ai.workspace = true
+phoenix-core.workspace = true
+phoenix-crash.workspace = true
+phoenix-db.workspace = true
+phoenix-eagle.workspace = true
+phoenix-media.workspace = true
+phoenix-protocol.workspace = true
+phoenix-watch.workspace = true
+phoenix-wasm.workspace = true
+phoenix-proc.workspace = true
+postcard.workspace = true
+qrcode.workspace = true
+rayon.workspace = true
+reqwest.workspace = true
+roaring.workspace = true
+rune.workspace = true
+rune-kit.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+zip.workspace = true
+# API keys live in the OS keychain (Credential Manager / Keychain / Secret Service), never in
+# the settings file. Version 3 of the crate; the Linux build vendors libdbus so no system
+# development package is needed.
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(not(windows))'.dependencies]
+tar = { version = "0.4", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
+[dev-dependencies]
+axum.workspace = true
+phoenixd.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true

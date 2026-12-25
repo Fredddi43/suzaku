@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Version checks, manifests, artifact checks and checksums for .github/workflows/release.yml.
+
+Standard library only (also runs on the Python 3.9 that Xcode ships). Tested by
+scripts/test_release_tool.py. Nothing here talks to the network or handles a secret.
+
+  versions        check that every app version agrees (and equals the release tag)
+  macos-plist     write Suzaku.app's Info.plist
+  check-ipa       validate the sideloadable iOS .ipa
+  check-pe        validate the Windows .zip and, with --signed, its Authenticode signatures
+  assemble        collect the release files, SHA256SUMS.txt, notes and the AltStore entry
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import plistlib
+import re
+import shutil
+import struct
+import sys
+import zipfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+CARGO_TOML = "Cargo.toml"
+PBXPROJ = "mobile/ios/NitroUI.xcodeproj/project.pbxproj"
+GRADLE = "mobile/android/app/build.gradle.kts"
+
+IOS_BUNDLE_ID = "com.lipphardt.suzaku"
+IOS_SHARE_BUNDLE_ID = IOS_BUNDLE_ID + ".share"
+IOS_SAFARI_BUNDLE_ID = IOS_BUNDLE_ID + ".safari"
+# The desktop app already identifies itself as jp.lipphardt.suzaku (tray_app.rs TRAY_ID). It must
+# not reuse the iOS id: iOS apps can run on Apple Silicon Macs, and Launch Services would then
+# see two different apps with one identifier.
+MACOS_BUNDLE_ID = "jp.lipphardt.suzaku"
+# Oldest macOS with Rune's native Metal backend and SMAppService (Start at Boot).
+MACOS_MIN_VERSION = "13.0"
+# Custom URL scheme declared in Suzaku.app's Info.plist (matches open_link.rs SCHEME).
+MACOS_URL_SCHEME = "suzaku"
+
+LINUX_ARCHIVE = "suzaku-linux-x86_64.tar.gz"
+WINDOWS_ARCHIVE = "suzaku-windows-x86_64.zip"
+MACOS_ARCHIVE = "suzaku-macos-aarch64.tar.gz"
+WINDOWS_EXES = ("suzaku.exe", "suzakud.exe", "suzaku-cli.exe")
+
+VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+
+
+class ReleaseError(Exception):
+    """A release check failed; the message is shown to the maintainer."""
+
+
+def require(condition: object, message: str) -> None:
+    if not condition:
+        raise ReleaseError(message)
+
+
+# ---- Versions ------------------------------------------------------------------------------
+
+
+def single_value(values: list[str], what: str) -> str:
+    require(values, f"{what} not found")
+    distinct = sorted(set(values))
+    require(len(distinct) == 1, f"{what} differs between build configurations: {', '.join(distinct)}")
+    return distinct[0]
+
+
+def cargo_version(text: str) -> str:
+    section = re.search(r"^\[workspace\.package\]\s*$(.*?)(?=^\[|\Z)", text, re.M | re.S)
+    require(section, f"{CARGO_TOML} has no [workspace.package] section")
+    return single_value(re.findall(r'^version\s*=\s*"([^"]+)"', section.group(1), re.M), f"{CARGO_TOML} version")
+
+
+def pbxproj_setting(text: str, name: str) -> str:
+    return single_value(re.findall(rf'^\s*{name} = "?([^";]+)"?;', text, re.M), f"{PBXPROJ} {name}")
+
+
+def gradle_version_name(text: str) -> str:
+    return single_value(re.findall(r'^\s*versionName\s*=\s*"([^"]+)"', text, re.M), f"{GRADLE} versionName")
+
+
+def gradle_version_code(text: str) -> int:
+    return int(single_value(re.findall(r"^\s*versionCode\s*=\s*([0-9]+)\s*$", text, re.M), f"{GRADLE} versionCode"))
+
+
+def read_versions(root: Path) -> dict[str, str]:
+    pbxproj = (root / PBXPROJ).read_text(encoding="utf-8")
+    gradle = (root / GRADLE).read_text(encoding="utf-8")
+    return {
+        "version": cargo_version((root / CARGO_TOML).read_text(encoding="utf-8")),
+        "marketing_version": pbxproj_setting(pbxproj, "MARKETING_VERSION"),
+        "ios_build": pbxproj_setting(pbxproj, "CURRENT_PROJECT_VERSION"),
+        "version_name": gradle_version_name(gradle),
+        "version_code": str(gradle_version_code(gradle)),
+    }
+
+
+def check_versions(root: Path, tag: str = "", previous_gradle: str | None = None) -> dict[str, str]:
+    found = read_versions(root)
+    listing = (
+        f"{CARGO_TOML} {found['version']}, MARKETING_VERSION {found['marketing_version']}, "
+        f"versionName {found['version_name']}"
+    )
+    version = found["version"]
+    require(VERSION_RE.fullmatch(version), f"version {version!r} is not MAJOR.MINOR.PATCH")
+    require(
+        version == found["marketing_version"] == found["version_name"],
+        f"the app versions disagree: {listing}",
+    )
+    if tag:
+        require(tag == f"v{version}", f"tag {tag} does not match the app versions ({listing})")
+    if previous_gradle is not None:
+        before = gradle_version_code(previous_gradle)
+        require(
+            int(found["version_code"]) > before,
+            f"versionCode {found['version_code']} must be higher than the previous release's "
+            f"{before}: bump it in {GRADLE}, or phones cannot tell the update is newer",
+        )
+    return found
+
+
+# ---- macOS ---------------------------------------------------------------------------------
+
+
+def macos_info_plist(version: str) -> dict[str, object]:
+    require(VERSION_RE.fullmatch(version), f"version {version!r} is not MAJOR.MINOR.PATCH")
+    return {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": "Suzaku",
+        "CFBundleExecutable": "suzaku",
+        "CFBundleIconFile": "Suzaku",
+        "CFBundleIdentifier": MACOS_BUNDLE_ID,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "Suzaku",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": version,
+        "CFBundleURLTypes": [
+            {
+                "CFBundleTypeRole": "Viewer",
+                "CFBundleURLName": MACOS_BUNDLE_ID,
+                "CFBundleURLSchemes": [MACOS_URL_SCHEME],
+            }
+        ],
+        "CFBundleVersion": version,
+        "LSApplicationCategoryType": "public.app-category.photography",
+        # Apps opened from Finder get launchd's PATH, which has no Homebrew, so ffmpeg, ffprobe
+        # and git (all looked up on PATH) would go missing.
+        "LSEnvironment": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+        "LSMinimumSystemVersion": MACOS_MIN_VERSION,
+        "NSBonjourServices": ["_suzaku._tcp"],
+        "NSHighResolutionCapable": True,
+        "NSLocalNetworkUsageDescription": (
+            "Suzaku lets the phones you pair find and open this library over your local network."
+        ),
+    }
+
+
+# ---- iOS -----------------------------------------------------------------------------------
+
+
+def require_arm64_macho(data: bytes, what: str) -> None:
+    require(len(data) >= 8, f"{what} is not a Mach-O binary")
+    magic, cpu = struct.unpack("<II", data[:8])
+    require(magic == 0xFEEDFACF and cpu == 0x0100000C, f"{what} is not a thin arm64 Mach-O binary")
+
+
+def check_ipa(path: Path, version: str, build: str) -> dict[str, str]:
+    with zipfile.ZipFile(path) as ipa:
+        require(ipa.testzip() is None, f"{path.name} is corrupt")
+        names = ipa.namelist()
+        stray = [n for n in names if not n.startswith("Payload/")]
+        require(not stray, f"{path.name} has files outside Payload/: {stray[:3]}")
+        apps = {n.split("/")[1] for n in names if n.count("/") >= 2}
+        require(len(apps) == 1 and next(iter(apps)).endswith(".app"), f"{path.name} must hold exactly one app, has {sorted(apps)}")
+        app = f"Payload/{apps.pop()}"
+        profiles = [n for n in names if n.endswith("embedded.mobileprovision")]
+        require(not profiles, f"{path.name} contains a provisioning profile: {profiles}")
+        require(f"{app}/PrivacyInfo.xcprivacy" in names, f"{path.name} has no PrivacyInfo.xcprivacy")
+        require(
+            f"{app}/PlugIns/SuzakuShare.appex/PrivacyInfo.xcprivacy" in names,
+            f"{path.name} has no SuzakuShare.appex/PrivacyInfo.xcprivacy",
+        )
+        require(
+            f"{app}/PlugIns/SuzakuSafari.appex/PrivacyInfo.xcprivacy" in names,
+            f"{path.name} has no SuzakuSafari.appex/PrivacyInfo.xcprivacy",
+        )
+        require(
+            f"{app}/PlugIns/SuzakuSafari.appex/manifest.json" in names,
+            f"{path.name} has no SuzakuSafari.appex/manifest.json",
+        )
+        minimum = ""
+        for bundle, identifier in (
+            (app, IOS_BUNDLE_ID),
+            (f"{app}/PlugIns/SuzakuShare.appex", IOS_SHARE_BUNDLE_ID),
+            (f"{app}/PlugIns/SuzakuSafari.appex", IOS_SAFARI_BUNDLE_ID),
+        ):
+            require(f"{bundle}/Info.plist" in names, f"{path.name} has no {bundle}/Info.plist")
+            info = plistlib.loads(ipa.read(f"{bundle}/Info.plist"))
+            for key, expected in (
+                ("CFBundleIdentifier", identifier),
+                ("CFBundleShortVersionString", version),
+                ("CFBundleVersion", build),
+            ):
+                require(info.get(key) == expected, f"{bundle}: {key} is {info.get(key)!r}, expected {expected!r}")
+            executable = f"{bundle}/{info.get('CFBundleExecutable')}"
+            require(executable in names, f"{path.name} has no {executable}")
+            require_arm64_macho(ipa.read(executable), executable)
+            minimum = minimum or str(info.get("MinimumOSVersion", ""))
+        require(minimum, f"{path.name}: the app has no MinimumOSVersion")
+    return {"version": version, "build": build, "minimum_os": minimum}
+
+
+def ipa_versions(path: Path) -> tuple[str, str]:
+    with zipfile.ZipFile(path) as ipa:
+        plists = [n for n in ipa.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
+        require(len(plists) == 1, f"{path.name} must hold exactly one app")
+        info = plistlib.loads(ipa.read(plists[0]))
+    return str(info.get("CFBundleShortVersionString")), str(info.get("CFBundleVersion"))
+
+
+def altstore_entry(ipa: Path, repository: str, tag: str, version: str, date: str) -> dict[str, object]:
+    actual, build = ipa_versions(ipa)
+    require(actual == version, f"{ipa.name} is version {actual}, expected {version}")
+    details = check_ipa(ipa, version, build)
+    return {
+        "version": version,
+        "buildVersion": build,
+        "date": date,
+        "localizedDescription": f"Suzaku {version}.",
+        "downloadURL": f"https://github.com/{repository}/releases/download/{tag}/{ipa.name}",
+        "size": ipa.stat().st_size,
+        "sha256": sha256(ipa),
+        "minOSVersion": details["minimum_os"],
+    }
+
+
+# ---- Windows -------------------------------------------------------------------------------
+
+
+def pe_has_signature(data: bytes) -> bool:
+    """True when a PE file carries an Authenticode certificate table. Does not verify trust."""
+    require(data[:2] == b"MZ" and len(data) >= 0x40, "not a PE file")
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    require(data[pe : pe + 4] == b"PE\0\0", "not a PE file")
+    optional = pe + 24
+    magic = struct.unpack_from("<H", data, optional)[0]
+    require(magic in (0x10B, 0x20B), "unknown PE optional header")
+    directories = optional + (96 if magic == 0x10B else 112)
+    count = struct.unpack_from("<I", data, directories - 4)[0]
+    if count < 5:
+        return False
+    offset, size = struct.unpack_from("<II", data, directories + 4 * 8)
+    return size > 8 and 0 < offset and offset + size <= len(data)
+
+
+def check_pe(path: Path, signed: bool, reference: Path | None = None) -> None:
+    folder = WINDOWS_ARCHIVE[: -len(".zip")]
+    with zipfile.ZipFile(path) as archive:
+        require(archive.testzip() is None, f"{path.name} is corrupt")
+        names = sorted(n for n in archive.namelist() if not n.endswith("/"))
+        for exe in WINDOWS_EXES:
+            member = f"{folder}/{exe}"
+            require(member in names, f"{path.name} has no {member}")
+            has = pe_has_signature(archive.read(member))
+            require(has or not signed, f"{member} came back without an Authenticode signature")
+    if reference is not None:
+        with zipfile.ZipFile(reference) as archive:
+            before = sorted(n for n in archive.namelist() if not n.endswith("/"))
+        require(names == before, f"{path.name} does not hold the same files as the unsigned archive")
+
+
+# ---- Assembly ------------------------------------------------------------------------------
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def dmg_name(version: str, notarized: bool) -> str:
+    return f"Suzaku-{version}-macos-arm64{'' if notarized else '-unnotarized'}.dmg"
+
+
+def expected_files(version: str, targets: set[str], notarized: bool, android_signed: bool) -> list[str]:
+    files: list[str] = []
+    if "desktop" in targets:
+        files += [dmg_name(version, notarized), MACOS_ARCHIVE, WINDOWS_ARCHIVE, LINUX_ARCHIVE]
+    if "ios" in targets:
+        files.append(f"Suzaku-{version}.ipa")
+    if "android" in targets and android_signed:
+        files.append(f"Suzaku-{version}.apk")
+    return files
+
+
+def release_notes(version: str, targets: set[str], notarized: bool, windows_signed: bool, android_signed: bool) -> str:
+    lines = ["## Downloads", ""]
+    if "desktop" in targets:
+        dmg = dmg_name(version, notarized)
+        if notarized:
+            lines.append(f"- **macOS** (Apple Silicon, {MACOS_MIN_VERSION} or newer): `{dmg}`, signed and notarized.")
+        else:
+            lines.append(
+                f"- **macOS** (Apple Silicon, {MACOS_MIN_VERSION} or newer): `{dmg}`. This build is **not notarized "
+                "by Apple**, so macOS blocks the first launch. After trying to open it once, allow it under System "
+                "Settings → Privacy & Security → Open Anyway."
+            )
+        lines.append(f"- **macOS command line:** `{MACOS_ARCHIVE}`, the same three programs without an app bundle or signature.")
+        if windows_signed:
+            lines.append(f"- **Windows** (x64): `{WINDOWS_ARCHIVE}`, code-signed. Unzip and run `suzaku.exe`.")
+        else:
+            lines.append(
+                f"- **Windows** (x64): `{WINDOWS_ARCHIVE}`. Unzip and run `suzaku.exe`. This build is **not "
+                "code-signed**, so SmartScreen may warn about it."
+            )
+        lines.append(f"- **Linux** (x64): `{LINUX_ARCHIVE}`.")
+    if "ios" in targets:
+        lines.append(
+            f"- **iPhone and iPad:** `Suzaku-{version}.ipa`, for AltStore or SideStore, which sign it with your own Apple ID. "
+            "Sharing files into Suzaku from other apps may not work in a sideloaded copy."
+        )
+    if "android" in targets and android_signed:
+        lines.append(f"- **Android** (arm64, 8.0 or newer): `Suzaku-{version}.apk`. Obtainium can keep it up to date.")
+    lines += ["", "`SHA256SUMS.txt` has the checksum of every file.", ""]
+    return "\n".join(lines)
+
+
+def assemble(args: argparse.Namespace) -> None:
+    targets = {t for t in args.targets.split(",") if t}
+    require(targets and targets <= {"desktop", "ios", "android"}, f"unknown targets: {args.targets!r}")
+    notarized = args.macos_signing == "notarized"
+    android_signed = args.android_signing == "signed"
+    source, output = Path(args.input), Path(args.output)
+    require(source.is_dir(), f"{source} does not exist")
+    require(not output.exists(), f"{output} already exists")
+
+    expected = expected_files(args.version, targets, notarized, android_signed)
+    present = sorted(str(p.relative_to(source)) for p in source.rglob("*") if not p.is_dir())
+    missing = sorted(set(expected) - set(present))
+    unexpected = sorted(set(present) - set(expected))
+    require(not missing, f"release files are missing: {', '.join(missing)}")
+    require(not unexpected, f"unexpected release files: {', '.join(unexpected)}")
+    require(expected, "nothing to release")
+
+    files = output / "files"
+    files.mkdir(parents=True)
+    sums = []
+    for name in sorted(expected):
+        require((source / name).stat().st_size > 0, f"{name} is empty")
+        shutil.copyfile(source / name, files / name)
+        sums.append(f"{sha256(files / name)}  {name}\n")
+    (files / "SHA256SUMS.txt").write_text("".join(sums), encoding="utf-8")
+
+    if "desktop" in targets:
+        check_pe(files / WINDOWS_ARCHIVE, signed=args.windows_signing == "signed")
+    notes = release_notes(args.version, targets, notarized, args.windows_signing == "signed", android_signed)
+    (output / "notes.md").write_text(notes, encoding="utf-8")
+
+    summary = [
+        f"## Suzaku {args.version} release files",
+        "",
+        "" if args.release else "**Dry run: nothing is published and nothing is signed.**\n",
+        "| File | Bytes | SHA-256 |",
+        "| --- | ---: | --- |",
+    ]
+    summary += [f"| `{line[66:-1]}` | {(files / line[66:-1]).stat().st_size} | `{line[:64]}` |" for line in sums]
+    if "android" in targets and not android_signed:
+        summary += ["", "No Android `.apk` is attached: there is no release keystore, and an unsigned APK cannot be installed."]
+    if "ios" in targets:
+        date = args.date or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry = altstore_entry(files / f"Suzaku-{args.version}.ipa", args.repository, args.tag, args.version, date)
+        text = json.dumps(entry, indent=2, ensure_ascii=False)
+        (output / "altstore-version.json").write_text(text + "\n", encoding="utf-8")
+        summary += [
+            "",
+            "### AltStore / SideStore entry",
+            "",
+            "Once the release is published, edit the description and add this as the first item of "
+            "`apps[0].versions` in `docs/altstore/altstore-source.json`:"
+            if args.release
+            else "Example only: this file is not published, so do not add this entry to the AltStore source.",
+            "",
+            "```json",
+            text,
+            "```",
+        ]
+    (output / "summary.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
+
+
+# ---- Command line --------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    versions = commands.add_parser("versions")
+    versions.add_argument("--root", default=str(REPO_ROOT))
+    versions.add_argument("--tag", default="", help="release tag that every version must equal")
+    versions.add_argument("--previous-gradle", help=f"the previous release's {GRADLE}; versionCode must be higher")
+
+    plist = commands.add_parser("macos-plist")
+    plist.add_argument("--version", required=True)
+    plist.add_argument("--output", required=True)
+
+    ipa = commands.add_parser("check-ipa")
+    ipa.add_argument("ipa")
+    ipa.add_argument("--version", required=True)
+    ipa.add_argument("--build", required=True)
+
+    pe = commands.add_parser("check-pe")
+    pe.add_argument("archive")
+    pe.add_argument("--signed", action="store_true")
+    pe.add_argument("--reference", help="unsigned archive that must hold the same files")
+
+    build = commands.add_parser("assemble")
+    build.add_argument("--input", required=True)
+    build.add_argument("--output", required=True)
+    build.add_argument("--version", required=True)
+    build.add_argument("--tag", required=True)
+    build.add_argument("--repository", required=True)
+    build.add_argument("--targets", required=True, help="comma-separated: desktop,ios,android")
+    build.add_argument("--macos-signing", choices=("notarized", "adhoc"), default="adhoc")
+    build.add_argument("--windows-signing", choices=("signed", "unsigned"), default="unsigned")
+    build.add_argument("--android-signing", choices=("signed", "unsigned"), default="unsigned")
+    build.add_argument("--date", default="")
+    build.add_argument("--release", action="store_true", help="a real tag run, not a dry run")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "versions":
+            previous = Path(args.previous_gradle).read_text(encoding="utf-8") if args.previous_gradle else None
+            for key, value in check_versions(Path(args.root), args.tag, previous).items():
+                print(f"{key}={value}")
+        elif args.command == "macos-plist":
+            Path(args.output).write_bytes(plistlib.dumps(macos_info_plist(args.version)))
+        elif args.command == "check-ipa":
+            print(json.dumps(check_ipa(Path(args.ipa), args.version, args.build)))
+        elif args.command == "check-pe":
+            check_pe(Path(args.archive), args.signed, Path(args.reference) if args.reference else None)
+        else:
+            assemble(args)
+    except (ReleaseError, OSError, zipfile.BadZipFile) as error:
+        print(f"::error::{error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

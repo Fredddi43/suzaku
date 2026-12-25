@@ -1,0 +1,34 @@
+Suzaku is the iPhone and iPad companion to Suzaku Desktop, an open-source, local-first visual reference library for large collections of images, videos, and PDFs.
+
+Your library stays on your own Windows, macOS, or Linux computer. Suzaku connects directly over your local Wi-Fi network or Tailscale—with no cloud storage, no account, no subscription, no in-app purchases, and no tracking. Open the app right away to explore the built-in sample library, or pair with Suzaku Desktop whenever you are ready.
+
+BROWSE AND SEARCH
+• Native Liquid Glass interface designed for both iPhone and iPad
+• Justified, grid, masonry, and list layouts with adjustable columns
+• Nested folders, tags, favorites, unseen, untagged, and trash views
+• Instant search with filters for tags, star ratings, dominant color, media type, aspect shape, file size, and date
+• Smart Folders and saved searches for dynamic collections
+• Visual similarity search and exact duplicate detection
+
+REFERENCE MOODBOARDS AND 2-UP COMPARE
+• Infinite-canvas Reference Moodboards with smooth pan and pinch zoom, drag-to-arrange cards, sticky notes, rotation, horizontal flip, z-order controls, and auto-arrange grids
+• Browse cached moodboards even when offline
+• Full-bleed 2-up side-by-side Compare with linked or independent zoom and pan to evaluate variants and renders
+
+VIEW AND VIDEO STUDY
+• Pinch-to-zoom image viewer, PDF page viewing, and non-destructive crop, rotate, and flip
+• Video study tools with playback speed control, A–B repeat loops, frame-by-frame stepping, scrub previews, timestamp notes, and Picture in Picture
+
+ORGANIZE, OFFLINE CACHE, SHARE, AND SAFARI CLIPPER
+• Rate, tag, favorite, comment, and file items individually or in batches with Undo
+• Built-in Library Assistant that finds untagged, unseen, or top-rated items and proposes reviewable batch changes before applying them
+• Pin entire folders for offline access; offline edits queue automatically and sync when your computer returns
+• Optional Wi-Fi-only transfers, configurable storage limits, and automatic Read-Only Mode protection when enabled on Suzaku Desktop
+• Included Safari Web Extension (Suzaku Clipper) for iOS and iPadOS to capture images, videos, screenshots, and page bookmarks directly from Safari into your Suzaku library
+• iOS Share Extension to send photos, videos, and PDFs directly from Photos, Files, or other apps into your Suzaku inbox
+• Available in 11 languages: English, German, Spanish, French, Italian, Japanese, Korean, Portuguese (Brazil), Russian, Simplified Chinese, and Traditional Chinese
+
+PRIVACY FIRST AND OPEN SOURCE
+• Instant pairing via QR code or local network discovery
+• Password-locked folder support that re-locks automatically when you leave the app
+• Open source (AGPL-3.0-only) with no subscription, no in-app purchases, no accounts, no ads, and no tracking—your one-time App Store purchase supports ongoing open-source development (Suzaku Desktop and building from source remain free)

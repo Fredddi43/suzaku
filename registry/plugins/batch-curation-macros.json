@@ -1,0 +1,20 @@
+{
+  "id": "batch-curation-macros",
+  "repo": "Fredddi43/suzaku-plugins",
+  "name": "Batch Curation Macros",
+  "summary": "Adds one-click curation workflows: jump to untagged triage or filter 4★+ favorites across the library.",
+  "category": "Workflow",
+  "tags": ["curation", "batch", "macros", "triage", "favorites"],
+  "capabilities": ["BatchMacro", "ToolbarAction"],
+  "permissions": ["library:read", "ui:toolbar"],
+  "author": "Friedemann Lipphardt",
+  "version": "1.1.0",
+  "homepage": "https://github.com/Fredddi43/suzaku-plugins/tree/main/plugins/batch-curation-macros",
+  "manifestPath": "plugins/batch-curation-macros/plugin.json",
+  "branch": "main",
+  "minSuzakuVersion": "0.1.0",
+  "license": "MIT",
+  "verified": true,
+  "featured": false,
+  "updatedAt": "2026-12-25T20:35:36Z"
+}

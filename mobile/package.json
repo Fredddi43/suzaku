@@ -1,0 +1,46 @@
+{
+  "name": "phoenix-mobile",
+  "version": "0.1.0",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "type": "module",
+  "description": "Phoenix mobile app: NitroUI + React 19 + TypeScript (D6) over phoenixd, with the strict 4-size Geist scale and Liquid Glass chrome (D33, D34).",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "workspaces": [
+    "Modules/*"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome lint --diagnostic-level=error .",
+    "format": "biome format --write .",
+    "postinstall": "nitro-ui prepare",
+    "start": "nitro-ui start",
+    "ios": "nitro-ui ios",
+    "android": "nitro-ui android"
+  },
+  "dependencies": {
+    "app-phoenixlinking": "workspace:*",
+    "app-suzakunative": "workspace:*",
+    "nitro-links": "0.7.0",
+    "nitro-mmkv": "0.7.0",
+    "nitro-networking": "0.7.0",
+    "nitro-ui-cli": "0.7.0",
+    "nitro-ui-core": "0.7.0",
+    "nitro-ui-glass": "0.7.0",
+    "nitro-ui-navigation": "0.7.0",
+    "nitro-ui-renderer": "0.7.0",
+    "react": "19.3.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@types/react": "19.3.4",
+    "typescript": "7.1.2"
+  },
+  "patchedDependencies": {
+    "nitro-ui-bundler@0.7.0": "patches/nitro-ui-bundler@0.7.0.patch",
+    "nitro-ui-renderer@0.7.0": "patches/nitro-ui-renderer@0.7.0.patch"
+  }
+}

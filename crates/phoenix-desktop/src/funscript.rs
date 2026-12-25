@@ -1,0 +1,577 @@
+//! Funscript plugin (installed from `Fredddi43/suzaku-plugins` and toggled in Settings → Plugins):
+//! plays a script alongside the built-in video player and drives devices from it.
+//!
+//! * [`matching`]: finds the script for a video (chosen by the user, next to the file, or a funscript
+//!   item in the same library folder) and parses it, off the UI thread.
+//! * the session in this file: which video is active, its script, per-video offset / invert (stored in
+//!   the `funscript_links` table, never in the library), and the poll hook that feeds the player's
+//!   position to the device engine.
+//! * [`engine`], [`scheduler`], [`handy`], [`buttplug`], [`ws`]: the Handy (cloud API script sync)
+//!   and Intiface (Buttplug over a local websocket) backends. Devices stop on pause, seek away,
+//!   viewer close, plugin off, connection loss, app exit and when the UI stops reporting.
+//! * [`settings`]: the Handy Application ID / connection key and the Intiface address, kept in their
+//!   own file, not in the preferences.
+//! * [`ui`]: the seek-bar heatmap, the live position graph, the Funscript panel and the settings card.
+//!
+//! Only the script file leaves the machine, and only to the Handy's script host when the user
+//! connects a Handy. Nothing here runs for a video without a script beyond one background lookup
+//! when the viewer opens it.
+
+pub mod buttplug;
+pub mod engine;
+pub mod handy;
+pub mod matching;
+pub mod scheduler;
+pub mod settings;
+pub mod ui;
+pub mod ws;
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use phoenix_core::ItemId;
+use phoenix_db::funscript::{FunscriptLink, LibraryScript, LinkTarget, MAX_OFFSET_MS};
+use phoenix_media::funscript::{Funscript, Source};
+
+use crate::library::LiveLibrary;
+use crate::state::DesktopState;
+
+use engine::Loaded;
+use scheduler::Sample;
+
+/// The Funscript plugin's id (Settings → Plugins).
+pub const PLUGIN_ID: &str = "funscript";
+/// Quiet time after an offset / invert change before it is saved.
+const SAVE_DELAY_S: f64 = 0.6;
+/// Heatmap resolution (slices of the clip).
+const HEAT_BINS: usize = 300;
+/// Library scripts offered by the picker.
+const PICKER_LIMIT: usize = 40;
+
+/// Whether the Funscript plugin is installed and enabled in Settings → Plugins.
+pub fn enabled(state: &DesktopState) -> bool {
+    crate::plugins::is_plugin_enabled(state, PLUGIN_ID)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Load {
+    Idle,
+    Resolving,
+    NoScript,
+    Error(String),
+    Ready,
+}
+
+/// The script playing with the current video.
+pub struct Active {
+    pub name: String,
+    pub origin: String,
+    pub source: Source,
+    pub script: Arc<Funscript>,
+    /// `(axis, actions)` of the sibling axes shown in the panel.
+    pub axes: Vec<(String, usize)>,
+    pub offset_ms: i32,
+    /// The user's invert toggle (the file's own flag is applied on top).
+    pub user_invert: bool,
+    heat: RefCell<(u64, Vec<f32>)>,
+}
+
+impl Active {
+    pub fn effective_invert(&self) -> bool {
+        self.script.effective_inverted(self.user_invert)
+    }
+
+    /// Speed slices over `duration_ms` (cached per duration).
+    pub fn heat(&self, duration_ms: u64) -> Vec<f32> {
+        let duration = duration_ms.max(self.script.duration_ms());
+        let mut cache = self.heat.borrow_mut();
+        if cache.0 != duration || cache.1.is_empty() {
+            *cache = (duration, self.script.speed_buckets(duration, HEAT_BINS));
+        }
+        cache.1.clone()
+    }
+
+    fn loaded(&self) -> Loaded {
+        Loaded {
+            script: self.script.clone(),
+            invert: self.effective_invert(),
+            offset_ms: i64::from(self.offset_ms),
+        }
+    }
+}
+
+pub struct Session {
+    pub item: Option<ItemId>,
+    pub load: Load,
+    pub active: Option<Active>,
+    pub panel_open: bool,
+    pub picker: Option<Vec<LibraryScript>>,
+    /// A choice is stored for this video, even one that failed to load; offers Clear.
+    pub has_choice: bool,
+    generation: u64,
+    save_due: Option<f64>,
+    /// Re-resolve on the next poll (a choice was just saved).
+    reload: bool,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            item: None,
+            load: Load::Idle,
+            active: None,
+            panel_open: false,
+            picker: None,
+            has_choice: false,
+            generation: 0,
+            save_due: None,
+            reload: false,
+        }
+    }
+}
+
+thread_local! {
+    static SESSION: RefCell<Session> = RefCell::new(Session::default());
+}
+
+pub fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> R {
+    SESSION.with(|s| f(&mut s.borrow_mut()))
+}
+
+enum Event {
+    Resolved(ItemId, u64, Box<matching::Lookup>),
+    Picker(Vec<LibraryScript>),
+    Reload,
+    Notice(String),
+}
+
+static INBOX: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+
+fn push(event: Event, wake: Option<rune::Waker>) {
+    INBOX.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Matching environment backed by the live library
+// ---------------------------------------------------------------------------
+
+struct LibEnv {
+    lib: Arc<LiveLibrary>,
+    item: ItemId,
+    video: Option<PathBuf>,
+}
+
+impl matching::Env for LibEnv {
+    fn data_dir(&self) -> &std::path::Path {
+        self.lib.data_dir()
+    }
+
+    fn link(&self) -> Option<FunscriptLink> {
+        self.lib.funscript_link(self.item).ok().flatten()
+    }
+
+    fn video_dir(&self) -> Option<&std::path::Path> {
+        self.video.as_deref()?.parent()
+    }
+
+    fn folder_scripts(&self) -> Vec<LibraryScript> {
+        self.lib
+            .funscripts_in_folders(self.item)
+            .unwrap_or_default()
+    }
+
+    fn library_path(&self, id: ItemId) -> Option<PathBuf> {
+        self.lib.resolve_original_for_item(id)
+    }
+}
+
+fn start_resolve(state: &DesktopState, item: ItemId, generation: u64) {
+    let Some(lib) = state.live_library.clone() else {
+        with_session(|s| s.load = Load::NoScript);
+        return;
+    };
+    let video = state.viewer_original_path(item);
+    let wake = state.waker.clone();
+    let stems = matching::video_stems(
+        state.store.get_by_id(item).map(|i| i.name.as_str()),
+        video.as_deref(),
+    );
+    std::thread::spawn(move || {
+        let env = LibEnv { lib, item, video };
+        let found = matching::lookup(&env, &stems);
+        push(Event::Resolved(item, generation, Box::new(found)), wake);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Poll hook
+// ---------------------------------------------------------------------------
+
+/// Runs from the poll hook each tick (cheap when the plugin is off or no video is open): starts the
+/// script lookup when a video opens, adopts its result, feeds the player's position to the devices and
+/// stops them when the viewer leaves the video. Returns `true` when the UI should repaint.
+pub fn poll(state: &mut DesktopState, now_s: f64) -> bool {
+    let probe = if enabled(state) {
+        crate::viewer::funscript_probe(state)
+    } else {
+        None
+    };
+    let mut changed = false;
+
+    let (previous, reload) = with_session(|s| (s.item, std::mem::take(&mut s.reload)));
+    let current = probe.map(|(id, _)| id);
+    if previous != current || (reload && current.is_some()) {
+        if previous != current {
+            // Leaving a video (or the viewer): stop everything before anything else.
+            if let Some(engine) = engine::existing() {
+                engine.stop_all();
+                engine.unload();
+            }
+            with_session(|s| {
+                let open = s.panel_open && current.is_some();
+                *s = Session::default();
+                s.panel_open = open;
+            });
+        }
+        let generation = with_session(|s| {
+            s.item = current;
+            s.generation += 1;
+            s.load = if current.is_some() {
+                Load::Resolving
+            } else {
+                Load::Idle
+            };
+            s.generation
+        });
+        if let Some(id) = current {
+            start_resolve(state, id, generation);
+        }
+        changed = true;
+    }
+
+    let events: Vec<Event> = std::mem::take(&mut *INBOX.lock().unwrap_or_else(|e| e.into_inner()));
+    for event in events {
+        changed = true;
+        match event {
+            Event::Resolved(item, generation, found) => {
+                let fresh = with_session(|s| s.item == Some(item) && s.generation == generation);
+                if !fresh {
+                    continue;
+                }
+                let matching::Lookup { has_choice, result } = *found;
+                with_session(|s| s.has_choice = has_choice);
+                match result {
+                    Ok(Some(r)) => adopt(state, r),
+                    Ok(None) => {
+                        if let Some(engine) = engine::existing() {
+                            engine.unload();
+                        }
+                        with_session(|s| {
+                            s.active = None;
+                            s.load = Load::NoScript;
+                        });
+                    }
+                    Err(message) => {
+                        if let Some(engine) = engine::existing() {
+                            engine.unload();
+                        }
+                        with_session(|s| {
+                            s.active = None;
+                            s.load = Load::Error(message);
+                        });
+                    }
+                }
+            }
+            Event::Picker(list) => with_session(|s| s.picker = Some(list)),
+            Event::Reload => with_session(|s| s.reload = true),
+            Event::Notice(text) => state.status_toast = Some(text),
+        }
+    }
+
+    // Feed the player's position to the devices.
+    if let Some((_, pos_ms, rate, playing)) = crate::viewer::funscript_sample(state)
+        && with_session(|s| s.active.is_some())
+        && let Some(engine) = engine::existing()
+    {
+        engine.sample(Sample {
+            video_ms: pos_ms as i64,
+            rate,
+            playing,
+        });
+    }
+
+    // Save a tuned offset / invert after a quiet moment.
+    let due = with_session(|s| match s.save_due {
+        Some(t) if now_s >= t => {
+            s.save_due = None;
+            s.item
+                .zip(s.active.as_ref().map(|a| (a.offset_ms, a.user_invert)))
+        }
+        _ => None,
+    });
+    if let Some((item, (offset, invert))) = due
+        && let Some(lib) = state.live_library.clone()
+    {
+        std::thread::spawn(move || {
+            let _ = lib.set_funscript_settings(item, offset, invert);
+        });
+    }
+    changed
+}
+
+fn adopt(state: &DesktopState, r: matching::Resolved) {
+    let axes: Vec<(String, usize)> = std::iter::once((
+        phoenix_media::funscript::MAIN_AXIS.to_string(),
+        r.main.actions.len(),
+    ))
+    .chain(r.axes.iter().map(|(k, v)| (k.clone(), v.actions.len())))
+    .collect();
+    let active = Active {
+        name: r.name,
+        origin: r.origin,
+        source: r.source,
+        script: Arc::new(r.main),
+        axes,
+        offset_ms: r.offset_ms.clamp(-MAX_OFFSET_MS, MAX_OFFSET_MS),
+        user_invert: r.inverted,
+        heat: RefCell::new((0, Vec::new())),
+    };
+    let loaded = active.loaded();
+    engine::engine(state.waker.clone()).load(&loaded);
+    with_session(|s| {
+        s.active = Some(active);
+        s.load = Load::Ready;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Actions from the panel
+// ---------------------------------------------------------------------------
+
+/// Stops every device now (panel button, viewer close, plugin off).
+pub fn stop_all_devices() {
+    if let Some(engine) = engine::existing() {
+        engine.stop_all();
+    }
+}
+
+/// Ends the engine at app exit, stopping the devices first.
+pub fn shutdown() {
+    engine::shutdown();
+}
+
+fn current_item() -> Option<ItemId> {
+    with_session(|s| s.item)
+}
+
+fn spawn_link_write(
+    state: &DesktopState,
+    write: impl FnOnce(&LiveLibrary, ItemId) -> phoenix_core::Result<()> + Send + 'static,
+) {
+    let (Some(lib), Some(item)) = (state.live_library.clone(), current_item()) else {
+        return;
+    };
+    let wake = state.waker.clone();
+    std::thread::spawn(move || match write(&lib, item) {
+        Ok(()) => push(Event::Reload, wake),
+        Err(e) => push(
+            Event::Notice(format!("Could not save the funscript choice: {e}")),
+            wake,
+        ),
+    });
+}
+
+/// Choose a funscript file from anywhere on disk for the current video.
+pub fn begin_load_file(state: &mut DesktopState, tx: &mut rune::Tx) {
+    let options = rune::FileDialogOptions {
+        title: "Load funscript".to_string(),
+        ..rune::FileDialogOptions::default()
+    }
+    .filter("Funscript", &["funscript", "json"]);
+    tx.open_file(options, |s: &mut DesktopState, result, _tx| match result {
+        Ok(Some(path)) => {
+            let name = path.file_name().map_or_else(
+                || "funscript".to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let target = LinkTarget::File(path.to_string_lossy().into_owned());
+            spawn_link_write(s, move |lib, item| {
+                lib.set_funscript_target(item, &target, &name)
+            });
+        }
+        Ok(None) => {}
+        Err(_) => s.status_toast = Some("No file dialog is available on this system".to_string()),
+    });
+    let _ = state;
+}
+
+/// Opens or closes the list of funscript items in the library.
+pub fn toggle_picker(state: &DesktopState) {
+    let open = with_session(|s| {
+        if s.picker.is_some() {
+            s.picker = None;
+            false
+        } else {
+            true
+        }
+    });
+    if !open {
+        return;
+    }
+    let Some(lib) = state.live_library.clone() else {
+        return;
+    };
+    let wake = state.waker.clone();
+    std::thread::spawn(move || {
+        let list = lib.search_funscripts("", PICKER_LIMIT).unwrap_or_default();
+        push(Event::Picker(list), wake);
+    });
+}
+
+/// Chooses a funscript item of the library for the current video.
+pub fn pick_library_script(state: &DesktopState, script: LibraryScript) {
+    with_session(|s| s.picker = None);
+    spawn_link_write(state, move |lib, item| {
+        lib.set_funscript_target(
+            item,
+            &LinkTarget::Library(script.id),
+            &format!("{}.funscript", script.name),
+        )
+    });
+}
+
+/// Back to automatic matching.
+pub fn clear_choice(state: &DesktopState) {
+    spawn_link_write(state, |lib, item| lib.clear_funscript_target(item));
+}
+
+/// Nudges the sync offset by `delta_ms` (`None` resets it to zero) and re-times the devices.
+pub fn nudge_offset(now_s: f64, delta_ms: Option<i32>) {
+    let loaded = with_session(|s| {
+        let a = s.active.as_mut()?;
+        a.offset_ms = delta_ms.map_or(0, |d| {
+            (a.offset_ms + d).clamp(-MAX_OFFSET_MS, MAX_OFFSET_MS)
+        });
+        s.save_due = Some(now_s + SAVE_DELAY_S);
+        Some(i64::from(a.offset_ms))
+    });
+    if let (Some(offset), Some(engine)) = (loaded, engine::existing()) {
+        engine.offset(offset);
+    }
+}
+
+/// Flips the user's invert toggle; the script is re-sent to the devices.
+pub fn toggle_invert(state: &DesktopState, now_s: f64) {
+    let loaded = with_session(|s| {
+        let a = s.active.as_mut()?;
+        a.user_invert = !a.user_invert;
+        s.save_due = Some(now_s + SAVE_DELAY_S);
+        Some(a.loaded())
+    });
+    if let Some(loaded) = loaded {
+        engine::engine(state.waker.clone()).load(&loaded);
+    }
+}
+
+/// A synthetic script and an open panel for `--snap` scenes.
+pub fn scene(state: &DesktopState) {
+    let Some(item) = state.selected_item else {
+        return;
+    };
+    // A wave that speeds up, so the heatmap and graph show every colour.
+    let actions: Vec<serde_json::Value> = (0..170)
+        .map(|i| {
+            let at = i * 100;
+            let pos = if i % 2 == 0 {
+                8
+            } else {
+                20 + (i * 59 / 170).min(78)
+            };
+            serde_json::json!({ "at": at, "pos": pos })
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&serde_json::json!({ "actions": actions })).unwrap_or_default();
+    let Ok(script) = phoenix_media::funscript::parse(&bytes) else {
+        return;
+    };
+    with_session(|s| {
+        *s = Session::default();
+        s.item = Some(item);
+        s.load = Load::Ready;
+        s.panel_open = true;
+        s.active = Some(Active {
+            name: "kyoto_lantern-row_006.funscript".to_string(),
+            origin: "D:\\Videos\\Kyoto".to_string(),
+            source: Source::Sidecar,
+            script: Arc::new(script),
+            axes: vec![("main".to_string(), 170), ("roll".to_string(), 90)],
+            offset_ms: -120,
+            user_invert: false,
+            heat: RefCell::new((0, Vec::new())),
+        });
+    });
+}
+
+pub fn engine_status() -> engine::Status {
+    engine::existing()
+        .map(engine::Engine::status)
+        .unwrap_or_default()
+}
+
+/// Connects the Handy with the saved Application ID and connection key.
+pub fn connect_handy(state: &DesktopState) {
+    let engine = engine::engine(state.waker.clone());
+    engine.send_handy(engine::Cmd::Connect);
+    sync_loaded_to(engine);
+}
+
+pub fn disconnect_handy(state: &DesktopState) {
+    engine::engine(state.waker.clone()).send_handy(engine::Cmd::Disconnect);
+}
+
+pub fn connect_intiface(state: &DesktopState) {
+    let engine = engine::engine(state.waker.clone());
+    engine.send_intiface(engine::Cmd::Connect);
+    sync_loaded_to(engine);
+}
+
+pub fn disconnect_intiface(state: &DesktopState) {
+    engine::engine(state.waker.clone()).send_intiface(engine::Cmd::Disconnect);
+}
+
+/// Makes sure a backend that just connected knows the current script (it may have been loaded
+/// before the engine existed or before the connection).
+fn sync_loaded_to(engine: &engine::Engine) {
+    if let Some(loaded) = with_session(|s| s.active.as_ref().map(Active::loaded)) {
+        engine.load(&loaded);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn funscript_requires_installed_and_enabled_plugin() {
+        let mut state = DesktopState::default();
+        // Not installed -> disabled even if mentioned in preferences.
+        assert!(!enabled(&state));
+        state.prefs.enabled_plugins.push(PLUGIN_ID.to_string());
+        assert!(!enabled(&state));
+
+        // Installed on disk -> opt-in (off until enabled).
+        state.prefs.enabled_plugins.clear();
+        let _guard = crate::plugins::TestPluginsGuard::install(&[PLUGIN_ID]);
+        assert!(!enabled(&state));
+
+        // Explicitly enabled -> active; disabled -> inactive.
+        crate::plugins::set_plugin_enabled(&mut state, PLUGIN_ID, true);
+        assert!(enabled(&state));
+        crate::plugins::set_plugin_enabled(&mut state, PLUGIN_ID, false);
+        assert!(!enabled(&state));
+    }
+}

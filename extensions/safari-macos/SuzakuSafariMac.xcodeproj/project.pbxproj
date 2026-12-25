@@ -1,0 +1,437 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		5AFA00000000000000000042 /* SuzakuClipperExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 5AFA00000000000000000021 /* SuzakuClipperExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		5AFA00000000000000000051 /* SuzakuClipperApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AFA00000000000000000050 /* SuzakuClipperApp.swift */; };
+		5AFA00000000000000000053 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AFA00000000000000000052 /* ContentView.swift */; };
+		5AFA00000000000000000055 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5AFA00000000000000000054 /* Assets.xcassets */; };
+		5AFA00000000000000000057 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 5AFA00000000000000000056 /* PrivacyInfo.xcprivacy */; };
+		5AFA00000000000000000061 /* SafariWebExtensionHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AFA00000000000000000060 /* SafariWebExtensionHandler.swift */; };
+		5AFA00000000000000000063 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 5AFA00000000000000000062 /* PrivacyInfo.xcprivacy */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		5AFA00000000000000000040 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 5AFA00000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 5AFA00000000000000000020;
+			remoteInfo = SuzakuClipperExtension;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		5AFA00000000000000000018 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				5AFA00000000000000000042 /* SuzakuClipperExtension.appex in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		5AFA00000000000000000011 /* Suzaku Clipper for Safari.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Suzaku Clipper for Safari.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		5AFA00000000000000000021 /* SuzakuClipperExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = SuzakuClipperExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		5AFA00000000000000000050 /* SuzakuClipperApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/SuzakuClipperApp.swift; sourceTree = "<group>"; };
+		5AFA00000000000000000052 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/ContentView.swift; sourceTree = "<group>"; };
+		5AFA00000000000000000054 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = App/Assets.xcassets; sourceTree = "<group>"; };
+		5AFA00000000000000000056 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = App/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		5AFA00000000000000000058 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = App/Info.plist; sourceTree = "<group>"; };
+		5AFA00000000000000000059 /* SuzakuClipperApp.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = App/SuzakuClipperApp.entitlements; sourceTree = "<group>"; };
+		5AFA00000000000000000060 /* SafariWebExtensionHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Extension/SafariWebExtensionHandler.swift; sourceTree = "<group>"; };
+		5AFA00000000000000000062 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = Extension/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		5AFA00000000000000000064 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Extension/Info.plist; sourceTree = "<group>"; };
+		5AFA00000000000000000065 /* SuzakuClipperExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Extension/SuzakuClipperExtension.entitlements; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		5AFA00000000000000000016 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		5AFA00000000000000000026 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		5AFA00000000000000000002 = {
+			isa = PBXGroup;
+			children = (
+				5AFA00000000000000000004 /* App */,
+				5AFA00000000000000000005 /* Extension */,
+				5AFA00000000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		5AFA00000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				5AFA00000000000000000011 /* Suzaku Clipper for Safari.app */,
+				5AFA00000000000000000021 /* SuzakuClipperExtension.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		5AFA00000000000000000004 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				5AFA00000000000000000050 /* SuzakuClipperApp.swift */,
+				5AFA00000000000000000052 /* ContentView.swift */,
+				5AFA00000000000000000054 /* Assets.xcassets */,
+				5AFA00000000000000000056 /* PrivacyInfo.xcprivacy */,
+				5AFA00000000000000000058 /* Info.plist */,
+				5AFA00000000000000000059 /* SuzakuClipperApp.entitlements */,
+			);
+			name = App;
+			sourceTree = "<group>";
+		};
+		5AFA00000000000000000005 /* Extension */ = {
+			isa = PBXGroup;
+			children = (
+				5AFA00000000000000000060 /* SafariWebExtensionHandler.swift */,
+				5AFA00000000000000000062 /* PrivacyInfo.xcprivacy */,
+				5AFA00000000000000000064 /* Info.plist */,
+				5AFA00000000000000000065 /* SuzakuClipperExtension.entitlements */,
+			);
+			name = Extension;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		5AFA00000000000000000010 /* Suzaku Clipper for Safari */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 5AFA00000000000000000012 /* Build configuration list for PBXNativeTarget "Suzaku Clipper for Safari" */;
+			buildPhases = (
+				5AFA00000000000000000015 /* Sources */,
+				5AFA00000000000000000016 /* Frameworks */,
+				5AFA00000000000000000017 /* Resources */,
+				5AFA00000000000000000018 /* Embed App Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				5AFA00000000000000000041 /* PBXTargetDependency */,
+			);
+			name = "Suzaku Clipper for Safari";
+			productName = "Suzaku Clipper for Safari";
+			productReference = 5AFA00000000000000000011 /* Suzaku Clipper for Safari.app */;
+			productType = "com.apple.product-type.application";
+		};
+		5AFA00000000000000000020 /* SuzakuClipperExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 5AFA00000000000000000022 /* Build configuration list for PBXNativeTarget "SuzakuClipperExtension" */;
+			buildPhases = (
+				5AFA00000000000000000025 /* Sources */,
+				5AFA00000000000000000026 /* Frameworks */,
+				5AFA00000000000000000027 /* Resources */,
+				5AFA00000000000000000028 /* Sync Safari Web Extension Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = SuzakuClipperExtension;
+			productName = SuzakuClipperExtension;
+			productReference = 5AFA00000000000000000021 /* SuzakuClipperExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		5AFA00000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					5AFA00000000000000000010 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					5AFA00000000000000000020 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = 5AFA00000000000000000030 /* Build configuration list for PBXProject "SuzakuSafariMac" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 5AFA00000000000000000002;
+			productRefGroup = 5AFA00000000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				5AFA00000000000000000010 /* Suzaku Clipper for Safari */,
+				5AFA00000000000000000020 /* SuzakuClipperExtension */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		5AFA00000000000000000017 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5AFA00000000000000000055 /* Assets.xcassets in Resources */,
+				5AFA00000000000000000057 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		5AFA00000000000000000027 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5AFA00000000000000000063 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		5AFA00000000000000000028 /* Sync Safari Web Extension Resources */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Sync Safari Web Extension Resources";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nexport PATH=\"/opt/homebrew/bin:/usr/local/bin:$HOME/.nvm/current/bin:$HOME/.volta/bin:$HOME/.bun/bin:$PATH\"\nNODE_BIN=\"$(command -v node || true)\"\nif [ -z \"$NODE_BIN\" ]; then\n  echo \"error: node not found on PATH (needed to sync Safari Web Extension resources)\" >&2\n  exit 1\nfi\n\"$NODE_BIN\" \"$SRCROOT/../../scripts/sync_safari_extension_resources.mjs\" --out \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		5AFA00000000000000000015 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5AFA00000000000000000051 /* SuzakuClipperApp.swift in Sources */,
+				5AFA00000000000000000053 /* ContentView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		5AFA00000000000000000025 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5AFA00000000000000000061 /* SafariWebExtensionHandler.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		5AFA00000000000000000041 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 5AFA00000000000000000020 /* SuzakuClipperExtension */;
+			targetProxy = 5AFA00000000000000000040 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		5AFA00000000000000000013 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = App/SuzakuClipperApp.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = C8ADLLAK57;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = App/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.lipphardt.suzaku.safari-mac";
+				PRODUCT_NAME = "Suzaku Clipper for Safari";
+				SKIP_INSTALL = NO;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		5AFA00000000000000000014 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = App/SuzakuClipperApp.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Distribution";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = C8ADLLAK57;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = App/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.lipphardt.suzaku.safari-mac";
+				PRODUCT_NAME = "Suzaku Clipper for Safari";
+				PROVISIONING_PROFILE_SPECIFIER = "Suzaku Safari macOS App Store";
+				SKIP_INSTALL = NO;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		5AFA00000000000000000023 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Extension/SuzakuClipperExtension.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = C8ADLLAK57;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = Extension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.lipphardt.suzaku.safari-mac.extension";
+				PRODUCT_NAME = SuzakuClipperExtension;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		5AFA00000000000000000024 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Extension/SuzakuClipperExtension.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Distribution";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = C8ADLLAK57;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = Extension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.lipphardt.suzaku.safari-mac.extension";
+				PRODUCT_NAME = SuzakuClipperExtension;
+				PROVISIONING_PROFILE_SPECIFIER = "Suzaku Safari macOS Extension App Store";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		5AFA00000000000000000031 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		5AFA00000000000000000032 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		5AFA00000000000000000012 /* Build configuration list for PBXNativeTarget "Suzaku Clipper for Safari" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5AFA00000000000000000013 /* Debug */,
+				5AFA00000000000000000014 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		5AFA00000000000000000022 /* Build configuration list for PBXNativeTarget "SuzakuClipperExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5AFA00000000000000000023 /* Debug */,
+				5AFA00000000000000000024 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		5AFA00000000000000000030 /* Build configuration list for PBXProject "SuzakuSafariMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5AFA00000000000000000031 /* Debug */,
+				5AFA00000000000000000032 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 5AFA00000000000000000001 /* Project object */;
+}

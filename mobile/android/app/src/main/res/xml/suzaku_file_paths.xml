@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+  <!-- cacheDir/SuzakuCache (offline cache) and cacheDir/SuzakuShare (temporary downloads). -->
+  <cache-path name="cache" path="SuzakuCache/" />
+  <cache-path name="share" path="SuzakuShare/" />
+</paths>

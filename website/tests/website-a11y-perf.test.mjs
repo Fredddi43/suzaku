@@ -1,0 +1,1112 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { createDemoEngine } from '../src/demo-engine.mjs';
+import {
+  captureFocusState,
+  computeElementFocusKey,
+  isEditableTarget,
+  isInteractiveSpaceTarget,
+  mountSuzakuDemo,
+  restoreFocusState,
+} from '../src/demo-ui.mjs';
+import {
+  createHeroMotionController,
+  createLazyDemoLoader,
+  wireMobileNavDrawer,
+} from '../src/landing.mjs';
+import {
+  formatStarCount,
+  initGitHubStars,
+} from '../src/site-chrome.mjs';
+import {
+  ALLOWED_CAPABILITIES,
+  ALLOWED_CATEGORIES,
+  ALLOWED_PERMISSIONS,
+  MAX_URL_LENGTH,
+  escapeHtml,
+  isSafeHttpsUrl,
+  isSafeLocalFeedUrl,
+  isValidGitHubRepo,
+  isValidRepoSlug,
+} from '../src/plugin-validation.mjs';
+import {
+  loadCatalog,
+  renderPluginCardHtml,
+} from '../src/plugins-directory.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WEBSITE_DIR = path.resolve(__dirname, '..');
+const REPO_ROOT = path.resolve(WEBSITE_DIR, '..');
+
+/* ==========================================================================
+   WCAG 2.1 Color Contrast Helpers
+   ========================================================================== */
+
+function parseCssColor(raw) {
+  const s = raw.trim();
+  const hex = s.match(/^#([0-9a-f]{6})$/i);
+  if (hex) {
+    const n = parseInt(hex[1], 16);
+    return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255, a: 1 };
+  }
+  const rgba = s.match(
+    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i,
+  );
+  if (rgba) {
+    return {
+      r: Number(rgba[1]),
+      g: Number(rgba[2]),
+      b: Number(rgba[3]),
+      a: rgba[4] === undefined ? 1 : Number(rgba[4]),
+    };
+  }
+  throw new Error(`Unsupported CSS color format in test: ${raw}`);
+}
+
+function compositeOver(fg, bg) {
+  const a = fg.a;
+  return {
+    r: fg.r * a + bg.r * (1 - a),
+    g: fg.g * a + bg.g * (1 - a),
+    b: fg.b * a + bg.b * (1 - a),
+    a: 1,
+  };
+}
+
+function relativeLuminance({ r, g, b }) {
+  const lin = [r, g, b].map((c) => {
+    const v = c / 255;
+    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+}
+
+function contrastRatio(colorA, colorB) {
+  const l1 = relativeLuminance(colorA);
+  const l2 = relativeLuminance(colorB);
+  const [hi, lo] = l1 >= l2 ? [l1, l2] : [l2, l1];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function extractCssVars(cssText, blockSelectorRegex) {
+  const match = cssText.match(blockSelectorRegex);
+  assert.ok(match, `Could not locate CSS block matching ${blockSelectorRegex}`);
+  const vars = {};
+  for (const [, name, value] of match[1].matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+    vars[name] = value.trim();
+  }
+  return vars;
+}
+
+/* ==========================================================================
+   Finding 2 (530b3a79): WCAG Contrast Verification
+   ========================================================================== */
+
+test('WCAG AA contrast: primary Vermilion buttons, muted text, and interactive borders meet thresholds', () => {
+  const stylesCss = fs.readFileSync(path.join(WEBSITE_DIR, 'styles.css'), 'utf8');
+  const pluginsCss = fs.readFileSync(path.join(WEBSITE_DIR, 'src/plugins-directory.css'), 'utf8');
+
+  const white = parseCssColor('#ffffff');
+  const cardDark = parseCssColor('#1c1c24');
+
+  for (const [label, css] of [
+    ['styles.css', stylesCss],
+    ['plugins-directory.css', pluginsCss],
+  ]) {
+    const rootVars = extractCssVars(css, /:root\s*\{([\s\S]*?)\n\}/);
+    const lightVars = extractCssVars(css, /html\[data-page-theme="light"\]\s*\{([\s\S]*?)\n\}/);
+
+    // Primary Vermilion gradient stops & hover stops must have >= 4.5:1 contrast with white text
+    for (const token of [
+      '--ember-btn-start',
+      '--ember-btn-mid',
+      '--ember-btn-end',
+      '--ember-btn-hover-start',
+      '--ember-btn-hover-mid',
+      '--ember-btn-hover-end',
+    ]) {
+      const ratio = contrastRatio(white, parseCssColor(rootVars[token]));
+      assert.ok(
+        ratio >= 4.5,
+        `${label} ${token} (${rootVars[token]}) vs #ffffff contrast is ${ratio.toFixed(2)}:1 (expected >= 4.5:1)`,
+      );
+    }
+
+    for (const [modeName, vars] of [
+      ['dark', rootVars],
+      ['light', lightVars],
+    ]) {
+      const bgPage = parseCssColor(vars['--bg-page']);
+      const bgElev = parseCssColor(vars['--bg-elev']);
+      const bgSurf = parseCssColor(vars['--bg-surface']);
+
+      for (const token of ['--ink', '--ink-2', '--ink-3']) {
+        const fg = parseCssColor(vars[token]);
+        for (const [bgName, bg] of [
+          ['--bg-page', bgPage],
+          ['--bg-elev', bgElev],
+          ['--bg-surface', bgSurf],
+        ]) {
+          const ratio = contrastRatio(fg, bg);
+          assert.ok(
+            ratio >= 4.5,
+            `${label} (${modeName}) ${token} (${vars[token]}) on ${bgName} contrast is ${ratio.toFixed(2)}:1 (expected >= 4.5:1)`,
+          );
+        }
+      }
+
+      for (const borderToken of ['--border-control', '--border-strong']) {
+        const rawBorder = parseCssColor(vars[borderToken]);
+        for (const [bgName, bg] of [
+          ['--bg-page', bgPage],
+          ['--bg-elev', bgElev],
+          ['--bg-surface', bgSurf],
+        ]) {
+          const composited = compositeOver(rawBorder, bg);
+          const ratio = contrastRatio(composited, bg);
+          assert.ok(
+            ratio >= 3.0,
+            `${label} (${modeName}) ${borderToken} (${vars[borderToken]}) on ${bgName} contrast is ${ratio.toFixed(2)}:1 (expected >= 3.0:1)`,
+          );
+        }
+      }
+    }
+  }
+
+  // Demo dark & light theme tokens
+  const demoDarkVars = extractCssVars(stylesCss, /\.demo-shell\s*\{([\s\S]*?)\n\}/);
+  const demoLightVars = extractCssVars(
+    stylesCss,
+    /\.demo-shell\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/,
+  );
+
+  for (const [themeName, vars] of [
+    ['demo dark', demoDarkVars],
+    ['demo light', demoLightVars],
+  ]) {
+    const surfaces = [
+      ['--d-win', parseCssColor(vars['--d-win'])],
+      ['--d-panel', parseCssColor(vars['--d-panel'])],
+      ['--d-well', parseCssColor(vars['--d-well'])],
+      ['--d-chip', parseCssColor(vars['--d-chip'])],
+    ];
+    for (const textTok of ['--d-text', '--d-text-2', '--d-text-3']) {
+      const fg = parseCssColor(vars[textTok]);
+      for (const [surfName, bg] of surfaces) {
+        const ratio = contrastRatio(fg, bg);
+        assert.ok(
+          ratio >= 4.5,
+          `${themeName} ${textTok} on ${surfName} contrast is ${ratio.toFixed(2)}:1 (expected >= 4.5:1)`,
+        );
+      }
+    }
+
+    // Solid vermilion accent button in demo
+    const accentBtnRatio = contrastRatio(white, parseCssColor(vars['--d-accent-btn']));
+    assert.ok(
+      accentBtnRatio >= 4.5,
+      `${themeName} --d-accent-btn vs #ffffff contrast is ${accentBtnRatio.toFixed(2)}:1 (expected >= 4.5:1)`,
+    );
+
+    // Interactive border contrast >= 3:1 across surfaces
+    const rawBorder = parseCssColor(vars['--d-ctl-border']);
+    for (const [surfName, bg] of surfaces) {
+      const composited = compositeOver(rawBorder, bg);
+      const ratio = contrastRatio(composited, bg);
+      assert.ok(
+        ratio >= 3.0,
+        `${themeName} --d-ctl-border on ${surfName} contrast is ${ratio.toFixed(2)}:1 (expected >= 3.0:1)`,
+      );
+    }
+  }
+});
+
+/* ==========================================================================
+   Finding 1 (1224b0bf) & 8 (432b8c60): Focus Preservation & Non-Dragging Controls
+   ========================================================================== */
+
+test('demo focus preservation helpers capture and restore focus keys and selection offsets', () => {
+  let focusedEl = null;
+  let restoredSelection = null;
+
+  const searchInput = {
+    id: 'sz-search-input',
+    tagName: 'INPUT',
+    selectionStart: 3,
+    selectionEnd: 7,
+    getAttribute: () => null,
+    focus: () => {
+      focusedEl = searchInput;
+    },
+    setSelectionRange: (s, e) => {
+      restoredSelection = [s, e];
+    },
+  };
+
+  const cardEl = {
+    id: '',
+    tagName: 'ARTICLE',
+    getAttribute: (name) => (name === 'data-focus-key' ? 'card:sz-01' : null),
+    focus: () => {
+      focusedEl = cardEl;
+    },
+  };
+
+  const cmdBtn = {
+    id: '',
+    tagName: 'BUTTON',
+    getAttribute: (name) => (name === 'data-cmd' ? 'toggle-inspector' : null),
+    focus: () => {
+      focusedEl = cmdBtn;
+    },
+  };
+
+  const mountEl = {
+    contains: () => true,
+    querySelector: (sel) => {
+      if (sel === '#sz-search-input') return searchInput;
+      if (sel === '[data-focus-key="card:sz-01"]') return cardEl;
+      if (sel === '[data-cmd="toggle-inspector"]') return cmdBtn;
+      return null;
+    },
+  };
+
+  assert.deepEqual(computeElementFocusKey(searchInput), { type: 'id', value: 'sz-search-input' });
+  assert.deepEqual(computeElementFocusKey(cardEl), { type: 'focus-key', value: 'card:sz-01' });
+  assert.deepEqual(computeElementFocusKey(cmdBtn), {
+    type: 'selector',
+    value: '[data-cmd="toggle-inspector"]',
+  });
+
+  const capturedInput = captureFocusState(mountEl, searchInput);
+  assert.equal(restoreFocusState(mountEl, capturedInput), true);
+  assert.equal(focusedEl, searchInput);
+  assert.deepEqual(restoredSelection, [3, 7]);
+
+  const capturedCard = captureFocusState(mountEl, cardEl);
+  assert.equal(restoreFocusState(mountEl, capturedCard), true);
+  assert.equal(focusedEl, cardEl);
+
+  const capturedCmd = captureFocusState(mountEl, cmdBtn);
+  assert.equal(restoreFocusState(mountEl, capturedCmd), true);
+  assert.equal(focusedEl, cmdBtn);
+});
+
+test('demo keyboard guards distinguish editable and interactive elements', () => {
+  assert.equal(isEditableTarget({ tagName: 'INPUT' }), true);
+  assert.equal(isEditableTarget({ tagName: 'TEXTAREA' }), true);
+  assert.equal(isEditableTarget({ tagName: 'SELECT' }), true);
+  assert.equal(isEditableTarget({ tagName: 'DIV', isContentEditable: true }), true);
+  assert.equal(isEditableTarget({ tagName: 'BUTTON' }), false);
+
+  assert.equal(isInteractiveSpaceTarget({ tagName: 'BUTTON', getAttribute: () => null, hasAttribute: () => false }), true);
+  assert.equal(isInteractiveSpaceTarget({ tagName: 'DIV', getAttribute: (n) => (n === 'role' ? 'slider' : null), hasAttribute: () => false }), true);
+  assert.equal(isInteractiveSpaceTarget({ tagName: 'ARTICLE', getAttribute: () => null, hasAttribute: (n) => n === 'data-item-id' }), true);
+  assert.equal(isInteractiveSpaceTarget({ tagName: 'DIV', getAttribute: () => null, hasAttribute: () => false }), false);
+});
+
+test('demo engine supports non-dragging keyboard/button nudge, resize, and pan controls', () => {
+  const engine = createDemoEngine();
+  const card = engine.state.moodboard.cards[0];
+  const origX = card.x;
+  const origY = card.y;
+  const origW = card.width;
+  const origH = card.height;
+
+  assert.equal(engine.nudgeMoodboardCard(card.id, 20, -16), true);
+  assert.equal(card.x, origX + 20);
+  assert.equal(card.y, origY - 16);
+
+  assert.equal(engine.scaleMoodboardCard(card.id, 28), true);
+  assert.equal(card.width, origW + 28);
+  assert.ok(card.height > origH);
+
+  // Locked card ignores nudge & scale
+  engine.toggleMoodboardCardFlag(card.id, 'locked');
+  assert.equal(engine.nudgeMoodboardCard(card.id, 10, 10), false);
+  assert.equal(engine.scaleMoodboardCard(card.id, 20), false);
+
+  // Moodboard canvas pan
+  engine.panMoodboard(48, -32);
+  assert.equal(engine.state.moodboard.panX, 48);
+  assert.equal(engine.state.moodboard.panY, -32);
+
+  // Darkroom viewer pan
+  engine.openViewer('sz-01');
+  engine.panViewer(-24, 36);
+  assert.equal(engine.state.viewer.panX, -24);
+  assert.equal(engine.state.viewer.panY, 36);
+});
+
+/* ==========================================================================
+   Finding 3 (abbf0083): Skip Links, Shortcut Toggle, Hero Pause & Reduced Motion
+   ========================================================================== */
+
+test('skip links, hero motion pause toggle, and dynamic prefers-reduced-motion listener work', () => {
+  const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
+  const pluginsHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'plugins.html'), 'utf8');
+
+  for (const [name, html] of [
+    ['index.html', indexHtml],
+    ['plugins.html', pluginsHtml],
+  ]) {
+    assert.ok(
+      html.includes('<a class="skip-link" href="#main-content">Skip to main content</a>'),
+      `${name} missing skip-to-content link`,
+    );
+    assert.ok(
+      html.includes('<main id="main-content" tabindex="-1">'),
+      `${name} missing <main id="main-content" tabindex="-1"> target`,
+    );
+  }
+  assert.ok(indexHtml.includes('id="hero-motion-toggle"'), 'index.html missing hero animation pause button');
+  assert.ok(pluginsHtml.includes('id="shortcuts-toggle"'), 'plugins.html missing shortcut toggle button');
+
+  // Test createHeroMotionController with mocked matchMedia & rAF
+  const listeners = new Map();
+  let mqMatches = false;
+  const mockMq = {
+    get matches() {
+      return mqMatches;
+    },
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+    removeEventListener(type) {
+      listeners.delete(type);
+    },
+  };
+
+  let rafCount = 0;
+  let cancelledId = null;
+  let drawCalls = 0;
+  const attrs = {};
+  const labelEl = { textContent: '' };
+  let clickHandler = null;
+  const mockBtn = {
+    setAttribute(k, v) {
+      attrs[k] = v;
+    },
+    querySelector: () => labelEl,
+    addEventListener(type, fn) {
+      if (type === 'click') clickHandler = fn;
+    },
+  };
+
+  const ctrl = createHeroMotionController({
+    toggleBtn: mockBtn,
+    matchMediaImpl: () => mockMq,
+    requestFrame: () => ++rafCount,
+    cancelFrame: (id) => {
+      cancelledId = id;
+    },
+    onDraw: () => {
+      drawCalls += 1;
+    },
+    doc: { hidden: false, addEventListener() {} },
+  });
+
+  // Starts playing when reduced motion is false
+  assert.equal(ctrl.isPaused(), false);
+  assert.equal(attrs['aria-pressed'], 'false');
+  assert.equal(labelEl.textContent, 'Pause animation');
+  assert.equal(rafCount, 1);
+
+  // User clicks Pause button -> stable label "Pause animation" with aria-pressed="true" (no double inversion)
+  clickHandler();
+  assert.equal(ctrl.isPaused(), true);
+  assert.equal(attrs['aria-pressed'], 'true');
+  assert.equal(attrs['aria-label'], undefined);
+  assert.equal(labelEl.textContent, 'Pause animation');
+  assert.equal(cancelledId, 1);
+
+  // User clicks Pause button again -> resumes, aria-pressed="false"
+  clickHandler();
+  assert.equal(ctrl.isPaused(), false);
+  assert.equal(attrs['aria-pressed'], 'false');
+  assert.equal(labelEl.textContent, 'Pause animation');
+  assert.equal(rafCount, 2);
+
+  // OS dynamically enables prefers-reduced-motion: reduce
+  mqMatches = true;
+  const changeFn = listeners.get('change');
+  assert.equal(typeof changeFn, 'function', 'must attach matchMedia change listener');
+  changeFn({ matches: true });
+  assert.equal(ctrl.isPaused(), true);
+  assert.equal(attrs['aria-pressed'], 'true');
+  assert.equal(cancelledId, 2);
+
+  // OS turns prefers-reduced-motion off -> resumes cleanly
+  mqMatches = false;
+  changeFn({ matches: false });
+  assert.equal(ctrl.isPaused(), false);
+  assert.equal(rafCount, 3);
+  assert.ok(drawCalls >= 1);
+  ctrl.destroy();
+});
+
+/* ==========================================================================
+   Finding 5 (883e6b1b & 569c50c5): Mobile Nav Drawer, Demo Slide-Over Drawers & Focusable <pre>
+   ========================================================================== */
+
+test('mobile navigation drawer, demo slide-over drawers, and keyboard-focusable template <pre> are wired', () => {
+  const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
+  const pluginsHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'plugins.html'), 'utf8');
+  const stylesCss = fs.readFileSync(path.join(WEBSITE_DIR, 'styles.css'), 'utf8');
+  const demoUi = fs.readFileSync(path.join(WEBSITE_DIR, 'src/demo-ui.mjs'), 'utf8');
+
+  for (const [name, html] of [
+    ['index.html', indexHtml],
+    ['plugins.html', pluginsHtml],
+  ]) {
+    assert.ok(html.includes('id="mobile-nav-toggle"'), `${name} missing mobile nav toggle button`);
+    assert.ok(html.includes('id="mobile-nav-drawer"'), `${name} missing mobile nav drawer`);
+  }
+
+  // Test wireMobileNavDrawer open, Escape close + focus restore, link click close
+  let toggleFocused = false;
+  const btnAttrs = {};
+  const btnListeners = {};
+  const drawerListeners = {};
+  const docListeners = {};
+  const toggleBtn = {
+    setAttribute(k, v) {
+      btnAttrs[k] = v;
+    },
+    addEventListener(t, fn) {
+      btnListeners[t] = fn;
+    },
+    focus() {
+      toggleFocused = true;
+    },
+    contains: () => false,
+  };
+  const drawerEl = {
+    hidden: true,
+    addEventListener(t, fn) {
+      drawerListeners[t] = fn;
+    },
+    contains: () => false,
+  };
+  const mockDoc = {
+    addEventListener(t, fn) {
+      docListeners[t] = fn;
+    },
+  };
+
+  const nav = wireMobileNavDrawer({ toggleBtn, drawerEl, doc: mockDoc });
+  assert.equal(nav.isOpen(), false);
+  btnListeners.click();
+  assert.equal(nav.isOpen(), true);
+  assert.equal(drawerEl.hidden, false);
+  assert.equal(btnAttrs['aria-expanded'], 'true');
+
+  // Escape closes and restores focus to toggle button
+  docListeners.keydown({ key: 'Escape' });
+  assert.equal(nav.isOpen(), false);
+  assert.equal(drawerEl.hidden, true);
+  assert.equal(btnAttrs['aria-expanded'], 'false');
+  assert.equal(toggleFocused, true);
+
+  // Demo slide-over inspector at <=1080px must NOT use display: none
+  const media1080 = stylesCss.match(/@media\s*\(max-width:\s*1080px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+  assert.ok(media1080.includes('.d-inspector'), 'missing @media 1080px .d-inspector drawer styles');
+  assert.equal(/\.d-inspector\s*\{\s*display:\s*none/.test(media1080), false, '1080px media query must not hide inspector with display: none');
+
+  // Demo slide-over sidebar at <=720px and titlebar toggle button
+  assert.ok(stylesCss.includes('.desktop-workspace.sidebar-drawer-open .d-sidebar'), 'missing slide-over sidebar drawer rule');
+  assert.ok(demoUi.includes('data-cmd="toggle-sidebar"'), 'missing sidebar toggle button in demo titlebar');
+
+  // Plugin submission template <pre> must be keyboard-focusable
+  assert.ok(
+    /<pre\b[^>]*class="template-pre"[^>]*tabindex="0"[^>]*aria-label="[^"]+"/.test(pluginsHtml),
+    'plugins.html template <pre> must have tabindex="0" and descriptive aria-label',
+  );
+});
+
+/* ==========================================================================
+   Finding 4 (55bca08d), 6 (00cc5abc), 7 (ae8e090d): Semantics, Nesting, ARIA, Dialogs
+   ========================================================================== */
+
+test('plugin directory cards avoid nested interactive elements, fix heading hierarchy, and use status live region', () => {
+  const pluginsHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'plugins.html'), 'utf8');
+  const pluginsJs = fs.readFileSync(path.join(WEBSITE_DIR, 'src/plugins-directory.mjs'), 'utf8');
+  const pluginsCss = fs.readFileSync(path.join(WEBSITE_DIR, 'src/plugins-directory.css'), 'utf8');
+
+  // Heading hierarchy: h2 before h3 cards
+  assert.ok(pluginsHtml.includes('<h2 id="directory-heading"'), 'plugins.html must have <h2> before <h3> plugin cards');
+
+  // Grid must NOT have aria-live; dedicated status region must exist
+  assert.equal(/id="plugin-grid"[^>]*aria-live/.test(pluginsHtml), false, '#plugin-grid must not have aria-live');
+  assert.ok(
+    pluginsHtml.includes('id="directory-status"') &&
+      pluginsHtml.includes('role="status" aria-live="polite"'),
+    'plugins.html must have dedicated role="status" aria-live="polite" region',
+  );
+
+  // Card markup verification
+  const html = renderPluginCardHtml({
+    id: 'test-plugin',
+    name: 'Test Plugin',
+    version: '1.0.0',
+    description: 'Description',
+    author: 'Tester',
+    repo: 'Fredddi43/suzaku-plugins',
+    category: 'Workflow',
+    capabilities: ['ToolbarAction'],
+    permissions: ['library:read'],
+    stars: 5,
+    updatedAt: '2026-12-23T00:00:00Z',
+    verified: true,
+    starterTemplate: false,
+  });
+
+  assert.equal(html.includes('role="button"'), false, 'plugin card <article> must not use role="button"');
+  assert.ok(html.includes('<h3 class="plugin-title">'), 'card must use <h3> title');
+  assert.ok(html.includes('<button\n          type="button"\n          class="plugin-title-btn"') || html.includes('class="plugin-title-btn"'), 'card must expose dedicated button for inspecting details');
+  assert.ok(html.includes('<ul class="pill-list" aria-label="Capabilities">'), 'capabilities must use semantic <ul>');
+  assert.ok(html.includes('class="plugin-repo-link"'), 'repo link must be a sibling link');
+  assert.ok(/\.plugin-repo-link\s*\{[\s\S]*?min-height:\s*32px/.test(pluginsCss), '.plugin-repo-link must have >= 32px hit target height');
+
+  // Category pills updated in place (no innerHTML replacement inside updateCategoryPills)
+  assert.ok(pluginsJs.includes('function updateCategoryPills()'), 'category pills must be updated in place');
+  const updateFn = pluginsJs.match(/function updateCategoryPills\(\)\s*\{[\s\S]*?\n  \}/)?.[0] ?? '';
+  assert.equal(updateFn.includes('.innerHTML'), false, 'updateCategoryPills must not rebuild DOM via innerHTML');
+});
+
+test('Suzaku demo exposes valid dialog ARIA, tablist/tabpanel, Label-in-Name favorite, and focus-visible controls', () => {
+  const demoUi = fs.readFileSync(path.join(WEBSITE_DIR, 'src/demo-ui.mjs'), 'utf8');
+  const stylesCss = fs.readFileSync(path.join(WEBSITE_DIR, 'styles.css'), 'utf8');
+
+  // All 5 overlays/modals have role="dialog" + aria-modal="true" + aria-labelledby
+  const dialogMatches = [...demoUi.matchAll(/role="dialog"[^>]*aria-modal="true"[^>]*aria-labelledby="[^"]+"/g)];
+  assert.ok(dialogMatches.length >= 5, `expected at least 5 accessible dialogs in demo-ui.mjs, found ${dialogMatches.length}`);
+
+  // Device switcher tablist/tab/tabpanel semantics
+  assert.ok(demoUi.includes('role="tablist" aria-label="Device mode"'));
+  assert.ok(demoUi.includes('id="sz-tab-desktop"') && demoUi.includes('aria-controls="sz-tabpanel-desktop"'));
+  assert.ok(demoUi.includes('id="sz-tab-mobile"') && demoUi.includes('aria-controls="sz-tabpanel-mobile"'));
+  assert.ok(demoUi.includes('id="sz-tabpanel-desktop" role="tabpanel" aria-labelledby="sz-tab-desktop"'));
+  assert.ok(demoUi.includes('id="sz-tabpanel-mobile" role="tabpanel" aria-labelledby="sz-tab-mobile"'));
+
+  // Video timeline keyboard slider semantics
+  assert.ok(
+    demoUi.includes('id="sz-video-timeline"') &&
+      demoUi.includes('role="slider"') &&
+      demoUi.includes('aria-valuemin="0"') &&
+      demoUi.includes('aria-valuemax=') &&
+      demoUi.includes('aria-valuenow='),
+    'video timeline must have full slider ARIA semantics',
+  );
+
+  // WCAG 2.5.3 Label in Name on Favorite button: must not override visible text with "Toggle favorite"
+  assert.equal(demoUi.includes('aria-label="Toggle favorite"'), false, 'favorite button must not violate WCAG 2.5.3 Label in Name');
+
+  // Compare selects have aria-label
+  assert.ok(demoUi.includes('data-cmp-pick="${side}" aria-label='), 'compare item selects must have aria-label');
+
+  // Hover-only controls visible on keyboard focus
+  assert.ok(stylesCss.includes('.media-card:focus-within .card-check'), 'card checkbox must show on :focus-within');
+  assert.ok(stylesCss.includes('.mb-card:focus-within .mb-card-tools'), 'moodboard card toolbar must show on :focus-within');
+
+  // No bare aria-label on generic <div> or <span> without a role attribute across all website files
+  for (const rel of ['index.html', 'plugins.html', 'privacy.html', 'src/demo-ui.mjs', 'src/plugins-directory.mjs']) {
+    const src = fs.readFileSync(path.join(WEBSITE_DIR, rel), 'utf8');
+    const bare = [...src.matchAll(/<(?:div|span)\b(?![^>]*\brole=)[^>]*\baria-label=/g)];
+    assert.deepEqual(
+      bare.map((m) => m[0]),
+      [],
+      `${rel}: generic <div>/<span> must not have aria-label without an appropriate role`,
+    );
+  }
+});
+
+/* ==========================================================================
+   Finding 9 (dc49532a): Inline Catalog Boot (Zero Duplicate Fetch)
+   ========================================================================== */
+
+test('plugin directory loadCatalog boots immediately from inline JSON with zero duplicate fetch', async () => {
+  let fetchCalls = 0;
+  const mockFetch = async () => {
+    fetchCalls += 1;
+    return {
+      ok: true,
+      json: async () => ({
+        version: 1,
+        plugins: [{ id: 'from-network', name: 'Network Plugin', category: 'Workflow' }],
+      }),
+    };
+  };
+
+  // Inline payload present -> zero network fetch
+  const docWithInline = {
+    getElementById: (id) =>
+      id === 'plugins-source-fallback'
+        ? {
+            textContent: JSON.stringify({
+              version: 1,
+              plugins: [{ id: 'from-inline', name: 'Inline Plugin', category: 'Workflow' }],
+            }),
+          }
+        : null,
+  };
+  const inlineResult = await loadCatalog({
+    doc: docWithInline,
+    fetchImpl: mockFetch,
+    protocol: 'https:',
+  });
+  assert.equal(fetchCalls, 0, 'must not fetch plugins-source.json when inline catalog is present');
+  assert.equal(inlineResult.plugins.length, 1);
+  assert.equal(inlineResult.plugins[0].id, 'from-inline');
+
+  // Inline payload missing -> gracefully falls back to fetch
+  const docWithoutInline = { getElementById: () => null };
+  const netResult = await loadCatalog({
+    doc: docWithoutInline,
+    fetchImpl: mockFetch,
+    protocol: 'https:',
+  });
+  assert.equal(fetchCalls, 1, 'should fetch plugins-source.json only when inline catalog is missing');
+  assert.equal(netResult.plugins[0].id, 'from-network');
+});
+
+/* ==========================================================================
+   Finding 10 (00f2b27a): Landing Page Lazy Dynamic Import of Demo
+   ========================================================================== */
+
+test('landing.mjs lazily imports demo-ui.mjs via IntersectionObserver or explicit interaction', async () => {
+  const landingSrc = fs.readFileSync(path.join(WEBSITE_DIR, 'src/landing.mjs'), 'utf8');
+  assert.equal(
+    /^import\s+.*demo-ui\.mjs/m.test(landingSrc),
+    false,
+    'landing.mjs must not statically import demo-ui.mjs at top level',
+  );
+  assert.ok(
+    landingSrc.includes("import('./demo-ui.mjs')"),
+    'landing.mjs must dynamically import ./demo-ui.mjs',
+  );
+
+  let loadCalls = 0;
+  let mountCalls = 0;
+  let observedEl = null;
+  let disconnected = false;
+  let observerCb = null;
+
+  class MockIntersectionObserver {
+    constructor(cb, opts) {
+      observerCb = cb;
+      this.opts = opts;
+    }
+    observe(el) {
+      observedEl = el;
+    }
+    disconnect() {
+      disconnected = true;
+    }
+  }
+
+  const fakeMount = { id: 'suzaku-demo-shell' };
+  const loader = createLazyDemoLoader({
+    mountEl: fakeMount,
+    IntersectionObserverImpl: MockIntersectionObserver,
+    loadDemoModule: async () => {
+      loadCalls += 1;
+      return {
+        mountSuzakuDemo: () => {
+          mountCalls += 1;
+          return { runQuickAction: () => {} };
+        },
+      };
+    },
+  });
+
+  // Before intersection, nothing is loaded
+  assert.equal(observedEl, fakeMount);
+  assert.equal(loadCalls, 0);
+  assert.equal(loader.isLoadingOrLoaded(), false);
+
+  // Trigger intersection -> loads once and disconnects observer
+  observerCb([{ isIntersecting: true }]);
+  const [a, b] = await Promise.all([loader.ensureLoaded(), loader.ensureLoaded()]);
+  assert.equal(a, b, 'concurrent ensureLoaded calls must deduplicate');
+  assert.equal(loadCalls, 1);
+  assert.equal(mountCalls, 1);
+  assert.equal(disconnected, true);
+});
+
+/* ==========================================================================
+   Finding 11 (c57406f3): Shared Validation Module (Zero Duplication)
+   ========================================================================== */
+
+test('shared plugin-validation.mjs is imported by both registry script and website with 512-char URL cap', () => {
+  const registryScript = fs.readFileSync(
+    path.join(REPO_ROOT, 'scripts/build_plugin_registry.mjs'),
+    'utf8',
+  );
+  const pluginsJs = fs.readFileSync(path.join(WEBSITE_DIR, 'src/plugins-directory.mjs'), 'utf8');
+  const demoUi = fs.readFileSync(path.join(WEBSITE_DIR, 'src/demo-ui.mjs'), 'utf8');
+
+  assert.ok(
+    registryScript.includes("from '../website/src/plugin-validation.mjs'"),
+    'build_plugin_registry.mjs must import from website/src/plugin-validation.mjs',
+  );
+  assert.ok(
+    pluginsJs.includes("from './plugin-validation.mjs'"),
+    'plugins-directory.mjs must import from ./plugin-validation.mjs',
+  );
+  assert.ok(
+    demoUi.includes("from './plugin-validation.mjs'"),
+    'demo-ui.mjs must import escapeHtml from ./plugin-validation.mjs',
+  );
+
+  // Zero duplicated implementations
+  assert.equal(pluginsJs.includes('function isSafeHttpsUrl'), false);
+  assert.equal(pluginsJs.includes('function isValidRepoSlug'), false);
+  assert.equal(pluginsJs.includes('function escapeHtml'), false);
+  assert.equal(demoUi.includes('function escapeHtml'), false);
+  assert.equal(registryScript.includes('function isSafeHttpsUrl'), false);
+  assert.equal(registryScript.includes('function isValidGitHubRepo'), false);
+
+  // Consistent 512-character max URL length enforcement
+  assert.equal(MAX_URL_LENGTH, 512);
+  const urlAtLimit = `https://example.com/${'a'.repeat(512 - 'https://example.com/'.length)}`;
+  const urlOverLimit = `${urlAtLimit}x`;
+  assert.equal(isSafeHttpsUrl(urlAtLimit), true);
+  assert.equal(isSafeHttpsUrl(urlOverLimit), false);
+  assert.equal(isSafeLocalFeedUrl(urlOverLimit), false);
+
+  // Shared repo slug & HTML escaping & allowlists
+  assert.equal(isValidRepoSlug, isValidGitHubRepo);
+  assert.equal(isValidRepoSlug('Fredddi43/suzaku'), true);
+  assert.equal(isValidRepoSlug('../escape'), false);
+  assert.equal(escapeHtml('<script>"&\''), '&lt;script&gt;&quot;&amp;&#39;');
+  assert.ok(ALLOWED_CATEGORIES.length >= 5);
+  assert.ok(ALLOWED_CAPABILITIES.length >= 8);
+  assert.ok(ALLOWED_PERMISSIONS.length >= 10);
+});
+
+/* ==========================================================================
+   Round-1 Review Regressions:
+   1. Focus stays inside .viewer-overlay across re-renders (viewer-fav, viewer-shortcuts, video-speed)
+   2. 320px-480px overflow fixes on plugins.html & gallery-grid
+   3. WCAG 2.5.3 Label-in-Name & non-inverted aria-pressed on toggle buttons
+   4. Modifier-key guards in mountEl keydown (Ctrl/Cmd+0, Ctrl/Cmd++, Alt+ArrowLeft)
+   ========================================================================== */
+
+test('Darkroom Viewer controls keep unique focus keys so re-renders never pull focus onto background controls', () => {
+  const demoUi = fs.readFileSync(path.join(WEBSITE_DIR, 'src/demo-ui.mjs'), 'utf8');
+
+  // Unique focus keys distinguish Darkroom Viewer controls from Titlebar & Inspector controls
+  assert.ok(demoUi.includes('data-cmd="toggle-shortcuts" data-focus-key="titlebar-shortcuts"'));
+  assert.ok(demoUi.includes('data-cmd="toggle-fav" data-focus-key="inspector-fav"'));
+  assert.ok(demoUi.includes('data-cmd="toggle-fav" data-focus-key="viewer-fav"'));
+  assert.ok(demoUi.includes('data-cmd="toggle-shortcuts" data-focus-key="viewer-shortcuts"'));
+  assert.ok(demoUi.includes('data-video-speed="1" data-focus-key="video-speed"'));
+
+  // Simulate background titlebar/inspector controls existing earlier in DOM than .viewer-overlay controls
+  const focusLog = [];
+  const bgFav = {
+    id: '',
+    getAttribute: (n) => (n === 'data-cmd' ? 'toggle-fav' : n === 'data-focus-key' ? 'inspector-fav' : null),
+    focus: () => focusLog.push('inspector-fav'),
+  };
+  const viewerFav = {
+    id: '',
+    getAttribute: (n) => (n === 'data-cmd' ? 'toggle-fav' : n === 'data-focus-key' ? 'viewer-fav' : null),
+    focus: () => focusLog.push('viewer-fav'),
+  };
+  const bgShortcuts = {
+    id: '',
+    getAttribute: (n) => (n === 'data-cmd' ? 'toggle-shortcuts' : n === 'data-focus-key' ? 'titlebar-shortcuts' : null),
+    focus: () => focusLog.push('titlebar-shortcuts'),
+  };
+  const viewerShortcuts = {
+    id: '',
+    getAttribute: (n) => (n === 'data-cmd' ? 'toggle-shortcuts' : n === 'data-focus-key' ? 'viewer-shortcuts' : null),
+    focus: () => focusLog.push('viewer-shortcuts'),
+  };
+  const videoSpeed = {
+    id: '',
+    getAttribute: (n) => (n === 'data-video-speed' ? '1' : n === 'data-focus-key' ? 'video-speed' : null),
+    focus: () => focusLog.push('video-speed'),
+  };
+
+  const elementsByKey = new Map([
+    ['inspector-fav', bgFav],
+    ['viewer-fav', viewerFav],
+    ['titlebar-shortcuts', bgShortcuts],
+    ['viewer-shortcuts', viewerShortcuts],
+    ['video-speed', videoSpeed],
+  ]);
+
+  const mountEl = {
+    contains: () => true,
+    querySelector: (sel) => {
+      const m = sel.match(/^\[data-focus-key="([^"]+)"\]$/);
+      if (m) return elementsByKey.get(m[1]) || null;
+      if (sel === '[data-cmd="toggle-fav"]') return bgFav;
+      if (sel === '[data-cmd="toggle-shortcuts"]') return bgShortcuts;
+      return null;
+    },
+  };
+
+  for (const [expectedKey, el] of [
+    ['viewer-fav', viewerFav],
+    ['viewer-shortcuts', viewerShortcuts],
+    ['video-speed', videoSpeed],
+  ]) {
+    const captured = captureFocusState(mountEl, el);
+    assert.deepEqual(captured?.key, { type: 'focus-key', value: expectedKey });
+    assert.equal(restoreFocusState(mountEl, captured), true);
+  }
+  assert.deepEqual(focusLog, ['viewer-fav', 'viewer-shortcuts', 'video-speed']);
+});
+
+test('narrow viewport CSS prevents clipping on plugins.html template header, nav at 320px, and gallery-grid', () => {
+  const pluginsCss = fs.readFileSync(path.join(WEBSITE_DIR, 'src/plugins-directory.css'), 'utf8');
+  const stylesCss = fs.readFileSync(path.join(WEBSITE_DIR, 'styles.css'), 'utf8');
+
+  assert.ok(
+    /\.template-header\s*\{[\s\S]*?flex-wrap:\s*wrap;/.test(pluginsCss),
+    '.template-header must wrap on narrow viewports',
+  );
+  assert.ok(
+    /\.template-header\s*>\s*span\s*\{[\s\S]*?overflow-wrap:\s*anywhere;/.test(pluginsCss),
+    '.template-header filename span must allow wrapping',
+  );
+  const media480 = pluginsCss.match(/@media\s*\(max-width:\s*480px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+  assert.ok(
+    /\.nav-actions\s+\.btn-primary\s*\{\s*display:\s*none;/.test(media480) ||
+      /\.nav-actions\s+\.btn-ghost,\s*\.nav-actions\s+\.btn-primary\s*\{\s*display:\s*none;/.test(media480),
+    'plugins-directory.css <=480px must hide .nav-actions .btn-primary to prevent 320px nav overflow',
+  );
+  assert.ok(
+    stylesCss.includes('minmax(min(var(--card-min, 200px), 100%), 1fr)'),
+    '.gallery-grid must clamp column min width to 100% on narrow viewports',
+  );
+});
+
+test('toggle buttons satisfy WCAG 2.5.3 Label-in-Name with non-inverted aria-pressed semantics', () => {
+  const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
+  const pluginsHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'plugins.html'), 'utf8');
+  const demoUi = fs.readFileSync(path.join(WEBSITE_DIR, 'src/demo-ui.mjs'), 'utf8');
+  const pluginsJs = fs.readFileSync(path.join(WEBSITE_DIR, 'src/plugins-directory.mjs'), 'utf8');
+  const landingJs = fs.readFileSync(path.join(WEBSITE_DIR, 'src/landing.mjs'), 'utf8');
+
+  // Hero animation toggle: stable "Pause animation" label with aria-pressed, no mismatched aria-label
+  const heroBtn = indexHtml.match(/<button\b[^>]*id="hero-motion-toggle"[\s\S]*?<\/button>/)?.[0] ?? '';
+  assert.ok(heroBtn.includes('Pause animation'), 'hero motion toggle must display stable "Pause animation"');
+  assert.equal(heroBtn.includes('aria-label='), false, 'hero motion toggle must not override visible text with mismatched aria-label');
+  assert.equal(landingJs.includes('Resume background animation'), false, 'landing.mjs must not invert aria-label + aria-pressed');
+
+  // Plugin directory shortcut toggle: stable "Single-key shortcuts" label with aria-pressed, no overriding aria-label
+  const dirBtn = pluginsHtml.match(/<button\b[^>]*id="shortcuts-toggle"[\s\S]*?<\/button>/)?.[0] ?? '';
+  assert.ok(dirBtn.includes('Single-key shortcuts'));
+  assert.equal(dirBtn.includes('aria-label='), false, 'directory shortcut toggle must not override visible text');
+  assert.equal(pluginsJs.includes("'Shortcuts: Off'"), false, 'directory shortcut toggle must keep stable label with aria-pressed');
+
+  // Demo titlebar & viewer shortcut toggles: no inverted Disable/Enable verb combined with aria-pressed
+  assert.equal(demoUi.includes('Disable single-key keyboard shortcuts'), false);
+  assert.equal(demoUi.includes('Enable single-key keyboard shortcuts'), false);
+  assert.ok(demoUi.includes('data-focus-key="titlebar-shortcuts" aria-pressed="${state.shortcutsEnabled}"'));
+  assert.ok(demoUi.includes('data-focus-key="viewer-shortcuts" aria-pressed="${state.shortcutsEnabled}" aria-label="Single-key shortcuts"'));
+});
+
+test('mountEl keydown handler does not hijack browser modifier shortcuts (Ctrl/Cmd+0, Ctrl/Cmd++, Alt+ArrowLeft)', () => {
+  const fakeMount = {
+    dataset: {},
+    innerHTML: '',
+    classList: { toggle() {} },
+    addEventListener() {},
+    querySelector: () => null,
+    contains: () => false,
+  };
+
+  const demo = mountSuzakuDemo(fakeMount);
+  demo.engine.state.activeView = 'moodboard';
+  demo.engine.openViewer('sz-04');
+  demo.engine.state.viewer.zoom = 2;
+
+  const origCard = { ...demo.engine.state.moodboard.cards[0] };
+  const origPanX = demo.engine.state.moodboard.panX;
+  const origZoom = demo.engine.state.moodboard.zoom;
+  const origVideoTime = demo.engine.state.viewer.video.currentTime;
+  const origViewerPanX = demo.engine.state.viewer.panX;
+
+  const makeTarget = ({ id = '', attrs = {} }) => ({
+    id,
+    hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, k),
+    getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+    closest: () => null,
+  });
+
+  const cases = [
+    { target: makeTarget({ id: 'sz-mb-viewport' }), key: '0', ctrlKey: true },
+    { target: makeTarget({ id: 'sz-mb-viewport' }), key: '0', metaKey: true },
+    { target: makeTarget({ id: 'sz-mb-viewport' }), key: '+', ctrlKey: true },
+    { target: makeTarget({ id: 'sz-mb-viewport' }), key: 'ArrowLeft', altKey: true },
+    { target: makeTarget({ attrs: { 'data-mb-card': origCard.id } }), key: '+', ctrlKey: true },
+    { target: makeTarget({ attrs: { 'data-mb-card': origCard.id } }), key: '+', metaKey: true },
+    { target: makeTarget({ attrs: { 'data-mb-card': origCard.id } }), key: 'ArrowLeft', altKey: true },
+    { target: makeTarget({ id: 'sz-video-timeline' }), key: 'ArrowLeft', altKey: true },
+    { target: makeTarget({ id: 'sz-video-timeline' }), key: 'ArrowRight', altKey: true },
+    { target: makeTarget({ id: 'sz-viewer-stage' }), key: 'ArrowLeft', altKey: true },
+    { target: makeTarget({ id: 'sz-viewer-stage' }), key: 'ArrowRight', altKey: true },
+  ];
+
+  for (const c of cases) {
+    let prevented = false;
+    let stopped = false;
+    demo.handleMountKeydown({
+      target: c.target,
+      key: c.key,
+      ctrlKey: Boolean(c.ctrlKey),
+      metaKey: Boolean(c.metaKey),
+      altKey: Boolean(c.altKey),
+      shiftKey: false,
+      preventDefault: () => {
+        prevented = true;
+      },
+      stopPropagation: () => {
+        stopped = true;
+      },
+    });
+    assert.equal(prevented, false, `Modifier combo ${JSON.stringify({ key: c.key, ctrlKey: c.ctrlKey, metaKey: c.metaKey, altKey: c.altKey })} must not call preventDefault`);
+    assert.equal(stopped, false, `Modifier combo ${c.key} must not call stopPropagation`);
+  }
+
+  // Verify no widget state was mutated by the modifier combos
+  assert.equal(demo.engine.state.moodboard.cards[0].x, origCard.x);
+  assert.equal(demo.engine.state.moodboard.cards[0].width, origCard.width);
+  assert.equal(demo.engine.state.moodboard.panX, origPanX);
+  assert.equal(demo.engine.state.moodboard.zoom, origZoom);
+  assert.equal(demo.engine.state.viewer.video.currentTime, origVideoTime);
+  assert.equal(demo.engine.state.viewer.panX, origViewerPanX);
+});
+
+test('live GitHub star counter formats counts cleanly and stays hidden on network/rate-limit errors', async () => {
+  assert.equal(formatStarCount(42), '42');
+  assert.equal(formatStarCount(1250), '1.3k');
+  assert.equal(formatStarCount(12400), '12k');
+  assert.equal(formatStarCount(NaN), '');
+  assert.equal(formatStarCount(-5), '');
+
+  const badge = { textContent: '', hidden: true };
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+  };
+  const mockDoc = { querySelectorAll: () => [badge] };
+
+  // Failure leaves badge hidden with no NaN/undefined
+  const failed = await initGitHubStars({
+    doc: mockDoc,
+    fetchImpl: async () => ({ ok: false, status: 404 }),
+    storage: mockStorage,
+  });
+  assert.equal(failed, null);
+  assert.equal(badge.hidden, true);
+  assert.equal(badge.textContent, '');
+
+  // Success populates badge and caches in sessionStorage
+  let fetchCount = 0;
+  const ok = await initGitHubStars({
+    doc: mockDoc,
+    fetchImpl: async () => {
+      fetchCount += 1;
+      return { ok: true, json: async () => ({ stargazers_count: 1420 }) };
+    },
+    storage: mockStorage,
+    now: () => 1000,
+  });
+  assert.equal(ok, 1420);
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, '1.4k');
+  assert.equal(fetchCount, 1);
+
+  // Subsequent call within 10-min TTL uses cache with zero fetch
+  const cached = await initGitHubStars({
+    doc: mockDoc,
+    fetchImpl: async () => {
+      fetchCount += 1;
+      return { ok: true, json: async () => ({ stargazers_count: 9999 }) };
+    },
+    storage: mockStorage,
+    now: () => 60_000,
+  });
+  assert.equal(cached, 1420);
+  assert.equal(fetchCount, 1);
+});
+
+test('PR #242 Round-1 review regressions: [hidden] overrides, responsive inspector-closed specificity, and plugins reduced-motion', () => {
+  const stylesCss = fs.readFileSync(path.join(WEBSITE_DIR, 'styles.css'), 'utf8');
+  const pluginsCss = fs.readFileSync(path.join(WEBSITE_DIR, 'src/plugins-directory.css'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
+  const landingJs = fs.readFileSync(path.join(WEBSITE_DIR, 'src/landing.mjs'), 'utf8');
+  const pluginsJs = fs.readFileSync(path.join(WEBSITE_DIR, 'src/plugins-directory.mjs'), 'utf8');
+  const demoUi = fs.readFileSync(path.join(WEBSITE_DIR, 'src/demo-ui.mjs'), 'utf8');
+  const privacyHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'privacy.html'), 'utf8');
+
+  // 1 & 2: Explicit [hidden] { display: none !important; } in both stylesheets so display: block / inline-flex never overrides [hidden]
+  assert.match(stylesCss, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  assert.match(pluginsCss, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+
+  // Hero override screenshot is lazy-loaded and hero-shot toggles maintain aria-pressed
+  assert.ok(
+    /<img\b[^>]*class="hero-shot-override"[^>]*loading="lazy"[^>]*hidden/.test(indexHtml),
+    'hero-shot-override image must have loading="lazy" and hidden',
+  );
+  assert.ok(indexHtml.includes('data-hero-shot="auto" aria-pressed="true"'));
+  assert.ok(landingJs.includes("b.setAttribute('aria-pressed', String(active))"));
+
+  // 3: .desktop-workspace.inspector-closed explicitly included in <=1080px and <=720px media queries
+  const media1080 = stylesCss.match(/@media\s*\(max-width:\s*1080px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+  const media720 = stylesCss.match(/@media\s*\(max-width:\s*720px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+  assert.match(
+    media1080,
+    /\.desktop-workspace,\s*\.desktop-workspace\.inspector-closed\s*\{\s*grid-template-columns:\s*210px\s+minmax\(0,\s*1fr\);/,
+    '<=1080px media query must match .desktop-workspace.inspector-closed specificity',
+  );
+  assert.match(
+    media720,
+    /\.desktop-workspace,\s*\.desktop-workspace\.inspector-closed\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);/,
+    '<=720px media query must match .desktop-workspace.inspector-closed specificity',
+  );
+
+  // 4: plugins-directory.css honors prefers-reduced-motion and html[data-motion-paused="true"]
+  assert.ok(pluginsCss.includes('@media (prefers-reduced-motion: reduce)'), 'plugins-directory.css missing prefers-reduced-motion rule');
+  assert.ok(pluginsCss.includes('html[data-motion-paused="true"]'), 'plugins-directory.css missing data-motion-paused rule');
+
+  // Polish checks: no dead wireMobileNavDrawer in plugins-directory.mjs, CSS.escape guard, Google Fonts disclosed in privacy.html, motionPaused check & shortcuts trigger in demo-ui.mjs
+  assert.equal(pluginsJs.includes('function wireMobileNavDrawer'), false, 'dead wireMobileNavDrawer should be removed from plugins-directory.mjs');
+  assert.ok(pluginsJs.includes('CSS.escape'), 'plugins-directory.mjs should escape closedId in querySelector');
+  assert.ok(privacyHtml.includes('fonts.googleapis.com'), 'privacy.html should transparently disclose Google Fonts');
+  assert.ok(demoUi.includes("dataset?.motionPaused === 'true'"), 'demo-ui.mjs syncVideoLoop must pause when motionPaused is true');
+  assert.ok(demoUi.includes('data-cmd="open-shortcuts"'), 'demo-ui.mjs must expose a button to open shortcuts modal');
+  assert.ok(demoUi.includes('id="sz-video-timecode"'), 'demo-ui.mjs must update visible video timecode');
+});
+
+test('hero/header copy explains Suzaku name without A-B repeat mention, and pricing/Safari copy is accurate', () => {
+  const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
+
+  const metaDesc = indexHtml.match(/<meta\s+name="description"\s+content="([^"]+)"/)?.[1] ?? '';
+  const heroSection = indexHtml.match(/<section class="hero"[\s\S]*?<\/section>/)?.[0] ?? '';
+  const heroLead = heroSection.match(/<p class="hero-lead">[\s\S]*?<\/p>/)?.[0] ?? '';
+
+  // Hero/header must not mention A–B repeat video study
+  assert.equal(/A[–-]B\s+repeat/i.test(metaDesc), false, 'meta description must not mention A–B repeat');
+  assert.equal(/A[–-]B\s+repeat/i.test(heroSection), false, 'hero section must not mention A–B repeat');
+
+  // Hero lead explains Suzaku (朱雀, Vermilion Bird / Phoenix)
+  assert.ok(heroLead.includes('朱雀'), 'hero lead should explain Suzaku (朱雀)');
+  assert.ok(/Vermilion Bird/i.test(heroLead) && /Phoenix/i.test(heroLead), 'hero lead should explain Vermilion Bird / Phoenix');
+
+  // Accurate iOS App Store $3.99 one-time pricing & free macOS Safari Clipper copy
+  assert.ok(indexHtml.includes('$3.99 one-time'), 'index.html should note $3.99 one-time iOS App Store pricing');
+  assert.ok(indexHtml.includes('Safari (macOS Free &amp; iOS)'), 'index.html should highlight free macOS Safari Clipper & iOS Safari');
+});

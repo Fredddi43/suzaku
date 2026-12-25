@@ -1,0 +1,41 @@
+// Gradle init script for CI: `./gradlew --init-script scripts/ci_gradle_prefetch.gradle ciPrefetch`.
+//
+// Runs in the networked lane of .github/workflows/ci.yml and downloads every dependency the
+// Android build can need without running a build task: plugins and build-script classpaths while
+// configuring, then every resolvable configuration of every project (compile and runtime
+// classpaths, test classpaths, AGP's aapt2 and prefab binaries, Kotlin compiler classpaths, and
+// the Robolectric android-all SDKs that the NitroUI runtime's prepareRobolectricSdk copies). The
+// build and unit tests then run with `--offline` in a lane without network.
+allprojects { project ->
+  project.tasks.register("ciPrefetch") {
+    notCompatibleWithConfigurationCache("resolves configurations at execution time")
+    doLast {
+      int resolved = 0
+      project.configurations.findAll { it.canBeResolved }.each { configuration ->
+        try {
+          configuration.incoming.artifactView { lenient(true) }.files.files
+          resolved++
+        } catch (Exception e) {
+          // Some AGP-internal configurations need attributes only their tasks supply; the
+          // offline lane fails loudly if anything it actually needs was not downloaded here.
+          project.logger.info("ciPrefetch: skipped ${project.path}:${configuration.name}: ${e.message}")
+        }
+      }
+      // AGP resolves aapt2 through a detached configuration while a task runs, so the sweep
+      // above never sees it. Ask the applied AGP for the exact version it will request.
+      def agp = ["com.android.application", "com.android.library"]
+        .collect { project.plugins.findPlugin(it) }.find { it != null }
+      if (agp != null) {
+        def loader = agp.getClass().classLoader
+        def props = new Properties()
+        loader.getResourceAsStream("com/android/build/gradle/internal/res/aapt2_version.properties")
+          .withCloseable { props.load(it) }
+        def agpVersion = loader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null)
+        def aapt2 = "com.android.tools.build:aapt2:${agpVersion}-${props.getProperty('aapt2Version')}:linux"
+        project.configurations.detachedConfiguration(project.dependencies.create(aapt2)).resolve()
+        resolved++
+      }
+      project.logger.lifecycle("ciPrefetch: resolved ${resolved} configurations in ${project.path}")
+    }
+  }
+}

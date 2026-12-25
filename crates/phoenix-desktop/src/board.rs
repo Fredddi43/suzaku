@@ -1,0 +1,2938 @@
+//! PureRef-style Reference Moodboard / Infinite Canvas Mode.
+//!
+//! Renders an interactive, zoomable, pannable moodboard of library items persisted atomically
+//! to `<data_dir>/boards.json` via [`phoenix_core::board`]. Board mutations never modify or
+//! delete library items: removing an item from a board removes only the placement.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use phoenix_core::board::{
+    BoardItem, MAX_BOARDS, MAX_COORD_ABS, MAX_ITEM_EXTENT, MAX_ITEMS_PER_BOARD, MAX_VIEWPORT_ZOOM,
+    MIN_ITEM_EXTENT, MIN_VIEWPORT_ZOOM, Moodboard, delete_board_by_id, load_boards, upsert_board,
+};
+use phoenix_core::{FolderId, ItemEdit, ItemId};
+use rune::{
+    Color, Cursor, Cx, Drag, El, Key, KeyEvent, MagnifyEvent, Phase, PointerButton, PointerPress,
+    PopupItem, PopupMenu, SurfaceFit, Tx, WheelEvent, col, el, icon, row, text,
+};
+
+use crate::assets;
+use crate::filter_ui::PIN_TOP;
+use crate::state::{ActiveView, DesktopState};
+use crate::theme as ui;
+use crate::theme::{
+    PhoenixTheme, TYPE_BODY_MEDIUM, TYPE_CONTROL_MEDIUM, TYPE_META, TYPE_MICRO, TYPE_MICRO_TABULAR,
+    rgba,
+};
+use crate::viewer::edit::to_grayscale_pixels;
+
+/// Debounce window (seconds) before flushing continuous pan/drag/resize mutations to disk.
+const AUTOSAVE_DEBOUNCE_S: f64 = 0.35;
+/// Default world height for newly placed items when auto-arranged or added to a board.
+const DEFAULT_ITEM_HEIGHT: f32 = 280.0;
+/// Default spacing (world units) between items in auto-arrange grid layout.
+const DEFAULT_GRID_GAP: f32 = 28.0;
+/// Viewport fit padding in screen points.
+const FIT_PADDING_PT: f32 = 56.0;
+/// Corner resize handle hit size in screen points.
+const HANDLE_SIZE: f32 = 12.0;
+
+static BOARD_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Corner identifier for interactive item resizing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeCorner {
+    Nw,
+    Ne,
+    Sw,
+    Se,
+}
+
+impl ResizeCorner {
+    fn key_suffix(self) -> &'static str {
+        match self {
+            Self::Nw => "nw",
+            Self::Ne => "ne",
+            Self::Sw => "sw",
+            Self::Se => "se",
+        }
+    }
+
+    fn cursor(self) -> Cursor {
+        match self {
+            Self::Nw | Self::Se => Cursor::ResizeNwse,
+            Self::Ne | Self::Sw => Cursor::ResizeNesw,
+        }
+    }
+}
+
+/// Active pointer gesture on the moodboard canvas (keeps start values for Escape cancel).
+#[derive(Debug, Clone)]
+enum BoardDrag {
+    Pan {
+        start_vx: f32,
+        start_vy: f32,
+    },
+    MoveItem {
+        item_id: String,
+        start_x: f32,
+        start_y: f32,
+    },
+    ResizeItem {
+        item_id: String,
+        corner: ResizeCorner,
+        start_rect: (f32, f32, f32, f32),
+    },
+}
+
+/// Cached local library info for one `BoardItem::item_id` so 60fps canvas redraws avoid DB I/O.
+#[derive(Debug, Clone)]
+struct ResolvedBoardItem {
+    local_id: Option<ItemId>,
+    name: String,
+    ext: String,
+    natural_w: u32,
+    natural_h: u32,
+    folders: Vec<FolderId>,
+    media_path: Option<PathBuf>,
+    swatch: Option<(u8, u8, u8)>,
+}
+
+/// Desktop moodboard UI state owned by [`DesktopState`].
+#[derive(Clone, Default)]
+pub struct BoardUiState {
+    pub boards: Vec<Moodboard>,
+    pub active_board_id: Option<String>,
+    pub selected_item_id: Option<String>,
+    /// Last measured canvas rect `[x, y, w, h]` in window points.
+    pub canvas_rect: [f32; 4],
+    /// Held Space key enables PureRef-style Space+drag canvas panning.
+    pub space_panning: bool,
+    /// Sidebar Boards section collapse toggle.
+    pub sidebar_collapsed: bool,
+    /// Active drag operation on the canvas.
+    drag: Option<BoardDrag>,
+    /// Monotonic timestamp when a board was last dirtied (flushed after [`AUTOSAVE_DEBOUNCE_S`]).
+    dirty_since_s: Option<f64>,
+    /// Board IDs edited locally since the last flush (merged per-board on disk).
+    dirty_board_ids: HashSet<String>,
+    /// Set when `boards.json` failed to load (e.g. corrupt or unsupported future schema) so
+    /// Desktop never clobbers the unreadable file on exit or library switch.
+    load_failed: bool,
+    /// Test hook to override `<data_dir>` without attaching a live SQLite library.
+    pub data_dir_override: Option<PathBuf>,
+    /// Cached library metadata keyed by `BoardItem::item_id` (populated lazily for the active
+    /// board when `ActiveView::Board` is open).
+    item_meta_cache: HashMap<String, ResolvedBoardItem>,
+    /// Lightweight per-board visible-item counts (`board.id -> count`) used by the sidebar when
+    /// locked folders exist so closed boards display accurate public-item badges without hydrating
+    /// `item_meta_cache` or probing disk.
+    visible_count_cache: HashMap<String, usize>,
+    /// Monotonic generation bumped whenever library/item/folder/lock mutations make cached
+    /// moodboard metadata stale.
+    meta_generation: u64,
+    /// Generation at which `item_meta_cache` was last hydrated for `hydrated_board_id`.
+    hydrated_generation: u64,
+    /// Board ID whose items are currently hydrated in `item_meta_cache` (`None` = unhydrated).
+    hydrated_board_id: Option<String>,
+    /// Diagnostic count of batched SQLite hydration queries performed for moodboard metadata.
+    #[cfg(test)]
+    pub(crate) meta_query_count: u64,
+    /// Diagnostic count of lightweight SQLite visible-count queries for sidebar board badges.
+    #[cfg(test)]
+    pub(crate) count_query_count: u64,
+}
+
+// ── Pure Canvas Geometry ───────────────────────────────────────────────────────────────────
+
+/// Converts world `(wx, wy)` to screen-local `(sx, sy)` inside the canvas viewport.
+#[inline]
+pub fn world_to_screen(wx: f32, wy: f32, vx: f32, vy: f32, zoom: f32) -> (f32, f32) {
+    ((wx - vx) * zoom, (wy - vy) * zoom)
+}
+
+/// Converts screen-local `(sx, sy)` inside the canvas viewport to world `(wx, wy)`.
+#[inline]
+pub fn screen_to_world(sx: f32, sy: f32, vx: f32, vy: f32, zoom: f32) -> (f32, f32) {
+    let z = zoom.max(MIN_VIEWPORT_ZOOM);
+    (sx / z + vx, sy / z + vy)
+}
+
+/// Zooms the viewport by `factor` while keeping the world point under `focus_screen` fixed.
+pub fn focal_zoom(
+    vx: f32,
+    vy: f32,
+    zoom: f32,
+    factor: f32,
+    focus_screen: (f32, f32),
+) -> (f32, f32, f32) {
+    let cur_zoom = if zoom.is_finite() {
+        zoom.clamp(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM)
+    } else {
+        1.0
+    };
+    let next_zoom = if factor.is_finite() && factor > 0.0 {
+        (cur_zoom * factor).clamp(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM)
+    } else {
+        cur_zoom
+    };
+    let (wx, wy) = screen_to_world(focus_screen.0, focus_screen.1, vx, vy, cur_zoom);
+    let next_vx = (wx - focus_screen.0 / next_zoom).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
+    let next_vy = (wy - focus_screen.1 / next_zoom).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
+    (next_vx, next_vy, next_zoom)
+}
+
+/// Hit-tests a world point `(wx, wy)` against `items`, returning the index of the topmost item
+/// (highest `z_index`, breaking ties by later insertion order). Respects item rotation.
+pub fn hit_test_item(items: &[BoardItem], wx: f32, wy: f32) -> Option<usize> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| {
+        items[b]
+            .z_index
+            .cmp(&items[a].z_index)
+            .then_with(|| b.cmp(&a))
+    });
+    for idx in order {
+        let item = &items[idx];
+        let cx = item.x + item.width * 0.5;
+        let cy = item.y + item.height * 0.5;
+        let dx = wx - cx;
+        let dy = wy - cy;
+        let rad = -item.rotation_deg.to_radians();
+        let (sin, cos) = rad.sin_cos();
+        let lx = dx * cos - dy * sin;
+        let ly = dx * sin + dy * cos;
+        if lx.abs() <= item.width * 0.5 && ly.abs() <= item.height * 0.5 {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Computes the new `(x, y, width, height)` when dragging `corner` by `(dx_world, dy_world)`.
+/// Keeps the opposite corner anchored and preserves aspect ratio when `keep_aspect` is true.
+pub fn apply_corner_resize(
+    orig: (f32, f32, f32, f32),
+    corner: ResizeCorner,
+    dx_world: f32,
+    dy_world: f32,
+    keep_aspect: bool,
+) -> (f32, f32, f32, f32) {
+    let (ox, oy, ow, oh) = orig;
+    if !dx_world.is_finite() || !dy_world.is_finite() || ow <= 0.0 || oh <= 0.0 {
+        return orig;
+    }
+    let sign_x = match corner {
+        ResizeCorner::Ne | ResizeCorner::Se => 1.0,
+        ResizeCorner::Nw | ResizeCorner::Sw => -1.0,
+    };
+    let sign_y = match corner {
+        ResizeCorner::Sw | ResizeCorner::Se => 1.0,
+        ResizeCorner::Nw | ResizeCorner::Ne => -1.0,
+    };
+    let raw_w = (ow + sign_x * dx_world).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
+    let raw_h = (oh + sign_y * dy_world).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
+    let (new_w, new_h) = if keep_aspect {
+        let aspect = (ow / oh).max(0.01);
+        let scale_w = raw_w / ow;
+        let scale_h = raw_h / oh;
+        let scale = if (scale_w - 1.0).abs() >= (scale_h - 1.0).abs() {
+            scale_w
+        } else {
+            scale_h
+        };
+        let mut w = (ow * scale).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
+        let mut h = (w / aspect).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
+        w = (h * aspect).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
+        h = (w / aspect).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
+        (w, h)
+    } else {
+        (raw_w, raw_h)
+    };
+    let new_x = match corner {
+        ResizeCorner::Nw | ResizeCorner::Sw => ox + (ow - new_w),
+        ResizeCorner::Ne | ResizeCorner::Se => ox,
+    };
+    let new_y = match corner {
+        ResizeCorner::Nw | ResizeCorner::Ne => oy + (oh - new_h),
+        ResizeCorner::Sw | ResizeCorner::Se => oy,
+    };
+    (
+        new_x.clamp(-MAX_COORD_ABS, MAX_COORD_ABS),
+        new_y.clamp(-MAX_COORD_ABS, MAX_COORD_ABS),
+        new_w,
+        new_h,
+    )
+}
+
+/// Stably renumbers `z_index` across `items` to `1..=items.len()`, preserving relative stacking
+/// order and preventing `i32::MAX` / `i32::MIN` saturation or overflow.
+pub fn normalize_z_order(items: &mut [BoardItem]) {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| {
+        items[a]
+            .z_index
+            .cmp(&items[b].z_index)
+            .then_with(|| a.cmp(&b))
+    });
+    for (rank, idx) in order.into_iter().enumerate() {
+        items[idx].z_index = (rank + 1) as i32;
+    }
+}
+
+/// Arranges `items` into a clean PureRef-style contact grid preserving each item's aspect ratio.
+pub fn auto_arrange_grid(items: &mut [BoardItem], target_row_height: f32, gap: f32) {
+    if items.is_empty() {
+        return;
+    }
+    let row_h = target_row_height.clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
+    let gap = gap.max(0.0);
+    let cols = (items.len() as f32).sqrt().ceil().max(1.0) as usize;
+    let mut y = 0.0_f32;
+    let mut z = 1_i32;
+
+    for row_chunk in items.chunks_mut(cols) {
+        let mut x = 0.0_f32;
+        for item in row_chunk.iter_mut() {
+            let aspect = if item.height > 0.0 && item.width > 0.0 {
+                (item.width / item.height).clamp(0.15, 6.0)
+            } else {
+                1.0
+            };
+            let w = (row_h * aspect).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
+            item.x = x;
+            item.y = y;
+            item.width = w;
+            item.height = row_h;
+            item.rotation_deg = 0.0;
+            item.z_index = z;
+            z += 1;
+            x += w + gap;
+        }
+        y += row_h + gap;
+    }
+}
+
+/// Computes `(viewport_x, viewport_y, viewport_zoom)` that fits all `items` centered inside a
+/// `(canvas_w, canvas_h)` viewport with `pad` points of margin.
+pub fn fit_all_viewport(
+    items: &[BoardItem],
+    canvas_w: f32,
+    canvas_h: f32,
+    pad: f32,
+) -> (f32, f32, f32) {
+    if items.is_empty() || canvas_w <= 1.0 || canvas_h <= 1.0 {
+        return (0.0, 0.0, 1.0);
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for item in items {
+        min_x = min_x.min(item.x);
+        min_y = min_y.min(item.y);
+        max_x = max_x.max(item.x + item.width);
+        max_y = max_y.max(item.y + item.height);
+    }
+    let bounds_w = (max_x - min_x).max(1.0);
+    let bounds_h = (max_y - min_y).max(1.0);
+    let avail_w = (canvas_w - 2.0 * pad).max(32.0);
+    let avail_h = (canvas_h - 2.0 * pad).max(32.0);
+    let zoom = (avail_w / bounds_w)
+        .min(avail_h / bounds_h)
+        .clamp(MIN_VIEWPORT_ZOOM, 4.0);
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    let vx = (cx - (canvas_w * 0.5) / zoom).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
+    let vy = (cy - (canvas_h * 0.5) / zoom).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
+    (vx, vy, zoom)
+}
+
+/// Parses `#RRGGBB` or `#RRGGBBAA` into a Rune [`Color`].
+pub fn parse_hex_color(hex: &str) -> Option<Color> {
+    let rest = hex.strip_prefix('#')?;
+    if rest.len() != 6 && rest.len() != 8 {
+        return None;
+    }
+    let r = u8::from_str_radix(&rest[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&rest[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&rest[4..6], 16).ok()?;
+    let a = if rest.len() == 8 {
+        f32::from(u8::from_str_radix(&rest[6..8], 16).ok()?) / 255.0
+    } else {
+        1.0
+    };
+    Some(rgba(r, g, b, a))
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn fresh_id(prefix: &str) -> String {
+    let seq = BOARD_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{:x}-{seq}", now_epoch_ms())
+}
+
+// ── DesktopState Integration ───────────────────────────────────────────────────────────────
+
+impl DesktopState {
+    /// Directory where `boards.json` is persisted for the active library (or test override).
+    pub fn boards_data_dir(&self) -> Option<PathBuf> {
+        self.board.data_dir_override.clone().or_else(|| {
+            self.live_library
+                .as_ref()
+                .map(|lib| lib.data_dir().to_path_buf())
+        })
+    }
+
+    /// Loads moodboards from `<data_dir>/boards.json` (silently empty if not created yet) and
+    /// purges any stale item metadata from a previous library. Metadata is hydrated lazily when
+    /// `ActiveView::Board` is active or opened.
+    pub fn load_boards_from_library(&mut self) {
+        self.purge_board_item_cache();
+        self.board.dirty_since_s = None;
+        self.board.dirty_board_ids.clear();
+        self.board.drag = None;
+        self.board.selected_item_id = None;
+        self.board.load_failed = false;
+        let Some(dir) = self.boards_data_dir() else {
+            return;
+        };
+        match load_boards(&dir) {
+            Ok(boards) => {
+                self.board.boards = boards;
+                if let Some(active) = &self.board.active_board_id
+                    && !self.board.boards.iter().any(|b| b.id == *active)
+                {
+                    self.board.active_board_id = None;
+                }
+                self.refresh_board_visible_counts();
+                if self.active_view == ActiveView::Board {
+                    self.ensure_active_board_cache();
+                }
+            }
+            Err(err) => {
+                self.board.load_failed = true;
+                self.status_toast = Some(format!("Could not load moodboards: {err}"));
+            }
+        }
+    }
+
+    /// Immediately clears all cached moodboard item metadata and visible counts from memory and
+    /// bumps the invalidation generation without running any SQLite queries. Used on app lock,
+    /// library switch, and lazy mutation invalidation so locked item metadata never lingers in
+    /// memory.
+    pub fn purge_board_item_cache(&mut self) {
+        self.board.item_meta_cache.clear();
+        self.board.visible_count_cache.clear();
+        self.board.hydrated_board_id = None;
+        self.board.meta_generation = self.board.meta_generation.wrapping_add(1);
+    }
+
+    /// Refreshes lightweight per-board visible-item counts (`visible_count_cache`) via a single
+    /// SQLite query over `item_folders` without loading names/paths or probing disk. No-op when
+    /// no boards exist, no live library is attached, or no folders are currently locked.
+    pub fn refresh_board_visible_counts(&mut self) {
+        self.board.visible_count_cache.clear();
+        if self.board.boards.is_empty() {
+            return;
+        }
+        let Some(lib) = self.live_library.clone() else {
+            return;
+        };
+        let locked = self.locked_folder_ids_set();
+        if locked.is_empty() {
+            return;
+        }
+        let all_refs: Vec<String> = self
+            .board
+            .boards
+            .iter()
+            .flat_map(|b| b.items.iter().map(|i| i.item_id.clone()))
+            .collect();
+        if all_refs.is_empty() {
+            for b in &self.board.boards {
+                self.board.visible_count_cache.insert(b.id.clone(), 0);
+            }
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.board.count_query_count += 1;
+        }
+        let visible_refs = lib.visible_board_item_refs(&all_refs, &locked);
+        for b in &self.board.boards {
+            let count = b
+                .items
+                .iter()
+                .filter(|it| visible_refs.contains(&it.item_id))
+                .count();
+            self.board.visible_count_cache.insert(b.id.clone(), count);
+        }
+    }
+
+    /// Marks cached moodboard item metadata stale after an item-property edit (such as rename or
+    /// custom thumbnail update) that cannot change folder memberships or locked-item visibility
+    /// counts. Clears `item_meta_cache` immediately and re-hydrates ONLY when `ActiveView::Board`
+    /// is currently open.
+    pub fn invalidate_board_item_metadata_only(&mut self) {
+        self.board.item_meta_cache.clear();
+        self.board.hydrated_board_id = None;
+        self.board.meta_generation = self.board.meta_generation.wrapping_add(1);
+        if self.active_view == ActiveView::Board {
+            self.ensure_active_board_cache();
+        }
+    }
+
+    /// Marks cached moodboard item metadata and visible counts stale after a library/folder/lock
+    /// mutation, purging cached entries immediately so locked items never linger in memory.
+    /// Refreshes lightweight sidebar counts only when locked folders exist, and re-hydrates full
+    /// item metadata ONLY when `ActiveView::Board` is currently open (and only for the active
+    /// board).
+    pub fn invalidate_board_item_cache(&mut self) {
+        self.purge_board_item_cache();
+        self.refresh_board_visible_counts();
+        if self.active_view == ActiveView::Board {
+            self.ensure_active_board_cache();
+        }
+    }
+
+    /// Ensures `board.item_meta_cache` is hydrated for the currently active moodboard when
+    /// `ActiveView::Board` is open, skipping SQLite completely when the active board is already
+    /// fresh at the current `meta_generation`.
+    pub fn ensure_active_board_cache(&mut self) {
+        if self.active_view != ActiveView::Board {
+            return;
+        }
+        let Some(active_id) = self.board.active_board_id.clone() else {
+            return;
+        };
+        if self.board.hydrated_board_id.as_deref() == Some(active_id.as_str())
+            && self.board.hydrated_generation == self.board.meta_generation
+        {
+            return;
+        }
+        // Evict any items belonging to previously viewed boards before hydrating the active one.
+        self.board.item_meta_cache.clear();
+        self.prime_board_cache(&active_id);
+        self.board.hydrated_board_id = Some(active_id);
+        self.board.hydrated_generation = self.board.meta_generation;
+    }
+
+    /// Returns `true` when `item` belongs to a folder currently locked in this desktop session.
+    pub fn board_item_is_locked(&self, item: &BoardItem, locked_folders: &[FolderId]) -> bool {
+        if locked_folders.is_empty() {
+            return false;
+        }
+        if let Some(meta) = self.board.item_meta_cache.get(&item.item_id) {
+            return meta.folders.iter().any(|f| locked_folders.contains(f));
+        }
+        if let Ok(num) = item.item_id.parse::<u32>()
+            && let Some(summary) = self.store.get_by_id(ItemId(num))
+        {
+            return summary.folders.iter().any(|f| locked_folders.contains(f));
+        }
+        // Fail closed for unresolved items on a live library while locked folders exist.
+        self.live_library.is_some()
+    }
+
+    /// Number of currently visible (non-locked) items on a given moodboard.
+    pub fn visible_items_in_board(&self, board: &Moodboard) -> usize {
+        let locked = self.locked_folder_ids_set();
+        if locked.is_empty() {
+            return board.items.len();
+        }
+        // When this board is currently open and hydrated at the latest generation, compute
+        // directly from `item_meta_cache`.
+        if self.active_view == ActiveView::Board
+            && self.board.hydrated_board_id.as_deref() == Some(board.id.as_str())
+            && self.board.hydrated_generation == self.board.meta_generation
+        {
+            return board
+                .items
+                .iter()
+                .filter(|it| !self.board_item_is_locked(it, &locked))
+                .count();
+        }
+        // For closed boards on a live library while locked folders exist, read the lightweight
+        // SQLite count cache (fails closed to 0 while purged, e.g. under app lock).
+        if self.live_library.is_some() {
+            return self
+                .board
+                .visible_count_cache
+                .get(&board.id)
+                .copied()
+                .unwrap_or(0);
+        }
+        board
+            .items
+            .iter()
+            .filter(|it| !self.board_item_is_locked(it, &locked))
+            .count()
+    }
+
+    /// Number of currently visible (non-locked) items on the active moodboard.
+    pub fn visible_board_item_count(&self) -> usize {
+        self.active_board()
+            .map_or(0, |board| self.visible_items_in_board(board))
+    }
+
+    /// Active moodboard (if `active_board_id` points to a loaded board).
+    pub fn active_board(&self) -> Option<&Moodboard> {
+        let id = self.board.active_board_id.as_deref()?;
+        self.board.boards.iter().find(|b| b.id == id)
+    }
+
+    /// Mutable active moodboard.
+    pub fn active_board_mut(&mut self) -> Option<&mut Moodboard> {
+        let id = self.board.active_board_id.clone()?;
+        self.board.boards.iter_mut().find(|b| b.id == id)
+    }
+
+    /// Returns the currently selected placement ID on the active board if it exists and is NOT
+    /// inside a locked folder; clears `selected_item_id` if it became locked or disappeared.
+    fn unlocked_selected_board_item_id(&mut self) -> Option<String> {
+        let sel_id = self.board.selected_item_id.clone()?;
+        let locked = self.locked_folder_ids_set();
+        let visible = self
+            .active_board()
+            .and_then(|b| b.items.iter().find(|it| it.id == sel_id))
+            .is_some_and(|it| !self.board_item_is_locked(it, &locked));
+        if visible {
+            Some(sel_id)
+        } else {
+            self.board.selected_item_id = None;
+            None
+        }
+    }
+
+    /// Marks the active moodboard dirty for debounced per-board atomic merge to disk.
+    pub fn mark_boards_dirty(&mut self) {
+        let now = now_epoch_ms();
+        let active_id = if let Some(board) = self.active_board_mut() {
+            board.updated_at_ms = now;
+            Some(board.id.clone())
+        } else {
+            None
+        };
+        if let Some(id) = active_id {
+            self.board.dirty_board_ids.insert(id);
+            self.board.dirty_since_s = Some(crate::tap_debounce::mono_s());
+        }
+    }
+
+    /// Flushes ONLY locally dirtied moodboards via cross-process locked per-board upsert so
+    /// unmodified sibling boards written by `phoenixd` are never clobbered. Does nothing when
+    /// no board has been edited locally or when `boards.json` failed to load.
+    pub fn flush_dirty_boards_save(&mut self) -> bool {
+        if self.board.dirty_since_s.is_none() && self.board.dirty_board_ids.is_empty() {
+            return true;
+        }
+        self.board.dirty_since_s = None;
+        let dirty_ids: Vec<String> = self.board.dirty_board_ids.drain().collect();
+        if self.prefs.read_only_mode || self.board.load_failed {
+            return false;
+        }
+        let Some(dir) = self.boards_data_dir() else {
+            return true;
+        };
+        let mut latest_merged: Option<Vec<Moodboard>> = None;
+        for id in dirty_ids {
+            let Some(board) = self.board.boards.iter().find(|b| b.id == id).cloned() else {
+                continue;
+            };
+            match upsert_board(&dir, board) {
+                Ok(merged) => latest_merged = Some(merged),
+                Err(err) => {
+                    self.status_toast = Some(format!("Could not save moodboards: {err}"));
+                    return false;
+                }
+            }
+        }
+        if let Some(merged) = latest_merged {
+            self.board.boards = merged;
+            self.invalidate_board_item_cache();
+        }
+        true
+    }
+
+    /// Flushes debounced moodboard edits from the frame poll hook.
+    pub fn poll_board_autosave(&mut self) -> bool {
+        let Some(since) = self.board.dirty_since_s else {
+            return false;
+        };
+        if crate::tap_debounce::mono_s() - since >= AUTOSAVE_DEBOUNCE_S {
+            self.flush_dirty_boards_save();
+            return true;
+        }
+        false
+    }
+
+    /// Opens an existing moodboard in Canvas Mode (`ActiveView::Board`).
+    pub fn open_board(&mut self, board_id: &str) {
+        if !self.board.boards.iter().any(|b| b.id == board_id) {
+            return;
+        }
+        self.flush_dirty_boards_save();
+        self.push_nav_history();
+        self.reset_folder_unlock_prompt();
+        self.viewer_open = false;
+        self.tags_browser_open = false;
+        self.trash_view = false;
+        self.untagged_only = false;
+        self.unsorted_only = false;
+        self.active_folder = None;
+        self.active_smart_folder = None;
+        self.active_tag_group = None;
+        self.active_view = ActiveView::Board;
+        self.board.active_board_id = Some(board_id.to_string());
+        self.board.selected_item_id = None;
+        self.board.drag = None;
+        self.board.space_panning = false;
+        self.ensure_active_board_cache();
+        self.refresh_subfolder_bar();
+    }
+
+    /// Creates a new moodboard (optionally seeded with `item_ids`), opens it, and persists it
+    /// via per-board cross-process locked upsert.
+    pub fn create_board(&mut self, name: Option<String>, item_ids: &[ItemId]) -> Option<String> {
+        if self.reject_if_read_only("create moodboards") {
+            return None;
+        }
+        if self.board.load_failed {
+            self.status_toast =
+                Some("Cannot save moodboards while boards.json could not be read".to_string());
+            return None;
+        }
+        if self.board.boards.len() >= MAX_BOARDS {
+            self.status_toast = Some(format!("Moodboard limit ({MAX_BOARDS}) reached"));
+            return None;
+        }
+        let now = now_epoch_ms();
+        let id = fresh_id("board");
+        let label = name
+            .map(|n| {
+                n.trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(phoenix_core::board::MAX_BOARD_NAME_CHARS)
+                    .collect::<String>()
+            })
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("Board {}", self.board.boards.len() + 1));
+
+        let mut board = Moodboard::new(id.clone(), label.clone(), now);
+        let items = self.build_board_items_for_selection(item_ids, 1);
+        let added_count = items.len();
+        board.items = items;
+        if !board.items.is_empty() {
+            auto_arrange_grid(&mut board.items, DEFAULT_ITEM_HEIGHT, DEFAULT_GRID_GAP);
+            let (w, h) = self.board_viewport_size();
+            let (vx, vy, zoom) = fit_all_viewport(&board.items, w, h, FIT_PADDING_PT);
+            board.viewport_x = vx;
+            board.viewport_y = vy;
+            board.viewport_zoom = zoom;
+        }
+
+        if let Some(dir) = self.boards_data_dir() {
+            match upsert_board(&dir, board) {
+                Ok(merged) => self.board.boards = merged,
+                Err(err) => {
+                    self.status_toast = Some(format!("Could not save moodboard: {err}"));
+                    return None;
+                }
+            }
+        } else {
+            self.board.boards.push(board);
+        }
+
+        self.refresh_board_visible_counts();
+        self.open_board(&id);
+        self.status_toast = Some(if added_count == 0 {
+            format!("Created moodboard “{label}”")
+        } else {
+            format!("Created “{label}” with {added_count} item(s)")
+        });
+        Some(id)
+    }
+
+    /// Adds `item_ids` to an existing moodboard and persists via per-board atomic upsert.
+    pub fn add_items_to_board(&mut self, board_id: &str, item_ids: &[ItemId]) -> usize {
+        if item_ids.is_empty() || self.reject_if_read_only("edit moodboards") {
+            return 0;
+        }
+        if self.board.load_failed {
+            self.status_toast =
+                Some("Cannot save moodboards while boards.json could not be read".to_string());
+            return 0;
+        }
+        let Some(board_idx) = self.board.boards.iter().position(|b| b.id == board_id) else {
+            return 0;
+        };
+        let existing_len = self.board.boards[board_idx].items.len();
+        let capacity = MAX_ITEMS_PER_BOARD.saturating_sub(existing_len);
+        if capacity == 0 {
+            self.status_toast = Some(format!("Board is full (max {MAX_ITEMS_PER_BOARD} items)"));
+            return 0;
+        }
+        let mut updated_board = self.board.boards[board_idx].clone();
+        normalize_z_order(&mut updated_board.items);
+        let start_z = (updated_board.items.len() + 1) as i32;
+        let to_add = &item_ids[..item_ids.len().min(capacity)];
+        let mut new_items = self.build_board_items_for_selection(to_add, start_z);
+        if new_items.is_empty() {
+            return 0;
+        }
+        auto_arrange_grid(&mut new_items, DEFAULT_ITEM_HEIGHT, DEFAULT_GRID_GAP);
+        // Offset newly added cluster to the right of existing visible items so nothing stacks
+        // blindly and locked items do not leak their positions. Use a local lightweight lock
+        // check for closed boards so `item_meta_cache` is never mutated on closed boards or error
+        // paths.
+        let locked = self.locked_folder_ids_set();
+        let closed_visible_refs: Option<HashSet<String>> = if !locked.is_empty()
+            && self.board.hydrated_board_id.as_deref() != Some(board_id)
+            && let Some(lib) = &self.live_library
+        {
+            let existing_refs: Vec<String> = updated_board
+                .items
+                .iter()
+                .map(|it| it.item_id.clone())
+                .collect();
+            Some(lib.visible_board_item_refs(&existing_refs, &locked))
+        } else {
+            None
+        };
+        let visible_existing: Vec<&BoardItem> = updated_board
+            .items
+            .iter()
+            .filter(|it| match &closed_visible_refs {
+                Some(vis) => vis.contains(&it.item_id),
+                None => !self.board_item_is_locked(it, &locked),
+            })
+            .collect();
+        let base_x = visible_existing
+            .iter()
+            .map(|i| i.x + i.width)
+            .fold(None::<f32>, |acc, right| {
+                Some(acc.map_or(right, |a| a.max(right)))
+            })
+            .map_or(0.0, |right| right + DEFAULT_GRID_GAP);
+        let base_y = visible_existing
+            .iter()
+            .map(|i| i.y)
+            .fold(None::<f32>, |acc, top| {
+                Some(acc.map_or(top, |a| a.min(top)))
+            })
+            .unwrap_or(0.0);
+        for (idx, item) in new_items.iter_mut().enumerate() {
+            item.x = (item.x + base_x).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
+            item.y = (item.y + base_y).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
+            item.z_index = start_z + idx as i32;
+        }
+        let added = new_items.len();
+        let board_name = updated_board.name.clone();
+        updated_board.items.extend(new_items);
+        normalize_z_order(&mut updated_board.items);
+        updated_board.updated_at_ms = now_epoch_ms();
+
+        if let Some(dir) = self.boards_data_dir() {
+            match upsert_board(&dir, updated_board) {
+                Ok(merged) => self.board.boards = merged,
+                Err(err) => {
+                    self.status_toast = Some(format!("Could not save moodboard: {err}"));
+                    return 0;
+                }
+            }
+        } else {
+            self.board.boards[board_idx] = updated_board;
+        }
+        self.refresh_board_visible_counts();
+        if self.active_view == ActiveView::Board
+            && self.board.active_board_id.as_deref() == Some(board_id)
+        {
+            self.prime_board_cache(board_id);
+            self.board.hydrated_board_id = Some(board_id.to_string());
+            self.board.hydrated_generation = self.board.meta_generation;
+        }
+        self.status_toast = Some(format!("Added {added} item(s) to “{board_name}”"));
+        added
+    }
+
+    /// Deletes a moodboard by id (never deletes library items) using cross-process locked delete.
+    pub fn delete_board(&mut self, board_id: &str) -> bool {
+        if self.reject_if_read_only("delete moodboards") {
+            return false;
+        }
+        if self.board.load_failed {
+            self.status_toast =
+                Some("Cannot delete moodboards while boards.json could not be read".to_string());
+            return false;
+        }
+        let Some(idx) = self.board.boards.iter().position(|b| b.id == board_id) else {
+            return false;
+        };
+        let removed_name = self.board.boards[idx].name.clone();
+        self.board.dirty_board_ids.remove(board_id);
+
+        if let Some(dir) = self.boards_data_dir() {
+            match delete_board_by_id(&dir, board_id) {
+                Ok((_, remaining)) => self.board.boards = remaining,
+                Err(err) => {
+                    self.status_toast = Some(format!("Could not delete moodboard: {err}"));
+                    return false;
+                }
+            }
+        } else {
+            self.board.boards.remove(idx);
+        }
+
+        if self.board.active_board_id.as_deref() == Some(board_id) {
+            self.board.selected_item_id = None;
+            self.board.drag = None;
+            if let Some(next) = self.board.boards.first().map(|b| b.id.clone()) {
+                self.board.active_board_id = Some(next);
+                self.invalidate_board_item_cache();
+            } else {
+                self.board.active_board_id = None;
+                self.purge_board_item_cache();
+                if self.active_view == ActiveView::Board {
+                    self.active_view = ActiveView::AllItems;
+                }
+            }
+        }
+        self.status_toast = Some(format!("Deleted moodboard “{removed_name}”"));
+        true
+    }
+
+    /// Removes the selected placement from the active moodboard (keeps the library item intact).
+    pub fn remove_selected_board_item(&mut self) -> bool {
+        if self.reject_if_read_only("edit moodboards") {
+            return false;
+        }
+        let Some(sel_id) = self.unlocked_selected_board_item_id() else {
+            return false;
+        };
+        let Some(board) = self.active_board_mut() else {
+            return false;
+        };
+        let before = board.items.len();
+        board.items.retain(|it| it.id != sel_id);
+        if board.items.len() == before {
+            return false;
+        }
+        normalize_z_order(&mut board.items);
+        self.board.selected_item_id = None;
+        self.refresh_board_visible_counts();
+        self.mark_boards_dirty();
+        self.status_toast = Some("Removed from board (library item kept)".to_string());
+        true
+    }
+
+    pub fn toggle_selected_board_item_flip_h(&mut self) -> bool {
+        if self.reject_if_read_only("edit moodboards") {
+            return false;
+        }
+        let Some(sel_id) = self.unlocked_selected_board_item_id() else {
+            return false;
+        };
+        let Some(board) = self.active_board_mut() else {
+            return false;
+        };
+        let Some(item) = board.items.iter_mut().find(|it| it.id == sel_id) else {
+            return false;
+        };
+        item.flip_h = !item.flip_h;
+        let on = item.flip_h;
+        self.mark_boards_dirty();
+        self.status_toast = Some(if on {
+            "Flipped horizontally".to_string()
+        } else {
+            "Horizontal flip cleared".to_string()
+        });
+        true
+    }
+
+    pub fn toggle_selected_board_item_grayscale(&mut self) -> bool {
+        if self.reject_if_read_only("edit moodboards") {
+            return false;
+        }
+        let Some(sel_id) = self.unlocked_selected_board_item_id() else {
+            return false;
+        };
+        let Some(board) = self.active_board_mut() else {
+            return false;
+        };
+        let Some(item) = board.items.iter_mut().find(|it| it.id == sel_id) else {
+            return false;
+        };
+        item.grayscale = !item.grayscale;
+        let on = item.grayscale;
+        self.mark_boards_dirty();
+        self.status_toast = Some(if on {
+            "Grayscale on".to_string()
+        } else {
+            "Grayscale off".to_string()
+        });
+        true
+    }
+
+    pub fn rotate_selected_board_item(&mut self, delta_deg: f32) -> bool {
+        if self.reject_if_read_only("edit moodboards") {
+            return false;
+        }
+        let Some(sel_id) = self.unlocked_selected_board_item_id() else {
+            return false;
+        };
+        let Some(board) = self.active_board_mut() else {
+            return false;
+        };
+        let Some(item) = board.items.iter_mut().find(|it| it.id == sel_id) else {
+            return false;
+        };
+        item.rotation_deg = (item.rotation_deg + delta_deg).rem_euclid(360.0);
+        self.mark_boards_dirty();
+        true
+    }
+
+    pub fn bring_board_item_to_front(&mut self, board_item_id: &str) -> bool {
+        if self.prefs.read_only_mode {
+            return false;
+        }
+        let locked = self.locked_folder_ids_set();
+        let is_locked = self
+            .active_board()
+            .and_then(|b| b.items.iter().find(|it| it.id == board_item_id))
+            .is_none_or(|it| self.board_item_is_locked(it, &locked));
+        if is_locked {
+            if self.board.selected_item_id.as_deref() == Some(board_item_id) {
+                self.board.selected_item_id = None;
+            }
+            return false;
+        }
+        let Some(board) = self.active_board_mut() else {
+            return false;
+        };
+        let Some(pos) = board.items.iter().position(|it| it.id == board_item_id) else {
+            return false;
+        };
+        let max_z = board.max_z_index();
+        let top_count = board.items.iter().filter(|i| i.z_index == max_z).count();
+        if board.items[pos].z_index == max_z && top_count == 1 {
+            return false;
+        }
+        normalize_z_order(&mut board.items);
+        let next_top = (board.items.len() + 1) as i32;
+        board.items[pos].z_index = next_top;
+        normalize_z_order(&mut board.items);
+        self.mark_boards_dirty();
+        true
+    }
+
+    pub fn send_selected_board_item_to_back(&mut self) -> bool {
+        if self.reject_if_read_only("edit moodboards") {
+            return false;
+        }
+        let Some(sel_id) = self.unlocked_selected_board_item_id() else {
+            return false;
+        };
+        let Some(board) = self.active_board_mut() else {
+            return false;
+        };
+        let Some(pos) = board.items.iter().position(|it| it.id == sel_id) else {
+            return false;
+        };
+        normalize_z_order(&mut board.items);
+        board.items[pos].z_index = 0;
+        normalize_z_order(&mut board.items);
+        self.mark_boards_dirty();
+        true
+    }
+
+    pub fn auto_arrange_active_board(&mut self) -> bool {
+        if self.reject_if_read_only("arrange moodboard") {
+            return false;
+        }
+        let (w, h) = self.board_viewport_size();
+        let locked = self.locked_folder_ids_set();
+        let visible_indices: Vec<usize> = self
+            .active_board()
+            .map(|b| {
+                b.items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| !self.board_item_is_locked(it, &locked))
+                    .map(|(idx, _)| idx)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(board) = self.active_board_mut() else {
+            return false;
+        };
+        if visible_indices.is_empty() {
+            return false;
+        }
+        // Partition visible vs locked items: arrange and fit ONLY visible items so locked items
+        // remain completely untouched and leave no gaps or viewport leaks.
+        let mut visible_items: Vec<BoardItem> = visible_indices
+            .iter()
+            .map(|&idx| board.items[idx].clone())
+            .collect();
+        auto_arrange_grid(&mut visible_items, DEFAULT_ITEM_HEIGHT, DEFAULT_GRID_GAP);
+        for (&orig_idx, arranged) in visible_indices.iter().zip(visible_items.iter()) {
+            board.items[orig_idx] = arranged.clone();
+        }
+        let (vx, vy, zoom) = fit_all_viewport(&visible_items, w, h, FIT_PADDING_PT);
+        board.viewport_x = vx;
+        board.viewport_y = vy;
+        board.viewport_zoom = zoom;
+        self.mark_boards_dirty();
+        self.status_toast = Some("Auto-arranged board grid".to_string());
+        true
+    }
+
+    pub fn fit_active_board(&mut self) {
+        let (w, h) = self.board_viewport_size();
+        let locked = self.locked_folder_ids_set();
+        let visible: Vec<BoardItem> = self
+            .active_board()
+            .map(|b| {
+                b.items
+                    .iter()
+                    .filter(|it| !self.board_item_is_locked(it, &locked))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(board) = self.active_board_mut() {
+            let (vx, vy, zoom) = fit_all_viewport(&visible, w, h, FIT_PADDING_PT);
+            board.viewport_x = vx;
+            board.viewport_y = vy;
+            board.viewport_zoom = zoom;
+            self.mark_boards_dirty();
+        }
+    }
+
+    pub fn zoom_active_board_by(&mut self, factor: f32, focus: Option<(f32, f32)>) {
+        let (w, h) = self.board_viewport_size();
+        let pivot = focus.unwrap_or((w * 0.5, h * 0.5));
+        if let Some(board) = self.active_board_mut() {
+            let (vx, vy, zoom) = focal_zoom(
+                board.viewport_x,
+                board.viewport_y,
+                board.viewport_zoom,
+                factor,
+                pivot,
+            );
+            board.viewport_x = vx;
+            board.viewport_y = vy;
+            board.viewport_zoom = zoom;
+            self.mark_boards_dirty();
+        }
+    }
+
+    fn board_viewport_size(&self) -> (f32, f32) {
+        let w = if self.board.canvas_rect[2] > 32.0 {
+            self.board.canvas_rect[2]
+        } else {
+            960.0
+        };
+        let h = if self.board.canvas_rect[3] > 32.0 {
+            self.board.canvas_rect[3]
+        } else {
+            640.0
+        };
+        (w, h)
+    }
+
+    fn build_board_items_for_selection(&self, ids: &[ItemId], start_z: i32) -> Vec<BoardItem> {
+        let locked = self.locked_folder_ids_set();
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let summary = self.store.get_by_id(id).cloned();
+            let folders = summary
+                .as_ref()
+                .map(|s| s.folders.clone())
+                .unwrap_or_default();
+            if !locked.is_empty() && folders.iter().any(|f| locked.contains(f)) {
+                continue;
+            }
+            let eagle_id = self
+                .live_library
+                .as_ref()
+                .and_then(|lib| lib.item_eagle_id(id))
+                .unwrap_or_else(|| id.0.to_string());
+            if !locked.is_empty()
+                && folders.is_empty()
+                && let Some(lib) = &self.live_library
+                && let Some(found) = lib.lookup_board_item(&eagle_id)
+                && found.folders.iter().any(|f| locked.contains(f))
+            {
+                continue;
+            }
+            let (nat_w, nat_h) = summary
+                .as_ref()
+                .map(|s| (s.width, s.height))
+                .unwrap_or((320, 240));
+            let aspect = if nat_w > 0 && nat_h > 0 {
+                (nat_w as f32 / nat_h as f32).clamp(0.2, 5.0)
+            } else {
+                4.0 / 3.0
+            };
+            let height = DEFAULT_ITEM_HEIGHT;
+            let width = (height * aspect).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
+
+            let z_index = start_z + out.len() as i32;
+            out.push(BoardItem {
+                id: fresh_id("bi"),
+                item_id: eagle_id,
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+                z_index,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                note: None,
+            });
+        }
+        out
+    }
+
+    /// Primes metadata & folder memberships ONLY for items belonging to `board_id` in a single
+    /// batched SQLite lookup so opening or refreshing a moodboard never queries items on closed
+    /// boards.
+    fn prime_board_cache(&mut self, board_id: &str) {
+        let missing_refs: Vec<String> = self
+            .board
+            .boards
+            .iter()
+            .find(|b| b.id == board_id)
+            .into_iter()
+            .flat_map(|b| b.items.iter().map(|i| i.item_id.clone()))
+            .filter(|r| !self.board.item_meta_cache.contains_key(r))
+            .collect();
+        self.hydrate_board_item_refs(missing_refs);
+    }
+
+    /// Primes metadata & folder memberships for every item across ALL loaded moodboards in a
+    /// single batched SQLite lookup.
+    #[cfg(test)]
+    pub fn prime_all_boards_cache(&mut self) {
+        let missing_refs: Vec<String> = self
+            .board
+            .boards
+            .iter()
+            .flat_map(|b| b.items.iter().map(|i| i.item_id.clone()))
+            .filter(|r| !self.board.item_meta_cache.contains_key(r))
+            .collect();
+        self.hydrate_board_item_refs(missing_refs);
+    }
+
+    fn hydrate_board_item_refs(&mut self, missing_refs: Vec<String>) {
+        if missing_refs.is_empty() {
+            return;
+        }
+
+        if let Some(lib) = self.live_library.clone() {
+            #[cfg(test)]
+            {
+                self.board.meta_query_count += 1;
+            }
+            let batch = lib.lookup_board_items_batch(&missing_refs);
+            for (item_ref, found) in batch {
+                let swatch = self
+                    .store
+                    .get_by_id(found.id)
+                    .and_then(|s| s.palettes.first().map(|p| (p.r, p.g, p.b)));
+                self.board.item_meta_cache.insert(
+                    item_ref,
+                    ResolvedBoardItem {
+                        local_id: Some(found.id),
+                        name: found.name,
+                        ext: found.ext,
+                        natural_w: found.width,
+                        natural_h: found.height,
+                        folders: found.folders,
+                        media_path: found.path,
+                        swatch,
+                    },
+                );
+            }
+        }
+
+        for item_ref in missing_refs {
+            if self.board.item_meta_cache.contains_key(&item_ref) {
+                continue;
+            }
+            if let Ok(num) = item_ref.parse::<u32>()
+                && let Some(summary) = self.store.get_by_id(ItemId(num))
+            {
+                let path = self
+                    .item_media_paths
+                    .get(&summary.id)
+                    .map(|(p, _)| p.clone());
+                self.board.item_meta_cache.insert(
+                    item_ref,
+                    ResolvedBoardItem {
+                        local_id: Some(summary.id),
+                        name: summary.name.clone(),
+                        ext: summary.ext.clone(),
+                        natural_w: summary.width,
+                        natural_h: summary.height,
+                        folders: summary.folders.clone(),
+                        media_path: path,
+                        swatch: summary.palettes.first().map(|p| (p.r, p.g, p.b)),
+                    },
+                );
+            }
+        }
+    }
+}
+
+// ── Keyboard Shortcuts for Canvas Mode ─────────────────────────────────────────────────────
+
+/// Handles keyboard shortcuts while `ActiveView::Board` is active. Returns `true` when consumed.
+/// Note: `Key::Escape` is handled in the main window Escape chain (so open popovers/editors
+/// always dismiss before board deselection).
+pub fn handle_board_key(state: &mut DesktopState, event: &KeyEvent) -> bool {
+    if state.active_view != ActiveView::Board {
+        return false;
+    }
+    let no_mod = !event.mods.ctrl && !event.mods.cmd && !event.mods.alt;
+    match &event.key {
+        Key::Text(s) if s == " " && no_mod => {
+            state.board.space_panning = true;
+            true
+        }
+        // Always consume Delete/Backspace on the moodboard canvas so it can NEVER fall through
+        // to trash a hidden Grid selection, even when nothing is selected or Read-Only Mode is on.
+        Key::Delete | Key::Backspace if no_mod => {
+            state.remove_selected_board_item();
+            true
+        }
+        Key::Text(s) if no_mod => match s.as_str() {
+            "f" | "F" | "0" => {
+                state.fit_active_board();
+                true
+            }
+            "h" | "H" => state.toggle_selected_board_item_flip_h(),
+            "g" | "G" => state.toggle_selected_board_item_grayscale(),
+            "r" => state.rotate_selected_board_item(90.0),
+            "R" => state.rotate_selected_board_item(-90.0),
+            "]" => {
+                if let Some(id) = state.unlocked_selected_board_item_id() {
+                    state.bring_board_item_to_front(&id)
+                } else {
+                    false
+                }
+            }
+            "[" => state.send_selected_board_item_to_back(),
+            "+" | "=" => {
+                state.zoom_active_board_by(1.25, None);
+                true
+            }
+            "-" | "_" => {
+                state.zoom_active_board_by(0.8, None);
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Releases Space-panning mode when Space comes up.
+pub fn handle_board_key_up(state: &mut DesktopState, event: &KeyEvent) -> bool {
+    if matches!(&event.key, Key::Text(s) if s == " ") && state.board.space_panning {
+        state.board.space_panning = false;
+        return true;
+    }
+    false
+}
+
+// ── Canvas Rendering ───────────────────────────────────────────────────────────────────────
+
+/// Main PureRef-style infinite canvas view rendered inside the desktop workspace when
+/// `state.active_view == ActiveView::Board`.
+pub fn board_canvas_view(
+    state: &DesktopState,
+    theme: &PhoenixTheme,
+    _cx: &mut Cx<DesktopState>,
+) -> El {
+    let Some(board) = state.active_board() else {
+        return empty_no_board_view(theme);
+    };
+
+    let bg = board
+        .background_hex
+        .as_deref()
+        .and_then(parse_hex_color)
+        .unwrap_or_else(|| {
+            if theme.dark {
+                rgba(22, 23, 27, 1.0)
+            } else {
+                rgba(235, 238, 244, 1.0)
+            }
+        });
+
+    let vx = board.viewport_x;
+    let vy = board.viewport_y;
+    let zoom = board
+        .viewport_zoom
+        .clamp(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM);
+
+    let locked_folders = state.locked_folder_ids_set();
+    let mut ordered_indices: Vec<usize> = board
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !state.board_item_is_locked(item, &locked_folders))
+        .map(|(idx, _)| idx)
+        .collect();
+    ordered_indices.sort_by(|&a, &b| {
+        board.items[a]
+            .z_index
+            .cmp(&board.items[b].z_index)
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut canvas = el()
+        .key("board-canvas")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .fill(bg)
+        .clip_soft(0.0)
+        .cursor(if state.board.space_panning {
+            Cursor::Grab
+        } else {
+            Cursor::Default
+        })
+        .pointer_buttons([PointerButton::Middle])
+        .on_layout_tx(|s: &mut DesktopState, rect: [f32; 4], _tx: &mut Tx| {
+            s.board.canvas_rect = rect;
+        })
+        .on_drag(|s: &mut DesktopState, drag: &mut Drag, tx: &mut Tx| {
+            handle_canvas_pan_drag(s, drag, tx);
+        })
+        .on_wheel(|s: &mut DesktopState, ev: WheelEvent, _tx: &mut Tx| {
+            if ev.dy.abs() < 0.01 {
+                return false;
+            }
+            let factor = if ev.precise {
+                (1.0 + ev.dy * 0.004).clamp(0.75, 1.35)
+            } else if ev.dy > 0.0 {
+                1.14
+            } else {
+                1.0 / 1.14
+            };
+            s.zoom_active_board_by(factor, Some((ev.x, ev.y)));
+            true
+        })
+        .on_magnify(|s: &mut DesktopState, ev: MagnifyEvent, _tx: &mut Tx| {
+            let factor = (1.0 + ev.delta).clamp(0.5, 2.0);
+            if (factor - 1.0).abs() < 0.0005 {
+                return true;
+            }
+            s.zoom_active_board_by(factor, Some((ev.x, ev.y)));
+            true
+        });
+
+    if ordered_indices.is_empty() {
+        canvas = canvas.child(empty_board_hint(board, theme));
+    } else {
+        for idx in ordered_indices {
+            let item = &board.items[idx];
+            let selected = state.board.selected_item_id.as_deref() == Some(item.id.as_str());
+            canvas = canvas.child(render_board_item(
+                state, item, vx, vy, zoom, selected, theme,
+            ));
+        }
+    }
+
+    canvas = canvas.child(floating_board_toolbar(state, board, &locked_folders, theme));
+
+    col()
+        .key("board-root")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(canvas)
+}
+
+fn handle_canvas_pan_drag(state: &mut DesktopState, drag: &mut Drag, tx: &mut Tx) {
+    match drag.phase {
+        Phase::Down => {
+            if tx.button() == PointerButton::Primary && !state.board.space_panning {
+                let locked = state.locked_folder_ids_set();
+                let hit_id = state.active_board().and_then(|board| {
+                    let visible: Vec<BoardItem> = board
+                        .items
+                        .iter()
+                        .filter(|it| !state.board_item_is_locked(it, &locked))
+                        .cloned()
+                        .collect();
+                    let (wx, wy) = screen_to_world(
+                        drag.start_x,
+                        drag.start_y,
+                        board.viewport_x,
+                        board.viewport_y,
+                        board.viewport_zoom,
+                    );
+                    hit_test_item(&visible, wx, wy).map(|idx| visible[idx].id.clone())
+                });
+                state.board.selected_item_id = hit_id;
+            }
+            if let Some(board) = state.active_board() {
+                state.board.drag = Some(BoardDrag::Pan {
+                    start_vx: board.viewport_x,
+                    start_vy: board.viewport_y,
+                });
+            }
+        }
+        Phase::Move => {
+            if let Some(BoardDrag::Pan { start_vx, start_vy }) = state.board.drag
+                && let Some(board) = state.active_board_mut()
+            {
+                let z = board.viewport_zoom.max(MIN_VIEWPORT_ZOOM);
+                board.viewport_x = (start_vx - drag.dx / z).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
+                board.viewport_y = (start_vy - drag.dy / z).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
+            }
+        }
+        Phase::Up => {
+            if let Some(BoardDrag::Pan { start_vx, start_vy }) = state.board.drag.take() {
+                if drag.cancelled() {
+                    if let Some(board) = state.active_board_mut() {
+                        board.viewport_x = start_vx;
+                        board.viewport_y = start_vy;
+                    }
+                } else if drag.dx.abs() > 0.5 || drag.dy.abs() > 0.5 {
+                    state.mark_boards_dirty();
+                }
+            }
+        }
+    }
+}
+
+fn render_board_item(
+    state: &DesktopState,
+    item: &BoardItem,
+    vx: f32,
+    vy: f32,
+    zoom: f32,
+    selected: bool,
+    theme: &PhoenixTheme,
+) -> El {
+    let (sx, sy) = world_to_screen(item.x, item.y, vx, vy, zoom);
+    let sw = (item.width * zoom).max(8.0);
+    let sh = (item.height * zoom).max(8.0);
+
+    let meta = state.board.item_meta_cache.get(&item.item_id);
+    // Decode capped tile-sized bitmaps off the UI thread so multi-megapixel board items never
+    // thrash RAM or `GRAYSCALE_CACHE` during smooth 60fps pan/zoom/drag.
+    let pixels = meta.and_then(|m| m.media_path.as_ref()).and_then(|path| {
+        let edit = ItemEdit {
+            flip_h: item.flip_h,
+            ..ItemEdit::default()
+        };
+        let raw = assets::load_edited_tile_async(path, edit, state.waker.clone())?;
+        if item.grayscale {
+            Some(to_grayscale_pixels(&raw))
+        } else {
+            Some(raw)
+        }
+    });
+
+    let item_id_for_drag = item.id.clone();
+    let item_id_for_menu = item.id.clone();
+    let local_id = meta.and_then(|m| m.local_id);
+
+    let mut card = el()
+        .key(format!("board-item-{}", item.id))
+        .absolute(sx, sy)
+        .w(sw)
+        .h(sh)
+        .rotate(item.rotation_deg.to_radians())
+        .opacity(item.opacity.clamp(0.0, 1.0))
+        .radius(4.0)
+        .clip_rounded(4.0)
+        .shadow(
+            if selected { 10.0 } else { 4.0 },
+            if selected { 26.0 } else { 14.0 },
+            rgba(0, 0, 0, if selected { 0.55 } else { 0.36 }),
+        )
+        .border(
+            if selected { 2.0 } else { 1.0 },
+            if selected {
+                theme.accent
+            } else {
+                rgba(255, 255, 255, 0.14)
+            },
+        )
+        .cursor(if state.board.space_panning {
+            Cursor::Grab
+        } else {
+            Cursor::Move
+        })
+        .pointer_buttons([PointerButton::Middle])
+        .instant_changes()
+        .on_drag(move |s: &mut DesktopState, drag: &mut Drag, tx: &mut Tx| {
+            // Middle-mouse drag or Space+drag pans the canvas even when starting over an item.
+            if tx.button() == PointerButton::Middle || s.board.space_panning {
+                handle_canvas_pan_drag(s, drag, tx);
+                return;
+            }
+            match drag.phase {
+                Phase::Down => {
+                    s.board.selected_item_id = Some(item_id_for_drag.clone());
+                    if s.prefs.read_only_mode {
+                        return;
+                    }
+                    s.bring_board_item_to_front(&item_id_for_drag);
+                    if let Some(cur) = s
+                        .active_board()
+                        .and_then(|b| b.items.iter().find(|it| it.id == item_id_for_drag))
+                    {
+                        s.board.drag = Some(BoardDrag::MoveItem {
+                            item_id: item_id_for_drag.clone(),
+                            start_x: cur.x,
+                            start_y: cur.y,
+                        });
+                    }
+                }
+                Phase::Move => {
+                    if s.prefs.read_only_mode {
+                        return;
+                    }
+                    if let Some(BoardDrag::MoveItem {
+                        item_id,
+                        start_x,
+                        start_y,
+                    }) = s.board.drag.clone()
+                        && let Some(board) = s.active_board_mut()
+                    {
+                        let z = board.viewport_zoom.max(MIN_VIEWPORT_ZOOM);
+                        if let Some(it) = board.items.iter_mut().find(|it| it.id == item_id) {
+                            it.x = (start_x + drag.dx / z).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
+                            it.y = (start_y + drag.dy / z).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
+                        }
+                    }
+                }
+                Phase::Up => {
+                    if let Some(BoardDrag::MoveItem {
+                        item_id,
+                        start_x,
+                        start_y,
+                    }) = s.board.drag.take()
+                    {
+                        if drag.cancelled() || s.prefs.read_only_mode {
+                            if let Some(board) = s.active_board_mut()
+                                && let Some(it) = board.items.iter_mut().find(|it| it.id == item_id)
+                            {
+                                it.x = start_x;
+                                it.y = start_y;
+                            }
+                        } else if drag.dx.abs() > 0.5 || drag.dy.abs() > 0.5 {
+                            s.mark_boards_dirty();
+                        }
+                    }
+                }
+            }
+        })
+        .on_double_press(move |s: &mut DesktopState| {
+            if let Some(id) = local_id
+                && s.store.get_by_id(id).is_some()
+            {
+                s.select_single(id);
+                s.viewer_open = true;
+            }
+        })
+        .on_secondary_press(
+            move |s: &mut DesktopState, press: PointerPress, tx: &mut Tx| {
+                s.board.selected_item_id = Some(item_id_for_menu.clone());
+                let (flip_on, gray_on) = s
+                    .active_board()
+                    .and_then(|b| b.items.iter().find(|it| it.id == item_id_for_menu))
+                    .map(|it| (it.flip_h, it.grayscale))
+                    .unwrap_or((false, false));
+                let mut menu = PopupMenu::new()
+                    .item(PopupItem::new("flip", "Flip Horizontal").checked(flip_on))
+                    .item(PopupItem::new("grayscale", "Grayscale").checked(gray_on))
+                    .item(PopupItem::new("rotate-cw", "Rotate 90° CW"))
+                    .item(PopupItem::new("rotate-ccw", "Rotate 90° CCW"))
+                    .separator()
+                    .item(PopupItem::new("front", "Bring to Front"))
+                    .item(PopupItem::new("back", "Send to Back"));
+                if local_id.is_some() {
+                    menu = menu
+                        .separator()
+                        .item(PopupItem::new("open-viewer", "Open in Viewer"));
+                }
+                menu = menu
+                    .separator()
+                    .item(PopupItem::new("remove", "Remove from Board"));
+                let target_id = item_id_for_menu.clone();
+                crate::popup::file_menu(s, tx, menu, press, move |s, picked, _tx| {
+                    let Some(picked) = picked else {
+                        return;
+                    };
+                    s.board.selected_item_id = Some(target_id.clone());
+                    match picked {
+                        "flip" => {
+                            s.toggle_selected_board_item_flip_h();
+                        }
+                        "grayscale" => {
+                            s.toggle_selected_board_item_grayscale();
+                        }
+                        "rotate-cw" => {
+                            s.rotate_selected_board_item(90.0);
+                        }
+                        "rotate-ccw" => {
+                            s.rotate_selected_board_item(-90.0);
+                        }
+                        "front" => {
+                            if !s.reject_if_read_only("reorder moodboard items") {
+                                s.bring_board_item_to_front(&target_id);
+                            }
+                        }
+                        "back" => {
+                            s.send_selected_board_item_to_back();
+                        }
+                        "open-viewer" => {
+                            if let Some(id) = local_id
+                                && s.store.get_by_id(id).is_some()
+                            {
+                                s.select_single(id);
+                                s.viewer_open = true;
+                            }
+                        }
+                        "remove" => {
+                            s.remove_selected_board_item();
+                        }
+                        _ => {}
+                    }
+                });
+            },
+        );
+
+    if let Some(px) = pixels {
+        card = card.pixels_fit(&px, SurfaceFit::Fill);
+    } else {
+        let base_rgb = meta.and_then(|m| m.swatch).unwrap_or((64, 72, 88));
+        let fill = if item.grayscale {
+            let lum = ((u32::from(base_rgb.0) * 54
+                + u32::from(base_rgb.1) * 183
+                + u32::from(base_rgb.2) * 19
+                + 128)
+                >> 8) as u8;
+            rgba(lum, lum, lum, 1.0)
+        } else {
+            rgba(base_rgb.0, base_rgb.1, base_rgb.2, 1.0)
+        };
+        let label = meta
+            .map(|m| m.name.as_str())
+            .unwrap_or(item.item_id.as_str());
+        let subtitle = meta
+            .filter(|m| m.natural_w > 0 && m.natural_h > 0)
+            .map(|m| format!("{} × {}", m.natural_w, m.natural_h))
+            .or_else(|| {
+                meta.map(|m| m.ext.to_ascii_uppercase())
+                    .filter(|e| !e.is_empty())
+            })
+            .unwrap_or_else(|| item.item_id.clone());
+        card = card.fill(fill).child(
+            col()
+                .w_full()
+                .h_full()
+                .padding(10.0)
+                .gap(4.0)
+                .center()
+                .child(
+                    text(label.to_string())
+                        .font(TYPE_BODY_MEDIUM)
+                        .color(rgba(255, 255, 255, 0.92))
+                        .truncate(),
+                )
+                .child(
+                    text(subtitle)
+                        .font(TYPE_MICRO_TABULAR)
+                        .color(rgba(255, 255, 255, 0.62)),
+                ),
+        );
+    }
+
+    if let Some(note) = item.note.as_deref().filter(|n| !n.trim().is_empty()) {
+        card = card.child(
+            el().pin(Some(6.0), None, Some(6.0), Some(6.0))
+                .px(6.0)
+                .py(3.0)
+                .radius(4.0)
+                .fill(rgba(12, 13, 16, 0.72))
+                .child(
+                    text(note.to_string())
+                        .font(TYPE_MICRO)
+                        .color(rgba(255, 255, 255, 0.90))
+                        .truncate(),
+                ),
+        );
+    }
+
+    if selected {
+        for corner in [
+            ResizeCorner::Nw,
+            ResizeCorner::Ne,
+            ResizeCorner::Sw,
+            ResizeCorner::Se,
+        ] {
+            card = card.child(resize_handle(item.id.clone(), corner, sw, sh, theme));
+        }
+    }
+
+    card
+}
+
+fn resize_handle(
+    item_id: String,
+    corner: ResizeCorner,
+    sw: f32,
+    sh: f32,
+    theme: &PhoenixTheme,
+) -> El {
+    let half = HANDLE_SIZE * 0.5;
+    let left = match corner {
+        ResizeCorner::Nw | ResizeCorner::Sw => 2.0,
+        ResizeCorner::Ne | ResizeCorner::Se => (sw - HANDLE_SIZE - 2.0).max(2.0),
+    };
+    let top = match corner {
+        ResizeCorner::Nw | ResizeCorner::Ne => 2.0,
+        ResizeCorner::Sw | ResizeCorner::Se => (sh - HANDLE_SIZE - 2.0).max(2.0),
+    };
+    let key = format!("board-handle-{}-{}", item_id, corner.key_suffix());
+    el().key(key)
+        .absolute(left, top)
+        .size(HANDLE_SIZE, HANDLE_SIZE)
+        .radius(half)
+        .fill(theme.accent)
+        .border(1.5, rgba(255, 255, 255, 0.92))
+        .cursor(corner.cursor())
+        .instant_changes()
+        .on_drag(move |s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
+            if s.prefs.read_only_mode {
+                return;
+            }
+            match drag.phase {
+                Phase::Down => {
+                    if let Some(cur) = s
+                        .active_board()
+                        .and_then(|b| b.items.iter().find(|it| it.id == item_id))
+                    {
+                        s.board.drag = Some(BoardDrag::ResizeItem {
+                            item_id: item_id.clone(),
+                            corner,
+                            start_rect: (cur.x, cur.y, cur.width, cur.height),
+                        });
+                    }
+                }
+                Phase::Move => {
+                    if let Some(BoardDrag::ResizeItem {
+                        item_id: ref drag_id,
+                        corner: drag_corner,
+                        start_rect,
+                    }) = s.board.drag.clone()
+                        && let Some(board) = s.active_board_mut()
+                    {
+                        let z = board.viewport_zoom.max(MIN_VIEWPORT_ZOOM);
+                        let (nx, ny, nw, nh) = apply_corner_resize(
+                            start_rect,
+                            drag_corner,
+                            drag.dx / z,
+                            drag.dy / z,
+                            true,
+                        );
+                        if let Some(it) = board.items.iter_mut().find(|it| it.id == *drag_id) {
+                            it.x = nx;
+                            it.y = ny;
+                            it.width = nw;
+                            it.height = nh;
+                        }
+                    }
+                }
+                Phase::Up => {
+                    if let Some(BoardDrag::ResizeItem {
+                        item_id: drag_id,
+                        start_rect,
+                        ..
+                    }) = s.board.drag.take()
+                    {
+                        if drag.cancelled() {
+                            if let Some(board) = s.active_board_mut()
+                                && let Some(it) = board.items.iter_mut().find(|it| it.id == drag_id)
+                            {
+                                it.x = start_rect.0;
+                                it.y = start_rect.1;
+                                it.width = start_rect.2;
+                                it.height = start_rect.3;
+                            }
+                        } else if drag.dx.abs() > 0.5 || drag.dy.abs() > 0.5 {
+                            s.mark_boards_dirty();
+                        }
+                    }
+                }
+            }
+        })
+}
+
+fn floating_board_toolbar(
+    state: &DesktopState,
+    board: &Moodboard,
+    locked_folders: &[FolderId],
+    theme: &PhoenixTheme,
+) -> El {
+    let selected = state
+        .board
+        .selected_item_id
+        .as_deref()
+        .and_then(|id| board.items.iter().find(|it| it.id == id))
+        .filter(|it| !state.board_item_is_locked(it, locked_folders));
+    let has_visible = board
+        .items
+        .iter()
+        .any(|it| !state.board_item_is_locked(it, locked_folders));
+    let has_sel = selected.is_some();
+    let flip_on = selected.is_some_and(|i| i.flip_h);
+    let gray_on = selected.is_some_and(|i| i.grayscale);
+    let zoom_pct = (board.viewport_zoom * 100.0).round() as u32;
+    let pin_on = state.prefs.always_on_top;
+
+    let bar = row()
+        .key("board-toolbar")
+        .h(38.0)
+        .px(8.0)
+        .gap(4.0)
+        .center_y()
+        .radius(12.0)
+        .continuous_corners()
+        .fill(if theme.dark {
+            rgba(28, 30, 36, 0.90)
+        } else {
+            rgba(255, 255, 255, 0.92)
+        })
+        .backdrop_blur(18.0)
+        .border(
+            1.0,
+            if theme.dark {
+                rgba(255, 255, 255, 0.14)
+            } else {
+                rgba(15, 23, 42, 0.10)
+            },
+        )
+        .shadow(10.0, 28.0, rgba(0, 0, 0, 0.32))
+        .child(tool_button(
+            "board-tool-flip",
+            "Flip Horizontal (H)",
+            &assets::FLIP_H,
+            flip_on,
+            has_sel,
+            theme,
+            |s| {
+                s.toggle_selected_board_item_flip_h();
+            },
+        ))
+        .child(tool_text_button(
+            "board-tool-grayscale",
+            "B&W",
+            "Toggle Grayscale (G)",
+            gray_on,
+            has_sel,
+            theme,
+            |s| {
+                s.toggle_selected_board_item_grayscale();
+            },
+        ))
+        .child(tool_button(
+            "board-tool-rotate",
+            "Rotate 90° (R)",
+            &assets::ROTATE_CW,
+            false,
+            has_sel,
+            theme,
+            |s| {
+                s.rotate_selected_board_item(90.0);
+            },
+        ))
+        .child(tool_button(
+            "board-tool-remove",
+            "Remove from Board (Del — keeps library item)",
+            &assets::TRASH,
+            false,
+            has_sel,
+            theme,
+            |s| {
+                s.remove_selected_board_item();
+            },
+        ))
+        .child(toolbar_divider(theme))
+        .child(tool_button(
+            "board-tool-arrange",
+            "Auto-Arrange Grid",
+            &assets::GRID_LAYOUT,
+            false,
+            has_visible,
+            theme,
+            |s| {
+                s.auto_arrange_active_board();
+            },
+        ))
+        .child(tool_button(
+            "board-tool-zoom-out",
+            "Zoom Out (-)",
+            &assets::MINUS,
+            false,
+            true,
+            theme,
+            |s| s.zoom_active_board_by(0.8, None),
+        ))
+        .child(tool_text_button(
+            "board-tool-zoom-reset",
+            &format!("{zoom_pct}%"),
+            "Fit All (F)",
+            false,
+            true,
+            theme,
+            |s| s.fit_active_board(),
+        ))
+        .child(tool_button(
+            "board-tool-zoom-in",
+            "Zoom In (+)",
+            &assets::PLUS,
+            false,
+            true,
+            theme,
+            |s| s.zoom_active_board_by(1.25, None),
+        ))
+        .child(tool_text_button(
+            "board-tool-fit",
+            "Fit",
+            "Fit All Items (F)",
+            false,
+            has_visible,
+            theme,
+            |s| s.fit_active_board(),
+        ))
+        .child(toolbar_divider(theme))
+        .child(tool_button(
+            "board-tool-always-on-top",
+            if pin_on {
+                "Always on Top: On"
+            } else {
+                "Always on Top"
+            },
+            &PIN_TOP,
+            pin_on,
+            true,
+            theme,
+            |s| {
+                let next = !s.prefs.always_on_top;
+                s.set_always_on_top(next);
+            },
+        ));
+
+    row()
+        .pin(Some(0.0), None, Some(0.0), Some(14.0))
+        .center()
+        .child(bar)
+}
+
+fn toolbar_divider(theme: &PhoenixTheme) -> El {
+    el().w(1.0).h(18.0).mx(2.0).fill(theme.border)
+}
+
+fn tool_button(
+    key: &'static str,
+    tooltip: &str,
+    glyph: &'static rune::Icon,
+    active: bool,
+    enabled: bool,
+    theme: &PhoenixTheme,
+    on_press: fn(&mut DesktopState),
+) -> El {
+    let mut btn = el()
+        .key(key)
+        .size(28.0, 28.0)
+        .radius(ui::RADIUS_CONTROL)
+        .continuous_corners()
+        .center()
+        .role("button")
+        .label(tooltip.to_string())
+        .help(tooltip.to_string())
+        .checked(active)
+        .opacity(if enabled { 1.0 } else { 0.35 })
+        .fill(if active {
+            theme.accent.alpha(0.20)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                theme.accent.alpha(0.55)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(icon(glyph, 14.0).color(if active {
+            theme.accent
+        } else {
+            theme.text_primary
+        }));
+    if enabled {
+        btn = btn
+            .hover_fill(if active {
+                theme.accent.alpha(0.28)
+            } else {
+                theme.hover
+            })
+            .press_scale(0.95)
+            .on_press(on_press);
+    }
+    btn
+}
+
+fn tool_text_button(
+    key: &'static str,
+    label: &str,
+    tooltip: &str,
+    active: bool,
+    enabled: bool,
+    theme: &PhoenixTheme,
+    on_press: fn(&mut DesktopState),
+) -> El {
+    let mut btn = el()
+        .key(key)
+        .h(28.0)
+        .px(8.0)
+        .radius(ui::RADIUS_CONTROL)
+        .continuous_corners()
+        .center()
+        .role("button")
+        .label(tooltip.to_string())
+        .help(tooltip.to_string())
+        .checked(active)
+        .opacity(if enabled { 1.0 } else { 0.35 })
+        .fill(if active {
+            theme.accent.alpha(0.20)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                theme.accent.alpha(0.55)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(
+            text(label.to_string())
+                .font(TYPE_CONTROL_MEDIUM)
+                .color(if active {
+                    theme.accent
+                } else {
+                    theme.text_primary
+                }),
+        );
+    if enabled {
+        btn = btn
+            .hover_fill(if active {
+                theme.accent.alpha(0.28)
+            } else {
+                theme.hover
+            })
+            .press_scale(0.95)
+            .on_press(on_press);
+    }
+    btn
+}
+
+fn empty_board_hint(board: &Moodboard, theme: &PhoenixTheme) -> El {
+    col()
+        .key("board-empty-hint")
+        .w_full()
+        .h_full()
+        .center()
+        .gap(8.0)
+        .child(
+            text(format!("“{}” is empty", board.name))
+                .font(TYPE_BODY_MEDIUM)
+                .color(theme.text_primary),
+        )
+        .child(
+            text("Right-click items in the Grid or Viewer and choose Add to Board…")
+                .font(TYPE_META)
+                .color(theme.text_secondary),
+        )
+}
+
+fn empty_no_board_view(theme: &PhoenixTheme) -> El {
+    col()
+        .key("board-none")
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(10.0)
+        .child(
+            text("No moodboard selected")
+                .font(TYPE_BODY_MEDIUM)
+                .color(theme.text_primary),
+        )
+        .child(
+            el().key("board-create-first")
+                .h(32.0)
+                .px(14.0)
+                .radius(ui::RADIUS_CONTROL)
+                .center()
+                .role("button")
+                .fill(theme.accent)
+                .on_press(|s: &mut DesktopState| {
+                    let ids = s.selection_ids();
+                    s.create_board(None, &ids);
+                })
+                .child(
+                    text("New Moodboard")
+                        .font(TYPE_CONTROL_MEDIUM)
+                        .color(rgba(255, 255, 255, 0.96)),
+                ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use phoenix_core::board::load_boards;
+
+    fn item(id: &str, x: f32, y: f32, w: f32, h: f32, z: i32) -> BoardItem {
+        BoardItem {
+            id: id.to_string(),
+            item_id: format!("EAGLE_{id}"),
+            x,
+            y,
+            width: w,
+            height: h,
+            z_index: z,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn focal_zoom_keeps_world_point_under_cursor_fixed() {
+        let (vx, vy, z) = (-50.0, 25.0, 1.25);
+        let cursor = (320.0, 180.0);
+        let before = screen_to_world(cursor.0, cursor.1, vx, vy, z);
+        let (nvx, nvy, nz) = focal_zoom(vx, vy, z, 2.0, cursor);
+        let after = screen_to_world(cursor.0, cursor.1, nvx, nvy, nz);
+        assert!((nz - 2.5).abs() < 1e-4);
+        assert!((before.0 - after.0).abs() < 1e-3, "{before:?} vs {after:?}");
+        assert!((before.1 - after.1).abs() < 1e-3, "{before:?} vs {after:?}");
+    }
+
+    #[test]
+    fn hit_test_respects_z_order_and_rotation() {
+        let mut a = item("a", 0.0, 0.0, 100.0, 100.0, 1);
+        let b = item("b", 50.0, 50.0, 100.0, 100.0, 5);
+        assert_eq!(hit_test_item(&[a.clone(), b.clone()], 75.0, 75.0), Some(1));
+        assert_eq!(hit_test_item(&[a.clone(), b.clone()], 10.0, 10.0), Some(0));
+        assert_eq!(hit_test_item(&[a.clone(), b], 250.0, 250.0), None);
+
+        // Rotate `a` (200x40 centered at 100, 20) by 90 deg: now spans x in [80..120], y in [-80..120].
+        a.width = 200.0;
+        a.height = 40.0;
+        a.rotation_deg = 90.0;
+        assert_eq!(hit_test_item(&[a.clone()], 100.0, 100.0), Some(0));
+        assert_eq!(hit_test_item(&[a], 10.0, 20.0), None);
+    }
+
+    #[test]
+    fn corner_resize_anchors_opposite_corner_and_preserves_aspect() {
+        let orig = (100.0, 100.0, 200.0, 100.0);
+        let (x, y, w, h) = apply_corner_resize(orig, ResizeCorner::Se, 100.0, 20.0, true);
+        assert!((x - 100.0).abs() < 1e-3);
+        assert!((y - 100.0).abs() < 1e-3);
+        assert!((w - 300.0).abs() < 1e-3);
+        assert!((h - 150.0).abs() < 1e-3);
+
+        // Dragging NW corner anchors SE corner at (300, 200).
+        let (x2, y2, w2, h2) = apply_corner_resize(orig, ResizeCorner::Nw, -100.0, -50.0, true);
+        assert!(((x2 + w2) - 300.0).abs() < 1e-3);
+        assert!(((y2 + h2) - 200.0).abs() < 1e-3);
+        assert!((w2 - 300.0).abs() < 1e-3);
+        assert!((h2 - 150.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn auto_arrange_grid_packs_non_overlapping_rows_and_fits_viewport() {
+        let mut items = vec![
+            item("1", 500.0, -300.0, 400.0, 200.0, 10),
+            item("2", -200.0, 100.0, 200.0, 400.0, 2),
+            item("3", 0.0, 0.0, 300.0, 300.0, 5),
+            item("4", 10.0, 10.0, 600.0, 300.0, 1),
+        ];
+        auto_arrange_grid(&mut items, 200.0, 20.0);
+        // 4 items -> 2 columns x 2 rows.
+        assert!((items[0].x - 0.0).abs() < 1e-3);
+        assert!((items[0].width - 400.0).abs() < 1e-3);
+        assert!((items[1].x - 420.0).abs() < 1e-3);
+        assert!((items[1].width - 100.0).abs() < 1e-3);
+        assert!((items[2].y - 220.0).abs() < 1e-3);
+        assert_eq!(
+            items.iter().map(|i| i.z_index).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+
+        let (vx, vy, zoom) = fit_all_viewport(&items, 1000.0, 800.0, 40.0);
+        assert!(zoom > 0.0 && zoom <= 4.0);
+        for it in &items {
+            let (sx0, sy0) = world_to_screen(it.x, it.y, vx, vy, zoom);
+            let (sx1, sy1) = world_to_screen(it.x + it.width, it.y + it.height, vx, vy, zoom);
+            assert!(sx0 >= 39.0 && sx1 <= 961.0, "x: {sx0}..{sx1}");
+            assert!(sy0 >= 39.0 && sy1 <= 761.0, "y: {sy0}..{sy1}");
+        }
+    }
+
+    #[test]
+    fn desktop_board_crud_merge_and_read_only_and_z_order_normalization() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = DesktopState::default();
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+        let id = state
+            .create_board(Some("Lighting Refs".into()), &[ItemId(1), ItemId(2)])
+            .expect("created");
+        assert_eq!(state.active_view, ActiveView::Board);
+        assert_eq!(state.active_board().unwrap().items.len(), 2);
+
+        // External process (e.g. phoenixd) adds Board B on disk.
+        let daemon_board = Moodboard::new("daemon-b", "Daemon Board", 1_700_000_000_000);
+        upsert_board(dir.path(), daemon_board).expect("daemon write");
+
+        // Clean flush must NOT clobber daemon's board.
+        assert!(state.flush_dirty_boards_save());
+        assert_eq!(load_boards(dir.path()).unwrap().len(), 2);
+
+        // Editing Board A on Desktop merges per-board and preserves Board B!
+        let first_bi = state.active_board().unwrap().items[0].id.clone();
+        state.board.selected_item_id = Some(first_bi.clone());
+        assert!(state.toggle_selected_board_item_flip_h());
+        assert!(state.toggle_selected_board_item_grayscale());
+        assert!(state.flush_dirty_boards_save());
+
+        let reloaded = load_boards(dir.path()).expect("reload boards.json");
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded.iter().any(|b| b.id == "daemon-b"));
+        let a_disk = reloaded.iter().find(|b| b.id == id).unwrap();
+        assert!(a_disk.items[0].flip_h);
+        assert!(a_disk.items[0].grayscale);
+
+        // Extreme z_index values normalize cleanly without overflow.
+        {
+            let b = state.active_board_mut().unwrap();
+            b.items[0].z_index = i32::MIN;
+            b.items[1].z_index = i32::MAX;
+        }
+        assert!(state.bring_board_item_to_front(&first_bi));
+        let zs: Vec<i32> = state
+            .active_board()
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.z_index)
+            .collect();
+        assert_eq!(zs, vec![2, 1]);
+
+        // Read-Only Mode blocks bring_board_item_to_front and mutations.
+        let second_bi = state.active_board().unwrap().items[1].id.clone();
+        state.prefs.read_only_mode = true;
+        assert!(!state.bring_board_item_to_front(&second_bi));
+        assert!(state.create_board(Some("Blocked".into()), &[]).is_none());
+        assert!(!state.delete_board(&id));
+        state.prefs.read_only_mode = false;
+
+        assert!(state.remove_selected_board_item());
+        assert!(state.flush_dirty_boards_save());
+        assert_eq!(
+            load_boards(dir.path())
+                .unwrap()
+                .iter()
+                .find(|b| b.id == id)
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+
+        assert!(state.delete_board(&id));
+        let remaining = load_boards(dir.path()).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "daemon-b");
+    }
+
+    #[test]
+    fn board_canvas_renders_and_toolbar_toggles_work_in_rune() {
+        use rune::{Env, Runtime};
+
+        let mut state = DesktopState::default();
+        let id = state
+            .create_board(Some("Reference Sheet".into()), &[ItemId(1), ItemId(2)])
+            .expect("board");
+        let first_item_id = state.active_board().unwrap().items[0].id.clone();
+        state.board.selected_item_id = Some(first_item_id.clone());
+
+        let mut rt = Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                let theme = PhoenixTheme::from_state(s);
+                board_canvas_view(s, &theme, cx)
+            },
+            (1200.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.presented("board-canvas").is_some());
+        assert!(rt.presented("board-toolbar").is_some());
+        assert!(
+            rt.presented(&format!("board-item-{first_item_id}"))
+                .is_some()
+        );
+        assert!(
+            rt.presented(&format!("board-handle-{first_item_id}-se"))
+                .is_some()
+        );
+
+        let click = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+        };
+
+        click(&mut rt, "board-tool-flip");
+        assert!(rt.state.active_board().unwrap().items[0].flip_h);
+
+        click(&mut rt, "board-tool-grayscale");
+        assert!(rt.state.active_board().unwrap().items[0].grayscale);
+
+        click(&mut rt, "board-tool-rotate");
+        assert!((rt.state.active_board().unwrap().items[0].rotation_deg - 90.0).abs() < 1e-3);
+
+        click(&mut rt, "board-tool-always-on-top");
+        assert!(rt.state.prefs.always_on_top);
+        click(&mut rt, "board-tool-always-on-top");
+        assert!(!rt.state.prefs.always_on_top);
+
+        click(&mut rt, "board-tool-arrange");
+        assert!((rt.state.active_board().unwrap().items[0].rotation_deg - 0.0).abs() < 1e-3);
+
+        click(&mut rt, "board-tool-remove");
+        assert_eq!(rt.state.active_board().unwrap().items.len(), 1);
+        assert_eq!(rt.state.active_board().unwrap().id, id);
+    }
+
+    #[test]
+    fn locked_folder_items_are_hidden_and_untouched_by_auto_arrange_and_selection_ops() {
+        use phoenix_core::{ContentRating, Folder, MediaKind};
+        use phoenix_protocol::ItemSummary;
+        use rune::{Env, Runtime};
+
+        let mut state = DesktopState {
+            folders: vec![
+                Folder {
+                    id: FolderId(1),
+                    eagle_id: None,
+                    parent_id: None,
+                    name: "Public".into(),
+                    description: None,
+                    tags: Vec::new(),
+                    modified_at_ms: 0,
+                    sort_order: 0,
+                    cover_item_id: None,
+                    pinned: false,
+                    unseen_count: 0,
+                    item_count: 1,
+                    eagle_extra_json: None,
+                },
+                Folder {
+                    id: FolderId(2),
+                    eagle_id: None,
+                    parent_id: None,
+                    name: "Vault".into(),
+                    description: None,
+                    tags: Vec::new(),
+                    modified_at_ms: 0,
+                    sort_order: 1,
+                    cover_item_id: None,
+                    pinned: false,
+                    unseen_count: 0,
+                    item_count: 1,
+                    eagle_extra_json: Some(r#"{"password":"vault-hash"}"#.into()),
+                },
+            ],
+            ..DesktopState::default()
+        };
+        let summary = |id: u32, folder: FolderId| ItemSummary {
+            id: ItemId(id),
+            name: format!("item-{id}"),
+            ext: "png".into(),
+            kind: MediaKind::Image,
+            size_bytes: 100,
+            width: 200,
+            height: 200,
+            duration_ms: None,
+            created_at_ms: 0,
+            rating: 0,
+            content_rating: ContentRating::Safe,
+            favourite: false,
+            seen: false,
+            folders: vec![folder],
+            thumbhash: None,
+            palettes: Vec::new(),
+        };
+        state.set_window_items(vec![summary(1, FolderId(1)), summary(2, FolderId(2))]);
+        let mut board = Moodboard::new("b-lock", "Mixed", 0);
+        board.items = vec![
+            BoardItem {
+                id: "bi-pub".into(),
+                item_id: "1".into(),
+                x: 500.0,
+                y: 400.0,
+                width: 200.0,
+                height: 200.0,
+                z_index: 1,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                note: None,
+            },
+            BoardItem {
+                id: "bi-vlt".into(),
+                item_id: "2".into(),
+                x: 9999.0,
+                y: 8888.0,
+                width: 200.0,
+                height: 200.0,
+                z_index: 2,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 45.0,
+                opacity: 1.0,
+                note: None,
+            },
+        ];
+        state.board.boards = vec![board];
+        state.open_board("b-lock");
+        assert_eq!(state.visible_board_item_count(), 1);
+
+        // Selection mutations against a locked item must fail and clear selection.
+        state.board.selected_item_id = Some("bi-vlt".into());
+        assert!(!state.toggle_selected_board_item_flip_h());
+        assert_eq!(state.board.selected_item_id, None);
+        state.board.selected_item_id = Some("bi-vlt".into());
+        assert!(!state.remove_selected_board_item());
+        assert_eq!(state.active_board().unwrap().items.len(), 2);
+
+        // Auto-arrange rearranges ONLY visible items and leaves locked item untouched.
+        assert!(state.auto_arrange_active_board());
+        let b = state.active_board().unwrap();
+        assert!((b.items[0].x - 0.0).abs() < 1e-3);
+        assert!((b.items[1].x - 9999.0).abs() < 1e-3);
+        assert!((b.items[1].rotation_deg - 45.0).abs() < 1e-3);
+
+        let mut rt = Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                let theme = PhoenixTheme::from_state(s);
+                board_canvas_view(s, &theme, cx)
+            },
+            (1000.0, 700.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("board-item-bi-pub").is_some());
+        assert!(
+            rt.presented("board-item-bi-vlt").is_none(),
+            "locked folder item must never render on the board"
+        );
+
+        assert!(rt.state.try_unlock_folder(FolderId(2), "vault-hash"));
+        assert_eq!(rt.state.visible_board_item_count(), 2);
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("board-item-bi-vlt").is_some());
+    }
+
+    #[test]
+    fn opening_a_board_leaves_the_tag_group_filter() {
+        let mut state = DesktopState::default();
+        state.board.boards = vec![Moodboard::new("b-1", "Board", 1)];
+        state.active_tag_group = Some(phoenix_core::TagGroupId(3));
+        state.open_board("b-1");
+        assert_eq!(state.active_view, ActiveView::Board);
+        assert_eq!(state.active_tag_group, None);
+    }
+
+    #[test]
+    fn moodboard_meta_cache_is_lazy_on_grid_refreshes_and_purges_on_mutations_and_locks() {
+        use phoenix_core::board::upsert_board;
+        use phoenix_core::{Folder, FolderId};
+        use std::sync::Arc;
+
+        let (lib, dir) = crate::library::tests::seeded_library("moodboard-lazy");
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut state = DesktopState {
+            live_library: Some(Arc::new(lib)),
+            folders: boot.folders,
+            folder_meta: boot.folder_meta,
+            total_items: boot.total_items,
+            ..DesktopState::default()
+        };
+
+        // Create two boards referencing different items persisted in `<data_dir>/boards.json`.
+        let data_dir = state.boards_data_dir().expect("boards data dir");
+        let mut board_a = Moodboard::new("b-a", "Board A", 1);
+        board_a.items.push(BoardItem {
+            id: "bi-a1".into(),
+            item_id: "1".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            z_index: 1,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: None,
+        });
+        let mut board_b = Moodboard::new("b-b", "Board B", 2);
+        board_b.items.push(BoardItem {
+            id: "bi-b1".into(),
+            item_id: "2".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            z_index: 1,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: None,
+        });
+        upsert_board(&data_dir, board_a).expect("save board A");
+        upsert_board(&data_dir, board_b).expect("save board B");
+
+        // 1. Loading boards while on Grid view MUST NOT query SQLite for moodboard metadata.
+        state.active_view = ActiveView::AllItems;
+        state.load_boards_from_library();
+        assert_eq!(state.board.boards.len(), 2);
+        assert_eq!(
+            state.board.meta_query_count, 0,
+            "loading boards on Grid view must not eagerly query SQLite"
+        );
+        assert!(state.board.item_meta_cache.is_empty());
+
+        // 2. Read-only grid refreshes (search, sort, filter, folder click) MUST NOT query SQLite
+        // for moodboard metadata.
+        state.search_query = "item1".into();
+        state.refresh_live_query();
+        state.search_query.clear();
+        state.sort_dir = phoenix_core::SortDir::Asc;
+        state.refresh_live_query();
+        state.active_folder = Some(FolderId(1));
+        state.active_view = ActiveView::SetDetail;
+        state.refresh_live_query();
+        assert_eq!(
+            state.board.meta_query_count, 0,
+            "read-only refresh_live_query calls on Grid view must not query moodboard metadata"
+        );
+
+        // 3. Opening Board A hydrates ONLY Board A's items (1 SQLite batch query).
+        state.open_board("b-a");
+        assert_eq!(state.active_view, ActiveView::Board);
+        assert_eq!(state.board.meta_query_count, 1);
+        assert!(state.board.item_meta_cache.contains_key("1"));
+        assert!(
+            !state.board.item_meta_cache.contains_key("2"),
+            "opening Board A must not hydrate closed Board B's items"
+        );
+
+        // 4. Switching back to Grid and doing read-only refreshes MUST NOT clear or re-query
+        // Board A's metadata, and reopening Board A reuses the warm cache with 0 new queries.
+        state.active_view = ActiveView::AllItems;
+        state.search_query = "item2".into();
+        state.refresh_live_query();
+        state.search_query.clear();
+        state.refresh_live_query();
+        assert_eq!(state.board.meta_query_count, 1);
+        assert!(
+            state.board.item_meta_cache.contains_key("1"),
+            "read-only grid refresh must not clear moodboard metadata cache"
+        );
+        state.open_board("b-a");
+        assert_eq!(
+            state.board.meta_query_count, 1,
+            "reopening unchanged Board A should hit warm cache without re-querying SQLite"
+        );
+
+        // 5. While on Grid view, a real library mutation (touch_folder_tree / refresh_counts)
+        // purges cached entries immediately WITHOUT querying SQLite until a board is opened.
+        state.active_view = ActiveView::AllItems;
+        state.touch_folder_tree();
+        assert!(
+            state.board.item_meta_cache.is_empty(),
+            "mutation must clear stale moodboard metadata immediately"
+        );
+        assert_eq!(
+            state.board.meta_query_count, 1,
+            "mutation on Grid view must defer moodboard SQLite hydration until Board view opens"
+        );
+        state.open_board("b-a");
+        assert_eq!(
+            state.board.meta_query_count, 2,
+            "opening Board A after a mutation must re-hydrate fresh metadata"
+        );
+
+        // 6. App lock immediately purges moodboard metadata from memory so locked items never
+        // linger in RAM.
+        state.engage_lock_for_tests();
+        assert!(
+            state.board.item_meta_cache.is_empty(),
+            "app lock must immediately purge cached moodboard metadata"
+        );
+
+        // 7. Folder relock while on Grid view purges immediately without querying SQLite; while
+        // on Board view it re-hydrates the active board cleanly.
+        state.folders.push(Folder {
+            id: FolderId(99),
+            eagle_id: None,
+            parent_id: None,
+            name: "Vault".into(),
+            description: None,
+            tags: Vec::new(),
+            modified_at_ms: 0,
+            sort_order: 99,
+            cover_item_id: None,
+            pinned: false,
+            unseen_count: 0,
+            item_count: 0,
+            eagle_extra_json: Some(r#"{"password":"vault-pw"}"#.into()),
+        });
+        state.touch_folder_tree();
+        assert!(state.try_unlock_folder(FolderId(99), "vault-pw"));
+        state.open_board("b-a");
+        let queries_before_relock = state.board.meta_query_count;
+        state.active_view = ActiveView::AllItems;
+        state.lock_folder_again(FolderId(99));
+        assert!(
+            state.board.item_meta_cache.is_empty(),
+            "folder relock must immediately purge moodboard metadata"
+        );
+        assert_eq!(
+            state.board.meta_query_count, queries_before_relock,
+            "folder relock on Grid view must not re-query moodboard metadata"
+        );
+
+        // 8. Item renames (`Edit::Name` and `exec_names`) invalidate cached moodboard item
+        // metadata immediately on Board view and lazily (0 SQLite queries) on Grid view.
+        state.open_board("b-a");
+        assert_eq!(
+            state
+                .board
+                .item_meta_cache
+                .get("1")
+                .map(|m| m.name.as_str()),
+            Some("item1")
+        );
+        state.active_view = ActiveView::AllItems;
+        let queries_before_rename = state.board.meta_query_count;
+        assert!(state.exec_edit(&crate::undo::Edit::Name(ItemId(1), "Renamed One".into())));
+        assert!(
+            state.board.item_meta_cache.is_empty(),
+            "Edit::Name must invalidate stale moodboard item metadata"
+        );
+        assert_eq!(
+            state.board.meta_query_count, queries_before_rename,
+            "Edit::Name on Grid view must defer hydration until Board view opens"
+        );
+        state.open_board("b-a");
+        assert_eq!(
+            state
+                .board
+                .item_meta_cache
+                .get("1")
+                .map(|m| m.name.as_str()),
+            Some("Renamed One"),
+            "opening Board A after Edit::Name must reflect the renamed item"
+        );
+        assert_eq!(state.board.meta_query_count, queries_before_rename + 1);
+
+        // Batch rename (`exec_names`) also invalidates cached metadata when `written > 0`.
+        let batch_pairs = [(ItemId(1), "Batch Renamed One".to_string())];
+        let _ = state.exec_names(&batch_pairs, |lib| {
+            let res = lib.set_name(ItemId(1), "Batch Renamed One");
+            (usize::from(res.is_ok()), res)
+        });
+        assert_eq!(
+            state
+                .board
+                .item_meta_cache
+                .get("1")
+                .map(|m| m.name.as_str()),
+            Some("Batch Renamed One"),
+            "exec_names on open Board view must refresh renamed item metadata"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closed_board_sidebar_counts_reflect_public_items_with_locked_folders_and_stay_lazy() {
+        use phoenix_core::FolderId;
+        use phoenix_core::board::upsert_board;
+        use std::sync::Arc;
+
+        let (lib, dir) = crate::library::tests::seeded_library("moodboard-locked-counts");
+        // In `seeded_library`: Folder 1 (Root) contains item 1 (`EAGLE00000001`);
+        // Folder 2 (A) is ancestor of Folder 3 (B) which contains item 2 (`EAGLE00000002`).
+        // Protecting Folder 2 locks Folder 2 and descendant Folder 3 while Folder 1 stays public.
+        {
+            let db = phoenix_db::PhoenixDb::open(dir.join("phoenix.db")).expect("open seeded db");
+            db.conn()
+                .execute(
+                    "UPDATE folders SET eagle_extra_json = '{\"password\":\"vault-secret\"}' WHERE id = 2",
+                    [],
+                )
+                .expect("protect folder 2");
+        }
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut state = DesktopState {
+            live_library: Some(Arc::new(lib)),
+            folders: boot.folders,
+            folder_meta: boot.folder_meta,
+            total_items: boot.total_items,
+            ..DesktopState::default()
+        };
+        state.touch_folder_tree();
+        assert!(state.is_folder_locked(FolderId(2)));
+        assert!(state.is_folder_locked(FolderId(3)));
+        assert!(!state.is_folder_locked(FolderId(1)));
+
+        let pub_id: u32 = 1;
+        let data_dir = state.boards_data_dir().expect("boards data dir");
+        let mut closed_board = Moodboard::new("b-closed", "Closed Mixed", 1);
+        closed_board.items.push(BoardItem {
+            id: "bi-pub".into(),
+            item_id: "EAGLE00000001".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            z_index: 1,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: None,
+        });
+        closed_board.items.push(BoardItem {
+            id: "bi-locked".into(),
+            item_id: "2".into(),
+            x: 240.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            z_index: 2,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: None,
+        });
+        upsert_board(&data_dir, closed_board).expect("save closed board");
+
+        // 1. Load boards while on Grid view: closed board's sidebar count MUST be 1 (not 0!),
+        // hiding the locked item without hydrating `item_meta_cache` or probing disk.
+        state.active_view = ActiveView::AllItems;
+        state.load_boards_from_library();
+        assert_eq!(state.board.meta_query_count, 0);
+        assert!(state.board.item_meta_cache.is_empty());
+        assert_eq!(
+            state.visible_items_in_board(&state.board.boards[0]),
+            1,
+            "closed board must report exact public-item count when locked folders exist"
+        );
+
+        // 2. Read-only grid refreshes MUST NOT re-query either `item_meta_cache` or
+        // `visible_count_cache`.
+        let count_queries_before = state.board.count_query_count;
+        state.search_query = "item".into();
+        state.refresh_live_query();
+        state.search_query.clear();
+        state.refresh_live_query();
+        assert_eq!(state.board.meta_query_count, 0);
+        assert_eq!(
+            state.board.count_query_count, count_queries_before,
+            "read-only refresh_live_query must not re-query board visible counts"
+        );
+        assert_eq!(state.visible_items_in_board(&state.board.boards[0]), 1);
+
+        // 3. Unlocking Folder 2 updates the closed board's sidebar count to 2; relocking returns
+        // it to 1, still without hydrating `item_meta_cache`.
+        assert!(state.try_unlock_folder(FolderId(2), "vault-secret"));
+        assert_eq!(state.visible_items_in_board(&state.board.boards[0]), 2);
+        assert_eq!(state.board.meta_query_count, 0);
+        state.lock_folder_again(FolderId(2));
+        assert_eq!(state.visible_items_in_board(&state.board.boards[0]), 1);
+        assert_eq!(state.board.meta_query_count, 0);
+
+        // 4. Error paths in `add_items_to_board` and `create_board` (unwritable data dir) MUST
+        // NOT pollute `item_meta_cache` with closed-board or locked-item metadata.
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        state.board.data_dir_override = Some(blocker);
+        assert_eq!(state.add_items_to_board("b-closed", &[ItemId(pub_id)]), 0);
+        assert!(
+            state.board.item_meta_cache.is_empty(),
+            "failed add_items_to_board must not leave closed-board metadata in item_meta_cache"
+        );
+        assert!(
+            state
+                .create_board(Some("FailBoard".into()), &[ItemId(pub_id)])
+                .is_none()
+        );
+        assert!(
+            state.board.item_meta_cache.is_empty(),
+            "failed create_board must not leave metadata in item_meta_cache"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
