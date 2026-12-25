@@ -1,0 +1,36 @@
+# Getting Started with Suzaku
+
+Suzaku (朱雀, Japanese for phoenix) is a local-first media organizer, high-speed viewer, and visual library written in Rust. Everything stays on your drives with zero accounts and zero telemetry.
+
+## 1. Install
+
+Download the latest build for your platform from [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest):
+
+- **macOS (Apple Silicon, 13+):** Open the `.dmg` and drag **Suzaku.app** into Applications.
+- **Windows (x64):** Extract the portable `.zip` (`suzaku.exe`, `suzakud.exe`, and `suzaku-cli.exe` must stay in the same folder).
+- **Linux (x64):** Extract the `.tar.gz` (`suzaku`, `suzakud`, and `suzaku-cli` in the same folder).
+
+For optimal video thumbnailing and metadata probing, ensure `ffmpeg` and `ffprobe` are available on your `PATH`.
+
+## 2. Create a Library or Adopt an Existing Eagle `.library`
+
+- **New library:** Launch Suzaku and choose **New Library**, or drag folders straight onto the window.
+- **Adopt an Eagle library (non-destructive):** Choose **Import from Another App… → Eagle** and select your `.library` directory. Suzaku leaves all existing originals and Eagle files untouched and writes its own data under `<library>/suzaku/`.
+- **Import folders:** Open any destination folder and drag directories onto the grid. Nested folder hierarchies and empty folders are preserved, and matching sibling folders are reused. Batch imports up to 20,000 files can be undone in one step.
+
+## 3. Organizing & Viewing Media
+
+Suzaku is built for daily media browsing and fast triage:
+
+- **Layouts:** Switch between **Justified**, **Grid**, **Masonry**, and **List** views, and resize thumbnails smoothly with the header zoom slider.
+- **Full-bleed Viewer:** Press `Space` or double-click any item to inspect images, animated GIF/WebP, HEIC/AVIF, Camera RAW previews, PSD composites, SVG, PDF, 3D models (`GLB`/`OBJ`/`STL`), fonts, audio, and video.
+- **Video Study:** Adjust playback speed, loop A–B segments, step frame by frame, and take timestamped notes. See [Video player controls](../design/video-player.md).
+- **Non-destructive Edits:** Crop, rotate, and flip without modifying originals; export edited copies with preserved ICC profiles and orientation-normalized EXIF.
+- **Compare & Moodboards:** Select two items for side-by-side comparison, or open **Boards** to arrange spatial reference moodboards alongside your main library.
+- **Originals & Trash:** Right-click any item for **Open in Default App**, **Open In…**, **Show in Finder / Explorer / Folder**, or undoable **Move to Trash**.
+
+## Next Steps
+
+- [Large Libraries, Storage & Eagle Sync](large-libraries-and-storage.md)
+- [AI Capabilities, Auto-Tagging & Search](ai-and-search.md)
+- [Mobile Companion & Browser Extensions](mobile-and-extensions.md)

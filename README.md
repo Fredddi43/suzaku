@@ -8,8 +8,8 @@
 
 # Suzaku
 
-**Local-first, GPU-accelerated visual library for artists, designers, and collectors.**<br>
-Built in Rust for 1.5M+ file libraries — with non-destructive Eagle `.library` adoption, native iOS & Android companion apps, and an MV3 browser clipper.
+**Fast, local-first media organizer, viewer, and visual library built in Rust.**<br>
+Created primarily to keep massive media collections (**1M+ files**) instant and fluid while adding better local-first AI capabilities — with non-destructive Eagle `.library` compatibility, native iOS & Android companion apps, and an MV3 browser clipper.
 
 [![CI](https://github.com/Fredddi43/suzaku/actions/workflows/ci.yml/badge.svg)](https://github.com/Fredddi43/suzaku/actions/workflows/ci.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
@@ -18,7 +18,7 @@ Built in Rust for 1.5M+ file libraries — with non-destructive Eagle `.library`
 [![GitHub Stars](https://img.shields.io/github/stars/Fredddi43/suzaku?style=flat)](https://github.com/Fredddi43/suzaku/stargazers)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-DEA584.svg)](Cargo.toml)
 
-[Website](https://fredddi43.github.io/suzaku/) · [Downloads](#downloads) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Plugin Registry](registry/README.md) · [Contributing](CONTRIBUTING.md)
+[Website](https://fredddi43.github.io/suzaku/) · [Downloads](#downloads) · [Docs & Guides](#documentation) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Plugin Registry](registry/README.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -28,12 +28,15 @@ Built in Rust for 1.5M+ file libraries — with non-destructive Eagle `.library`
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/suzaku-desktop-dark.webp">
     <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/suzaku-desktop-light.webp">
-    <img alt="Suzaku Desktop browsing a studio reference library" src="docs/screenshots/suzaku-desktop-dark.webp" width="100%">
+    <img alt="Suzaku Desktop browsing a large media library" src="docs/screenshots/suzaku-desktop-dark.webp" width="100%">
   </picture>
 </p>
 
 <details>
-<summary><strong>Preview: Suzaku Mobile Companion (iOS & Android)</strong></summary>
+<summary><strong>More Screenshots: Full-Bleed Media Viewer & Mobile Companion (iOS & Android)</strong></summary>
+<p align="center">
+  <img alt="Suzaku Desktop full-bleed media viewer and inspector" src="docs/screenshots/suzaku-desktop-viewer.webp" width="100%">
+</p>
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/suzaku-mobile-dark.webp">
@@ -42,6 +45,15 @@ Built in Rust for 1.5M+ file libraries — with non-destructive Eagle `.library`
   </picture>
 </p>
 </details>
+
+---
+
+## Why Suzaku?
+
+Suzaku (朱雀, Japanese for phoenix) was built primarily as a **daily media organizer and high-speed viewer** to solve two problems that hit existing media managers:
+
+1. **Performance on large libraries:** Electron-based managers slow down, burn gigabytes of RAM, and stall on folder switches once a library grows past tens of thousands of files. Suzaku is written in native **Rust** with a GPU-accelerated UI (Metal / DirectX 12 / Vulkan), **SQLite WAL with covering indexes**, and **in-RAM Roaring bitmaps**, keeping 1M+ file collections responsive from launch to scrolling and filtering.
+2. **Better local-first AI capabilities:** Run local **WD v3 ONNX auto-tagging** (via plugin), **local vision image descriptions**, and a tool-calling **AI Library Assistant** with reviewable ChangeSets and one-click Undo — backed by local `llama.cpp` / Ollama / LM Studio or 20+ bring-your-own providers, with API keys kept in your OS keychain and zero cloud lock-in.
 
 ---
 
@@ -67,7 +79,7 @@ Suzaku is **local-first with zero accounts, zero cloud lock-in, and zero telemet
 
 ---
 
-## Why Suzaku?
+### Comparison
 
 | Capability | Suzaku | Eagle | PureRef | Cloud DAMs |
 | --- | :---: | :---: | :---: | :---: |
@@ -211,7 +223,16 @@ The Rust crates retain their internal `phoenix-*` package names while shipping u
 | **Browser Extension** | `extensions/browser/` | Zero-dependency Manifest V3 **Suzaku Clipper** for Chrome, Edge, Firefox, and Safari |
 | **macOS Safari Extension** | `extensions/safari-macos/` | Free standalone Mac App Store **Suzaku Clipper for Safari** wrapper + extension |
 
-### Additional Documentation
+## Documentation
+
+### User Guides
+
+- [**Getting Started**](docs/guides/getting-started.md) — Installing Suzaku, creating or adopting Eagle libraries, importing folders, media viewer, and editing
+- [**Large Libraries, Performance & Storage**](docs/guides/large-libraries-and-storage.md) — Scaling to 1M+ files, SSD working databases with portable snapshots, and Eagle outgoing sync
+- [**AI Capabilities, Auto-Tagging & Search**](docs/guides/ai-and-search.md) — Local `llama.cpp`/Ollama/LM Studio & BYOK models, reviewable AI Assistant with Undo, vision descriptions, WD v3 ONNX auto-tagging plugin, and multi-facet search
+- [**Mobile Companion & Browser Extensions**](docs/guides/mobile-and-extensions.md) — iOS/Android QR pairing over LAN/Tailscale, offline pinning, and Chrome/Edge/Firefox/Safari clippers
+
+### Architecture & Technical Specs
 
 - [Library storage, folder imports, and Eagle sync](docs/design/library-storage-and-eagle-sync.md)
 - [Library HTTP & MCP API](docs/design/library-api.md)
