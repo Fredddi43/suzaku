@@ -36,7 +36,7 @@ socket2 = "0.6"
 if-addrs = "0.16"
 getrandom = "0.2"
 image.workspace = true
-mdns-sd = { version = "0.17", default-features = false }
+mdns-sd = { version = "0.23", default-features = false }
 tempfile.workspace = true
 postcard.workspace = true
 roaring.workspace = true
