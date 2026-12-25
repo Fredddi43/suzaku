@@ -216,40 +216,7 @@ Check these against the [inclusion policy](https://izzyondroid.org/docs/general/
 
 ---
 
-## 5. Cloudflare Pages Mirror — *Waiting for an Account*
-
-[`.github/workflows/cloudflare-pages.yml`](../../.github/workflows/cloudflare-pages.yml) publishes a second copy of the website. It runs on the same pushes to `main` as GitHub Pages, and both build the site with [`scripts/build_site.sh`](../../scripts/build_site.sh). Nothing is deployed until the setup below is done. Until then a run builds and checks the site and ends with a notice.
-
-- **GitHub Pages stays the main address.** AltStore, SideStore and Obtainium links keep using `https://fredddi43.github.io/suzaku/`. The pages on both hosts name that address as canonical, so search engines treat the mirror as a copy.
-- **Only `main` is deployed.** A manual run on another branch builds and checks the site, then stops.
-- **Half a configuration fails.** If just one of the two secrets is set, the run stops with an error.
-- **While the repository is private,** pushes are skipped, as they are for GitHub Pages. A manual run still works, and on `main` it deploys publicly once the secrets exist.
-
-### One-Time Setup
-
-1. **Create the Pages project** as Direct Upload, not connected to Git. Cloudflare can't switch a project between the two later. On your own computer:
-
-   ```bash
-   npx wrangler@4.176.0 login
-   npx wrangler@4.176.0 pages project create suzaku --production-branch main
-   ```
-
-   The project name can be anything that is still free. The command prints the public `pages.dev` address.
-2. **Create an API token** in the Cloudflare dashboard: **API Tokens → Create Token → Custom Token → Get started**. Give it one permission, **Account → Cloudflare Pages → Edit**, and limit it to the account that holds the project.
-3. **Copy the account ID** from the Cloudflare dashboard. `npx wrangler@4.176.0 whoami` also shows it.
-4. **Add both to GitHub** under **Settings → Environments** (some GitHub plans offer environments only for public repositories). Open `cloudflare-pages`, or create it if no run on `main` has made it yet. Set **Deployment branches and tags** to the `main` branch only, and add these environment secrets:
-   - `CLOUDFLARE_API_TOKEN`
-   - `CLOUDFLARE_ACCOUNT_ID`
-
-   Repository secrets with the same names also work, but then a workflow edited on another branch could read them.
-5. **Set the project name** if it isn't `suzaku`: add the repository variable `CLOUDFLARE_PAGES_PROJECT` under **Settings → Secrets and variables → Actions → Variables**.
-6. **Test it** with **Actions → Cloudflare Pages → Run workflow** on `main`, then open the `pages.dev` address.
-
-Wrangler and its dependencies are pinned in [`.github/cloudflare-pages/package-lock.json`](../../.github/cloudflare-pages/package-lock.json). Dependabot proposes updates monthly.
-
----
-
-## 6. macOS Developer ID (Signed and Notarized `.dmg`) — *Wired, waiting on a certificate*
+## 5. macOS Developer ID (Signed and Notarized `.dmg`) — *Wired, waiting on a certificate*
 
 `release.yml` packs `suzaku`, `suzakud` and `suzaku-cli` into `Suzaku.app` (`jp.lipphardt.suzaku`, macOS 13 or newer, Apple Silicon) and a disk image with [`scripts/package_macos.sh`](../../scripts/package_macos.sh).
 

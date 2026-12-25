@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Assemble the static website, the AltStore source and the Obtainium config into one directory.
-# pages.yml (GitHub Pages) and cloudflare-pages.yml (mirror) both deploy this output.
+# pages.yml (GitHub Pages) deploys this output.
 #
 # Usage: scripts/build_site.sh [output-dir-name]   (default: _site; replaced if it exists)
 set -euo pipefail
