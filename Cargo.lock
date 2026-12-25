@@ -3792,7 +3792,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "crc32fast",
  "flate2",
@@ -3911,7 +3911,7 @@ dependencies = [
 name = "phoenix-remote"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "phoenix-core",
  "phoenix-protocol",
@@ -3950,7 +3950,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "brotli-decompressor",
  "clap",
