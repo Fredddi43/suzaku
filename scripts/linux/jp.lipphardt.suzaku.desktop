@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Suzaku
+GenericName=Media Organizer
+Comment=Organize, search and view local media libraries
+Icon=jp.lipphardt.suzaku
+Exec=suzaku %u
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+MimeType=x-scheme-handler/suzaku;
+Keywords=Images;Video;Library;Photos;Moodboard;
+StartupNotify=true

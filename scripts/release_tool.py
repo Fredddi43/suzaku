@@ -45,6 +45,14 @@ MACOS_URL_SCHEME = "suzaku"
 
 LINUX_ARCHIVE = "suzaku-linux-x86_64.tar.gz"
 LINUX_ARM_ARCHIVE = "suzaku-linux-aarch64.tar.gz"
+LINUX_APPIMAGES = ("suzaku-linux-x86_64.AppImage", "suzaku-linux-aarch64.AppImage")
+LINUX_PACKAGES = (
+    LINUX_ARCHIVE, LINUX_ARM_ARCHIVE, *LINUX_APPIMAGES,
+    "suzaku-cli-linux-x86_64.tar.gz", "suzaku-cli-linux-aarch64.tar.gz",
+    "suzaku-linux-amd64.deb", "suzaku-linux-arm64.deb",
+    "suzaku-linux-x86_64.flatpak", "suzaku-linux-aarch64.flatpak",
+    "suzaku-linux-repositories.tar.gz",
+)
 WINDOWS_ARCHIVE = "suzaku-windows-x86_64.zip"
 WINDOWS_INSTALLER = "suzaku-windows-x86_64.msi"
 MACOS_ARCHIVE = "suzaku-macos-aarch64.tar.gz"
@@ -295,7 +303,7 @@ def expected_files(version: str, targets: set[str], notarized: bool, android_sig
     files: list[str] = []
     if "desktop" in targets:
         files += [dmg_name(version, notarized), MACOS_ARCHIVE, WINDOWS_INSTALLER, WINDOWS_ARCHIVE,
-                  LINUX_ARCHIVE, LINUX_ARM_ARCHIVE]
+                  *LINUX_PACKAGES]
     if "ios" in targets:
         files.append(f"Suzaku-{version}.ipa")
     if "android" in targets and android_signed:
@@ -326,7 +334,12 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
         notice = ("Both Windows packages are code-signed." if windows_signed else
                   "The Windows packages are **not code-signed**. Windows may show an unknown publisher warning.")
         lines.append(f"  {notice} [Code signing policy](https://github.com/Fredddi43/suzaku/blob/main/docs/release/code-signing-policy.md)")
-        lines.append(f"- **Linux** (glibc 2.35 or newer) · `{LINUX_ARCHIVE}` for x64 or `{LINUX_ARM_ARCHIVE}` for ARM64.")
+        lines.append(
+            "- **Linux** (x64 and ARM64) · [Install via Flatpak](https://fredddi43.github.io/suzaku/suzaku.flatpakref) "
+            "or [set up APT](https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md#linux). "
+            "The AppImage, Debian packages, desktop archives and CLI downloads require glibc 2.35 or newer. "
+            "Choose x86_64 / amd64 for Intel and AMD, or aarch64 / arm64 for ARM."
+        )
     if "ios" in targets:
         lines.append(
             f"- **iPhone and iPad:** `Suzaku-{version}.ipa`, for Feather, SideStore or AltStore Classic. Sign it in your installer. "
@@ -338,7 +351,7 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
         lines.append("- **Suzaku Clipper** · `suzaku-clipper-chrome.zip` for Chrome and Edge, "
                      "`suzaku-clipper-firefox.zip` for Firefox. The Firefox archive is unsigned.")
     if "desktop" in targets:
-        lines += ["", "Desktop builds check GitHub daily and install verified updates on quit. "
+        lines += ["", "Direct desktop downloads check GitHub daily and install verified updates on quit. APT and Flatpak manage their own updates. "
                   "Turn this off or check manually in **Settings → General → Software updates**."]
     lines += ["", "`SHA256SUMS.txt` has the checksum of every file.", ""]
     return "\n".join(lines)
@@ -388,7 +401,7 @@ def assemble(args: argparse.Namespace) -> None:
     summary = [
         f"## Suzaku {args.version} release files",
         "",
-        "" if args.release else "**Dry run: nothing is published and nothing is signed.**\n",
+        "" if args.release else "**Dry run · Nothing is published. Linux repositories use a disposable test key.**\n",
         "| File | Bytes | SHA-256 |",
         "| --- | ---: | --- |",
     ]

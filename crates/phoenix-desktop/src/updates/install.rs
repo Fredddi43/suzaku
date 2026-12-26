@@ -22,6 +22,8 @@ const MSI: &str = "suzaku-windows-x86_64.msi";
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
     Portable(PathBuf),
+    #[cfg(target_os = "linux")]
+    AppImage(super::appimage::Image),
     #[cfg(target_os = "macos")]
     App(PathBuf),
     #[cfg(windows)]
@@ -37,6 +39,15 @@ impl Target {
         let folder = exe.parent().ok_or(INVALID)?;
         if !exe.ends_with(BINARIES[2]) {
             return Err(INVALID);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if super::managed_program(&exe) {
+                return Err(INVALID);
+            }
+            if let Some(image) = super::appimage::Image::current(&exe)? {
+                return Ok(Self::AppImage(image));
+            }
         }
         #[cfg(windows)]
         for (root, per_user) in [
@@ -67,6 +78,8 @@ impl Target {
 
     fn asset(&self, _manifest: &Manifest) -> String {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::AppImage(_) => format!("suzaku-linux-{}.AppImage", std::env::consts::ARCH),
             #[cfg(windows)]
             Self::Msi { .. } => MSI.into(),
             #[cfg(windows)]
@@ -104,6 +117,10 @@ impl Pending {
         let name = target.asset(manifest);
         let package = manifest.packages.get(&name).ok_or(INVALID)?.clone();
         match &target {
+            #[cfg(target_os = "linux")]
+            Target::AppImage(image) => {
+                tempfile::tempdir_in(image.parent()?).map_err(|_| DISK)?;
+            }
             Target::Portable(dir) => {
                 validate_installed(dir).map_err(|_| DISK)?;
                 tempfile::tempdir_in(dir).map_err(|_| DISK)?;
@@ -143,6 +160,8 @@ impl Pending {
         let path = self.path();
         self.package.verify_file(&path)?;
         match &self.target {
+            #[cfg(target_os = "linux")]
+            Target::AppImage(image) => image.install(&path, &self.package),
             Target::Portable(dir) => install_portable(dir, &path, &self.name).map_err(|_| DISK),
             #[cfg(target_os = "macos")]
             Target::App(app) => install_app(app, &path, self.folder.path()).map_err(|_| DISK),
@@ -264,6 +283,8 @@ fn cleanup_downloads(root: &Path, scope: Option<&str>, current: &str, max_age: D
                     | "machine.install"
                     | "suzaku-windows-x86_64.zip"
                     | "suzaku-macos-aarch64.tar.gz"
+                    | "suzaku-linux-x86_64.AppImage"
+                    | "suzaku-linux-aarch64.AppImage"
                     | "suzaku-linux-x86_64.tar.gz"
                     | "suzaku-linux-aarch64.tar.gz"
             ) || dmg.is_some_and(|v| version(v).is_ok())
@@ -460,7 +481,7 @@ mod tests {
     fn signed_release_updates_a_disposable_portable_installation() {
         let files = PathBuf::from(std::env::var_os("SUZAKU_RELEASE_FIXTURE").unwrap());
         let release = super::super::feed::release_fixture(&files);
-        assert_eq!(release.packages.len(), 6);
+        assert_eq!(release.packages.len(), 8);
         for (name, package) in &release.packages {
             assert_eq!(Path::new(name).file_name().unwrap(), name.as_str());
             package.verify_file(&files.join(name)).unwrap();

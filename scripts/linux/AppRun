@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+# The AppImage runtime sets APPDIR, including in extract-and-run mode.
+export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$APPDIR/usr/bin/suzaku" "$@"

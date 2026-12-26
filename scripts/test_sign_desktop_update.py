@@ -19,7 +19,7 @@ class DesktopUpdateTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.names = [signer.WINDOWS_INSTALLER, signer.WINDOWS_ARCHIVE, signer.LINUX_ARCHIVE,
-                      signer.LINUX_ARM_ARCHIVE, signer.MACOS_ARCHIVE, signer.dmg_name("0.1.0", False)]
+                      signer.LINUX_ARM_ARCHIVE, *signer.LINUX_APPIMAGES, signer.MACOS_ARCHIVE, signer.dmg_name("0.1.0", False)]
         for name in self.names:
             (self.root / name).write_bytes(name.encode())
 

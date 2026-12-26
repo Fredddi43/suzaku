@@ -68,19 +68,34 @@ class HostedWorkflows(unittest.TestCase):
 
     def test_only_standard_github_runners(self):
         workflows = ROOT / ".github/workflows"
-        hosted = {"ubuntu-latest", "windows-latest", "macos-latest", "xcode-27"}
+        ci_labels = {"ubuntu-latest", "windows-latest", "macos-latest"}
+        hosted = ci_labels | {"xcode-27", "ubuntu-24.04", "ubuntu-24.04-arm"}
         for path in workflows.glob("*.y*ml"):
             text = path.read_text()
             for label in re.findall(r"^\s*runs-on:\s*(.+)$", text, re.M):
                 if label == "${{ matrix.os }}":
                     matrix = re.search(r"^\s*os: \[([^\]]+)\]$", text, re.M)
                     self.assertIsNotNone(matrix)
-                    self.assertEqual(set(matrix.group(1).split(", ")), hosted - {"xcode-27"})
+                    self.assertEqual(set(matrix.group(1).split(", ")), ci_labels)
+                elif label == "${{ matrix.runner }}":
+                    self.assertEqual(path.name, "release.yml")
+                    self.assertEqual(re.findall(r"\brunner:\s*([^\s,}]+)", text),
+                                     ["ubuntu-24.04", "ubuntu-24.04-arm"])
                 else:
                     self.assertIn(label, hosted, path.name)
             self.assertNotIn("self-hosted", text, path.name)
             self.assertNotIn("launchctl", text, path.name)
         self.assertFalse((workflows / "ci-cache-maintenance.yml").exists())
+
+    def test_linux_signing_uses_a_dedicated_tag_environment(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        before, signing = release.split("\n  linux-repositories:\n")
+        signing, after = signing.split("\n  build-windows:\n")
+        self.assertNotIn("secrets.LINUX_REPOSITORY_SIGNING_KEY", before + after)
+        self.assertEqual(signing.count("secrets.LINUX_REPOSITORY_SIGNING_KEY"), 1)
+        self.assertIn("github.event_name == 'push' && 'linux-packages' || 'package-rehearsal'", signing)
+        self.assertIn("startsWith(github.ref, 'refs/tags/v') && secrets.LINUX_REPOSITORY_SIGNING_KEY", signing)
+        self.assertIn("needs.linux-repositories.result == 'success'", after)
 
     def test_pull_requests_cannot_receive_store_keys(self):
         workflows = ROOT / ".github/workflows"

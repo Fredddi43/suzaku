@@ -6,7 +6,9 @@ name: Release
 #   suzaku-macos-aarch64.tar.gz        the same three binaries for the command line
 #   suzaku-windows-x86_64.msi          all users or current user, signed with SignPath when configured
 #   suzaku-windows-x86_64.zip          portable build of the same three Windows executables
-#   suzaku-linux-{x86_64,aarch64}.tar.gz
+#   suzaku-linux-{x86_64,aarch64}.{tar.gz,AppImage,flatpak}
+#   suzaku-linux-{amd64,arm64}.deb and suzaku-cli-linux-{x86_64,aarch64}.tar.gz
+#   suzaku-linux-repositories.tar.gz     signed APT and Flatpak feeds for Pages
 #   Suzaku-<version>.ipa               no Apple identity, for Feather / SideStore / AltStore Classic
 #   Suzaku-<version>.apk               only with a release keystore
 #   suzaku-clipper-{chrome,firefox}.zip  unpacked extension packages (Chrome also covers Edge)
@@ -14,17 +16,16 @@ name: Release
 #   suzaku-update.json                  signed desktop update metadata for release tags
 #   SHA256SUMS.txt
 #
-# Pushing a version tag (v*) is the only thing that signs, publishes, or submits to stores.
+# Only a pushed version tag (v*) can use release keys, publish or submit to stores.
 # After publish-release succeeds on a pushed v* tag, three post-release jobs submit cleanly
 # and idempotently to Chrome Web Store, Firefox AMO, Microsoft Edge Add-ons, Apple iOS/iPadOS
 # App Store, and Mac App Store (Suzaku Clipper for Safari). A manual run is a dry run on any
-# ref, a tag included: it builds the same files, never receives a signing or store secret, and
+# ref, a tag included. It uses a throwaway Linux repository key, receives no release secrets and
 # stops at workflow artifacts. A `release: published` trigger used to start a second full build
 # for the same tag, so publish-release creates the GitHub Release itself.
 #
-# Missing accounts never break a release. The sign jobs always run and pass the unsigned file
-# through with a notice, so publish-release has no skipped jobs to reason about. A partly
-# configured account fails the run. Setup: docs/release/open-source-services.md.
+# Windows Authenticode and macOS notarization are optional. The signed desktop manifest
+# and Linux package repositories are required. See docs/release/open-source-services.md.
 on:
   push:
     tags:
@@ -32,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: 'What to build (dry run: nothing is signed or published)'
+        description: 'What to build (dry run with no release credentials or publication)'
         type: choice
         options: [all, desktop, ios, android, extensions]
         default: all
@@ -152,21 +153,52 @@ jobs:
             ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f \
             bash scripts/linux/build.sh
 
-      - name: Package Linux archive
+      - name: Package Linux desktop, command line, Debian and AppImage
         env:
-          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
-          folder="suzaku-linux-$ARCH"
-          mkdir -p "dist/$folder"
-          cp target/release/{suzakud,suzaku-cli,suzaku} README.md LICENSE "dist/$folder/"
-          tar -C dist -czf "dist/$folder.tar.gz" "$folder"
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y desktop-file-utils
+          bash scripts/linux/package.sh "$VERSION" target/release target/appimage-libs dist
 
-      - name: Upload Linux release file
+      - name: Upload Linux release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          path: dist/*
+          if-no-files-found: error
+
+  linux-repositories:
+    name: Build APT and Flatpak repositories
+    needs: [gate, build-linux]
+    if: ${{ !cancelled() && needs.build-linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: ${{ github.event_name == 'push' && 'linux-packages' || 'package-rehearsal' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/linux
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-linux-*
+          path: packages
+          merge-multiple: true
+      - name: Install repository tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils flatpak ostree
+      - name: Build and verify package repositories
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          LINUX_REPOSITORY_SIGNING_KEY: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.LINUX_REPOSITORY_SIGNING_KEY || '' }}
+        run: bash scripts/linux/repositories.sh "$VERSION" packages dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-repositories
+          path: dist/*
           if-no-files-found: error
 
   build-windows:
@@ -569,10 +601,10 @@ jobs:
   # Runs repository code, so it has no write access. publish-release only uploads what this made.
   assemble:
     name: Assemble release files
-    needs: [gate, build-linux, sign-windows, verify-windows, build-macos, package-macos, build-ios, sign-android]
+    needs: [gate, linux-repositories, sign-windows, verify-windows, build-macos, package-macos, build-ios, sign-android]
     if: >-
       ${{ !cancelled() && needs.gate.result == 'success' &&
-      (!contains(needs.gate.outputs.targets, 'desktop') || (needs.build-linux.result == 'success' &&
+      (!contains(needs.gate.outputs.targets, 'desktop') || (needs.linux-repositories.result == 'success' &&
       needs.verify-windows.result == 'success' && needs.package-macos.result == 'success')) &&
       (!contains(needs.gate.outputs.targets, 'ios') || needs.build-ios.result == 'success') &&
       (!contains(needs.gate.outputs.targets, 'android') || needs.sign-android.result == 'success') }}

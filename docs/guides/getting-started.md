@@ -11,19 +11,45 @@ Download the latest build for your platform from [GitHub Releases](https://githu
   - Clear the update checkbox during setup to start with automatic updates off. The choice applies to new profiles. Existing users keep their saved preferences.
   - To update manually, close Suzaku and its server, then run the new MSI with the same scope. To remove Suzaku, use **Settings → Apps → Installed apps → Suzaku → Uninstall**.
   - For a portable copy, extract `suzaku-windows-x86_64.zip` and run `suzaku.exe`. Keep `suzakud.exe` and `suzaku-cli.exe` alongside it. To remove the portable version, close both programs and delete the extracted program folder. Keep your library in a separate folder.
-- On **Linux x64 or ARM64** with glibc 2.35 or newer, extract the matching `.tar.gz` and run `./suzaku`. Keep `suzakud` and `suzaku-cli` in the same folder. If an X11 session reports that `libxkbcommon-x11.so.0` is missing, install `libxkbcommon-x11-0` on Debian or Ubuntu.
+- On Linux, choose a package below. For video thumbnails and metadata, install `ffmpeg` and `ffprobe` if your distribution does not include them.
 
-For optimal video thumbnailing and metadata probing, ensure `ffmpeg` and `ffprobe` are available on your `PATH`.
+### Linux
+
+Choose **x86_64 / amd64** for Intel or AMD PCs and **aarch64 / arm64** for 64-bit ARM devices. Run `uname -m` if you’re unsure. Native downloads require glibc 2.35 or newer. Flatpak uses its own runtime.
+
+**Flatpak** installs the desktop app from Suzaku’s signed repository. [Open the Flatpak installer](https://fredddi43.github.io/suzaku/suzaku.flatpakref) or run the following commands. Flatpak may offer to add Flathub to install the Freedesktop runtime.
+
+```sh
+flatpak install --user https://fredddi43.github.io/suzaku/suzaku.flatpakref
+flatpak run jp.lipphardt.suzaku
+```
+
+Use `flatpak update --user jp.lipphardt.suzaku` for updates. The app can read and write libraries in your home folder and on drives mounted under `/media`, `/run/media` or `/mnt`. It uses the network for pairing, plugins and optional online features. A standalone `.flatpak` bundle is also available on each release.
+
+**Debian and Ubuntu** users with APT 2.4 or newer can add the [Suzaku source](https://fredddi43.github.io/suzaku/suzaku.sources). It embeds a signing key scoped to this repository. Its [public key](../../scripts/linux/repository-key.asc) has fingerprint `705A 72F8 CE34 3812 0DE6  A030 BE52 7548 0B8B DA1A`.
+
+```sh
+curl -fsSLO https://fredddi43.github.io/suzaku/suzaku.sources
+sudo install -m 644 suzaku.sources /etc/apt/sources.list.d/suzaku.sources
+sudo apt update
+sudo apt install suzaku
+```
+
+Subsequent upgrades arrive through APT. For a one-time installation, download the matching `.deb` and run `sudo apt install ./suzaku-linux-amd64.deb` (or `./suzaku-linux-arm64.deb`).
+
+**AppImage** needs no installation. Download the matching file, make it executable in its file properties, then open it. For example, run `chmod +x suzaku-linux-x86_64.AppImage` and `./suzaku-linux-x86_64.AppImage`. Keep it in a writable folder for in-app updates.
+
+**Portable archive** users can extract `suzaku-linux-*.tar.gz` and run `./suzaku`. Keep `suzakud` and `suzaku-cli` in the same folder. If an X11 session reports that `libxkbcommon-x11.so.0` is missing, install `libxkbcommon-x11-0` on Debian or Ubuntu. The smaller `suzaku-cli-linux-*.tar.gz` contains the command-line tool alone.
 
 ### Desktop updates
 
-Official desktop downloads check GitHub for a stable release once a day while Suzaku is running. In **Settings → General → Software updates**, switch off **Automatic updates** to stop background checks and cancel any pending installation. **Check for updates** still works. When an update is available, select **Download update** to install it on quit or **View release notes** to read about the changes.
+The Windows, macOS, Linux AppImage and portable desktop downloads check GitHub for a stable release once a day while Suzaku is running. In **Settings → General → Software updates**, switch off **Automatic updates** to stop background checks and cancel any pending installation. **Check for updates** still works. When an update is available, select **Download update** to install it on quit or **View release notes** to read about the changes.
 
 Suzaku verifies the release signature and checks the package against its signed size and SHA-256 digest. It installs only a newer version. Choose **Quit** to finish the update. Closing the window to the tray leaves Suzaku running. You can cancel a queued update before quitting.
 
 - The Windows installer keeps the same scope. Windows may ask for administrator approval for **Everyone on this PC**.
 - Portable installs need a writable folder with all three programs together. On macOS, move the app out of the disk image first.
-- Builds from source offer manual checks. Update them with the same method you used to install them.
+- APT, Flatpak and source builds offer manual checks. Update them with the same method you used to install them.
 
 ## 2. Create a Library or Adopt an Existing Eagle `.library`
 

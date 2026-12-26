@@ -1,11 +1,14 @@
 """Build public download links and the iOS source from verified GitHub release assets."""
 
 import argparse
+import base64
 import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
+import tarfile
+import tempfile
 
 REPO = "Fredddi43/suzaku"
 RELEASES = f"https://github.com/{REPO}/releases"
@@ -29,6 +32,60 @@ def read_metadata(asset):
     if len(data) != asset["size"] or "sha256:" + hashlib.sha256(data).hexdigest() != asset["digest"]:
         raise ValueError("GitHub release metadata checksum mismatch")
     return json.loads(data)
+
+
+def repositories(site, releases, required_tag=""):
+    """Publish the newest complete, stable APT and Flatpak repositories with every Pages build."""
+    stable = [r for r in releases if not r["draft"] and not r["prerelease"] and VERSION.fullmatch(r["tag_name"])]
+    if not stable:
+        if required_tag:
+            raise ValueError("No public Linux repositories")
+        return
+    newest = max(stable, key=lambda r: tuple(map(int, r["tag_name"][1:].split("."))))
+    assets = {a["name"]: a for a in newest["assets"] if a["state"] == "uploaded"}
+    asset = assets.get("suzaku-linux-repositories.tar.gz")
+    if asset is None or not 0 < asset["size"] <= 512 * 1024**2:
+        raise ValueError("Missing or invalid Linux repositories")
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "repositories.tar.gz"
+        with path.open("wb") as out:
+            subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream",
+                            f"repos/{REPO}/releases/assets/{int(asset['id'])}"], stdout=out, check=True)
+        with path.open("rb") as source:
+            if (path.stat().st_size != asset["size"] or
+                    "sha256:" + hashlib.file_digest(source, "sha256").hexdigest() != asset["digest"]):
+                raise ValueError("Linux repository archive checksum mismatch")
+        unpack_repositories(path, site)
+        key = Path(temp) / "release.gpg"
+        subprocess.run(["gpg", "--batch", "--dearmor", "--output", str(key),
+                        str(Path(__file__).parent / "linux/repository-key.asc")], check=True)
+        subprocess.run(["gpgv", "--keyring", str(key), str(site / "apt/dists/stable/InRelease")], check=True)
+        encoded = base64.b64encode(key.read_bytes()).decode("ascii")
+        if f"GPGKey={encoded}" not in (site / "suzaku.flatpakref").read_text().splitlines():
+            raise ValueError("Wrong Flatpak remote key")
+        armored = (site / "suzaku.asc").read_text()
+        if (armored.split() != (Path(__file__).parent / "linux/repository-key.asc").read_text().split() or
+                "".join(" " + (line or ".") + "\n" for line in armored.splitlines())
+                not in (site / "suzaku.sources").read_text()):
+            raise ValueError("Wrong APT repository key")
+        for arch in ("amd64", "arm64"):
+            deb = site / f"apt/pool/main/suzaku_{newest['tag_name'][1:]}_{arch}.deb"
+            with deb.open("rb") as source:
+                if "sha256:" + hashlib.file_digest(source, "sha256").hexdigest() != assets[f"suzaku-linux-{arch}.deb"]["digest"]:
+                    raise ValueError("APT packages differ from the published Debian packages")
+
+
+def unpack_repositories(path, site):
+    allowed = {"suzaku.asc", "suzaku.sources", "suzaku.flatpakref"}
+    total = 0
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive:
+            total += member.size
+            if ((member.name not in allowed and member.name.split("/")[0] not in {"apt", "flatpak"})
+                    or not (member.isdir() or member.isfile()) or ".." in Path(member.name).parts
+                    or total > 768 * 1024**2):
+                raise ValueError("Unexpected Linux repository entry")
+            archive.extract(member, site, filter="data")
 
 
 def collect(releases, required_tag=""):
@@ -102,6 +159,8 @@ if __name__ == "__main__":
     parser.add_argument("site", type=Path)
     parser.add_argument("--require-tag", default="")
     args = parser.parse_args()
-    versions, links = collect(public_releases(), args.require_tag)
+    releases = public_releases()
+    versions, links = collect(releases, args.require_tag)
+    repositories(args.site, releases, args.require_tag)
     render(args.site, versions, links)
     print(f"Published source includes {len(versions)} iOS versions and {len(links)} direct downloads.")

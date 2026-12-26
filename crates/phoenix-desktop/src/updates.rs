@@ -1,6 +1,8 @@
 //! Desktop update checks run off-thread. Only a normal quit consumes a verified update.
 //! Closing a window to the tray keeps the installed programs untouched.
 
+#[cfg(target_os = "linux")]
+mod appimage;
 mod feed;
 mod install;
 
@@ -25,6 +27,26 @@ const OFFICIAL: bool = match option_env!("SUZAKU_OFFICIAL_DESKTOP_BUILD") {
 const RELEASES: &str = "https://github.com/Fredddi43/suzaku/releases/latest";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 static ON_QUIT: Mutex<Option<Pending>> = Mutex::new(None);
+
+/// APT and Flatpak own the files they install. They can still check for releases manually.
+fn self_updates() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static MANAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        OFFICIAL
+            && !MANAGED
+                .get_or_init(|| std::env::current_exe().map_or(true, |exe| managed_program(&exe)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        OFFICIAL
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn managed_program(exe: &std::path::Path) -> bool {
+    exe == std::path::Path::new("/usr/bin/suzaku") || exe == std::path::Path::new("/app/bin/suzaku")
+}
 
 pub fn default_enabled() -> bool {
     #[cfg(windows)]
@@ -84,8 +106,8 @@ fn remaining(last: i64, now: i64) -> Duration {
 
 #[cfg(not(test))]
 pub fn setup(state: &mut DesktopState) {
-    state.updates.active = OFFICIAL;
-    if OFFICIAL && state.prefs.automatic_updates {
+    state.updates.active = self_updates();
+    if state.updates.active && state.prefs.automatic_updates {
         let wait = remaining(
             state.prefs.last_update_check,
             chrono::Utc::now().timestamp(),
@@ -95,7 +117,7 @@ pub fn setup(state: &mut DesktopState) {
     }
     if let Some(root) = crate::library::LiveLibrary::user_dir() {
         let flag = root.join("desktop-update-failed");
-        let installer_failed = OFFICIAL && install::cleanup(&root.join("updates"));
+        let installer_failed = state.updates.active && install::cleanup(&root.join("updates"));
         if flag.is_file() || installer_failed {
             state.updates.status = Status::Error(
                 "The last update could not be installed. Close other copies of Suzaku or download the release manually.",
@@ -111,7 +133,7 @@ async fn check(task: Task) -> Result<Outcome, &'static str> {
     let Some(manifest) = feed::verify(&bytes)? else {
         return Ok(Outcome::Current);
     };
-    if !OFFICIAL || task == Task::Check {
+    if !self_updates() || task == Task::Check {
         return Ok(Outcome::Available(manifest.version));
     }
     let pending = Pending::new(&manifest)?;
@@ -257,7 +279,7 @@ pub fn settings(state: &DesktopState, theme: &PhoenixTheme) -> El {
             .font(TYPE_SUBHEAD)
             .color(theme.text_primary),
     );
-    if OFFICIAL || cfg!(test) {
+    if self_updates() || cfg!(test) {
         section = section.child(setting_row(
             "Automatic updates",
             "Check GitHub daily and install verified updates when you quit. Closing to the tray keeps Suzaku running.",
@@ -267,7 +289,7 @@ pub fn settings(state: &DesktopState, theme: &PhoenixTheme) -> El {
     }
     let current = format!("Suzaku {VERSION}");
     let status = match &state.updates.status {
-        Status::Idle if !OFFICIAL => {
+        Status::Idle if !self_updates() => {
             "This build is managed outside Suzaku. You can still check for releases.".to_owned()
         }
         Status::Idle => "Check for the latest stable version on GitHub.".to_owned(),
@@ -284,7 +306,7 @@ pub fn settings(state: &DesktopState, theme: &PhoenixTheme) -> El {
             small_button("set-cancel-update", "Cancel update", &assets::X_MARK, theme)
                 .on_press(cancel)
         }
-        Status::Available(_) if OFFICIAL => small_button(
+        Status::Available(_) if self_updates() => small_button(
             "set-download-update",
             "Download update",
             &assets::FOLDER_DOWNLOAD,
@@ -325,6 +347,17 @@ pub fn settings(state: &DesktopState, theme: &PhoenixTheme) -> El {
 mod tests {
     use super::*;
     use crate::state::DesktopPreferences;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_packages_defer_to_their_manager_but_portable_copies_can_update() {
+        for path in ["/usr/bin/suzaku", "/app/bin/suzaku"] {
+            assert!(managed_program(std::path::Path::new(path)));
+        }
+        for path in ["/home/me/bin/suzaku", "/tmp/.mount_Suzaku/usr/bin/suzaku"] {
+            assert!(!managed_program(std::path::Path::new(path)));
+        }
+    }
 
     #[test]
     fn checks_once_a_day_and_handles_clock_changes() {

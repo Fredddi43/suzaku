@@ -158,6 +158,10 @@ fn program_path(
 
 #[cfg(target_os = "linux")]
 fn register_for_user(exe: &std::path::Path) -> Result<(), String> {
+    // Debian and Flatpak already export a launcher. A sandbox path cannot be launched by the host.
+    if crate::updates::managed_program(exe) {
+        return Ok(());
+    }
     let exe = program_path(
         exe,
         std::env::var_os("APPIMAGE"),

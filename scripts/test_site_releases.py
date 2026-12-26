@@ -1,4 +1,6 @@
 import hashlib
+import io
+import tarfile
 import json
 from pathlib import Path
 import tempfile
@@ -29,6 +31,33 @@ def fixture(version="0.1.0"):
 
 
 class PublicDownloads(unittest.TestCase):
+    def test_package_repositories_do_not_replace_site_content_or_follow_links(self):
+        with tempfile.TemporaryDirectory() as work:
+            output = Path(work) / "site"
+            output.mkdir()
+            path = Path(work) / "packages.tar.gz"
+            for name in ("apt/Packages", "flatpak/summary", "suzaku.sources", "index.html",
+                         "../a", "flatpak/../index.html", "apt/link"):
+                with self.subTest(name=name):
+                    with tarfile.open(path, "w:gz") as tar:
+                        member = tarfile.TarInfo(name)
+                        if name == "apt/link":
+                            member.type = tarfile.SYMTYPE
+                            member.linkname = "../index.html"
+                        else:
+                            member.size = 4
+                        tar.addfile(member, io.BytesIO(b"test"))
+                    if name in ("apt/Packages", "flatpak/summary", "suzaku.sources"):
+                        site.unpack_repositories(path, output)
+                        self.assertEqual((output / name).read_bytes(), b"test")
+                    else:
+                        with self.assertRaises(ValueError):
+                            site.unpack_repositories(path, output)
+                    self.assertFalse((output / "index.html").exists())
+            site.repositories(output, [])
+            with self.assertRaisesRegex(ValueError, "Missing or invalid"):
+                site.repositories(output, [fixture()[0]])
+
     def test_only_stable_uploaded_assets_newest_version_first(self):
         older, old_entry = fixture("0.9.0")
         newer, new_entry = fixture("0.10.0")

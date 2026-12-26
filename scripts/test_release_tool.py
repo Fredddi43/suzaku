@@ -234,7 +234,7 @@ class AssembleTests(TempCase):
     def inputs(self, dmg="Suzaku-0.1.0-macos-arm64-unnotarized.dmg", apk=False, signed=False):
         source = self.dir / "in"
         source.mkdir()
-        for name in (dmg, tool.MACOS_ARCHIVE, tool.LINUX_ARCHIVE, tool.LINUX_ARM_ARCHIVE):
+        for name in (dmg, tool.MACOS_ARCHIVE, *tool.LINUX_PACKAGES):
             (source / name).write_bytes(name.encode())
         write_windows_zip(source / tool.WINDOWS_ARCHIVE, signed)
         (source / tool.WINDOWS_INSTALLER).write_bytes(bytes.fromhex("d0cf11e0a1b11ae1"))
@@ -310,6 +310,18 @@ class AssembleTests(TempCase):
         (source / "Suzaku-0.1.0.apk").unlink()
         self.assertRegex(self.run_tool("--windows-signing", "signed")[1], "without an Authenticode")
         self.assertEqual(self.run_tool("--windows-signing", "signed")[0], 1)
+
+    def test_linux_downloads_for_both_architectures_and_signed_feeds_are_required(self):
+        source = self.inputs()
+        for name in ("suzaku-linux-x86_64.AppImage", "suzaku-linux-aarch64.AppImage",
+                     "suzaku-cli-linux-x86_64.tar.gz", "suzaku-cli-linux-aarch64.tar.gz",
+                     "suzaku-linux-amd64.deb", "suzaku-linux-arm64.deb",
+                     "suzaku-linux-x86_64.flatpak", "suzaku-linux-aarch64.flatpak",
+                     "suzaku-linux-repositories.tar.gz"):
+            with self.subTest(name=name):
+                (source / name).unlink()
+                self.assertIn("missing: " + name, self.run_tool()[1])
+                (source / name).write_bytes(name.encode())
 
     def test_windows_installer_is_required_and_must_be_an_msi(self):
         source = self.inputs()
