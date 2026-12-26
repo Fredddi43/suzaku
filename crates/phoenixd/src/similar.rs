@@ -1180,30 +1180,32 @@ mod tests {
         let writer_selects = Arc::new(AtomicUsize::new(0));
         let reader_selects = Arc::new(AtomicUsize::new(0));
         {
-            let writer = lock_db(&state).unwrap();
+            let mut writer = lock_db(&state).unwrap();
             let wc = Arc::clone(&writer_selects);
             writer
-                .conn()
+                .conn_mut()
                 .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
                     if matches!(ctx.action, rusqlite::hooks::AuthAction::Select) {
                         wc.fetch_add(1, Ordering::SeqCst);
                     }
                     rusqlite::hooks::Authorization::Allow
-                }));
+                }))
+                .unwrap();
             // Hold all pooled reader guards simultaneously so every slot is instrumented.
-            let readers: Vec<_> = (0..state.reader_count())
+            let mut readers: Vec<_> = (0..state.reader_count())
                 .map(|_| read_db(&state).unwrap())
                 .collect();
-            for reader in &readers {
+            for reader in &mut readers {
                 let rc = Arc::clone(&reader_selects);
                 reader
-                    .conn()
+                    .conn_mut()
                     .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
                         if matches!(ctx.action, rusqlite::hooks::AuthAction::Select) {
                             rc.fetch_add(1, Ordering::SeqCst);
                         }
                         rusqlite::hooks::Authorization::Allow
-                    }));
+                    }))
+                    .unwrap();
             }
         }
 

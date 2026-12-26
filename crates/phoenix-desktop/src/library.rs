@@ -1001,40 +1001,46 @@ impl LiveLibrary {
 
     fn open_at(layout: phoenix_db::layout::Layout) -> phoenix_core::Result<Self> {
         let db_path = layout.db_path.as_path();
-        let db = PhoenixDb::open(db_path)?;
+        let mut db = PhoenixDb::open(db_path)?;
         register_palette_functions(db.conn())?;
         let writer_commits = Arc::new(AtomicU64::new(0));
         let local_cardinality_commits = Arc::new(AtomicU64::new(0));
         {
             let tx_cardinality_changed = Arc::new(AtomicBool::new(false));
             let upd_flag = Arc::clone(&tx_cardinality_changed);
-            db.conn().update_hook(Some(
-                move |action: rusqlite::hooks::Action, _db: &str, table: &str, _rowid: i64| {
-                    if table == "items"
-                        && matches!(
-                            action,
-                            rusqlite::hooks::Action::SQLITE_INSERT
-                                | rusqlite::hooks::Action::SQLITE_DELETE
-                        )
-                    {
-                        upd_flag.store(true, Ordering::Relaxed);
-                    }
-                },
-            ));
+            db.conn_mut()
+                .update_hook(Some(
+                    move |action: rusqlite::hooks::Action, _db: &str, table: &str, _rowid: i64| {
+                        if table == "items"
+                            && matches!(
+                                action,
+                                rusqlite::hooks::Action::SQLITE_INSERT
+                                    | rusqlite::hooks::Action::SQLITE_DELETE
+                            )
+                        {
+                            upd_flag.store(true, Ordering::Relaxed);
+                        }
+                    },
+                ))
+                .map_err(|e| storage_error(format!("register SQLite update hook: {e}")))?;
             let commit_flag = Arc::clone(&tx_cardinality_changed);
             let card_commits = Arc::clone(&local_cardinality_commits);
             let counter = Arc::clone(&writer_commits);
-            db.conn().commit_hook(Some(move || {
-                if commit_flag.swap(false, Ordering::AcqRel) {
-                    card_commits.fetch_add(1, Ordering::AcqRel);
-                }
-                counter.fetch_add(1, Ordering::SeqCst);
-                false
-            }));
+            db.conn_mut()
+                .commit_hook(Some(move || {
+                    if commit_flag.swap(false, Ordering::AcqRel) {
+                        card_commits.fetch_add(1, Ordering::AcqRel);
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    false
+                }))
+                .map_err(|e| storage_error(format!("register SQLite commit hook: {e}")))?;
             let rb_flag = tx_cardinality_changed;
-            db.conn().rollback_hook(Some(move || {
-                rb_flag.store(false, Ordering::Release);
-            }));
+            db.conn_mut()
+                .rollback_hook(Some(move || {
+                    rb_flag.store(false, Ordering::Release);
+                }))
+                .map_err(|e| storage_error(format!("register SQLite rollback hook: {e}")))?;
         }
         let query_conn = open_read_only(db_path)?;
         let export_reader = PhoenixDb::open_reader(db_path)?;

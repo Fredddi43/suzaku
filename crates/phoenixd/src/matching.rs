@@ -1437,13 +1437,17 @@ mod tests {
         let (state, path, _dir) = library(1000);
         let writer = external(&path);
         let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        lock_db(&state).unwrap().conn().commit_hook(Some({
-            let commits = commits.clone();
-            move || {
-                commits.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-        }));
+        lock_db(&state)
+            .unwrap()
+            .conn_mut()
+            .commit_hook(Some({
+                let commits = commits.clone();
+                move || {
+                    commits.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            }))
+            .unwrap();
         let seen_between = Rc::new(Cell::new(0_i64));
         let tuning = Tuning {
             chunk: Some(100),
@@ -1712,13 +1716,17 @@ mod tests {
                 .unwrap();
         }
         let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        lock_db(&state).unwrap().conn().commit_hook(Some({
-            let commits = commits.clone();
-            move || {
-                commits.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-        }));
+        lock_db(&state)
+            .unwrap()
+            .conn_mut()
+            .commit_hook(Some({
+                let commits = commits.clone();
+                move || {
+                    commits.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            }))
+            .unwrap();
         evict(&state, 1, now, Some(3), &mut Wal::begin(&state)).unwrap();
         // The ancient batch: 10 rows in chunks of 3 (4 commits incl. the empty last pass), then
         // the oldest finished ones until 15 are left for the new batch.

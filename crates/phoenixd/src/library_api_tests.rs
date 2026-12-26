@@ -2680,29 +2680,31 @@ async fn folder_list_recent_and_tag_groups_run_without_n_plus_one_queries() {
     // Instrument the writer and all pooled readers to count SELECT preparations.
     let selects = Arc::new(AtomicUsize::new(0));
     {
-        let writer = state.lock_db().unwrap();
+        let mut writer = state.lock_db().unwrap();
         let sc = Arc::clone(&selects);
         writer
-            .conn()
+            .conn_mut()
             .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
                 if matches!(ctx.action, rusqlite::hooks::AuthAction::Select) {
                     sc.fetch_add(1, Ordering::SeqCst);
                 }
                 rusqlite::hooks::Authorization::Allow
-            }));
-        let readers: Vec<_> = (0..state.reader_count())
+            }))
+            .unwrap();
+        let mut readers: Vec<_> = (0..state.reader_count())
             .map(|_| state.read_db().unwrap())
             .collect();
-        for reader in &readers {
+        for reader in &mut readers {
             let sc = Arc::clone(&selects);
             reader
-                .conn()
+                .conn_mut()
                 .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
                     if matches!(ctx.action, rusqlite::hooks::AuthAction::Select) {
                         sc.fetch_add(1, Ordering::SeqCst);
                     }
                     rusqlite::hooks::Authorization::Allow
-                }));
+                }))
+                .unwrap();
         }
     }
 
