@@ -718,6 +718,9 @@ export async function publishChrome({
         throw new Error(`Chrome Web Store publish failed (${publishRes.status}): ${body}`);
       }
       publishResult = await publishRes.json();
+      if (!['PENDING_REVIEW', 'PUBLISHED', 'PUBLISHED_TO_TESTERS', 'STAGED'].includes(publishResult?.state)) {
+        throw new Error(`Chrome did not accept the submission (state: ${publishResult?.state})`);
+      }
     }
 
     return {
@@ -828,6 +831,9 @@ export async function publishFirefox({
         throw new Error(`Firefox AMO version submission failed (${versionRes.status}): ${body}`);
       }
       versionResult = await versionRes.json();
+      if (versionResult?.version !== manifest.version || versionResult.file?.status === 'disabled') {
+        throw new Error('Firefox did not accept the requested version');
+      }
     }
 
     return {
@@ -876,6 +882,9 @@ export async function publishEdge({
       lastStatus = data?.status || lastStatus;
       if (lastStatus === 'Succeeded') return data;
       if (lastStatus === 'Failed') {
+        if (data.errorCode === 'InProgressSubmission') {
+          throw new Error('Edge InProgressSubmission: an earlier version is in review. Retry the release job after certification.');
+        }
         const detail = redactSecrets(JSON.stringify(data?.errors ?? data?.message ?? data), secrets);
         throw new Error(`Edge ${label} operation failed: ${detail}`);
       }

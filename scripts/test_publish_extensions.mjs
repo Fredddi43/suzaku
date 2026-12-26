@@ -422,7 +422,7 @@ test('publishChrome, publishFirefox, and publishEdge honor draft-only vs --submi
         return new Response(JSON.stringify({ access_token: 'cws-bearer-secret-token-123' }), { status: 200 });
       }
       if (url.endsWith(':upload')) {
-        return new Response(JSON.stringify({ crxVersion: '0.2.0', uploadState: 'IN_PROGRESS' }), { status: 200 });
+        return new Response(JSON.stringify({ crxVersion: pkgs.version, uploadState: 'IN_PROGRESS' }), { status: 200 });
       }
       if (url.endsWith(':fetchStatus')) {
         return new Response(JSON.stringify({ lastAsyncUploadState: 'SUCCEEDED' }), { status: 200 });
@@ -462,6 +462,15 @@ test('publishChrome, publishFirefox, and publishEdge honor draft-only vs --submi
     assert.equal(cwsSubmit.submitted, true);
     assert.equal(cwsSubmit.publishState, 'PENDING_REVIEW');
     assert.equal(chromeCalls.some((c) => c.url.endsWith(':publish')), true);
+    assert.equal(chromeCalls.some((c) => c.url.endsWith(':cancelSubmission')), false);
+    await assert.rejects(publishChrome({
+      zipPath: pkgs.chrome.zipPath,
+      env: { CWS_PUBLISHER_ID: 'pub-1', CWS_ITEM_ID: 'item-1', CWS_SA_JSON: JSON.stringify(serviceAccount) },
+      submit: true,
+      fetchImpl: (url, init) => url.endsWith(':publish')
+        ? Response.json({ state: 'REJECTED' }) : chromeFetch(url, init),
+      sleepImpl: noSleep,
+    }), /Chrome did not accept the submission/);
 
     // Firefox draft vs submit
     const amoCalls = [];
@@ -474,7 +483,7 @@ test('publishChrome, publishFirefox, and publishEdge honor draft-only vs --submi
         return new Response(JSON.stringify({ uuid: 'upload-uuid-1', processed: true, valid: true }), { status: 200 });
       }
       if (url.includes('/versions/') && init.method === 'POST') {
-        return new Response(JSON.stringify({ version: '0.2.0' }), { status: 201 });
+        return new Response(JSON.stringify({ version: pkgs.version }), { status: 201 });
       }
       throw new Error(`Unexpected AMO URL: ${url}`);
     };
@@ -502,6 +511,16 @@ test('publishChrome, publishFirefox, and publishEdge honor draft-only vs --submi
     assert.equal(amoSubmit.uploaded, true);
     assert.equal(amoSubmit.submitted, true);
     assert.equal(amoCalls.some((c) => c.url.includes('/versions/')), true);
+    assert.equal(amoCalls.some((c) => c.method === 'DELETE'), false);
+    await assert.rejects(publishFirefox({
+      zipPath: pkgs.firefox.zipPath,
+      manifest: pkgs.firefox.manifest,
+      env: { AMO_JWT_ISSUER: 'user:1:2', AMO_JWT_SECRET: 'amo-secret-value-xyz' },
+      submit: true,
+      fetchImpl: (url, init) => url.includes('/versions/')
+        ? Response.json({ version: '0.0.0' }) : amoFetch(url, init),
+      sleepImpl: noSleep,
+    }), /Firefox did not accept the requested version/);
 
     // Edge draft + submit happy path
     const edgeCalls = [];
@@ -535,6 +554,14 @@ test('publishChrome, publishFirefox, and publishEdge honor draft-only vs --submi
     assert.equal(edgeRes.publishOperationId, 'op-publish-456');
     assert.equal(edgeCalls[0].headers['X-ClientID'], 'client-1');
     assert.equal(edgeCalls[0].headers.Authorization, 'ApiKey edge-key-ok-123');
+    await assert.rejects(publishEdge({
+      zipPath: pkgs.chrome.zipPath,
+      env: { EDGE_PRODUCT_ID: TEST_EDGE_PRODUCT_GUID, EDGE_CLIENT_ID: 'client-1', EDGE_API_KEY: 'edge-key-ok-123' },
+      submit: true,
+      fetchImpl: (url, init) => url.endsWith('/submissions/operations/op-publish-456')
+        ? Response.json({ status: 'Failed', errorCode: 'InProgressSubmission' }) : edgeFetch(url, init),
+      sleepImpl: noSleep,
+    }), /InProgressSubmission.*Retry the release job/);
 
     // Edge error redaction test
     const edgeApiKey = 'edge-very-secret-key-abc123';

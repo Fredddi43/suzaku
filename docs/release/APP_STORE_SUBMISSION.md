@@ -239,7 +239,7 @@ Manual `workflow_dispatch` dry runs never run these jobs and never receive store
 
 | Workflow Job | Runner | Target Flag | Stores / App ID |
 | --- | --- | --- | --- |
-| `submit-browser-extensions` | `ubuntu-latest` | `--target extensions` | Chrome Web Store, Firefox AMO, Microsoft Edge Add-ons |
+| `submit-browser-extensions` | `ubuntu-latest` | `--target extensions --version "$VERSION"` | Chrome Web Store, Firefox AMO, Microsoft Edge Add-ons |
 | `submit-apple-appstore` (ios) | `xcode-27` | `--target ios --version "$VERSION"` | Apple iOS/iPadOS App Store (`6844010636`) |
 | `submit-apple-appstore` (macos-safari) | `xcode-27` | `--target macos-safari --version "$VERSION"` | Mac App Store `Suzaku Clipper for Safari` (`6852240733`) |
 
@@ -262,7 +262,8 @@ To verify signing without a store upload, run **iOS TestFlight and Apple signing
 ### Idempotency & Safety Guarantees (`scripts/release_submit_stores.py`)
 - Suzaku `0.1.1` is a GitHub-only desktop fix. The two Apple jobs read the state of `0.1.0` without uploading or editing either submission. The browser job leaves all three stores untouched, even if a submission receipt is missing. Later versions resume the usual submission process.
 - Each browser store receives the version in `extensions/browser/manifest.json`. Bump this version when shipping extension changes. A missing account is reported as skipped. A failed upload to one store still allows the other stores to run.
-- Clipper `0.2.1` ships on GitHub and Microsoft Edge Add-ons only. The release job records Chrome and Firefox as `deferred` and leaves their `0.2.0` submissions in place. The exception follows the exact Clipper version across desktop releases. The next Clipper version targets all three stores automatically.
+- The Suzaku `0.1.0` launch sent Clipper `0.2.1` to GitHub and Edge only. After the GitHub-only `0.1.1` patch, the next release submits that Clipper version to Chrome and Firefox even if the manifest is unchanged.
+- Later releases submit newer versions through each store’s normal submission process. Stores decide whether the new version supersedes a pending one. The workflow never cancels a review. If a store blocks the submission, the job reports the failure and can be retried once the store accepts updates.
 - A version already submitted by hand can be recorded in the `extension-publish` environment with `CHROME_SUBMITTED_VERSION`, `FIREFOX_SUBMITTED_VERSION` or `EDGE_SUBMITTED_VERSION`. Only an exact match skips that store’s upload. Clear the matching entry before retrying a rejected manual submission with the same version. Generic conflicts, a pending review or a timeout alone cannot confirm that the intended version reached the store.
 - **iOS & macOS Safari (`--target ios`, `--target macos-safari`):**
   1. Queries `asc versions list --app <app_id> --platform <platform> --paginate --output json` first. If `--version` already exists in a submitted or live state (`WAITING_FOR_REVIEW`, `IN_REVIEW`, `PENDING_DEVELOPER_RELEASE`, `PENDING_APPLE_RELEASE`, `READY_FOR_SALE`, `READY_FOR_DISTRIBUTION`, `PREORDER_READY_FOR_SALE`, `PROCESSING_FOR_APP_STORE`), exits `0` with an `already_submitted` receipt without disrupting active review.

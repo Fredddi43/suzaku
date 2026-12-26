@@ -47,9 +47,8 @@ DEFAULT_LOCALE = "en-US"
 
 EXTENSION_STORES: tuple[str, ...] = ("chrome", "firefox", "edge")
 STORE_ENV_PREFIX = {"chrome": "CWS_", "firefox": "AMO_", "edge": "EDGE_"}
-# Preserve the original 0.2.0 submissions while this patch goes to GitHub and Edge.
-# Match the extension version so a later desktop tag cannot resubmit the same patch.
-DEFERRED_EXTENSION_STORES = {"0.2.1": {"chrome", "firefox"}}
+# Only the launch release sent Clipper 0.2.1 to GitHub and Edge alone.
+DEFERRED_EXTENSION_STORES = {("0.1.0", "0.2.1"): {"chrome", "firefox"}}
 # Keep store reviews intact for this desktop hotfix. Report the previous Apple
 # version's state and never upload anything, even if a browser receipt is missing.
 GITHUB_ONLY_RELEASES = {"0.1.1": "0.1.0"}
@@ -377,7 +376,7 @@ def classify_extension_already_submitted(
     """A conflict or an active review can concern a different release."""
     if store not in EXTENSION_STORES or not version:
         return None
-    if re.search(r"\b(401|403|unauthorized|invalid_grant|forbidden|denied)\b", output, re.I):
+    if re.search(r"\b(401|403|unauthorized|invalid_grant|forbidden|denied|InProgressSubmission)\b", output, re.I):
         return None
     target = rf"(?<![\d.])v?{re.escape(version)}(?!\d|\.\d)"
     duplicate = r"already[ _]+(?:exists|submitted|published)|duplicate[ _]+version"
@@ -433,7 +432,7 @@ def submit_extensions(
     results: list[ExtensionStoreResult] = []
 
     for store in EXTENSION_STORES:
-        if store in DEFERRED_EXTENSION_STORES.get(ext_version, ()):
+        if store in DEFERRED_EXTENSION_STORES.get((version, ext_version), ()):
             results.append(ExtensionStoreResult(
                 store=store, version=ext_version, status="deferred",
                 details="Preserving the previous submission. No store API calls made.",

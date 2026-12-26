@@ -163,6 +163,8 @@ class ExtensionSubmissionTests(TempRepoMixin):
         env["EDGE_SUBMITTED_VERSION"] = "0.2.1"
         self.assertEqual(submit("0.2.1", "0.1.1"), ["deferred", "deferred", "already_submitted"])
         self.assertEqual(calls, [])
+        self.assertEqual(submit("0.2.1", "0.1.2"), ["submitted", "submitted", "already_submitted"])
+        self.assertEqual(calls, ["chrome", "firefox"])
         self.assertEqual(submit("0.2.2", "0.1.2"), ["submitted"] * 3)
         self.assertEqual(calls, ["chrome", "firefox", "edge"])
 
@@ -187,6 +189,7 @@ class ExtensionSubmissionTests(TempRepoMixin):
             ("chrome", "ITEM_NOT_UPDATABLE PENDING_REVIEW"),
             ("firefox", "version submission failed (409): another upload is pending"),
             ("edge", "InProgress"),
+            ("edge", "InProgressSubmission: version 0.2.0 already exists"),
             ("edge", "version 0.2.0.1 already exists"),
             ("firefox", "version 0.2.0 already exists (403)"),
             ("chrome", "Uploading v0.2.0\nVersion 0.1.9 already submitted"),
@@ -361,9 +364,35 @@ class AscIosSubmissionTests(TempRepoMixin):
                     self.assertEqual((code, receipt.status), (0, "deferred"))
                     self.assertIn(state or "not listed", receipt.details)
 
+    def test_new_release_attempts_submission_without_withdrawing_an_older_apple_review(self) -> None:
+        for target, platform in (("ios", "IOS"), ("macos-safari", "MAC_OS")):
+            for state in ("WAITING_FOR_REVIEW", "IN_REVIEW"):
+                with self.subTest(target=target, state=state):
+                    calls = []
+
+                    def apple(argv, env, cwd):
+                        calls.append(argv[:3])
+                        if argv[:3] == ["asc", "versions", "list"]:
+                            item = {"id": "older", "attributes": {
+                                "platform": platform, "versionString": "0.1.0", "appVersionState": state,
+                            }}
+                            return completed(argv, stdout=json.dumps({"data": [item]}))
+                        self.assertEqual(argv[:3], ["asc", "versions", "create"])
+                        self.assertEqual(argv[argv.index("--version") + 1], "0.1.2")
+                        return completed(argv, 1, stderr="409: Previous review still active")
+
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaisesRegex(mod.SubmissionError, "Previous review still active"):
+                            mod.submit_asc_app(
+                                target=target, version="0.1.2", repo_root=self.root,
+                                env=self.base_env(), runner=apple,
+                            )
+                    self.assertEqual(calls, [["asc", "versions", "list"], ["asc", "versions", "create"]])
+
     def test_idempotent_skip_when_already_waiting_for_review_or_ready_for_sale(self) -> None:
         for state_field, state_val in (
             ("appStoreState", "WAITING_FOR_REVIEW"),
+            ("appVersionState", "IN_REVIEW"),
             ("appStoreState", "READY_FOR_SALE"),
             ("appVersionState", "READY_FOR_DISTRIBUTION"),
         ):
