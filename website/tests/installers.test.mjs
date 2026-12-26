@@ -172,8 +172,10 @@ test('desktop badges open the setup file or guide on GitHub and matching panels 
     homebrew: 'docs/guides/getting-started.md#homebrew',
     flatpak: site + 'suzaku.flatpakref',
     apt: site + 'suzaku.sources',
+    winget: repo + '/releases/latest/download/suzaku-winget.zip',
+    scoop: repo + '/releases/latest/download/suzaku.json',
   };
-  for (const id of ['linux', 'homebrew', 'flatpak', 'chocolatey', 'apt']) {
+  for (const id of ['linux', 'homebrew', 'flatpak', 'chocolatey', 'apt', 'winget', 'scoop']) {
     const svg = read('../assets/install/' + id + '.svg');
     assert.doesNotMatch(svg, /<script|<image|<foreignObject|href=/i);
     const target = readme.split('"><img src="website/assets/install/' + id + '.svg"')[0].split('<a href="').at(-1);
@@ -189,10 +191,13 @@ test('desktop badges open the setup file or guide on GitHub and matching panels 
   for (const command of [
     'brew tap fredddi43/suzaku ' + repo + '.git', 'brew install --cask fredddi43/suzaku/suzaku',
     'choco install suzaku --source .', 'flatpak install --user ' + site + 'suzaku.flatpakref',
+    'scoop bucket add suzaku ' + repo + '.git', 'scoop install suzaku/suzaku', 'scoop update suzaku',
+    'Expand-Archive .\\suzaku-winget.zip -DestinationPath .\\suzaku-winget',
+    'winget install --manifest .\\suzaku-winget --scope machine --silent', '--scope user',
     'sudo apt install suzaku', 'curl -fsSLO ' + site + 'suzaku.sources',
   ]) {
     assert.ok(html.includes(command), command);
     assert.ok(read('../../docs/guides/getting-started.md').includes(command), command);
   }
-  assert.equal(html.match(/data-action="copy-package"/g)?.length, 4);
+  assert.equal(html.match(/data-action="copy-package"/g)?.length, 6);
 });

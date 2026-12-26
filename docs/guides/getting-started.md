@@ -26,6 +26,30 @@ Homebrew may ask you to trust the Suzaku cask. Check that the source is `github.
 
 The cask declares built-in updates. For a manual Homebrew upgrade, run `brew upgrade --cask --greedy fredddi43/suzaku/suzaku`. Remove it with `brew uninstall --cask fredddi43/suzaku/suzaku`.
 
+### WinGet
+
+Download the [WinGet ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-winget.zip) into an empty folder. It contains the three manifests for `Suzaku.Suzaku`. WinGet 1.28 or newer verifies the x64 installer against the SHA-256 checksum in the manifest. This uses local manifests and works independently of the Microsoft community catalog.
+
+Local manifests require an administrator to enable `winget settings --enable LocalManifestFiles` once. If you prefer to keep that setting off, use the [MSI](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi). In PowerShell, open the folder with the ZIP and run these commands for an all-users installation.
+
+```powershell
+Expand-Archive .\suzaku-winget.zip -DestinationPath .\suzaku-winget
+winget install --manifest .\suzaku-winget --scope machine --silent
+```
+
+For a personal installation, replace `--scope machine` with `--scope user`. You can restore the original WinGet setting with `winget settings --disable LocalManifestFiles` in an administrator terminal. The installed app uses the same automatic updates and uninstall steps as the MSI.
+
+### Scoop
+
+Add the Suzaku repository as a bucket once, then install the x64 portable build in your user account. This adds a Start menu shortcut and the `suzaku`, `suzaku-cli` and `suzakud` commands.
+
+```powershell
+scoop bucket add suzaku https://github.com/Fredddi43/suzaku.git
+scoop install suzaku/suzaku
+```
+
+Close Suzaku before running `scoop update suzaku` or `scoop uninstall suzaku`. The bucket follows each verified GitHub release. For a one-time install, save the [Scoop manifest](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku.json) and run `scoop install .\suzaku.json` in its folder.
+
 ### Chocolatey
 
 Download the [Chocolatey package](https://fredddi43.github.io/suzaku/#chocolatey) to an empty folder. Open an administrator terminal in that folder. The package contains the same x64 MSI as the direct download and installs for everyone.
@@ -72,7 +96,7 @@ Suzaku verifies the release signature and checks the package against its signed 
 
 - The Windows installer keeps the same scope. Windows may ask for administrator approval for **Everyone on this PC**.
 - Portable installs need a writable folder with all three programs together. On macOS, move the app out of the disk image first.
-- APT, Flatpak and source builds offer manual checks. Update them with the same method you used to install them.
+- Scoop, APT, Flatpak and source builds offer manual checks. Update them with the same method you used to install them.
 
 ## 2. Create a Library or Adopt an Existing Eagle `.library`
 

@@ -12,6 +12,8 @@ Once the project is approved, signed releases will carry this notice:
 - Only release builds that GitHub Actions makes from this repository's source, from a version tag (`v*`) on a commit in `main`. Local builds, pull request builds and builds of other branches are never signed.
 - Only the project's own executables. Third-party binaries are not signed with this certificate.
 
+WinGet downloads that MSI, and Chocolatey bundles the same file. Scoop downloads the portable ZIP. Both manifests pin the corresponding package by its SHA-256 checksum.
+
 The macOS, Linux, iOS and Android builds are outside this policy.
 
 ## Team roles

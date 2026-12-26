@@ -122,6 +122,8 @@ def collect(releases, required_tag=""):
         for platform, name in [
             ("windows", "suzaku-windows-x86_64.msi"),
             ("windows-portable", "suzaku-windows-x86_64.zip"),
+            ("winget", "suzaku-winget.zip"),
+            ("scoop", "suzaku.json"),
             ("macos", f"Suzaku-{ver}-macos-arm64.dmg"),
             ("macos", f"Suzaku-{ver}-macos-arm64-unnotarized.dmg"),
             ("chocolatey", f"suzaku.{ver}.nupkg"),

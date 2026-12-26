@@ -1882,11 +1882,12 @@ html[data-page-theme="light"] .hero-ambient {
   gap: 12px;
   justify-content: center;
   flex-wrap: wrap;
+  max-width: 772px;
   margin: 0 auto 22px;
 }
 
 .package-nav a {
-  width: min(184px, calc(20% - 10px));
+  width: min(184px, calc(25% - 9px));
 }
 
 .package-nav img {
@@ -1898,6 +1899,8 @@ html[data-page-theme="light"] .hero-ambient {
 .package-options:has(#flatpak:target) .package-nav a[href="#flatpak"],
 .package-options:has(#apt:target) .package-nav a[href="#apt"],
 .package-options:has(#homebrew:target) .package-nav a[href="#homebrew"],
+.package-options:has(#winget:target) .package-nav a[href="#winget"],
+.package-options:has(#scoop:target) .package-nav a[href="#scoop"],
 .package-options:has(#chocolatey:target) .package-nav a[href="#chocolatey"] {
   outline: 2px solid var(--ember-ink);
   outline-offset: 3px;
@@ -2031,13 +2034,13 @@ html[data-page-theme="light"] .hero-ambient {
 
 @media (max-width: 820px) {
   .package-nav a { width: min(184px, calc(33.333% - 9px)); }
-  .package-panel { scroll-margin-top: 218px; }
+  .package-panel { scroll-margin-top: min(218px, 25vh); }
   .linux-row { align-items: start; flex-direction: column; }
 }
 
 @media (max-width: 560px) {
   .package-nav a { width: min(184px, calc(50% - 7px)); }
-  .package-panel { scroll-margin-top: 250px; }
+  .package-panel { scroll-margin-top: clamp(32px, 100svh - 580px, 278px); }
   .package-command { flex-direction: column; align-items: stretch; }
   .package-command pre { font-size: 0.8rem; line-height: 1.8; }
   .linux-row div { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }

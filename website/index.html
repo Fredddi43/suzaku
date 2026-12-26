@@ -386,6 +386,8 @@
             <a class="install-badge" href="#flatpak"><img src="./assets/install/flatpak.svg" width="184" alt="Install with Flatpak"></a>
             <a class="install-badge" href="#apt"><img src="./assets/install/apt.svg" width="184" alt="Install with APT"></a>
             <a class="install-badge" href="#homebrew"><img src="./assets/install/homebrew.svg" width="184" alt="Install with Homebrew"></a>
+            <a class="install-badge" href="#winget"><img src="./assets/install/winget.svg" width="184" alt="Install with WinGet"></a>
+            <a class="install-badge" href="#scoop"><img src="./assets/install/scoop.svg" width="184" alt="Install with Scoop"></a>
             <a class="install-badge" href="#chocolatey"><img src="./assets/install/chocolatey.svg" width="184" alt="Install with Chocolatey"></a>
           </nav>
           <div class="package-panels">
@@ -444,6 +446,27 @@ brew install --cask fredddi43/suzaku/suzaku</code></pre>
                 <button type="button" data-action="copy-package" aria-label="Copy Homebrew commands" hidden>Copy</button>
               </div>
               <p class="package-note">Homebrew installs Suzaku.app and links the bundled command-line tools.</p>
+            </article>
+            <article id="winget" class="package-panel" tabindex="-1">
+              <h4>WinGet for Windows</h4>
+              <p>Save the ZIP to an empty folder. With WinGet 1.28 or later and local manifests enabled, open PowerShell in that folder and install for everyone.</p>
+              <a class="package-download" data-release="winget" href="https://github.com/Fredddi43/suzaku/releases">Download the WinGet manifests ↓</a>
+              <div class="package-command">
+                <pre><code>Expand-Archive .\suzaku-winget.zip -DestinationPath .\suzaku-winget
+winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
+                <button type="button" data-action="copy-package" aria-label="Copy WinGet commands" hidden>Copy</button>
+              </div>
+              <p class="package-note">For just your account, use <code>--scope user</code> instead of <code>--scope machine</code>. <a href="https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md#winget">How to enable local manifests ↗</a></p>
+            </article>
+            <article id="scoop" class="package-panel" tabindex="-1">
+              <h4>Scoop for Windows</h4>
+              <p>Add the Suzaku bucket once to install the portable app, Start menu shortcut and command-line tools in your account.</p>
+              <div class="package-command">
+                <pre><code>scoop bucket add suzaku https://github.com/Fredddi43/suzaku.git
+scoop install suzaku/suzaku</code></pre>
+                <button type="button" data-action="copy-package" aria-label="Copy Scoop commands" hidden>Copy</button>
+              </div>
+              <p class="package-note">Close Suzaku and run <code>scoop update suzaku</code> to update. For a one-time install, <a data-release="scoop" href="https://github.com/Fredddi43/suzaku/releases">download the Scoop manifest ↓</a> and run <code>scoop install .\suzaku.json</code>.</p>
             </article>
             <article id="chocolatey" class="package-panel" tabindex="-1">
               <h4>Chocolatey for Windows</h4>

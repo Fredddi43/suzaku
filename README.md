@@ -85,8 +85,15 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
   <a href="https://fredddi43.github.io/suzaku/suzaku.flatpakref"><img src="website/assets/install/flatpak.svg" width="158" alt="Install with Flatpak"></a>
   <a href="https://fredddi43.github.io/suzaku/suzaku.sources"><img src="website/assets/install/apt.svg" width="158" alt="Install with APT"></a>
   <a href="docs/guides/getting-started.md#homebrew"><img src="website/assets/install/homebrew.svg" width="158" alt="Install with Homebrew"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-winget.zip"><img src="website/assets/install/winget.svg" width="158" alt="Download the WinGet manifests"></a>
+  <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku.json"><img src="website/assets/install/scoop.svg" width="158" alt="Download the Scoop manifest"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/suzaku.0.1.2.nupkg"><img src="website/assets/install/chocolatey.svg" width="158" alt="Install with Chocolatey"></a>
 </p>
+
+**Windows package managers** · [WinGet setup](docs/guides/getting-started.md#winget) · [Add the Scoop bucket](docs/guides/getting-started.md#scoop) · [Chocolatey setup](docs/guides/getting-started.md#chocolatey)
 
 [Installation instructions](docs/guides/getting-started.md#1-install) cover each package manager. On iPhone or iPad, you can also copy the [source URL](https://fredddi43.github.io/suzaku/altstore-source.json) into Feather, SideStore or AltStore Classic. On Android, add this repository to Obtainium or import the [configuration file](https://fredddi43.github.io/suzaku/obtainium-config.json).
 
@@ -104,7 +111,7 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 
 > **Pricing & open-source note:** Suzaku Desktop (Windows, macOS, Linux), Android, Chrome/Firefox/Edge extensions, **macOS Safari Clipper**, Feather/SideStore/AltStore Classic sideloads, and building from source are **100% free**. The iOS App Store build is a **$3.99 USD one-time purchase** (no subscription, no IAP, includes the iOS/iPadOS Safari Web Extension) that directly supports ongoing open-source development.
 
-**Desktop updates** are on by default for the MSI, macOS app, AppImages and portable downloads. APT and Flatpak manage their own updates. Suzaku checks GitHub daily, verifies the signed release information and package checksum, and installs the update when you quit. Use **Settings → General → Software updates** to turn this off or check manually. [How updates work](docs/guides/getting-started.md#desktop-updates)
+**Desktop updates** are on by default for the MSI, macOS app, AppImages and direct portable downloads. Scoop, APT and Flatpak manage their own updates. Suzaku checks GitHub daily, verifies the signed release information and package checksum, and installs the update when you quit. Use **Settings → General → Software updates** to turn this off or check manually. [How updates work](docs/guides/getting-started.md#desktop-updates)
 
 > **Mobile companion note:** Suzaku Mobile pairs with Suzaku Desktop over your local network or private VPN/Tailscale via QR code and also includes a built-in demo library so you can explore the app before pairing.
 

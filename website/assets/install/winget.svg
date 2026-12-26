@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 184 56" width="184" height="56" role="img" aria-label="WinGet">
+  <title>WinGet</title>
+  <defs>
+    <linearGradient id="tile" x2=".7" y2="1">
+      <stop stop-color="#238dde"/>
+      <stop offset="1" stop-color="#114390"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="183" height="55" rx="13" fill="#16181e" stroke="#585c66"/>
+  <g transform="translate(10 10)">
+    <rect width="36" height="36" rx="10" fill="url(#tile)"/>
+    <rect x="4" y="6" width="28" height="24" rx="4" fill="#101c36" stroke="#addefe" stroke-width="1.4"/>
+    <path d="M5 11h26" stroke="#addefe" stroke-width="1.4"/>
+    <circle cx="8" cy="8.6" r=".9" fill="#addefe"/><circle cx="11" cy="8.6" r=".9" fill="#addefe"/>
+    <path d="m10 16 4.5 4-4.5 4m8 0h7" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g fill="white" font-family="Arial, Helvetica, sans-serif">
+    <text x="56" y="21" font-weight="bold" letter-spacing="1" font-size="10" fill="#c5cbd6">WINDOWS</text>
+    <text x="55" y="41" font-weight="bold" font-size="18">WinGet</text>
+  </g>
+</svg>

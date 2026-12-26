@@ -103,6 +103,8 @@ class PublicDownloads(unittest.TestCase):
             "linux-cli": "suzaku-cli-linux-x86_64.tar.gz",
             "linux-arm-cli": "suzaku-cli-linux-aarch64.tar.gz",
             "chocolatey": "suzaku.0.1.0.nupkg",
+            "winget": "suzaku-winget.zip",
+            "scoop": "suzaku.json",
         }
         for name in extra.values():
             release["assets"].append({"name": name, "state": "uploaded", "size": 1024})
