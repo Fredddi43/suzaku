@@ -11,8 +11,12 @@ failure-output = "final"
 status-level = "fail"
 final-status-level = "slow"
 
-# This test measures a 30 ms SQLite lock probe against a 60 ms median budget.
-# Run it alone so process scheduling under concurrent GUI tests doesn't dominate the measurement.
+# Measure latency in isolation. GUI, database and image-processing tests can otherwise
+# saturate the same small runner while a benchmark is sampling wall-clock time.
 [[profile.ci.overrides]]
-filter = 'test(=library::tests::a_write_waiting_for_another_process_does_not_hold_the_writer_mutex)'
+filter = '''
+  test(=library::tests::a_write_waiting_for_another_process_does_not_hold_the_writer_mutex)
+  | test(=api::matching::tests::a_busy_library_is_waited_out_without_holding_the_connection)
+  | test(=index::tests::hundred_thousand_items_filter_and_sort_within_budget)
+'''
 threads-required = "num-test-threads"
