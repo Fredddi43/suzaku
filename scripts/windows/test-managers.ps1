@@ -1,0 +1,94 @@
+# Exercise published assets in a disposable runner. This must never change local App Installer settings.
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$Directory)
+$ErrorActionPreference = 'Stop'
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true' -or !$IsWindows) {
+    throw 'WinGet and Scoop tests require a GitHub-hosted Windows runner.'
+}
+$packages = (Resolve-Path $Directory).Path
+$version = (Get-Content -Raw "$packages/suzaku.json" | ConvertFrom-Json).version
+$work = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/suzaku-managers").FullName
+
+function Test-Programs([string]$Folder) {
+    foreach ($file in 'suzaku.exe', 'suzaku-cli.exe', 'suzakud.exe') {
+        if ((Get-Item -LiteralPath "$Folder/$file").VersionInfo.ProductVersion -ne "$version.0") {
+            throw "Wrong version of $Folder/$file"
+        }
+    }
+    if ((& "$Folder/suzaku-cli.exe" --version) -ne "suzaku-cli $version") {
+        throw "CLI did not start in $Folder"
+    }
+}
+
+# Start a pinned copy of Scoop without bootstrapping or fetching updates from the network.
+$env:SCOOP = (Resolve-Path 'test-scoop').Path
+$env:XDG_CONFIG_HOME = "$work/config"
+$env:SCOOP_CACHE = "$work/cache"
+$env:SCOOP_GLOBAL = "$work/global"
+$scoop = "$env:SCOOP/apps/scoop/current/bin/scoop.ps1"
+$bucket = New-Item -ItemType Directory -Path "$env:SCOOP/buckets/suzaku/bucket" -Force
+Copy-Item -LiteralPath "$packages/suzaku.json" -Destination $bucket.FullName
+& pwsh -NoProfile -NonInteractive -File $scoop install --no-update-scoop suzaku/suzaku
+if ($LASTEXITCODE) { throw "Scoop install failed ($LASTEXITCODE)" }
+$current = "$env:SCOOP/apps/suzaku/current"
+Test-Programs $current
+$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Scoop Apps/Suzaku.lnk'
+if (!(Test-Path $shortcut) -or !(Test-Path "$current/scoop-install.json") -or
+    !(Test-Path "$current/scoop-manifest.json") -or
+    (& "$env:SCOOP/shims/suzaku-cli.exe" --version) -ne "suzaku-cli $version") {
+    throw 'Missing Scoop shortcut, receipts or shims'
+}
+& pwsh -NoProfile -NonInteractive -File $scoop uninstall suzaku
+if ($LASTEXITCODE -or (Test-Path $current) -or (Test-Path $shortcut) -or (Test-Path "$env:SCOOP/shims/suzaku-cli.exe")) {
+    throw 'Scoop uninstall failed'
+}
+Write-Host "Verified Scoop $version install, shortcut, shims, update receipts and uninstall."
+
+# Windows Server images may not ship a recent App Installer. Use Microsoft's signed
+# bundle and dependencies, pinned to a release that understands manifest schema 1.28.
+function Get-InstallerFile([string]$Name, [string]$Hash) {
+    $path = Join-Path $work $Name
+    curl.exe -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o $path "https://github.com/microsoft/winget-cli/releases/download/v1.30.320/$Name"
+    if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $path).Hash -ne $Hash) {
+        throw "Microsoft download failed verification: $Name"
+    }
+}
+$client = Get-Command winget.exe -ErrorAction SilentlyContinue
+if (!$client -or [version]((& winget.exe --version).TrimStart('v')) -lt [version]'1.28.0') {
+    Get-InstallerFile 'DesktopAppInstaller_Dependencies.zip' '30201a7a84d2204ec2f22729794f86f726cde5c6f33437d1e54a2bc113b500a0'
+    Get-InstallerFile 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle' 'b2e5161a4e767b18965712a709ddb1b9c01e277a315deb0e125637fa2e627a3c'
+    Expand-Archive -LiteralPath "$work/DesktopAppInstaller_Dependencies.zip" -DestinationPath "$work/dependencies"
+    Push-Location $work
+    try {
+        powershell.exe -NoProfile -NonInteractive -Command {
+            $ErrorActionPreference = 'Stop'
+            $files = Get-ChildItem -Path '.\dependencies\x64\*.appx'
+            Add-AppxPackage -Path '.\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle' -DependencyPath $files.FullName
+        }
+        if ($LASTEXITCODE) { throw "Cannot install App Installer ($LASTEXITCODE)" }
+    } finally { Pop-Location }
+}
+$env:PATH += ";$env:LOCALAPPDATA\Microsoft\WindowsApps"
+$manifest = "$work/winget"
+Expand-Archive -LiteralPath "$packages/suzaku-winget.zip" -DestinationPath $manifest
+winget.exe --version
+winget.exe validate --manifest $manifest
+if ($LASTEXITCODE) { throw "WinGet validation failed ($LASTEXITCODE)" }
+$code = (Select-String -Path "$manifest/Suzaku.Suzaku.installer.yaml" -Pattern "^ProductCode: '(\{[A-F0-9-]+\})'$").Matches.Groups[1].Value
+if (!$code) { throw 'Missing WinGet product code' }
+winget.exe settings --enable LocalManifestFiles
+if ($LASTEXITCODE) { throw 'Cannot enable local WinGet manifests on disposable runner' }
+try {
+    foreach ($scope in 'machine', 'user') {
+        $folder = if ($scope -eq 'machine') { "$env:ProgramFiles/Suzaku" } else { "$env:LOCALAPPDATA/Programs/Suzaku" }
+        if (Test-Path "$folder/suzaku.exe") { throw "Unexpected existing $scope installation" }
+        winget.exe install --manifest $manifest --scope $scope --silent --disable-interactivity
+        if ($LASTEXITCODE) { throw "WinGet $scope install failed ($LASTEXITCODE)" }
+        Test-Programs $folder
+        $process = Start-Process msiexec.exe -ArgumentList '/x', $code, '/qn', '/norestart' -Wait -PassThru
+        if ($process.ExitCode -or (Test-Path "$folder/suzaku.exe")) { throw "WinGet $scope uninstall failed" }
+        Write-Host "Verified WinGet $version $scope install, registered product code and uninstall."
+    }
+} finally {
+    winget.exe settings --disable LocalManifestFiles
+}

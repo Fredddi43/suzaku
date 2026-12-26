@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Version checks, manifests, artifact checks and checksums for .github/workflows/release.yml.
 
-Standard library only (also runs on the Python 3.9 that Xcode ships). Tested by
+Desktop assembly needs Python 3.11+ and msitools. Apple commands also run on Python 3.9. Tested by
 scripts/test_release_tool.py. Nothing here talks to the network or handles a secret.
 
   versions        check that every app version agrees (and equals the release tag)
@@ -21,6 +21,7 @@ import plistlib
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -357,6 +358,11 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
             "(administrator access required) or **Just me**. Open Suzaku from the Start menu."
         )
         lines.append(f"- **Windows portable** (x64) · Extract `{WINDOWS_ARCHIVE}` and run `suzaku.exe`.")
+        if download_url:
+            lines.append(f"- **WinGet** · [Download the manifests]({download_url}/suzaku-winget.zip) "
+                         "and [choose an installation scope](https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md#winget).")
+            lines.append(f"- **Scoop** · [Download the manifest]({download_url}/suzaku.json) "
+                         "or [add the Suzaku bucket](https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md#scoop) for updates.")
         lines.append(f"- **Chocolatey** (x64) · Download `suzaku.{version}.nupkg` to an empty folder. "
                      "Open an administrator terminal there and run `choco install suzaku --source .`.")
         notice = ("SignPath Foundation signed the MSI and all three executables in the installer and portable ZIP. "
@@ -422,8 +428,6 @@ def assemble(args: argparse.Namespace) -> None:
         metadata = files / "altstore-version.json"
         metadata.write_text(text + "\n", encoding="utf-8")
         sums.append(f"{sha256(metadata)}  {metadata.name}\n")
-        sums.sort(key=lambda line: line[66:])
-    (files / "SHA256SUMS.txt").write_text("".join(sums), encoding="utf-8")
 
     if "desktop" in targets:
         check_pe(files / WINDOWS_ARCHIVE, signed=args.windows_signing == "signed")
@@ -438,6 +442,16 @@ def assemble(args: argparse.Namespace) -> None:
             require("tools/chocolateyinstall.ps1" in archive.namelist() and
                     sha256(files / WINDOWS_INSTALLER).upper().encode() in archive.read("tools/chocolateyinstall.ps1"),
                     "Chocolatey must check the MSI checksum")
+        # These are generated after Authenticode signing, so both managers pin the
+        # very same bytes that the other Windows installation methods use.
+        import windows_manifests
+        try:
+            manifests = windows_manifests.build(args.version, files / WINDOWS_INSTALLER, files / WINDOWS_ARCHIVE, files)
+        except (ValueError, subprocess.CalledProcessError) as error:
+            raise ReleaseError(f"Cannot generate Windows manifests: {error}") from error
+        sums.extend(f"{sha256(path)}  {path.name}\n" for path in manifests)
+    sums.sort(key=lambda line: line[66:])
+    (files / "SHA256SUMS.txt").write_text("".join(sums), encoding="utf-8")
     download_url = f"https://github.com/{args.repository}/releases/download/{args.tag}" if args.release else ""
     notes = release_notes(args.version, targets, notarized, args.windows_signing == "signed", android_signed, download_url)
     (output / "notes.md").write_text(notes, encoding="utf-8")

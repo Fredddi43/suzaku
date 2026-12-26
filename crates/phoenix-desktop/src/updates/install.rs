@@ -40,14 +40,13 @@ impl Target {
         if !exe.ends_with(BINARIES[2]) {
             return Err(INVALID);
         }
+        #[cfg(any(target_os = "linux", windows))]
+        if super::managed_program(&exe) {
+            return Err(INVALID);
+        }
         #[cfg(target_os = "linux")]
-        {
-            if super::managed_program(&exe) {
-                return Err(INVALID);
-            }
-            if let Some(image) = super::appimage::Image::current(&exe)? {
-                return Ok(Self::AppImage(image));
-            }
+        if let Some(image) = super::appimage::Image::current(&exe)? {
+            return Ok(Self::AppImage(image));
         }
         #[cfg(windows)]
         for (root, per_user) in [

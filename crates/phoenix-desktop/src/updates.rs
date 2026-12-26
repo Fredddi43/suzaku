@@ -28,16 +28,16 @@ const RELEASES: &str = "https://github.com/Fredddi43/suzaku/releases/latest";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 static ON_QUIT: Mutex<Option<Pending>> = Mutex::new(None);
 
-/// APT and Flatpak own the files they install. They can still check for releases manually.
+/// Package-managed builds can still check for releases manually.
 fn self_updates() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         static MANAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         OFFICIAL
             && !MANAGED
                 .get_or_init(|| std::env::current_exe().map_or(true, |exe| managed_program(&exe)))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         OFFICIAL
     }
@@ -46,6 +46,21 @@ fn self_updates() -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) fn managed_program(exe: &std::path::Path) -> bool {
     exe == std::path::Path::new("/usr/bin/suzaku") || exe == std::path::Path::new("/app/bin/suzaku")
+}
+
+#[cfg(windows)]
+fn managed_program(exe: &std::path::Path) -> bool {
+    exe.parent().is_some_and(scoop_install)
+}
+
+/// Scoop extracts the same ZIP as a portable install. Its two receipts live
+/// next to the executables, including in custom roots and global installs.
+#[cfg(any(windows, test))]
+fn scoop_install(folder: &std::path::Path) -> bool {
+    ["scoop-", ""].iter().any(|prefix| {
+        folder.join(format!("{prefix}manifest.json")).is_file()
+            && folder.join(format!("{prefix}install.json")).is_file()
+    })
 }
 
 pub fn default_enabled() -> bool {
@@ -347,6 +362,19 @@ pub fn settings(state: &DesktopState, theme: &PhoenixTheme) -> El {
 mod tests {
     use super::*;
     use crate::state::DesktopPreferences;
+
+    #[test]
+    fn scoop_receipts_distinguish_managed_installs_from_portable_copies() {
+        for prefix in ["scoop-", ""] {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path();
+            assert!(!scoop_install(folder));
+            std::fs::write(folder.join(format!("{prefix}manifest.json")), "{}").unwrap();
+            assert!(!scoop_install(folder));
+            std::fs::write(folder.join(format!("{prefix}install.json")), "{}").unwrap();
+            assert!(scoop_install(folder));
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

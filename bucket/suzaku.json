@@ -1,0 +1,24 @@
+{
+    "version": "0.1.1",
+    "description": "Local media organizer and viewer for large libraries",
+    "homepage": "https://fredddi43.github.io/suzaku/",
+    "license": "AGPL-3.0-only",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/suzaku-windows-x86_64.zip",
+            "hash": "2086a01741ce7d228132ca1006507f9d5436126db60f88ee0d45ef7ddda33ef0"
+        }
+    },
+    "extract_dir": "suzaku-windows-x86_64",
+    "bin": [
+        "suzaku.exe",
+        "suzaku-cli.exe",
+        "suzakud.exe"
+    ],
+    "shortcuts": [
+        [
+            "suzaku.exe",
+            "Suzaku"
+        ]
+    ]
+}

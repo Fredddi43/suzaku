@@ -54,6 +54,22 @@ class ScopeTests(unittest.TestCase):
 
 
 class HostedWorkflows(unittest.TestCase):
+    def test_public_windows_install_smoke_test_cannot_publish_or_execute_with_write_access(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        earlier, rest = release.split("\n  prepare-managers:\n")
+        checks, rest = rest.split("\n  update-scoop:\n")
+        writer = rest.split("\n  update-homebrew:\n")[0]
+        self.assertIn("needs.gate.outputs.targets != 'verify-managers'", earlier)
+        self.assertIn("needs.gate.outputs.targets == 'verify-managers'", checks)
+        self.assertIn("test-managers.ps1", checks)
+        self.assertNotIn("contents: write", checks)
+        self.assertNotIn("secrets.", checks)
+        self.assertNotIn("actions/checkout", writer)
+        for guard in ("needs.publish-release.result == 'success'", "needs.test-managers.result == 'success'",
+                      "github.event_name == 'push'", "startsWith(github.ref, 'refs/tags/v')",
+                      "sha256sum --check", "releases/latest", "contents/bucket/suzaku.json"):
+            self.assertIn(guard, writer)
+
     def test_readme_update_is_limited_to_the_current_release_on_main(self):
         pages = (ROOT / ".github/workflows/pages.yml").read_text()
         before, writer = pages.split("\n  update-readme:\n")

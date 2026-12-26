@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -24,6 +25,7 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
 import release_tool as tool  # noqa: E402
+import windows_manifests as managers  # noqa: E402
 
 ARM64 = struct.pack("<II", 0xFEEDFACF, 0x0100000C) + b"\0" * 64
 
@@ -284,8 +286,10 @@ class AssembleTests(TempCase):
             notarized = version != "0.1.1"
             notes = tool.release_notes(version, targets, notarized, False, signed, url)
             downloads = re.findall(r"\]\(" + re.escape(url) + r"/([^)]+)\)", notes)
-            self.assertEqual(len(downloads), 7 if signed else 6)
-            self.assertTrue(set(downloads) <= set(tool.expected_files(version, targets, notarized, signed)))
+            self.assertEqual(len(downloads), 9 if signed else 8)
+            generated = {managers.WINGET, managers.SCOOP}
+            self.assertTrue(generated <= set(downloads))
+            self.assertTrue(set(downloads) - generated <= set(tool.expected_files(version, targets, notarized, signed)))
             self.assertEqual("Install this update manually once" in notes, version in {"0.1.1", "0.1.2"})
             self.assertEqual("Apple notarization" in notes, notarized)
             self.assertNotIn(tool.MACOS_ARCHIVE, downloads)
@@ -310,7 +314,9 @@ class AssembleTests(TempCase):
 
     def run_tool(self, *extra, targets="desktop,ios,android"):
         errors = io.StringIO()
-        with contextlib.redirect_stderr(errors):
+        with contextlib.redirect_stderr(errors), patch.object(
+            managers, "product_code", return_value="{0A48C8E9-46BC-4DA2-8F26-7261B38C7723}"
+        ):
             code = tool.main([
                 "assemble", "--input", str(self.dir / "in"), "--output", str(self.dir / "out"),
                 "--version", "0.1.0", "--tag", "v0.1.0", "--repository", "Fredddi43/suzaku",
@@ -333,6 +339,46 @@ class AssembleTests(TempCase):
         self.assertIn("Chocolatey payload", notes)
         self.assertNotIn("-unnotarized.dmg", notes)
         self.assertIn("drag **Suzaku.app** to Applications", notes)
+
+    def test_windows_managers_pin_final_release_packages_and_both_msi_scopes(self):
+        self.inputs(signed=True)
+        self.assertEqual(self.run_tool("--windows-signing", "signed"), (0, ""))
+        files = self.dir / "out/files"
+        base = "https://github.com/Fredddi43/suzaku/releases/download/v0.1.0/"
+        manifest = json.loads((files / managers.SCOOP).read_text())
+        self.assertEqual(manifest["architecture"], {"64bit": {
+            "url": base + tool.WINDOWS_ARCHIVE, "hash": tool.sha256(files / tool.WINDOWS_ARCHIVE),
+        }})
+        self.assertEqual(manifest["extract_dir"], tool.WINDOWS_ARCHIVE[:-4])
+        self.assertEqual(set(manifest["bin"]), set(tool.WINDOWS_EXES))
+        self.assertEqual(manifest["shortcuts"], [["suzaku.exe", "Suzaku"]])
+        with zipfile.ZipFile(files / managers.WINGET) as archive:
+            self.assertCountEqual(archive.namelist(), [
+                "Suzaku.Suzaku.yaml", "Suzaku.Suzaku.installer.yaml", "Suzaku.Suzaku.locale.en-US.yaml",
+            ])
+            installer = archive.read("Suzaku.Suzaku.installer.yaml").decode()
+            self.assertEqual(installer.count(base + tool.WINDOWS_INSTALLER), 2)
+            self.assertEqual(installer.count(tool.sha256(files / tool.WINDOWS_INSTALLER).upper()), 2)
+            self.assertIn(managers.UPGRADE, installer)
+            machine, user = installer.split("Scope: user")
+            self.assertIn("Scope: machine", machine)
+            self.assertNotIn("MSIINSTALLPERUSER", machine)
+            self.assertIn("ALLUSERS=2 MSIINSTALLPERUSER=1", user)
+
+    def test_msi_identity_must_match_the_release(self):
+        code = "{0A48C8E9-46BC-4DA2-8F26-7261B38C7723}"
+        properties = {"Manufacturer": "Suzaku", "ProductName": "Suzaku", "ProductVersion": "1.2.3",
+                      "UpgradeCode": managers.UPGRADE, "ALLUSERS": "2", "ProductCode": code}
+        with patch.object(managers.subprocess, "run") as run:
+            def product(values):
+                run.return_value.stdout = "\n\n\n" + "\n".join(f"{k}\t{v}" for k, v in values.items())
+                return managers.product_code(self.dir / "package.msi", "1.2.3")
+            self.assertEqual(product(properties), code)
+            for key in properties:
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    product({**properties, key: "other"})
+            with self.assertRaises(ValueError):
+                product(dict(properties, ProductCode=managers.UPGRADE))
 
     def test_dry_run_without_any_account(self):
         self.inputs()
