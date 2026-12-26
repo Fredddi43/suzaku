@@ -15,11 +15,11 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 
 <p align="center">
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi"><img src="website/assets/install/download-windows.svg" width="164" alt="Download for Windows (x64 MSI)"></a>
-  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/Suzaku-0.1.1-macos-arm64-unnotarized.dmg"><img src="website/assets/install/download-macos.svg" width="164" alt="Download for macOS (Apple Silicon DMG)"></a>
+  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2-macos-arm64.dmg"><img src="website/assets/install/download-macos.svg" width="164" alt="Download for macOS (Apple Silicon DMG)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.AppImage"><img src="website/assets/install/download-linux.svg" width="164" alt="Download for Linux (x64 AppImage)"></a><br>
   <a href="https://apps.apple.com/app/id6844010636"><img src="website/assets/install/download-app-store.svg" width="164" alt="App Store for iPhone and iPad (in review)"></a>
-  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/Suzaku-0.1.1.ipa"><img src="website/assets/install/download-ios.svg" width="164" alt="Download for iPhone and iPad (IPA)"></a>
-  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/Suzaku-0.1.1.apk"><img src="website/assets/install/download-android.svg" width="164" alt="Download for Android (ARM64 APK)"></a>
+  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.ipa"><img src="website/assets/install/download-ios.svg" width="164" alt="Download for iPhone and iPad (IPA)"></a>
+  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.apk"><img src="website/assets/install/download-android.svg" width="164" alt="Download for Android (ARM64 APK)"></a>
 </p>
 
 **[All downloads & checksums](https://github.com/Fredddi43/suzaku/releases/latest)** · [Windows portable ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) · [Linux ARM64 AppImage](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-aarch64.AppImage) · [More installers](#downloads)
@@ -66,11 +66,11 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 
 <p align="center">
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi"><img src="website/assets/install/download-windows.svg" width="164" alt="Download for Windows (x64 MSI)"></a>
-  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/Suzaku-0.1.1-macos-arm64-unnotarized.dmg"><img src="website/assets/install/download-macos.svg" width="164" alt="Download for macOS (Apple Silicon DMG)"></a>
+  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2-macos-arm64.dmg"><img src="website/assets/install/download-macos.svg" width="164" alt="Download for macOS (Apple Silicon DMG)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.AppImage"><img src="website/assets/install/download-linux.svg" width="164" alt="Download for Linux (x64 AppImage)"></a><br>
   <a href="https://apps.apple.com/app/id6844010636"><img src="website/assets/install/download-app-store.svg" width="164" alt="App Store for iPhone and iPad (in review)"></a>
-  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/Suzaku-0.1.1.ipa"><img src="website/assets/install/download-ios.svg" width="164" alt="Download for iPhone and iPad (IPA)"></a>
-  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/Suzaku-0.1.1.apk"><img src="website/assets/install/download-android.svg" width="164" alt="Download for Android (ARM64 APK)"></a>
+  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.ipa"><img src="website/assets/install/download-ios.svg" width="164" alt="Download for iPhone and iPad (IPA)"></a>
+  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.apk"><img src="website/assets/install/download-android.svg" width="164" alt="Download for Android (ARM64 APK)"></a>
 </p>
 
 <p align="center">
@@ -85,18 +85,18 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
   <a href="https://fredddi43.github.io/suzaku/suzaku.flatpakref"><img src="website/assets/install/flatpak.svg" width="158" alt="Install with Flatpak"></a>
   <a href="https://fredddi43.github.io/suzaku/suzaku.sources"><img src="website/assets/install/apt.svg" width="158" alt="Install with APT"></a>
   <a href="docs/guides/getting-started.md#homebrew"><img src="website/assets/install/homebrew.svg" width="158" alt="Install with Homebrew"></a>
-  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/suzaku.0.1.1.nupkg"><img src="website/assets/install/chocolatey.svg" width="158" alt="Install with Chocolatey"></a>
+  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/suzaku.0.1.2.nupkg"><img src="website/assets/install/chocolatey.svg" width="158" alt="Install with Chocolatey"></a>
 </p>
 
 [Installation instructions](docs/guides/getting-started.md#1-install) cover each package manager. On iPhone or iPad, you can also copy the [source URL](https://fredddi43.github.io/suzaku/altstore-source.json) into Feather, SideStore or AltStore Classic. On Android, add this repository to Obtainium or import the [configuration file](https://fredddi43.github.io/suzaku/obtainium-config.json).
 
 | Platform | Package / Distribution | Link |
 | --- | --- | --- |
-| **macOS** (Apple Silicon, 13+) | Open the disk image and drag **Suzaku.app** to Applications. | [Download DMG](https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/Suzaku-0.1.1-macos-arm64-unnotarized.dmg) |
+| **macOS** (Apple Silicon, 13+) | Open the disk image and drag **Suzaku.app** to Applications. | [Download DMG](https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2-macos-arm64.dmg) |
 | **Windows** (x64) | Install for everyone (administrator) or just for yourself. The portable ZIP needs no setup. | [Windows installer](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi) · [Portable ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) |
 | **Linux** (x64 and ARM64) | AppImage, Flatpak, Debian, desktop archives and CLI-only archives | [x64 AppImage](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.AppImage) · [ARM64 AppImage](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-aarch64.AppImage) · [Flatpak installer](https://fredddi43.github.io/suzaku/suzaku.flatpakref) · [APT setup](docs/guides/getting-started.md#linux) |
-| **iOS** (iPhone & iPad) | App Store (in review, `$3.99` one-time, includes Safari Web Extension) · Free Feather / SideStore / AltStore Classic & source builds | [App Store (in review)](https://apps.apple.com/app/id6844010636) · [Download IPA](https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/Suzaku-0.1.1.ipa) · [AltStore Source JSON](https://fredddi43.github.io/suzaku/altstore-source.json) |
-| **Android** (8.0+, arm64) | Free signed `.apk` via GitHub Releases / Obtainium | [Download APK](https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/Suzaku-0.1.1.apk) · [Obtainium Config](https://fredddi43.github.io/suzaku/obtainium-config.json) |
+| **iOS** (iPhone & iPad) | App Store (in review, `$3.99` one-time, includes Safari Web Extension) · Free Feather / SideStore / AltStore Classic & source builds | [App Store (in review)](https://apps.apple.com/app/id6844010636) · [Download IPA](https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.ipa) · [AltStore Source JSON](https://fredddi43.github.io/suzaku/altstore-source.json) |
+| **Android** (8.0+, arm64) | Free signed `.apk` via GitHub Releases / Obtainium | [Download APK](https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.apk) · [Obtainium Config](https://fredddi43.github.io/suzaku/obtainium-config.json) |
 | **Safari (macOS 13+)** | Free **Suzaku Clipper for Safari** (Mac App Store review pending) | [`extensions/safari-macos/`](extensions/safari-macos/) |
 | **Chrome / Brave / Chromium** | Free **Suzaku Clipper** (Manifest V3) | [Chrome Web Store](https://chromewebstore.google.com/detail/fllbbkeecmpkjfdpfjkbaklhfclpebhn) *(in review / sideload via [`extensions/browser/`](extensions/browser/README.md))* |
 | **Microsoft Edge** | Free **Suzaku Clipper** | [Get it from Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid) |
