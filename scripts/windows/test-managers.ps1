@@ -20,14 +20,25 @@ function Test-Programs([string]$Folder) {
     }
 }
 
-# Start a pinned copy of Scoop without bootstrapping or fetching updates from the network.
+# Use the pinned Scoop checkout throughout, including during the update check.
 $env:SCOOP = (Resolve-Path 'test-scoop').Path
 $env:XDG_CONFIG_HOME = "$work/config"
 $env:SCOOP_CACHE = "$work/cache"
 $env:SCOOP_GLOBAL = "$work/global"
 $scoop = "$env:SCOOP/apps/scoop/current/bin/scoop.ps1"
-$bucket = New-Item -ItemType Directory -Path "$env:SCOOP/buckets/suzaku/bucket" -Force
-Copy-Item -LiteralPath "$packages/suzaku.json" -Destination $bucket.FullName
+$bucket = "$env:SCOOP/buckets/suzaku/bucket"
+if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+    # An independent check of the published commands, after the bucket has advanced.
+    & pwsh -NoProfile -NonInteractive -File $scoop bucket add suzaku https://github.com/Fredddi43/suzaku.git
+    if ($LASTEXITCODE) { throw 'Cannot add the public Scoop bucket' }
+    # A Windows Git checkout can use CRLF.
+    $checkedOut = (Get-Content -Raw "$bucket/suzaku.json").Replace("`r`n", "`n")
+    if ($checkedOut -cne (Get-Content -Raw "$packages/suzaku.json")) { throw 'Stale Scoop bucket' }
+} else {
+    # The release job verifies the candidate before writing it to main.
+    $null = New-Item -ItemType Directory -Path $bucket -Force
+    Copy-Item -LiteralPath "$packages/suzaku.json" -Destination $bucket
+}
 & pwsh -NoProfile -NonInteractive -File $scoop install --no-update-scoop suzaku/suzaku
 if ($LASTEXITCODE) { throw "Scoop install failed ($LASTEXITCODE)" }
 $current = "$env:SCOOP/apps/suzaku/current"
@@ -43,6 +54,27 @@ if ($LASTEXITCODE -or (Test-Path $current) -or (Test-Path $shortcut) -or (Test-P
     throw 'Scoop uninstall failed'
 }
 Write-Host "Verified Scoop $version install, shortcut, shims, update receipts and uninstall."
+
+if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+    # A direct manifest install saves the public URL for updates without a repository clone.
+    & pwsh -NoProfile -NonInteractive -File $scoop bucket rm suzaku
+    if ($LASTEXITCODE) { throw 'Cannot remove the test bucket' }
+    $url = 'https://raw.githubusercontent.com/Fredddi43/suzaku/main/bucket/suzaku.json'
+    & pwsh -NoProfile -NonInteractive -File $scoop install --no-update-scoop $url
+    if ($LASTEXITCODE) { throw 'Cannot install the public Scoop manifest' }
+    Test-Programs $current
+    if ((Get-Content -Raw "$current/scoop-install.json" | ConvertFrom-Json).url -cne $url) {
+        throw 'Scoop did not record the update URL'
+    }
+    & pwsh -NoProfile -NonInteractive -File $scoop config last_update ([DateTime]::Now.ToString('o'))
+    if ($LASTEXITCODE) { throw 'Cannot configure isolated Scoop instance' }
+    & pwsh -NoProfile -NonInteractive -File $scoop update suzaku
+    if ($LASTEXITCODE) { throw 'Public Scoop manifest update check failed' }
+    Test-Programs $current
+    & pwsh -NoProfile -NonInteractive -File $scoop uninstall suzaku
+    if ($LASTEXITCODE -or (Test-Path $current)) { throw 'Direct Scoop uninstall failed' }
+    Write-Host "Verified public bucket and direct Scoop manifest install, update URL and uninstall."
+}
 
 # Windows Server images may not ship a recent App Installer. Use Microsoft's signed
 # bundle and dependencies, pinned to a release that understands manifest schema 1.28.
