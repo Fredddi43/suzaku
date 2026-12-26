@@ -19,7 +19,7 @@ def fixture(version="0.1.0"):
     names = [
         ipa, "altstore-version.json", f"Suzaku-{version}.apk",
         f"Suzaku-{version}-macos-arm64-unnotarized.dmg", "suzaku-windows-x86_64.zip",
-        "suzaku-linux-x86_64.tar.gz",
+        "suzaku-linux-x86_64.tar.gz", "suzaku-windows-x86_64.msi",
     ]
     assets = [
         {"name": name, "size": 4096, "state": "uploaded", "digest": "sha256:" + "a" * 64, "id": i}
@@ -42,7 +42,9 @@ class PublicDownloads(unittest.TestCase):
         self.assertEqual(versions, [new_entry, old_entry])
         self.assertEqual(links["ios"], new_entry["downloadURL"])
         self.assertTrue(links["android"].endswith("/v0.9.0/Suzaku-0.9.0.apk"))
-        self.assertEqual(set(links), {"windows", "macos", "linux", "ios", "android"})
+        self.assertEqual(set(links), {"windows", "windows-portable", "macos", "linux", "ios", "android"})
+        self.assertTrue(links["windows"].endswith("/v0.10.0/suzaku-windows-x86_64.msi"))
+        self.assertTrue(links["windows-portable"].endswith("/v0.10.0/suzaku-windows-x86_64.zip"))
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
             (output / "altstore").mkdir()

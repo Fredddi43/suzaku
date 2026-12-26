@@ -63,7 +63,8 @@ def collect(releases, required_tag=""):
                 "size", "sha256", "minOSVersion",
             )}
         for platform, name in [
-            ("windows", "suzaku-windows-x86_64.zip"),
+            ("windows", "suzaku-windows-x86_64.msi"),
+            ("windows-portable", "suzaku-windows-x86_64.zip"),
             ("macos", f"Suzaku-{ver}-macos-arm64.dmg"),
             ("macos", f"Suzaku-{ver}-macos-arm64-unnotarized.dmg"),
             ("linux", "suzaku-linux-x86_64.tar.gz"),

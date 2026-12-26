@@ -7,7 +7,9 @@ Suzaku (朱雀, Japanese for phoenix) is a local-first media organizer, high-spe
 Download the latest build for your platform from [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest):
 
 - **macOS (Apple Silicon, 13+):** Open the `.dmg` and drag **Suzaku.app** into Applications.
-- **Windows (x64):** Extract the portable `.zip` (`suzaku.exe`, `suzakud.exe`, and `suzaku-cli.exe` must stay in the same folder).
+- On **Windows x64**, [verify the download](../release/code-signing-policy.md#verify-a-download) and open `suzaku-windows-x86_64.msi`. **Everyone on this PC** is the default and needs administrator access. Choose **Just me** to install without administrator access. Open Suzaku from the Start menu.
+  - To update, close Suzaku and its server, then run the new MSI with the same scope. To remove Suzaku, use **Settings → Apps → Installed apps → Suzaku → Uninstall**.
+  - For a portable copy, extract `suzaku-windows-x86_64.zip` and run `suzaku.exe`. Keep `suzakud.exe` and `suzaku-cli.exe` alongside it. To remove the portable version, close both programs and delete the extracted program folder. Keep your library in a separate folder.
 - **Linux (x64):** Extract the `.tar.gz` (`suzaku`, `suzakud`, and `suzaku-cli` in the same folder).
 
 For optimal video thumbnailing and metadata probing, ensure `ffmpeg` and `ffprobe` are available on your `PATH`.

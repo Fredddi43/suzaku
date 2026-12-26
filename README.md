@@ -74,7 +74,7 @@ Tap a badge above, then confirm your choice on the [downloads page](https://fred
 | Platform | Package / Distribution | Link |
 | --- | --- | --- |
 | **macOS** (Apple Silicon, 13+) | `.dmg` installer & CLI `.tar.gz` | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest) |
-| **Windows** (x64) | Portable `.zip` (`suzaku.exe`, `suzakud.exe`, `suzaku-cli.exe`) | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) |
+| **Windows** (x64) | Install for everyone (administrator) or just for yourself. The portable ZIP needs no setup. | [Windows installer](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi) · [Portable ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) |
 | **Linux** (x64) | `.tar.gz` archive (`suzaku`, `suzakud`, `suzaku-cli`) | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.tar.gz) |
 | **iOS** (iPhone & iPad) | App Store (in review, `$3.99` one-time, includes Safari Web Extension) · Free Feather / SideStore / AltStore Classic & source builds | [GitHub Releases (`.ipa`)](https://github.com/Fredddi43/suzaku/releases/latest) · [AltStore Source JSON](https://fredddi43.github.io/suzaku/altstore-source.json) |
 | **Android** (8.0+, arm64) | Free signed `.apk` via GitHub Releases / Obtainium | [GitHub Releases (`.apk`)](https://github.com/Fredddi43/suzaku/releases/latest) · [Obtainium Config](https://fredddi43.github.io/suzaku/obtainium-config.json) |
@@ -132,7 +132,7 @@ To install a plugin, open **Settings → Plugins → Plugin Store** in Suzaku De
 
 ### Using a Desktop Build
 
-Keep `suzaku`, `suzakud`, and `suzaku-cli` together (`.exe` on Windows) and launch **Suzaku**:
+On Windows, run the MSI and open **Suzaku** from the Start menu. For a portable build, keep `suzaku`, `suzakud` and `suzaku-cli` together (`.exe` on Windows). The first Windows release is unsigned. [Verify the download](docs/release/code-signing-policy.md#verify-a-download) before running it.
 
 1. **Adopt an existing Eagle library:** Choose **Import from Another App… → Eagle**. Suzaku keeps originals in place and stores its own data under `<library>/suzaku/`. On slow or removable drives, keep the working SQLite database on a local SSD with a portable snapshot inside the library.
 2. **Import folders:** Open a destination folder and drag-and-drop directories onto the grid — nested hierarchy and empty folders are preserved, and matching sibling folders are reused.

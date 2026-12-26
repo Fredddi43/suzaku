@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <zip-file path="suzaku-windows-x86_64.zip">
+      <directory path="suzaku-windows-x86_64">
+        <pe-file-set product-name="Suzaku" product-version="${version}" file-version="${version}"
+                     company-name="Suzaku" original-filename="${file.name}">
+          <include path="suzaku.exe" />
+          <include path="suzakud.exe" />
+          <include path="suzaku-cli.exe" />
+          <for-each><authenticode-sign /></for-each>
+        </pe-file-set>
+      </directory>
+    </zip-file>
+    <msi-file path="suzaku-windows-x86_64.msi" subject="Suzaku" author="Suzaku">
+      <pe-file-set product-name="Suzaku" product-version="${version}" file-version="${version}"
+                   company-name="Suzaku" original-filename="${file.name}">
+        <include path="**/suzaku.exe" />
+        <include path="**/suzakud.exe" />
+        <include path="**/suzaku-cli.exe" />
+        <for-each><authenticode-sign /></for-each>
+      </pe-file-set>
+      <authenticode-sign />
+    </msi-file>
+  </zip-file>
+</artifact-configuration>

@@ -48,7 +48,17 @@ test('manual mobile installation uses the same public source, bundle ID and sign
   assert.equal(filter.test('Suzaku-0.1.0.ipa'), false);
   assert.ok(html.includes('href="' + source + '"'));
   assert.ok(html.includes(site + 'obtainium-config.json'));
-  for (const platform of ['windows', 'macos', 'linux', 'ios', 'android']) {
+  for (const platform of ['windows', 'windows-portable', 'macos', 'linux', 'ios', 'android']) {
     assert.ok(html.includes('data-release="' + platform + '" href="' + repo + '/releases"'));
   }
+});
+
+test('Windows visitors can choose an MSI or the portable ZIP', () => {
+  const links = [...readme.matchAll(/\[(Windows installer|Portable ZIP)\]\(([^)]+)\)/g)];
+  assert.deepEqual(links.map(([,label,url]) => [label, url]), [
+    ['Windows installer', repo + '/releases/latest/download/suzaku-windows-x86_64.msi'],
+    ['Portable ZIP', repo + '/releases/latest/download/suzaku-windows-x86_64.zip'],
+  ]);
+  assert.match(html, /data-release="windows"[^>]*>\s*<span><strong>Windows installer/);
+  assert.match(html, /data-release="windows-portable"[^>]*>Windows portable ZIP/);
 });

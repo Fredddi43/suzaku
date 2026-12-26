@@ -8,7 +8,7 @@ Once the project is approved, signed releases will carry this notice:
 
 ## What will be signed
 
-- The Windows executables in `suzaku-windows-x86_64.zip`: `suzaku.exe`, `suzakud.exe` and `suzaku-cli.exe`.
+- The Windows installer `suzaku-windows-x86_64.msi` and all three executables in both the installer and the portable `suzaku-windows-x86_64.zip`. These are `suzaku.exe`, `suzakud.exe` and `suzaku-cli.exe`.
 - Only release builds that GitHub Actions makes from this repository's source, from a version tag (`v*`) on a commit in `main`. Local builds, pull request builds and builds of other branches are never signed.
 - Only the project's own executables. Third-party binaries are not signed with this certificate.
 
@@ -48,16 +48,18 @@ Those services handle what they receive under their own privacy policies. Plugin
 ## Verify a download
 
 1. Download the file and `SHA256SUMS.txt` from the same [GitHub release](https://github.com/Fredddi43/suzaku/releases).
-2. Compare the checksums. In PowerShell:
+2. In PowerShell, compare the SHA-256 of your package with the corresponding line in `SHA256SUMS.txt`. Run the command for the file you downloaded.
 
    ```powershell
+   Get-FileHash .\suzaku-windows-x86_64.msi -Algorithm SHA256
    Get-FileHash .\suzaku-windows-x86_64.zip -Algorithm SHA256
    ```
 
-3. For a signed release, also check the signature of each extracted executable. `Status` must be `Valid` and the signer must be SignPath Foundation:
+3. For a signed release, verify the installer before opening it. For the portable ZIP, check each extracted executable. `Status` must be `Valid` and the signer must be SignPath Foundation.
 
    ```powershell
-   Get-AuthenticodeSignature .\suzaku.exe | Format-List Status, SignerCertificate
+   Get-AuthenticodeSignature .\suzaku-windows-x86_64.msi | Format-List Status, SignerCertificate
+   Get-AuthenticodeSignature .\suzaku.exe, .\suzakud.exe, .\suzaku-cli.exe | Format-List Status, SignerCertificate
    ```
 
 ## Report a problem

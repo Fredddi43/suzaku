@@ -6,57 +6,28 @@ This guide documents the free open-source services configured (or planned) for *
 
 ---
 
-## 1. SignPath Foundation (Free Windows Authenticode Signing) — *Wired, waiting on an account*
+## 1. SignPath Foundation for Windows
 
-[SignPath Foundation](https://signpath.org/) provides free Authenticode code signing certificates and hosted signing infrastructure for qualifying open-source projects (including `AGPL-3.0-only`).
+Suzaku ships an x64 MSI and a portable ZIP. Both packages are unsigned pending approval. The public [code signing policy](code-signing-policy.md) describes what the project will sign, who can approve requests and how to verify each download.
 
-### 1.1 Eligibility & Application Checklist
+### Apply for free signing
 
-Before applying at <https://signpath.org/projects/>:
+1. Review the [Foundation conditions](https://signpath.org/terms) and the repository's [AGPL-3.0-only license](../../LICENSE). The project must have a public release of the package formats it wants to sign.
+2. Use the [SignPath Foundation application](https://signpath.org/apply). Link to the published MSI, ZIP, source repository, project website and code signing policy. Disclose the optional paid iOS App Store distribution.
+3. Use multi-factor authentication on GitHub and SignPath for all team members. Update the policy when approved.
 
-1. **Public repository & OSI license:** Make `Fredddi43/suzaku` public with the root [`LICENSE`](../../LICENSE) (`AGPL-3.0-only`).
-2. **Code signing policy:** Published in [`code-signing-policy.md`](code-signing-policy.md) and linked as "Code signing policy" from the README and the website footer. It has the attribution SignPath requires, what gets signed, the role list, the privacy statement and how to check a download. It says that nothing is signed yet. After approval:
-   - Remove the status note at the top and the "once the project is approved" wording.
-   - Add a "Code signing policy" link to the notes of each GitHub release, because SignPath also wants it on download pages.
-   - Turn on multi-factor authentication for every listed member on GitHub and SignPath.
-   - Give `suzaku-cli.exe` a product name and version. SignPath wants the same ones on every signed file, and only `suzaku.exe` and `suzakud.exe` have them today.
-3. **CI provenance** · The [release workflow](../../.github/workflows/release.yml) builds the Windows executables on `windows-latest`. All upstream jobs use standard GitHub-hosted runners.
+### Configure the project after approval
 
-### 1.2 SignPath Project Configuration
+1. Add GitHub.com as a trusted build system and link `Fredddi43/suzaku`.
+2. Set [signpath.xml](../../scripts/windows/signpath.xml) as the default artifact configuration. One GitHub artifact contains the MSI and portable ZIP. SignPath signs the three nested executables in each package and the outer MSI. The required `version` parameter matches the Windows file version, such as `0.1.0.0`.
+3. Create a signing policy using the Foundation certificate with manual maintainer approval. Grant a CI user the Submitter role and generate an API token for it.
+4. Set the Actions secret `SIGNPATH_API_TOKEN` and the three variables `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG` and `SIGNPATH_SIGNING_POLICY_SLUG`.
 
-Once approved in the SignPath dashboard:
+### Release behavior
 
-1. Add the predefined trusted build system **GitHub.com** to the organization and link it to the project.
-2. Create a **Project** (e.g. `suzaku`) and make this its default **Artifact Configuration**. GitHub wraps every artifact in a zip, so the release archive is a zip inside a zip:
-   ```xml
-   <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
-     <zip-file>
-       <zip-file path="suzaku-windows-x86_64.zip">
-         <directory path="suzaku-windows-x86_64">
-           <pe-file path="suzaku.exe"><authenticode-sign/></pe-file>
-           <pe-file path="suzakud.exe"><authenticode-sign/></pe-file>
-           <pe-file path="suzaku-cli.exe"><authenticode-sign/></pe-file>
-         </directory>
-       </zip-file>
-     </zip-file>
-   </artifact-configuration>
-   ```
-3. Create a **Signing Policy** (e.g. `release-signing`) tied to the SignPath Foundation certificate, requiring maintainer approval.
-4. Create a CI user in SignPath with the **Submitter** role for that policy and generate an API token.
-5. Add these on `Fredddi43/suzaku` (**Settings → Secrets and variables → Actions**):
-   - Secret: `SIGNPATH_API_TOKEN`
-   - Variables: `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG`, `SIGNPATH_SIGNING_POLICY_SLUG`
+Only pushed release tags can send packages to SignPath. With no configuration, the workflow clearly labels both Windows packages as unsigned. A partial configuration blocks publication. With all four settings in place, the job waits up to 75 minutes for approval. Manual dry runs always use unsigned packages.
 
-### 1.3 GitHub Actions Integration
-
-The `sign-windows` job in `.github/workflows/release.yml` sends the archive to SignPath when a `v*` tag is pushed and all four values above exist.
-
-- **None set (today):** the unsigned `.zip` ships, with a notice in the run and a line in the release notes.
-- **Some set:** the job fails and nothing is published.
-- **All set:** the job waits up to 75 minutes for your approval in SignPath, checks that every `.exe` came back with a signature and that no file was added or lost, and passes the signed `.zip` on. Checksums are computed afterwards. It occupies the Linux runner while it waits.
-- Manual runs never contact SignPath.
-
-The [SignPath GitHub connector](https://docs.signpath.io/trusted-build-systems/github) requires GitHub-hosted runners for every job leading to the signing request. Keep that requirement in mind when changing the release workflow.
+A separate GitHub-hosted Windows machine checks both packages before publication. It verifies all three executable names and versions, exercises installation and upgrade in both scopes, checks the Start menu shortcut and verifies that uninstall preserves unrelated files. For signed releases it also checks Windows trust and the publisher of the MSI and each executable. The release workflow computes checksums after these checks pass.
 
 ---
 
