@@ -11,7 +11,7 @@ Download the latest build for your platform from [GitHub Releases](https://githu
   - Clear the update checkbox during setup to start with automatic updates off. The choice applies to new profiles. Existing users keep their saved preferences.
   - To update manually, close Suzaku and its server, then run the new MSI with the same scope. To remove Suzaku, use **Settings → Apps → Installed apps → Suzaku → Uninstall**.
   - For a portable copy, extract `suzaku-windows-x86_64.zip` and run `suzaku.exe`. Keep `suzakud.exe` and `suzaku-cli.exe` alongside it. To remove the portable version, close both programs and delete the extracted program folder. Keep your library in a separate folder.
-- **Linux (x64):** Extract the `.tar.gz` (`suzaku`, `suzakud`, and `suzaku-cli` in the same folder).
+- On **Linux x64**, extract the `.tar.gz` and run `./suzaku`. Keep `suzakud` and `suzaku-cli` in the same folder. If an X11 session reports that `libxkbcommon-x11.so.0` is missing, install `libxkbcommon-x11-0` on Debian or Ubuntu.
 
 For optimal video thumbnailing and metadata probing, ensure `ffmpeg` and `ffprobe` are available on your `PATH`.
 
