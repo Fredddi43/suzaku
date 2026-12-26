@@ -1,6 +1,6 @@
 # Code signing policy
 
-> **Status:** Suzaku has not been approved by SignPath Foundation yet, and no Suzaku release is signed today. This page is the policy that will apply from the first signed release. Until then, Windows shows an unknown publisher, and [checksums](#verify-a-download) are the way to check a download.
+> **Status:** Suzaku has not been approved by SignPath Foundation yet, and Windows releases currently ship without an Authenticode signature. This page is the policy that will apply from the first signed release. Until then, Windows shows an unknown publisher, and [checksums](#verify-a-download) are the way to check a download.
 
 Once the project is approved, signed releases will carry this notice:
 

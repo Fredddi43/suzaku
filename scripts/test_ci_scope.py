@@ -1,0 +1,128 @@
+"""Regression tests for hosted CI, release isolation and signing configuration."""
+
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import ci_apple_signing as signing
+import ci_scope
+
+
+class ScopeTests(unittest.TestCase):
+    def test_missing_diff_and_workflow_changes_run_everything(self):
+        for paths in [None, [], [".github/workflows/release.yml"], [".github/actions/mobile-tools/action.yml"]]:
+            checks = ci_scope.select(paths)
+            self.assertTrue(all(checks.values()))
+            self.assertEqual(checks["cargo_args"], "--workspace")
+
+    @patch.object(ci_scope, "load_cargo_metadata", side_effect=subprocess.CalledProcessError(1, "cargo"))
+    def test_metadata_failure_runs_full_rust_and_preserves_other_checks(self, _):
+        checks = ci_scope.select(["scripts/lib/mv3_manifest.mjs", "mobile/Modules/Mod/src.ts"])
+        self.assertTrue(all(checks.values()))
+        self.assertEqual(checks["cargo_args"], "--workspace")
+
+    @patch.object(ci_scope, "compute_rust_scope")
+    @patch.object(ci_scope, "load_cargo_metadata", return_value={})
+    def test_non_rust_paths(self, _, compute):
+        compute.return_value.cargo_args = ""
+        for path, expected in [
+            ("website/index.html", {"web"}),
+            ("scripts/release_submit_stores.py", {"tooling"}),
+            ("scripts/lib/mv3_manifest.mjs", {"tooling", "web"}),
+            ("mobile/src/App.tsx", {"mobile"}),
+            ("mobile/bun.lock", {"mobile", "android"}),
+            ("mobile/android/app/build.gradle.kts", {"mobile", "android", "tooling"}),
+            ("README.md", set()),
+        ]:
+            with self.subTest(path=path):
+                result = ci_scope.select([path])
+                self.assertEqual({k for k, v in result.items() if v}, expected)
+
+    def test_push_and_release_gates_are_never_path_filtered(self):
+        for name in ("push", "workflow_dispatch", "workflow_call"):
+            with patch.dict("os.environ", GITHUB_EVENT_NAME=name), patch("subprocess.run") as run:
+                self.assertIsNone(ci_scope.changed_files())
+                run.assert_not_called()
+
+
+class HostedWorkflows(unittest.TestCase):
+    def test_only_standard_github_runners(self):
+        workflows = ROOT / ".github/workflows"
+        hosted = {"ubuntu-latest", "windows-latest", "macos-latest", "macos-26"}
+        for path in workflows.glob("*.y*ml"):
+            text = path.read_text()
+            for label in re.findall(r"^\s*runs-on:\s*(.+)$", text, re.M):
+                if label == "${{ matrix.os }}":
+                    matrix = re.search(r"^\s*os: \[([^\]]+)\]$", text, re.M)
+                    self.assertIsNotNone(matrix)
+                    self.assertEqual(set(matrix.group(1).split(", ")), hosted - {"macos-26"})
+                else:
+                    self.assertIn(label, hosted, path.name)
+            self.assertNotIn("self-hosted", text, path.name)
+            self.assertNotIn("launchctl", text, path.name)
+        self.assertFalse((workflows / "ci-cache-maintenance.yml").exists())
+
+    def test_pull_requests_cannot_receive_store_keys(self):
+        workflows = ROOT / ".github/workflows"
+        ci = (workflows / "ci.yml").read_text()
+        self.assertNotIn("secrets.", ci)
+        self.assertNotIn("pull_request_target", ci)
+        self.assertNotIn("contents: write", ci)
+        apple = (workflows / "ios-testflight.yml").read_text()
+        self.assertIn("environment: apple-signing", apple)
+        self.assertIn("github.ref == 'refs/heads/main'", apple)
+        self.assertIn("if: always()", apple)
+        self.assertIn("ci_apple_signing.py cleanup", apple)
+        release = (workflows / "release.yml").read_text()
+        for store in ("browser-extensions", "ios-appstore", "macos-safari-appstore"):
+            job = release.split(f"  submit-{store}:\n", 1)[1].split("\n  submit-", 1)[0]
+            self.assertIn("needs.publish-release.result == 'success'", job)
+            self.assertIn("github.event_name == 'push'", job)
+            self.assertIn("startsWith(github.ref, 'refs/tags/v')", job)
+
+
+class SigningProfiles(unittest.TestCase):
+    def test_ci_settings_and_export_select_the_same_profiles(self):
+        for target, subdir, project in [
+            ("ios", "mobile/ios", "NitroUI"),
+            ("macos-safari", "extensions/safari-macos", "SuzakuSafariMac"),
+        ]:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                settings = Path(subdir) / f"{project}.xcodeproj/project.pbxproj"
+                options = Path(subdir) / "ExportOptions.plist"
+                (root / settings).parent.mkdir(parents=True)
+                for filename in (settings, options):
+                    shutil.copy(ROOT / filename, root / filename)
+                local = plistlib.loads((root / options).read_bytes())["provisioningProfiles"]
+                profiles = {k: v + " CI" for k, v in local.items()}
+                with self.assertRaises(ValueError):
+                    signing.select_profiles(target, root, {})
+                with self.assertRaises(ValueError):
+                    signing.select_profiles(target, root, local)
+                signing.select_profiles(target, root, profiles)
+                self.assertEqual(plistlib.loads((root / options).read_bytes())["provisioningProfiles"], profiles)
+                for profile in profiles.values():
+                    self.assertIn(f'= "{profile}";', (root / settings).read_text())
+
+    def test_cleanup_is_idempotent_and_only_removes_installed_profiles(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp) / "signing"
+            work.mkdir()
+            name = "00000000-0000-0000-0000-000000000000.mobileprovision"
+            (work / "profiles").write_text(f"{name}\n../do-not-delete\n")
+            (Path(temp) / name).touch()
+            (Path(temp) / "unrelated.mobileprovision").touch()
+            for _ in range(2):
+                signing.cleanup(work, Path(temp))
+            self.assertFalse((Path(temp) / name).exists())
+            self.assertTrue((Path(temp) / "unrelated.mobileprovision").exists())
+            self.assertFalse(work.exists())

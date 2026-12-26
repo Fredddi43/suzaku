@@ -256,6 +256,18 @@ class AssembleTests(TempCase):
             for name in re.findall(r"`(Suzaku-[^`]+|suzaku-[^`]+\.(?:zip|gz))`", line):
                 self.assertTrue((files / name).is_file(), name)
 
+    def test_extension_archives_are_required_and_checksummed(self):
+        source = self.dir / "in"
+        source.mkdir()
+        names = ["suzaku-clipper-chrome.zip", "suzaku-clipper-firefox.zip"]
+        self.assertRegex(self.run_tool(targets="extensions")[1], "missing: suzaku-clipper-chrome")
+        for name in names:
+            (source / name).write_bytes(name.encode())
+        self.assertEqual(self.run_tool(targets="extensions"), (0, ""))
+        sums = (self.dir / "out/files/SHA256SUMS.txt").read_text()
+        for name in names:
+            self.assertIn(f"{hashlib.sha256(name.encode()).hexdigest()}  {name}", sums)
+
     def test_fully_signed(self):
         self.inputs(dmg="Suzaku-0.1.0-macos-arm64.dmg", apk=True, signed=True)
         code, errors = self.run_tool("--macos-signing", "notarized", "--windows-signing", "signed", "--android-signing", "signed")

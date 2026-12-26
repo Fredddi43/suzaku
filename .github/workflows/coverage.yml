@@ -18,8 +18,6 @@ env:
 jobs:
   rust:
     name: Rust Coverage
-    # GitHub-hosted runners are free on public repos; skip automatic pushes while private.
-    if: (github.event.repository != null && github.event.repository.private == false) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -84,7 +82,6 @@ jobs:
 
   mobile:
     name: Mobile JS Coverage
-    if: (github.event.repository != null && github.event.repository.private == false) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

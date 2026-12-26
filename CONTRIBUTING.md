@@ -70,7 +70,7 @@ uvx --from actionlint-py==1.7.12.25 --with shellcheck-py==0.12.0.1 actionlint
 git ls-files -z -- '*.sh' .githooks | xargs -0 uvx --from shellcheck-py==0.12.0.1 shellcheck -x --source-path=SCRIPTDIR
 ```
 
-For details on the CI runner architecture and Linux bubblewrap/`pasta` sandbox, see [`docs/ci-self-hosted.md`](docs/ci-self-hosted.md).
+See [the CI guide](docs/ci.md) for GitHub-hosted checks and release builds.
 
 You can enable the optional pre-commit hook to run local checks automatically:
 

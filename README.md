@@ -172,7 +172,7 @@ node scripts/build_plugin_registry.mjs --validate
 node --test scripts/test_plugin_registry.mjs
 ```
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for mobile, Android, website, and workflow lint commands, and [`docs/ci-self-hosted.md`](docs/ci-self-hosted.md) for CI sandbox architecture.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for mobile, Android, website, and workflow lint commands, and [the CI guide](docs/ci.md) for GitHub-hosted checks and releases.
 
 ---
 
@@ -246,7 +246,7 @@ The Rust crates retain their internal `phoenix-*` package names while shipping u
 - [Plugin runner & WASM host](docs/architecture/plugin-runner.md)
 - [Video player controls](docs/design/video-player.md) & [Funscript playback](docs/design/funscript.md)
 - [Settings file format](docs/architecture/settings-file.md)
-- [Self-hosted CI & runner sandbox](docs/ci-self-hosted.md)
+- [Continuous integration and releases](docs/ci.md)
 - [Code signing policy](docs/release/code-signing-policy.md)
 
 ---

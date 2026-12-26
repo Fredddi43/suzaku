@@ -20,12 +20,6 @@ concurrency:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    # GitHub-hosted runners and CodeQL are free on public repos; skip automatic runs while
-    # the repository is still private so PRs do not fail on private-repo hosted-minute limits.
-    # Guard `github.event.repository != null` because `schedule` events omit it (otherwise
-    # `null == false` coerces to true in Actions expressions). Once the repo is public, remove
-    # this guard so scheduled weekly scans also run.
-    if: (github.event.repository != null && github.event.repository.private == false) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

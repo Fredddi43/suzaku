@@ -297,6 +297,8 @@ def expected_files(version: str, targets: set[str], notarized: bool, android_sig
         files.append(f"Suzaku-{version}.ipa")
     if "android" in targets and android_signed:
         files.append(f"Suzaku-{version}.apk")
+    if "extensions" in targets:
+        files += ["suzaku-clipper-chrome.zip", "suzaku-clipper-firefox.zip"]
     return files
 
 
@@ -328,13 +330,16 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
         )
     if "android" in targets and android_signed:
         lines.append(f"- **Android** (arm64, 8.0 or newer): `Suzaku-{version}.apk`. Obtainium can keep it up to date.")
+    if "extensions" in targets:
+        lines.append("- **Suzaku Clipper** · `suzaku-clipper-chrome.zip` for Chrome and Edge, "
+                     "`suzaku-clipper-firefox.zip` for Firefox. The Firefox archive is unsigned.")
     lines += ["", "`SHA256SUMS.txt` has the checksum of every file.", ""]
     return "\n".join(lines)
 
 
 def assemble(args: argparse.Namespace) -> None:
     targets = {t for t in args.targets.split(",") if t}
-    require(targets and targets <= {"desktop", "ios", "android"}, f"unknown targets: {args.targets!r}")
+    require(targets and targets <= {"desktop", "ios", "android", "extensions"}, f"unknown targets: {args.targets!r}")
     notarized = args.macos_signing == "notarized"
     android_signed = args.android_signing == "signed"
     source, output = Path(args.input), Path(args.output)

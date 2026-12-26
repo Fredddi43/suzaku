@@ -20,7 +20,7 @@ Before applying at <https://signpath.org/projects/>:
    - Add a "Code signing policy" link to the notes of each GitHub release, because SignPath also wants it on download pages.
    - Turn on multi-factor authentication for every listed member on GitHub and SignPath.
    - Give `suzaku-cli.exe` a product name and version. SignPath wants the same ones on every signed file, and only `suzaku.exe` and `suzakud.exe` have them today.
-3. **CI provenance:** SignPath requires artifacts to be produced by a hosted/reproducible CI workflow and submitted from GitHub Actions. Confirm whether SignPath accepts artifacts built by `release.yml` (cross-compiled Windows binaries on the self-hosted runner) or requires a GitHub-hosted `windows-latest` / `ubuntu-latest` build job for the Windows signing artifact.
+3. **CI provenance** · The [release workflow](../../.github/workflows/release.yml) builds the Windows executables on `windows-latest`. All upstream jobs use standard GitHub-hosted runners.
 
 ### 1.2 SignPath Project Configuration
 
@@ -56,7 +56,7 @@ The `sign-windows` job in `.github/workflows/release.yml` sends the archive to S
 - **All set:** the job waits up to 75 minutes for your approval in SignPath, checks that every `.exe` came back with a signature and that no file was added or lost, and passes the signed `.zip` on. Checksums are computed afterwards. It occupies the Linux runner while it waits.
 - Manual runs never contact SignPath.
 
-> **SignPath will refuse the current build.** Its [GitHub connector](https://docs.signpath.io/trusted-build-systems/github) requires, for open-source projects, that every job leading up to the signing request ran on GitHub-hosted runners. `release.yml` runs its version check, CI gate and Windows build on self-hosted runners. Before turning SignPath on, either agree an exception with SignPath or move the Windows build and signing into a workflow that uses only GitHub-hosted runners. Do not set the four values until then: with them set, a refused request fails the release.
+The [SignPath GitHub connector](https://docs.signpath.io/trusted-build-systems/github) requires GitHub-hosted runners for every job leading to the signing request. Keep that requirement in mind when changing the release workflow.
 
 ---
 
