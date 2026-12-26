@@ -238,8 +238,8 @@ Manual `workflow_dispatch` dry runs never run these jobs and never receive store
 | Workflow Job | Runner | Target Flag | Stores / App ID |
 | --- | --- | --- | --- |
 | `submit-browser-extensions` | `ubuntu-latest` | `--target extensions` | Chrome Web Store, Firefox AMO, Microsoft Edge Add-ons |
-| `submit-ios-appstore` | `macos-26` | `--target ios --version "$VERSION"` | Apple iOS/iPadOS App Store (`6844010636`) |
-| `submit-macos-safari-appstore` | `macos-26` | `--target macos-safari --version "$VERSION"` | Mac App Store `Suzaku Clipper for Safari` (`6852240733`) |
+| `submit-ios-appstore` | `xcode-27` | `--target ios --version "$VERSION"` | Apple iOS/iPadOS App Store (`6844010636`) |
+| `submit-macos-safari-appstore` | `xcode-27` | `--target macos-safari --version "$VERSION"` | Mac App Store `Suzaku Clipper for Safari` (`6852240733`) |
 
 ### GitHub signing setup
 

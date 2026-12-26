@@ -56,14 +56,14 @@ class ScopeTests(unittest.TestCase):
 class HostedWorkflows(unittest.TestCase):
     def test_only_standard_github_runners(self):
         workflows = ROOT / ".github/workflows"
-        hosted = {"ubuntu-latest", "windows-latest", "macos-latest", "macos-26"}
+        hosted = {"ubuntu-latest", "windows-latest", "macos-latest", "xcode-27"}
         for path in workflows.glob("*.y*ml"):
             text = path.read_text()
             for label in re.findall(r"^\s*runs-on:\s*(.+)$", text, re.M):
                 if label == "${{ matrix.os }}":
                     matrix = re.search(r"^\s*os: \[([^\]]+)\]$", text, re.M)
                     self.assertIsNotNone(matrix)
-                    self.assertEqual(set(matrix.group(1).split(", ")), hosted - {"macos-26"})
+                    self.assertEqual(set(matrix.group(1).split(", ")), hosted - {"xcode-27"})
                 else:
                     self.assertIn(label, hosted, path.name)
             self.assertNotIn("self-hosted", text, path.name)
