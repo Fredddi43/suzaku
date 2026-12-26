@@ -1,6 +1,6 @@
 cask "suzaku" do
-  version "0.1.0"
-  sha256 "028f060424793f89bb08d0d15adc046410a3f1ef0750d725a0f23fd9787c071b"
+  version "0.1.1"
+  sha256 "b62ae0e1a7e879e7a77ac989972513fd2116f9a023df9ee1a62567d2e889ac94"
 
   url "https://github.com/Fredddi43/suzaku/releases/download/v#{version}/Suzaku-#{version}-macos-arm64-unnotarized.dmg"
   name "Suzaku"
