@@ -253,8 +253,8 @@ pub struct AutoFilingUiState {
     pub job_generation: u64,
     pub rules_generation: u64,
     pub pending_unlock_refresh: bool,
-    /// Rule ID awaiting explicit inline delete confirmation before erasing from disk.
-    pub pending_delete_rule_id: Option<String>,
+    /// Exact rule the user saw when requesting deletion. Another client may reuse its ID.
+    pub pending_delete_rule: Option<AutoFilingRule>,
     /// Most recently deleted rule so the user can restore it in one click.
     pub recently_deleted_rule: Option<AutoFilingRule>,
     /// True when **Apply to Library** is awaiting explicit scope confirmation over the current
@@ -424,7 +424,7 @@ impl DesktopState {
         self.auto_filing.preview = None;
         self.auto_filing.preview_all_enabled_rules_count = None;
         self.auto_filing.pending_bulk_apply_confirm = false;
-        self.auto_filing.pending_delete_rule_id = None;
+        self.auto_filing.pending_delete_rule = None;
         self.auto_filing.load_error = None;
         self.refresh_auto_filing_locked_folders();
         let Some(lib) = self.live_library.as_ref() else {
@@ -470,6 +470,7 @@ impl DesktopState {
         rules.sort_by_key(|r| r.priority);
         self.auto_filing.rules = rules;
         self.auto_filing.rules_generation = self.auto_filing.rules_generation.wrapping_add(1);
+        self.auto_filing.pending_delete_rule = None;
         self.auto_filing.pending_bulk_apply_confirm = false;
         self.auto_filing.preview_all_enabled_rules_count = None;
         self.auto_filing.preview = None;
@@ -825,26 +826,26 @@ impl DesktopState {
         if self.reject_auto_filing_mutation_if_busy() {
             return;
         }
-        if self.auto_filing.rules.iter().any(|r| r.id == rule_id) {
-            self.auto_filing.pending_delete_rule_id = Some(rule_id.to_string());
+        if let Some(rule) = self.auto_filing.rules.iter().find(|r| r.id == rule_id) {
+            self.auto_filing.pending_delete_rule = Some(rule.clone());
             self.auto_filing.pending_bulk_apply_confirm = false;
         }
     }
 
     /// Cancels an inline rule delete confirmation.
     pub fn auto_filing_cancel_delete_rule(&mut self) {
-        self.auto_filing.pending_delete_rule_id = None;
+        self.auto_filing.pending_delete_rule = None;
     }
 
     /// Confirms and deletes the currently pending rule, keeping a copy for one-click Restore.
     pub fn auto_filing_confirm_delete_rule(&mut self, rule_id: &str) {
-        if self.auto_filing.pending_delete_rule_id.as_deref() == Some(rule_id) {
-            self.auto_filing.pending_delete_rule_id = None;
-            self.auto_filing_delete_rule(rule_id);
-        }
-    }
-
-    pub fn auto_filing_delete_rule(&mut self, rule_id: &str) {
+        let Some(confirmed) = self
+            .auto_filing
+            .pending_delete_rule
+            .take_if(|r| r.id == rule_id)
+        else {
+            return;
+        };
         if self.reject_if_read_only("delete auto-filing rules") {
             return;
         }
@@ -858,21 +859,20 @@ impl DesktopState {
                 return;
             }
         };
-        let Some(pos) = next.iter().position(|r| r.id == rule_id) else {
+        let Some(pos) = next.iter().position(|r| r == &confirmed) else {
+            self.reload_auto_filing_rules();
+            let msg = "This rule changed or was removed elsewhere. Review the updated rules before deleting.".to_string();
+            self.auto_filing.feedback = Some(msg.clone());
+            self.status_toast = Some(msg);
             return;
         };
         let removed = next.remove(pos);
-        if self.auto_filing.pending_delete_rule_id.as_deref() == Some(rule_id) {
-            self.auto_filing.pending_delete_rule_id = None;
-        }
-        if self.auto_filing.editor_open
-            && self.auto_filing.editor.editing_id.as_deref() == Some(rule_id)
-        {
-            self.auto_filing.editor_open = false;
-        }
         let removed_name = removed.name.clone();
         match self.persist_auto_filing_rules(next) {
             Ok(()) => {
+                if self.auto_filing.editor.editing_id.as_deref() == Some(rule_id) {
+                    self.auto_filing.editor_open = false;
+                }
                 self.auto_filing.recently_deleted_rule = Some(removed);
                 let msg = format!("Deleted rule “{removed_name}”.");
                 self.auto_filing.feedback = Some(msg.clone());
@@ -902,7 +902,15 @@ impl DesktopState {
                 return;
             }
         };
-        if next.iter().all(|r| r.id != rule.id) {
+        if let Some(current) = next.iter().find(|r| r.id == rule.id) {
+            if current != &rule {
+                self.reload_auto_filing_rules();
+                let msg = "A different rule now uses this ID. Nothing was restored.".to_string();
+                self.auto_filing.feedback = Some(msg.clone());
+                self.status_toast = Some(msg);
+                return;
+            }
+        } else {
             if next.len() >= MAX_RULES {
                 self.auto_filing.load_error =
                     Some(format!("Maximum of {MAX_RULES} rules reached."));
@@ -1303,7 +1311,7 @@ impl DesktopState {
             self.auto_filing.pending_bulk_apply_confirm = false;
             return;
         }
-        self.auto_filing.pending_delete_rule_id = None;
+        self.auto_filing.pending_delete_rule = None;
         if self.auto_filing.preview.is_some()
             && self.auto_filing.preview_all_enabled_rules_count.is_some()
         {
@@ -1466,8 +1474,7 @@ pub fn auto_filing_tab(state: &DesktopState, theme: &PhoenixTheme) -> El {
         let id_for_toggle = rule.id.clone();
         let id_for_delete = rule.id.clone();
         let id_for_confirm_delete = rule.id.clone();
-        let confirming_delete =
-            state.auto_filing.pending_delete_rule_id.as_deref() == Some(rule.id.as_str());
+        let confirming_delete = state.auto_filing.pending_delete_rule.as_ref() == Some(rule);
         let meta_line = format_rule_meta(rule);
         let cond_summary = rule
             .conditions
@@ -2542,7 +2549,8 @@ mod tests {
         // Toggle & Delete persist cleanly.
         state.auto_filing_toggle_rule(&rule_id);
         assert!(!state.auto_filing.rules[0].enabled);
-        state.auto_filing_delete_rule(&rule_id);
+        state.auto_filing_request_delete_rule(&rule_id);
+        state.auto_filing_confirm_delete_rule(&rule_id);
         assert!(state.auto_filing.rules.is_empty());
         assert!(load_rules(lib.data_dir()).expect("reload").is_empty());
     }
@@ -3085,6 +3093,7 @@ mod tests {
         state.reload_auto_filing_rules();
         assert_eq!(state.auto_filing.rules.len(), 1);
 
+        state.auto_filing_request_delete_rule("r-1");
         // Simulate an in-flight background job: save/toggle/delete must be rejected.
         state.auto_filing.busy_job = Some(Arc::new(Mutex::new(None)));
         state.auto_filing_toggle_rule("r-1");
@@ -3092,7 +3101,7 @@ mod tests {
             state.auto_filing.rules[0].enabled,
             "toggle must be rejected while job is busy"
         );
-        state.auto_filing_delete_rule("r-1");
+        state.auto_filing_confirm_delete_rule("r-1");
         assert_eq!(
             state.auto_filing.rules.len(),
             1,
@@ -3218,6 +3227,55 @@ mod tests {
     }
 
     #[test]
+    fn delete_and_restore_never_replace_a_rule_changed_by_another_client() {
+        let (_dir, lib) = test_library();
+        let rule = AutoFilingRule {
+            id: "r-shared".into(),
+            name: "Photos".into(),
+            enabled: true,
+            priority: 1,
+            match_mode: MatchMode::All,
+            conditions: vec![RuleCondition::ExtensionIn(vec!["png".into()])],
+            actions: vec![RuleAction::SetFavourite { favourite: true }],
+            stop_on_match: false,
+        };
+        save_rules(lib.data_dir(), std::slice::from_ref(&rule)).unwrap();
+        let mut state = DesktopState::from_library(Arc::clone(&lib), lib.bootstrap().unwrap());
+        state.reload_auto_filing_rules();
+        state.auto_filing_request_delete_rule(&rule.id);
+
+        // A second client edits the action without changing the ID or the name in the dialog.
+        let replacement = AutoFilingRule {
+            actions: vec![RuleAction::SetFavourite { favourite: false }],
+            ..rule.clone()
+        };
+        save_rules(lib.data_dir(), std::slice::from_ref(&replacement)).unwrap();
+        state.auto_filing_confirm_delete_rule(&rule.id);
+        assert_eq!(
+            load_rules(lib.data_dir()).unwrap(),
+            std::slice::from_ref(&replacement)
+        );
+        assert_eq!(state.auto_filing.rules, std::slice::from_ref(&replacement));
+        assert!(state.auto_filing.pending_delete_rule.is_none());
+        assert!(state.auto_filing.recently_deleted_rule.is_none());
+
+        state.auto_filing_request_delete_rule(&rule.id);
+        state.auto_filing_confirm_delete_rule(&rule.id);
+        assert!(load_rules(lib.data_dir()).unwrap().is_empty());
+        save_rules(lib.data_dir(), std::slice::from_ref(&rule)).unwrap();
+        state.auto_filing_restore_deleted_rule();
+        assert_eq!(load_rules(lib.data_dir()).unwrap(), [rule]);
+        assert_eq!(state.auto_filing.recently_deleted_rule, Some(replacement));
+        assert!(
+            state
+                .auto_filing
+                .feedback
+                .unwrap()
+                .contains("Nothing was restored")
+        );
+    }
+
+    #[test]
     fn delete_safeguard_restore_bulk_apply_confirm_and_plain_language_formatting() {
         let (_dir, lib) = test_library();
         let rule = AutoFilingRule {
@@ -3269,14 +3327,11 @@ mod tests {
         // 2. Delete safeguard: requesting delete does NOT erase immediately; confirm deletes and
         //    offers one-click Restore back to disk.
         state.auto_filing_request_delete_rule("r-safe");
-        assert_eq!(
-            state.auto_filing.pending_delete_rule_id.as_deref(),
-            Some("r-safe")
-        );
+        assert_eq!(state.auto_filing.pending_delete_rule.as_ref(), Some(&rule));
         assert_eq!(state.auto_filing.rules.len(), 1);
 
         state.auto_filing_cancel_delete_rule();
-        assert!(state.auto_filing.pending_delete_rule_id.is_none());
+        assert!(state.auto_filing.pending_delete_rule.is_none());
         assert_eq!(state.auto_filing.rules.len(), 1);
 
         state.auto_filing_request_delete_rule("r-safe");
