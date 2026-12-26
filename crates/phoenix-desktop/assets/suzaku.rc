@@ -2,14 +2,14 @@
 1 ICON "suzaku.ico"
 
 // File properties shown by Explorer ("Details" tab), the taskbar and Task Manager.
-// Keep FILEVERSION / PRODUCTVERSION in step with the workspace version (0.1.0).
+// The shared build script substitutes the binary name and Cargo workspace version.
 // Numeric literals instead of <winver.h> names so llvm-rc and rc.exe both compile this file
 // without a Windows SDK include path (build.rs passes only /I assets):
 //   resource id 1 = VS_VERSION_INFO, 0x3F = VS_FFI_FILEFLAGSMASK,
 //   0x00040004 = VOS_NT_WINDOWS32, 1 = VFT_APP, 0 = VFT2_UNKNOWN.
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION @NUMERIC_VERSION@
+PRODUCTVERSION @NUMERIC_VERSION@
 FILEFLAGSMASK 0x3FL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -22,12 +22,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "Suzaku"
-            VALUE "FileDescription", "Suzaku"
-            VALUE "FileVersion", "0.1.0.0"
-            VALUE "InternalName", "suzaku"
-            VALUE "OriginalFilename", "suzaku.exe"
+            VALUE "FileDescription", "@DESCRIPTION@"
+            VALUE "FileVersion", "@VERSION@"
+            VALUE "InternalName", "@BINARY@"
+            VALUE "OriginalFilename", "@BINARY@.exe"
             VALUE "ProductName", "Suzaku"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", "@VERSION@"
         END
     END
     BLOCK "VarFileInfo"

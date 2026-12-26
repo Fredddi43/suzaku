@@ -180,13 +180,12 @@ class CiRustScopeTests(unittest.TestCase):
         self.assertEqual(res.mode, "workspace")
         self.assertEqual(res.cargo_args, "--workspace")
 
-    def test_cross_crate_icon_asset_includes_phoenixd(self) -> None:
-        res = scope.compute_rust_scope(
-            ["crates/phoenix-desktop/assets/suzaku.ico"],
-            self.meta,
-        )
-        self.assertEqual(res.mode, "scoped")
-        self.assertEqual(res.packages, ("phoenix-desktop", "phoenixd"))
+    def test_shared_windows_resources_include_all_three_binaries(self) -> None:
+        for extension in ("ico", "rc"):
+            with self.subTest(extension=extension):
+                res = scope.compute_rust_scope([f"crates/phoenix-desktop/assets/suzaku.{extension}"], self.meta)
+                self.assertEqual(res.mode, "scoped")
+                self.assertEqual(res.packages, ("phoenix-cli", "phoenix-desktop", "phoenixd"))
 
     def test_github_output_format_and_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

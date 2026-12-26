@@ -54,8 +54,9 @@ WORKSPACE_FALLBACK_PREFIXES: tuple[str, ...] = (
 
 # Cross-crate non-Cargo file dependencies (e.g. build.rs `rerun-if-changed` across crates).
 EXTRA_PATH_AFFECTS: Mapping[str, tuple[str, ...]] = {
-    # crates/phoenixd/build.rs and assets/suzaku.rc embed phoenix-desktop's Windows icon.
-    "crates/phoenix-desktop/assets/suzaku.ico": ("phoenixd",),
+    # All three executables use the desktop icon and version template.
+    "crates/phoenix-desktop/assets/suzaku.ico": ("phoenix-cli", "phoenixd"),
+    "crates/phoenix-desktop/assets/suzaku.rc": ("phoenix-cli", "phoenixd"),
 }
 
 

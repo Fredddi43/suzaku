@@ -216,6 +216,7 @@ class AssembleTests(TempCase):
         for name in (dmg, tool.MACOS_ARCHIVE, tool.LINUX_ARCHIVE):
             (source / name).write_bytes(name.encode())
         write_windows_zip(source / tool.WINDOWS_ARCHIVE, signed)
+        (source / tool.WINDOWS_INSTALLER).write_bytes(bytes.fromhex("d0cf11e0a1b11ae1"))
         write_ipa(source / "Suzaku-0.1.0.ipa")
         if apk:
             (source / "Suzaku-0.1.0.apk").write_bytes(b"apk")
@@ -243,6 +244,10 @@ class AssembleTests(TempCase):
         notes = (self.dir / "out/notes.md").read_text()
         self.assertIn("not notarized", notes)
         self.assertIn("not code-signed", notes)
+        self.assertIn(tool.WINDOWS_INSTALLER, notes)
+        self.assertIn("Everyone on this PC", notes)
+        self.assertIn("Just me", notes)
+        self.assertIn("Code signing policy", notes)
         self.assertNotIn(".apk", notes)
         self.assertIn("No Android `.apk`", (self.dir / "out/summary.md").read_text())
 
@@ -283,6 +288,14 @@ class AssembleTests(TempCase):
         (source / "Suzaku-0.1.0.apk").unlink()
         self.assertRegex(self.run_tool("--windows-signing", "signed")[1], "without an Authenticode")
         self.assertEqual(self.run_tool("--windows-signing", "signed")[0], 1)
+
+    def test_windows_installer_is_required_and_must_be_an_msi(self):
+        source = self.inputs()
+        installer = source / tool.WINDOWS_INSTALLER
+        installer.unlink()
+        self.assertIn("missing: " + tool.WINDOWS_INSTALLER, self.run_tool()[1])
+        installer.write_bytes(b"invalid installer")
+        self.assertIn("Invalid MSI file header", self.run_tool()[1])
 
     def test_only_ios(self):
         source = self.inputs()

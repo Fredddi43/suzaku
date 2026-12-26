@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Suzaku" Manufacturer="Suzaku" Language="1033"
+           Version="$(var.Version)" UpgradeCode="0C3C96A1-0A23-4FCE-B064-58665CA6F587">
+    <Package InstallerVersion="500" Compressed="yes" Description="Suzaku" Manufacturer="Suzaku" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Suzaku is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Windows Installer 5 handles scope, elevation, folder redirection and registration.
+         The default is per machine. MSIINSTALLPERUSER=1 requests an unelevated installation. -->
+    <Property Id="ALLUSERS" Value="2" />
+    <Property Id="MSIINSTALLPERUSER" Secure="yes" />
+    <Property Id="ScopeChoice" Value="everyone" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://fredddi43.github.io/suzaku/" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Fredddi43/suzaku/issues" />
+    <Property Id="ARPPRODUCTICON" Value="Suzaku.ico" />
+    <Icon Id="Suzaku.ico" SourceFile="$(var.Icon)" />
+    <Binary Id="SuzakuLogo" SourceFile="$(var.Icon)" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="Suzaku">
+          <Component Id="Desktop" Win64="yes" Guid="4E4D4D2D-8D09-4313-911E-C478CC8E380D">
+            <File Id="DesktopExe" Source="$(var.Payload)\suzaku.exe" KeyPath="yes">
+              <Shortcut Id="LaunchSuzaku" Name="Suzaku" Directory="ProgramMenuFolder"
+                        Advertise="yes" Icon="Suzaku.ico" WorkingDirectory="INSTALLFOLDER" />
+            </File>
+          </Component>
+          <Component Id="Server" Win64="yes" Guid="9F310E2B-5C04-45BF-9B01-155BA501A936">
+            <File Id="ServerExe" Source="$(var.Payload)\suzakud.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="Cli" Win64="yes" Guid="2C9427BB-1457-46EF-A23D-028EA5F26FBC">
+            <File Id="CliExe" Source="$(var.Payload)\suzaku-cli.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="Docs" Win64="yes" Guid="FF6982D0-5A3A-49E8-9910-6AC6C9F0CD83">
+            <File Id="Readme" Source="$(var.Payload)\README.md" KeyPath="yes" />
+            <File Id="License" Source="$(var.Payload)\LICENSE" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Suzaku" Title="Suzaku" Level="1" Absent="disallow">
+      <ComponentRef Id="Desktop" />
+      <ComponentRef Id="Server" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="Docs" />
+    </Feature>
+
+    <UI>
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Segoe UI" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Segoe UI" Size="10" Bold="yes" />
+      <TextStyle Id="SuzakuHeading" FaceName="Segoe UI" Size="14" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="Minimal" />
+      <Dialog Id="SuzakuScopeDlg" Width="370" Height="225" Title="Install Suzaku">
+        <Control Id="AppIcon" Type="Icon" X="17" Y="15" Width="34" Height="34" IconSize="48" Text="SuzakuLogo" />
+        <Control Id="Heading" Type="Text" X="61" Y="13" Width="288" Height="22" Text="{\SuzakuHeading}Install Suzaku" />
+        <Control Id="Version" Type="Text" X="62" Y="37" Width="285" Height="16" Text="Version [ProductVersion]  |  Windows 64-bit" />
+        <Control Id="TopRule" Type="Line" X="0" Y="62" Width="370" Height="0" />
+        <Control Id="Prompt" Type="Text" X="20" Y="76" Width="335" Height="16" Text="{\WixUI_Font_Title}Who can use Suzaku on this PC?" />
+        <Control Id="Scope" Type="RadioButtonGroup" X="20" Y="99" Width="334" Height="47" Property="ScopeChoice">
+          <RadioButtonGroup Property="ScopeChoice">
+            <RadioButton Value="everyone" X="0" Y="0" Width="330" Height="18" Text="&amp;Everyone on this PC (requires administrator access)" />
+            <RadioButton Value="me" X="0" Y="23" Width="330" Height="18" Text="&amp;Just me (no administrator access required)" />
+          </RadioButtonGroup>
+        </Control>
+        <Control Id="Hint" Type="Text" X="20" Y="152" Width="330" Height="30"
+                 Text="Setup adds Suzaku to the Start menu. To update an existing installation, choose the same option you used last time." />
+        <Control Id="BottomRule" Type="Line" X="0" Y="190" Width="370" Height="0" />
+        <Control Id="Install" Type="PushButton" X="204" Y="198" Width="71" Height="19" Default="yes" Text="&amp;Install">
+          <Publish Property="ALLUSERS" Value="2" Order="1">1</Publish>
+          <Publish Property="MSIINSTALLPERUSER" Value="1" Order="2">ScopeChoice = "me"</Publish>
+          <Publish Property="MSIINSTALLPERUSER" Value="{}" Order="3">ScopeChoice = "everyone"</Publish>
+          <Publish Event="EndDialog" Value="Return" Order="4">1</Publish>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="282" Y="198" Width="71" Height="19" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit">1</Publish>
+        </Control>
+      </Dialog>
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="ResumeDlg" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return">1</Publish>
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg">1</Publish>
+      <!-- Pick the context before Windows enumerates upgrades or resolves ProgramFiles64Folder. -->
+      <InstallUISequence>
+        <Show Dialog="SuzakuScopeDlg" Before="FindRelatedProducts">NOT Installed AND NOT PATCH AND NOT RESUME</Show>
+      </InstallUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Product>
+</Wix>

@@ -4,7 +4,8 @@ name: Release
 #
 #   Suzaku-<version>-macos-arm64.dmg   signed and notarized with a Developer ID, else "-unnotarized"
 #   suzaku-macos-aarch64.tar.gz        the same three binaries for the command line
-#   suzaku-windows-x86_64.zip          signed by SignPath when configured
+#   suzaku-windows-x86_64.msi          all users or current user, signed with SignPath when configured
+#   suzaku-windows-x86_64.zip          portable build of the same three Windows executables
 #   suzaku-linux-x86_64.tar.gz
 #   Suzaku-<version>.ipa               no Apple identity, for Feather / SideStore / AltStore Classic
 #   Suzaku-<version>.apk               only with a release keystore
@@ -184,13 +185,22 @@ jobs:
           cd dist
           python -m zipfile -c suzaku-windows-x86_64.zip suzaku-windows-x86_64
 
-      # SignPath fetches this artifact by id, so it holds the .zip and nothing else.
-      - name: Upload unsigned Windows archive
+      - name: Build all-users and per-user Windows installer
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          ./scripts/windows/build-installer.ps1 -Version $env:VERSION -Payload "$PWD/dist/suzaku-windows-x86_64" -Output "$PWD/dist/suzaku-windows-x86_64.msi"
+
+      # SignPath fetches this one artifact by ID and signs both packages, including nested EXEs.
+      - name: Upload unsigned Windows packages
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-windows
-          path: dist/suzaku-windows-x86_64.zip
+          path: |
+            dist/suzaku-windows-x86_64.zip
+            dist/suzaku-windows-x86_64.msi
           if-no-files-found: error
 
   sign-windows:
@@ -240,7 +250,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download unsigned archive
+      - name: Download unsigned Windows packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unsigned-windows
@@ -255,6 +265,8 @@ jobs:
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           github-artifact-id: ${{ needs.build-windows.outputs.artifact-id }}
+          parameters: |
+            version: "${{ needs.gate.outputs.version }}.0"
           wait-for-completion: true
           wait-for-completion-timeout-in-seconds: 4500
           output-artifact-directory: signed
@@ -269,18 +281,42 @@ jobs:
           mkdir dist
           if [ "$SIGNING" = "signed" ]; then
             python3 -B scripts/release_tool.py check-pe "signed/$archive" --signed --reference "unsigned/$archive"
-            cp "signed/$archive" dist/
+            cp "signed/$archive" signed/suzaku-windows-x86_64.msi dist/
           else
             python3 -B scripts/release_tool.py check-pe "unsigned/$archive"
-            cp "unsigned/$archive" dist/
+            cp "unsigned/$archive" unsigned/suzaku-windows-x86_64.msi dist/
           fi
 
-      - name: Upload Windows release file
+      - name: Upload Windows release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows
-          path: dist/suzaku-windows-x86_64.zip
+          path: |
+            dist/suzaku-windows-x86_64.zip
+            dist/suzaku-windows-x86_64.msi
           if-no-files-found: error
+
+  verify-windows:
+    name: Verify Windows installer and portable ZIP
+    needs: [gate, sign-windows]
+    if: ${{ !cancelled() && needs.sign-windows.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows
+          path: packages
+      - name: Check signatures, install, upgrade and uninstall in both scopes
+        shell: pwsh
+        env:
+          SIGNING: ${{ needs.sign-windows.outputs.signing }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          ./scripts/windows/test-installer.ps1 -Version $env:VERSION -Directory packages -Signed:($env:SIGNING -eq 'signed')
 
   build-macos:
     name: Release macOS (aarch64)
@@ -524,11 +560,11 @@ jobs:
   # Runs repository code, so it has no write access. publish-release only uploads what this made.
   assemble:
     name: Assemble release files
-    needs: [gate, build-linux, sign-windows, build-macos, package-macos, build-ios, sign-android]
+    needs: [gate, build-linux, sign-windows, verify-windows, build-macos, package-macos, build-ios, sign-android]
     if: >-
       ${{ !cancelled() && needs.gate.result == 'success' &&
       (!contains(needs.gate.outputs.targets, 'desktop') || (needs.build-linux.result == 'success' &&
-      needs.sign-windows.result == 'success' && needs.package-macos.result == 'success')) &&
+      needs.verify-windows.result == 'success' && needs.package-macos.result == 'success')) &&
       (!contains(needs.gate.outputs.targets, 'ios') || needs.build-ios.result == 'success') &&
       (!contains(needs.gate.outputs.targets, 'android') || needs.sign-android.result == 'success') }}
     runs-on: ubuntu-latest

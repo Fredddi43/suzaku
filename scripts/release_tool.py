@@ -45,6 +45,7 @@ MACOS_URL_SCHEME = "suzaku"
 
 LINUX_ARCHIVE = "suzaku-linux-x86_64.tar.gz"
 WINDOWS_ARCHIVE = "suzaku-windows-x86_64.zip"
+WINDOWS_INSTALLER = "suzaku-windows-x86_64.msi"
 MACOS_ARCHIVE = "suzaku-macos-aarch64.tar.gz"
 WINDOWS_EXES = ("suzaku.exe", "suzakud.exe", "suzaku-cli.exe")
 
@@ -292,7 +293,7 @@ def dmg_name(version: str, notarized: bool) -> str:
 def expected_files(version: str, targets: set[str], notarized: bool, android_signed: bool) -> list[str]:
     files: list[str] = []
     if "desktop" in targets:
-        files += [dmg_name(version, notarized), MACOS_ARCHIVE, WINDOWS_ARCHIVE, LINUX_ARCHIVE]
+        files += [dmg_name(version, notarized), MACOS_ARCHIVE, WINDOWS_INSTALLER, WINDOWS_ARCHIVE, LINUX_ARCHIVE]
     if "ios" in targets:
         files.append(f"Suzaku-{version}.ipa")
     if "android" in targets and android_signed:
@@ -315,13 +316,14 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
                 "Settings → Privacy & Security → Open Anyway."
             )
         lines.append(f"- **macOS command line:** `{MACOS_ARCHIVE}`, the same three programs without an app bundle or signature.")
-        if windows_signed:
-            lines.append(f"- **Windows** (x64): `{WINDOWS_ARCHIVE}`, code-signed. Unzip and run `suzaku.exe`.")
-        else:
-            lines.append(
-                f"- **Windows** (x64): `{WINDOWS_ARCHIVE}`. Unzip and run `suzaku.exe`. This build is **not "
-                "code-signed**, so SmartScreen may warn about it."
-            )
+        lines.append(
+            f"- **Windows installer** (x64) · `{WINDOWS_INSTALLER}`. Choose **Everyone on this PC** "
+            "(administrator access required) or **Just me**. Open Suzaku from the Start menu."
+        )
+        lines.append(f"- **Windows portable** (x64) · Extract `{WINDOWS_ARCHIVE}` and run `suzaku.exe`.")
+        notice = ("Both Windows packages are code-signed." if windows_signed else
+                  "The Windows packages are **not code-signed**. Windows may show an unknown publisher warning.")
+        lines.append(f"  {notice} [Code signing policy](https://github.com/Fredddi43/suzaku/blob/main/docs/release/code-signing-policy.md)")
         lines.append(f"- **Linux** (x64): `{LINUX_ARCHIVE}`.")
     if "ios" in targets:
         lines.append(
@@ -373,6 +375,8 @@ def assemble(args: argparse.Namespace) -> None:
 
     if "desktop" in targets:
         check_pe(files / WINDOWS_ARCHIVE, signed=args.windows_signing == "signed")
+        with (files / WINDOWS_INSTALLER).open("rb") as installer:
+            require(installer.read(8) == bytes.fromhex("d0cf11e0a1b11ae1"), "Invalid MSI file header")
     notes = release_notes(args.version, targets, notarized, args.windows_signing == "signed", android_signed)
     (output / "notes.md").write_text(notes, encoding="utf-8")
 
