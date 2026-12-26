@@ -1,8 +1,8 @@
 cask "suzaku" do
-  version "0.1.1"
-  sha256 "b62ae0e1a7e879e7a77ac989972513fd2116f9a023df9ee1a62567d2e889ac94"
+  version "0.1.2"
+  sha256 "1c88dc46cfcaab35ce41166cb5db6c486e6694fc46dd234de871ac37f275b01d"
 
-  url "https://github.com/Fredddi43/suzaku/releases/download/v#{version}/Suzaku-#{version}-macos-arm64-unnotarized.dmg"
+  url "https://github.com/Fredddi43/suzaku/releases/download/v#{version}/Suzaku-#{version}-macos-arm64.dmg"
   name "Suzaku"
   desc "Local media organizer and viewer for large libraries"
   homepage "https://fredddi43.github.io/suzaku/"
