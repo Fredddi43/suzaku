@@ -261,6 +261,18 @@ class WindowsInstallerTests(unittest.TestCase):
 
 
 class AssembleTests(TempCase):
+    def test_release_buttons_only_link_to_this_tags_files_and_scope_the_manual_upgrade_note(self):
+        targets = {"desktop", "ios", "android"}
+        for version, signed in [("0.1.1", True), ("0.1.2", False)]:
+            url = f"https://github.com/Fredddi43/suzaku/releases/download/v{version}"
+            notes = tool.release_notes(version, targets, False, False, signed, url)
+            downloads = re.findall(r"\]\(" + re.escape(url) + r"/([^)]+)\)", notes)
+            self.assertEqual(len(downloads), 7 if signed else 6)
+            self.assertTrue(set(downloads) <= set(tool.expected_files(version, targets, False, signed)))
+            self.assertEqual("Install this update manually once" in notes, version == "0.1.1")
+            self.assertLess(notes.index("**[Windows installer]"), notes.index("- **macOS**"))
+        self.assertNotIn("releases/download/", tool.release_notes("0.1.1", targets, False, False, False))
+
     def inputs(self, dmg="Suzaku-0.1.0-macos-arm64-unnotarized.dmg", apk=False, signed=False):
         source = self.dir / "in"
         source.mkdir()

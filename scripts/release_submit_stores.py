@@ -50,6 +50,9 @@ STORE_ENV_PREFIX = {"chrome": "CWS_", "firefox": "AMO_", "edge": "EDGE_"}
 # Preserve the original 0.2.0 submissions while this patch goes to GitHub and Edge.
 # Match the extension version so a later desktop tag cannot resubmit the same patch.
 DEFERRED_EXTENSION_STORES = {"0.2.1": {"chrome", "firefox"}}
+# Keep store reviews intact for this desktop hotfix. Report the previous Apple
+# version's state and never upload anything, even if a browser receipt is missing.
+GITHUB_ONLY_RELEASES = {"0.1.1": "0.1.0"}
 DEFAULT_EXTENSION_MANIFEST = REPO_ROOT / "extensions" / "browser" / "manifest.json"
 DEFAULT_SAFARI_MAC_DIR = REPO_ROOT / "extensions" / "safari-macos"
 DEFAULT_SAFARI_MAC_SCHEME = "Suzaku Clipper for Safari"
@@ -128,7 +131,7 @@ class AscSubmissionReceipt:
     app_id: str
     platform: str
     version: str
-    status: str  # submitted | already_submitted | dry_run
+    status: str  # submitted | already_submitted | deferred | dry_run
     version_id: str | None = None
     build_number: str | None = None
     build_id: str | None = None
@@ -443,6 +446,12 @@ def submit_extensions(
             results.append(ExtensionStoreResult(
                 store=store, version=ext_version, status="already_submitted",
                 details="This manifest version was submitted separately",
+            ))
+            continue
+        if version in GITHUB_ONLY_RELEASES:
+            results.append(ExtensionStoreResult(
+                store=store, version=ext_version, status="deferred",
+                details="GitHub-only release. No store API calls made.",
             ))
             continue
         missing = missing_extension_env(store, effective_env)
@@ -1110,6 +1119,10 @@ def _plan_asc_dry_run_steps(
 ) -> list[str]:
     steps = [
         format_shell(["asc", "versions", "list", "--app", app_id, "--platform", platform, "--paginate", "--output", "json"]),
+    ]
+    if version in GITHUB_ONLY_RELEASES:
+        return steps
+    steps.append(
         format_shell(
             [
                 "asc",
@@ -1127,8 +1140,8 @@ def _plan_asc_dry_run_steps(
                 "json",
             ]
         )
-        + "  # (or reuse existing editable version & ensure releaseType=AFTER_APPROVAL; skip if already submitted/live)",
-    ]
+        + "  # Reuse an editable version or skip one already submitted or live"
+    )
     if release_notes_text:
         steps.append(
             format_shell(
@@ -1327,6 +1340,25 @@ def submit_asc_app(
             or str(item.get("attributes", {}).get("platform")) == platform
         )
     ]
+
+    if previous := GITHUB_ONLY_RELEASES.get(version):
+        state = next(
+            (display_version_state(item) for item in versions
+             if item.get("attributes", {}).get("versionString") == previous),
+            "not listed",
+        )
+        receipt = AscSubmissionReceipt(
+            target=target,
+            app_id=resolved_app_id,
+            platform=platform,
+            version=version,
+            status="deferred",
+            details=f"GitHub-only release. Apple version {previous}: {state}. No store changes made.",
+        )
+        summary = render_asc_receipt(receipt)
+        print(summary)
+        append_step_summary(summary, env=effective_env)
+        return 0, receipt
 
     exact_match: Mapping[str, Any] | None = None
     editable_other: Mapping[str, Any] | None = None

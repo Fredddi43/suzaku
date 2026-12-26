@@ -3747,7 +3747,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-ai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "phoenix-core",
@@ -3763,7 +3763,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3783,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "chrono",
@@ -3797,7 +3797,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-crash"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.2.17",
  "phoenix-core",
@@ -3810,7 +3810,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "fs2",
@@ -3826,7 +3826,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "axum",
@@ -3871,7 +3871,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-eagle"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "image",
@@ -3890,7 +3890,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-index"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "phoenix-core",
  "rayon",
@@ -3900,7 +3900,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph_rasterizer",
  "blake3",
@@ -3929,7 +3929,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-proc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -3938,7 +3938,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "phoenix-core",
  "postcard",
@@ -3948,7 +3948,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-remote"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -3960,7 +3960,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "serde",
@@ -3973,7 +3973,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-watch"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "notify",
  "phoenix-core",
@@ -3984,7 +3984,7 @@ dependencies = [
 
 [[package]]
 name = "phoenixd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "argon2",

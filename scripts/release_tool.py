@@ -313,8 +313,32 @@ def expected_files(version: str, targets: set[str], notarized: bool, android_sig
     return files
 
 
-def release_notes(version: str, targets: set[str], notarized: bool, windows_signed: bool, android_signed: bool) -> str:
+def release_notes(version: str, targets: set[str], notarized: bool, windows_signed: bool, android_signed: bool,
+                  download_url: str = "") -> str:
     lines = ["## Downloads", ""]
+    if download_url:
+        links = []
+        if "desktop" in targets:
+            links += [
+                ("Windows installer", WINDOWS_INSTALLER),
+                ("Portable ZIP", WINDOWS_ARCHIVE),
+                ("macOS · Apple Silicon", dmg_name(version, notarized)),
+                ("Linux x64", LINUX_APPIMAGES[0]),
+                ("Linux ARM64", LINUX_APPIMAGES[1]),
+            ]
+        if "ios" in targets:
+            links.append(("iPhone & iPad · IPA", f"Suzaku-{version}.ipa"))
+        if "android" in targets and android_signed:
+            links.append(("Android · APK", f"Suzaku-{version}.apk"))
+        if links:
+            lines += [" · ".join(f"**[{label}]({download_url}/{name})**" for label, name in links), ""]
+    if "desktop" in targets and version == "0.1.1":
+        lines += [
+            "**Upgrading from desktop 0.1.0?** Install this update manually once. "
+            "This release fixes automatic installation on quit. If you installed through a package manager, "
+            "use its usual upgrade command.",
+            "",
+        ]
     if "desktop" in targets:
         dmg = dmg_name(version, notarized)
         if notarized:
@@ -406,7 +430,8 @@ def assemble(args: argparse.Namespace) -> None:
             require("tools/chocolateyinstall.ps1" in archive.namelist() and
                     sha256(files / WINDOWS_INSTALLER).upper().encode() in archive.read("tools/chocolateyinstall.ps1"),
                     "Chocolatey must check the MSI checksum")
-    notes = release_notes(args.version, targets, notarized, args.windows_signing == "signed", android_signed)
+    download_url = f"https://github.com/{args.repository}/releases/download/{args.tag}" if args.release else ""
+    notes = release_notes(args.version, targets, notarized, args.windows_signing == "signed", android_signed, download_url)
     (output / "notes.md").write_text(notes, encoding="utf-8")
 
     summary = [

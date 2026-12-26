@@ -4461,7 +4461,15 @@ fn main() {
             app = app.windowless();
         }
     }
+    // Rune normally terminates the process inside run(), including for Quit from
+    // the tray. Its last hook runs after windows close and before that exit.
+    rune::fast_exit(finish_quit);
     app.run();
+    // Headless and orderly runs can return instead.
+    finish_quit();
+}
+
+fn finish_quit() {
     // Devices must not keep moving after the window is gone.
     funscript::shutdown();
     tray_app::remove_tray();

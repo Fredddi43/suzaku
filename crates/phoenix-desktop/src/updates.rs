@@ -260,7 +260,7 @@ pub fn poll(state: &mut DesktopState, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Called once after the native event loop has stopped, before releasing the single-instance lock.
+/// Called from the final quit hook, before releasing the single-instance lock.
 pub fn install_on_exit() {
     let pending = ON_QUIT.lock().unwrap_or_else(|p| p.into_inner()).take();
     if let Some(update) = pending

@@ -1,4 +1,4 @@
-//! Install only after the desktop event loop has returned. Never unpack an archive over a library.
+//! Install only during final shutdown. Never unpack an archive over a library.
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};

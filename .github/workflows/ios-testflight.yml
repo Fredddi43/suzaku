@@ -1,14 +1,6 @@
 name: iOS TestFlight and Apple signing
 
 on:
-  workflow_call:
-    inputs:
-      target:
-        required: true
-        type: string
-      version:
-        required: true
-        type: string
   workflow_dispatch:
     inputs:
       target:
@@ -47,10 +39,7 @@ concurrency:
 jobs:
   sign:
     name: Sign ${{ inputs.target }}
-    if: >-
-      (inputs.target == 'ios' || inputs.target == 'macos-safari') &&
-      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    if: github.ref == 'refs/heads/main' && (inputs.target == 'ios' || inputs.target == 'macos-safari')
     environment: apple-signing
     runs-on: xcode-27
     timeout-minutes: 150
@@ -62,33 +51,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/mobile-tools
-      - name: Prepare the iOS project
-        if: inputs.target == 'ios'
-        working-directory: mobile
-        run: |
-          set -euo pipefail
-          bun install --frozen-lockfile
-          grep -Fq "NITRO_PROJECT_ROOT = $PWD" .nitro/NitroUI.xcconfig
-          test -f .nitro/app/Package.swift
-          test -d .nitro/native
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            bun run typecheck
-            node --test tests/*.test.mjs
-          fi
-
-      - name: Install the verified App Store Connect CLI
-        if: github.event_name == 'push' || (inputs.target == 'ios' && !inputs.skip_upload)
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = arm64
-          mkdir "$RUNNER_TEMP/asc-bin"
-          cd "$RUNNER_TEMP/asc-bin"
-          curl --fail --silent --show-error --location --retry 3 -o asc \
-            https://github.com/rorkai/App-Store-Connect-CLI/releases/download/7.1.0/asc_7.1.0_macOS_arm64
-          echo "83c27460e5f7924ebc8fedbb3448582ee698f3ac0f7c04b3836d3b3035f43bba  asc" | shasum -a 256 -c -
-          chmod 700 asc
-          echo "$PWD" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/prepare-apple
+        with:
+          target: ${{ inputs.target }}
+          asc: ${{ inputs.target == 'ios' && !inputs.skip_upload }}
 
       - name: Install the signing identity and target profiles
         env:
@@ -102,19 +68,11 @@ jobs:
           MAC_EXTENSION_PROFILE_BASE64: ${{ inputs.target == 'macos-safari' && secrets.MAC_EXTENSION_PROFILE_BASE64 || '' }}
           MAC_INSTALLER_KEY_BASE64: ${{ inputs.target == 'macos-safari' && secrets.MAC_INSTALLER_KEY_BASE64 || '' }}
           MAC_INSTALLER_PEM_BASE64: ${{ inputs.target == 'macos-safari' && secrets.MAC_INSTALLER_PEM_BASE64 || '' }}
-          ASC_PRIVATE_KEY_BASE64: ${{ (github.event_name == 'push' || (inputs.target == 'ios' && !inputs.skip_upload)) && secrets.ASC_PRIVATE_KEY_BASE64 || '' }}
+          ASC_PRIVATE_KEY_BASE64: ${{ (inputs.target == 'ios' && !inputs.skip_upload) && secrets.ASC_PRIVATE_KEY_BASE64 || '' }}
         run: python3 -B scripts/ci_apple_signing.py "$TARGET"
 
-      - name: Submit a published release to App Store Connect
-        if: github.event_name == 'push'
-        env:
-          VERSION: ${{ inputs.version }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-        run: python3 -B scripts/release_submit_stores.py --target "$TARGET" --version "$VERSION"
-
       - name: Build an iOS archive and optionally upload to TestFlight
-        if: github.event_name == 'workflow_dispatch' && inputs.target == 'ios'
+        if: inputs.target == 'ios'
         env:
           ASC_KEY_ID: ${{ !inputs.skip_upload && secrets.ASC_KEY_ID || '' }}
           ASC_ISSUER_ID: ${{ !inputs.skip_upload && secrets.ASC_ISSUER_ID || '' }}
@@ -134,7 +92,7 @@ jobs:
           ./scripts/deploy_testflight.sh "${args[@]}"
 
       - name: Verify a signed Safari installer without uploading
-        if: github.event_name == 'workflow_dispatch' && inputs.target == 'macos-safari'
+        if: inputs.target == 'macos-safari'
         run: |
           python3 -B - <<'PY'
           import os

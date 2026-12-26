@@ -1,0 +1,41 @@
+name: Prepare Apple build tools
+description: Prepare the project and optionally install the pinned App Store Connect CLI before signing.
+inputs:
+  target:
+    description: ios or macos-safari
+    required: true
+  asc:
+    description: Install the App Store Connect CLI
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/mobile-tools
+    - name: Prepare the iOS project
+      if: inputs.target == 'ios'
+      working-directory: mobile
+      shell: bash
+      run: |
+        set -euo pipefail
+        bun install --frozen-lockfile
+        grep -Fq "NITRO_PROJECT_ROOT = $PWD" .nitro/NitroUI.xcconfig
+        test -f .nitro/app/Package.swift
+        test -d .nitro/native
+        if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+          bun run typecheck
+          node --test tests/*.test.mjs
+        fi
+
+    - name: Install the verified App Store Connect CLI
+      if: inputs.asc == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = arm64
+        mkdir "$RUNNER_TEMP/asc-bin"
+        cd "$RUNNER_TEMP/asc-bin"
+        curl --fail --silent --show-error --location --retry 3 -o asc \
+          https://github.com/rorkai/App-Store-Connect-CLI/releases/download/7.1.0/asc_7.1.0_macOS_arm64
+        echo "83c27460e5f7924ebc8fedbb3448582ee698f3ac0f7c04b3836d3b3035f43bba  asc" | shasum -a 256 -c -
+        chmod 700 asc
+        echo "$PWD" >> "$GITHUB_PATH"

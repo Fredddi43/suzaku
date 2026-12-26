@@ -18,6 +18,8 @@ For a release tag, a separate job verifies the assembled checksums and signs a m
 
 To test a published desktop release, download the eight desktop packages and `suzaku-update.json` into an empty folder. Set `SUZAKU_RELEASE_FIXTURE` to that folder's absolute path and run `cargo test --locked -p phoenix-desktop --bin suzaku signed_release_updates_a_disposable_portable_installation -- --ignored`. The test verifies the signed package list and every file, then updates a temporary portable installation for the current platform.
 
+Also exercise a normal **Quit** with an older build in a disposable installation and library. After Settings reports the verified update is ready, check that the installed files stay unchanged until Quit. Then compare the new executables or AppImage with the release and reopen the library. Rune normally terminates inside `App::run`, so the final quit hook must install the update. Closing to the tray should leave it staged.
+
 ### Linux package repositories
 
 The `linux-packages` environment restricts `LINUX_REPOSITORY_SIGNING_KEY` to release tags. Its OpenPGP public key must match [the repository key](../../scripts/linux/repository-key.asc). The release job signs the APT index, Flatpak commits and Flatpak summary. It checks both architectures and packages the repositories in `suzaku-linux-repositories.tar.gz`. Pages verifies the archive digest, the APT signature, the keys in both installation descriptors and the two Debian package digests before deployment. Manual builds use a disposable key. Keep those builds out of the public feed.

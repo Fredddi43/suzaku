@@ -240,12 +240,12 @@ Manual `workflow_dispatch` dry runs never run these jobs and never receive store
 | Workflow Job | Runner | Target Flag | Stores / App ID |
 | --- | --- | --- | --- |
 | `submit-browser-extensions` | `ubuntu-latest` | `--target extensions` | Chrome Web Store, Firefox AMO, Microsoft Edge Add-ons |
-| `submit-ios-appstore` | `xcode-27` | `--target ios --version "$VERSION"` | Apple iOS/iPadOS App Store (`6844010636`) |
-| `submit-macos-safari-appstore` | `xcode-27` | `--target macos-safari --version "$VERSION"` | Mac App Store `Suzaku Clipper for Safari` (`6852240733`) |
+| `submit-apple-appstore` (ios) | `xcode-27` | `--target ios --version "$VERSION"` | Apple iOS/iPadOS App Store (`6844010636`) |
+| `submit-apple-appstore` (macos-safari) | `xcode-27` | `--target macos-safari --version "$VERSION"` | Mac App Store `Suzaku Clipper for Safari` (`6852240733`) |
 
 ### GitHub signing setup
 
-The two Apple jobs call [ios-testflight.yml](../../.github/workflows/ios-testflight.yml). Restrict the `apple-signing` environment to the `main` branch and `v*` tags. Store these values as environment secrets. Base64 values use a single line.
+The release workflow runs one Apple job per target. Each job selects the `apple-signing` environment directly. The manual [TestFlight workflow](../../.github/workflows/ios-testflight.yml) uses the same [build preparation](../../.github/actions/prepare-apple/action.yml) and signing helper. Restrict the environment to the `main` branch and `v*` tags. Store these values as environment secrets. Base64 values use a single line.
 
 | Purpose | Secret names |
 | --- | --- |
@@ -260,6 +260,7 @@ Each App Store profile must include the distribution certificate and use its loc
 To verify signing without a store upload, run **iOS TestFlight and Apple signing** on `main`. Choose `ios` and enable `skip_upload` to validate the signed IPA. Choose `macos-safari` to export the signed installer. A manual Safari run never submits to the store.
 
 ### Idempotency & Safety Guarantees (`scripts/release_submit_stores.py`)
+- Suzaku `0.1.1` is a GitHub-only desktop fix. The two Apple jobs read the state of `0.1.0` without uploading or editing either submission. The browser job leaves all three stores untouched, even if a submission receipt is missing. Later versions resume the usual submission process.
 - Each browser store receives the version in `extensions/browser/manifest.json`. Bump this version when shipping extension changes. A missing account is reported as skipped. A failed upload to one store still allows the other stores to run.
 - Clipper `0.2.1` ships on GitHub and Microsoft Edge Add-ons only. The release job records Chrome and Firefox as `deferred` and leaves their `0.2.0` submissions in place. The exception follows the exact Clipper version across desktop releases. The next Clipper version targets all three stores automatically.
 - A version already submitted by hand can be recorded in the `extension-publish` environment with `CHROME_SUBMITTED_VERSION`, `FIREFOX_SUBMITTED_VERSION` or `EDGE_SUBMITTED_VERSION`. Only an exact match skips that store’s upload. Clear the matching entry before retrying a rejected manual submission with the same version. Generic conflicts, a pending review or a timeout alone cannot confirm that the intended version reached the store.

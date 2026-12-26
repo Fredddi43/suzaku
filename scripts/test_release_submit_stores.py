@@ -158,6 +158,8 @@ class ExtensionSubmissionTests(TempRepoMixin):
 
         self.assertEqual(submit("0.2.1", "0.1.0"), ["deferred", "deferred", "submitted"])
         self.assertEqual(calls, ["edge"])
+        self.assertEqual(submit("0.2.1", "0.1.1"), ["deferred"] * 3)
+        self.assertEqual(calls, [])
         env["EDGE_SUBMITTED_VERSION"] = "0.2.1"
         self.assertEqual(submit("0.2.1", "0.1.1"), ["deferred", "deferred", "already_submitted"])
         self.assertEqual(calls, [])
@@ -335,6 +337,30 @@ class ExtensionSubmissionTests(TempRepoMixin):
 
 
 class AscIosSubmissionTests(TempRepoMixin):
+    def test_github_only_hotfix_only_reads_both_apple_reviews(self) -> None:
+        for target, platform in (("ios", "IOS"), ("macos-safari", "MAC_OS")):
+            for state in ("WAITING_FOR_REVIEW", "IN_REVIEW", "PREPARE_FOR_SUBMISSION", "READY_FOR_SALE", None):
+                with self.subTest(target=target, state=state):
+                    calls = []
+
+                    def read_only(argv, env, cwd):
+                        self.assertEqual(argv[:3], ["asc", "versions", "list"])
+                        self.assertEqual(argv[argv.index("--platform") + 1], platform)
+                        calls.append(argv)
+                        versions = [{"attributes": {
+                            "platform": platform, "versionString": "0.1.0", "appStoreState": state,
+                        }}] if state else []
+                        return completed(argv, stdout=json.dumps({"data": versions}))
+
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        code, receipt = mod.submit_asc_app(
+                            target=target, version="0.1.1", repo_root=self.root,
+                            env=self.base_env(), runner=read_only,
+                        )
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual((code, receipt.status), (0, "deferred"))
+                    self.assertIn(state or "not listed", receipt.details)
+
     def test_idempotent_skip_when_already_waiting_for_review_or_ready_for_sale(self) -> None:
         for state_field, state_val in (
             ("appStoreState", "WAITING_FOR_REVIEW"),

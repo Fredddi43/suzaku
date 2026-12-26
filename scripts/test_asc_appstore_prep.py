@@ -20,6 +20,8 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import asc_appstore_prep as prep  # noqa: E402
 
+MOBILE_VERSION = json.loads((SCRIPTS_DIR.parent / "mobile/package.json").read_text(encoding="utf-8"))["version"]
+
 
 def make_png(width: int, height: int, color_type: int = 2, *, include_trns: bool = False) -> bytes:
     """Create a minimal valid PNG header (color_type=2 RGB opaque, 6 RGBA, optional tRNS chunk)."""
@@ -40,7 +42,7 @@ def make_jpeg(width: int, height: int) -> bytes:
 
 def make_valid_version_payload(
     *,
-    version_string: str = "0.1.0",
+    version_string: str = MOBILE_VERSION,
     release_type: str = "MANUAL",
     state: str = "PREPARE_FOR_SUBMISSION",
     build_id: str | None = "build-123",
@@ -125,7 +127,7 @@ class RepoMetadataAndManifestTests(unittest.TestCase):
     def test_xcode_pbxproj_integrity_and_extension_privacy_wiring(self) -> None:
         info = prep.read_xcode_project_info(prep.DEFAULT_PBXPROJ)
         self.assertEqual(info.issues, ())
-        self.assertEqual(info.marketing_version, "0.1.0")
+        self.assertEqual(info.marketing_version, MOBILE_VERSION)
         self.assertEqual(info.targeted_device_families, ("1", "2"))
         self.assertTrue(info.suzaku_share_privacy_wired)
         self.assertTrue(info.suzaku_safari_privacy_wired)

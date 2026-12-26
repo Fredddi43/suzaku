@@ -109,11 +109,29 @@ class HostedWorkflows(unittest.TestCase):
         self.assertIn("if: always()", apple)
         self.assertIn("ci_apple_signing.py cleanup", apple)
         release = (workflows / "release.yml").read_text()
-        for store in ("browser-extensions", "ios-appstore", "macos-safari-appstore"):
+        for store in ("browser-extensions", "apple-appstore"):
             job = release.split(f"  submit-{store}:\n", 1)[1].split("\n  submit-", 1)[0]
             self.assertIn("needs.publish-release.result == 'success'", job)
             self.assertIn("github.event_name == 'push'", job)
             self.assertIn("startsWith(github.ref, 'refs/tags/v')", job)
+
+    def test_apple_release_jobs_use_environment_secrets_directly(self):
+        workflows = ROOT / ".github/workflows"
+        release = (workflows / "release.yml").read_text()
+        before, store = release.split("\n  submit-apple-appstore:\n")
+        self.assertNotIn("APPLE_DISTRIBUTION_P12_BASE64", before)
+        self.assertNotIn("secrets: inherit", store)
+        self.assertNotIn("uses: ./.github/workflows/", store)
+        self.assertIn("target: [ios, macos-safari]", store)
+        self.assertIn("fail-fast: false", store)
+        self.assertIn("environment: apple-signing", store)
+        self.assertIn("secrets.APPLE_DISTRIBUTION_P12_BASE64", store)
+        self.assertIn("secrets.ASC_PRIVATE_KEY_BASE64", store)
+        self.assertIn("if: always()", store)
+        self.assertIn("ci_apple_signing.py cleanup", store)
+        self.assertNotIn("workflow_call:", (workflows / "ios-testflight.yml").read_text())
+        setup = (ROOT / ".github/actions/prepare-apple/action.yml").read_text()
+        self.assertNotIn("secrets.", setup)
 
 
 class SigningProfiles(unittest.TestCase):
