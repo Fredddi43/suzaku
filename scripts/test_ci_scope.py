@@ -37,6 +37,7 @@ class ScopeTests(unittest.TestCase):
             ("website/index.html", {"web"}),
             ("scripts/release_submit_stores.py", {"tooling"}),
             ("scripts/lib/mv3_manifest.mjs", {"tooling", "web"}),
+            ("scripts/contact/projects.json", {"tooling", "web"}),
             ("mobile/src/App.tsx", {"mobile"}),
             ("mobile/bun.lock", {"mobile", "android"}),
             ("mobile/android/app/build.gradle.kts", {"mobile", "android", "tooling"}),

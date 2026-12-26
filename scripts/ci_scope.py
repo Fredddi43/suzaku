@@ -30,6 +30,7 @@ def select(paths: list[str] | None) -> dict[str, str | bool]:
                                   "scripts/build_android_release.sh")) or
                     p in {"mobile/package.json", "mobile/bun.lock", "mobile/app.json"} for p in paths),
         web=any(p.startswith(("website/", "registry/", "extensions/", "mobile/ios/SuzakuSafari/")) or
+                p == "scripts/contact/projects.json" or
                 p.startswith("scripts/") and p.endswith(".mjs") for p in paths),
         tooling=any(p.startswith(("scripts/", ".githooks/", "fastlane/", "mobile/ios/", "extensions/safari-macos/"))
                     or p.endswith(".sh") or p in {"Cargo.toml", "mobile/android/app/build.gradle.kts",

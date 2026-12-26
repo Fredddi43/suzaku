@@ -55,6 +55,7 @@
         <a href="#clipper">Clipper</a>
         <a href="#mobile">Mobile</a>
         <a href="./plugins.html">Plugins</a>
+        <a href="#contact">Contact</a>
       </div>
 
       <div class="nav-actions">
@@ -121,6 +122,7 @@
       <a href="#mobile">Mobile Companion</a>
       <a href="#contribute">Contribute / Issues</a>
       <a href="./plugins.html">Plugins</a>
+      <a href="#contact">Contact</a>
       <a href="./privacy.html">Privacy Policy</a>
       <div class="mobile-nav-drawer-actions">
         <a class="gh-star-btn mobile-drawer-gh" href="https://github.com/Fredddi43/suzaku" target="_blank" rel="noopener noreferrer" aria-label="Suzaku on GitHub">
@@ -174,6 +176,14 @@
           <a aria-label="Download for iPhone and iPad (IPA)" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon ios" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-ios.svg#mark"/></svg>iOS · IPA</a>
           <a aria-label="Download for Android (ARM64 APK)" data-release="android" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon android" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-android.svg#mark"/></svg>Android</a>
         </nav>
+
+        <a class="hero-plugins" href="./plugins.html">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 6h5a3 3 0 1 1 6 0h4v5a3 3 0 1 1 0 6v4h-5a3 3 0 1 0-6 0H4v-5a3 3 0 1 0 0-6Z"/>
+          </svg>
+          Browse plugins
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg>
+        </a>
 
         <!-- Hero Real Desktop Screenshot Stage (Double-Bezel) -->
         <div class="hero-stage bezel-shell">
@@ -1074,6 +1084,39 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
       </div>
     </section>
 
+    <section id="contact" aria-labelledby="contact-heading">
+      <div class="container contact-layout">
+        <div class="contact-intro">
+          <span class="section-kicker">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="m3 7 9 6 9-6"/></svg>
+            Contact
+          </span>
+          <h2 id="contact-heading" class="section-title">Get in <em>touch.</em></h2>
+          <p class="section-sub">Your message goes straight to Suzaku’s developer. For help with the app, include your device and Suzaku version.</p>
+        </div>
+        <p id="contact-fallback">Enable JavaScript to send a message. You can also <a href="https://github.com/Fredddi43/suzaku/issues">open a public issue on GitHub</a>.</p>
+        <form id="contact-form" method="post" action="https://project-contact.fredddi43.workers.dev/v1/suzaku"
+              data-sitekey="0x4AAAAAAHCy9vup3Y0SlYdy" aria-labelledby="contact-heading" hidden>
+          <label for="contact-email">Your email</label>
+          <input id="contact-email" type="email" name="email" autocomplete="email" inputmode="email"
+                 spellcheck="false" autocapitalize="none" maxlength="254" required>
+          <label for="contact-message">Message <span>Up to 4,000 characters</span></label>
+          <textarea id="contact-message" name="message" rows="5" maxlength="4000" required></textarea>
+          <div data-challenge></div>
+          <div class="contact-actions">
+            <button type="submit" class="btn btn-primary btn-lg">
+              <span data-submit-label>Send message</span>
+              <span class="btn-orb" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M21 3 3 10l8 3 3 8 7-18ZM11 13 21 3"/></svg>
+              </span>
+            </button>
+            <p>Cloudflare Turnstile checks for spam when you send. <a href="./privacy.html#website-privacy" target="_blank" rel="noopener noreferrer">Privacy policy<span class="sr-only"> (opens in a new tab)</span></a></p>
+          </div>
+          <p data-contact-status role="status" aria-live="polite" aria-atomic="true"></p>
+        </form>
+      </div>
+    </section>
+
     <details id="demo" class="demo-section">
       <summary class="container">Explore a sample library in your browser</summary>
       <div class="container">
@@ -1146,6 +1189,7 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
           <a href="#downloads">Downloads</a>
           <a href="#demo" data-action="jump-demo">Browser preview</a>
           <a href="./plugins.html">Plugins</a>
+          <a href="#contact">Contact</a>
           <a href="./privacy.html">Privacy Policy</a>
           <a href="https://github.com/Fredddi43/suzaku" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
           <a href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">Releases</a>
@@ -1168,5 +1212,6 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
   <div id="site-toast" class="site-toast" role="status" aria-live="polite" hidden></div>
 
   <script type="module" src="./src/landing.mjs"></script>
+  <script type="module" src="./src/contact.mjs"></script>
 </body>
 </html>

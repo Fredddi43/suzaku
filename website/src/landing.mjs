@@ -472,13 +472,18 @@ function bootstrap() {
     });
   });
 
-  // Keep the floating control clear of installer links on short screens.
-  const downloads = document.getElementById('downloads');
+  // Keep the floating control clear of installer links, form fields and footer links.
   const motionButton = document.getElementById('hero-motion-toggle');
-  if (downloads && motionButton && 'IntersectionObserver' in window) {
-    new IntersectionObserver(([entry]) => {
-      motionButton.hidden = entry.isIntersecting;
-    }).observe(downloads);
+  if (motionButton && 'IntersectionObserver' in window) {
+    const visible = new Set();
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) visible.add(entry.target);
+        else visible.delete(entry.target);
+      }
+      motionButton.hidden = visible.size > 0;
+    });
+    document.querySelectorAll('#downloads, #contact, .site-footer').forEach(el => observer.observe(el));
   }
 
   document.querySelectorAll('[data-action="copy-package"]').forEach((btn) => {
