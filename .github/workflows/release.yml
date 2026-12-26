@@ -678,6 +678,9 @@ jobs:
       - name: Submit browser extensions to Chrome, Firefox, and Edge stores
         env:
           VERSION: ${{ needs.gate.outputs.version }}
+          CHROME_SUBMITTED_VERSION: ${{ vars.CHROME_SUBMITTED_VERSION }}
+          FIREFOX_SUBMITTED_VERSION: ${{ vars.FIREFOX_SUBMITTED_VERSION }}
+          EDGE_SUBMITTED_VERSION: ${{ vars.EDGE_SUBMITTED_VERSION }}
           CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
           CWS_ITEM_ID: ${{ secrets.CWS_ITEM_ID }}
           CWS_SA_JSON: ${{ secrets.CWS_SA_JSON }}

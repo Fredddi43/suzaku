@@ -367,68 +367,18 @@ def classify_extension_already_submitted(
     output: str,
     version: str | None = None,
 ) -> str | None:
-    """Return a concise reason if `output` indicates the version is already submitted/live."""
-    text = output or ""
-    lower = text.lower()
-
-    # Never misclassify auth/permission errors as already-submitted.
-    if re.search(r"\b(401|403|unauthorized|invalid_grant|forbidden)\b", lower):
+    """A conflict or an active review can concern a different release."""
+    if store not in EXTENSION_STORES or not version:
         return None
-
-    if store == "chrome":
-        patterns: list[tuple[str, str]] = [
-            (r"\bitem_not_updatable\b", "Chrome Web Store reported ITEM_NOT_UPDATABLE (pending review or locked)"),
-            (r"\bpending_review\b", "Chrome Web Store item is already PENDING_REVIEW"),
-            (r"\bin_review\b", "Chrome Web Store item is already in review"),
-            (r"\balready_published\b", "Chrome Web Store version is already published"),
-            (r"\balready_submitted\b", "Chrome Web Store version is already submitted"),
-            (
-                r"already\s+(?:published|submitted|uploaded|exists)\s+(?:at\s+)?(?:version|the\s+same)",
-                "Chrome Web Store version is already published/submitted",
-            ),
-            (
-                r"(?:same|duplicate)\s+version|must\s+be\s+(?:greater|higher)\s+than|version\s+already\s+exists",
-                "Chrome Web Store version already exists or is published",
-            ),
-        ]
-        for pat, reason in patterns:
-            if re.search(pat, lower):
-                return reason
+    if re.search(r"\b(401|403|unauthorized|invalid_grant|forbidden|denied)\b", output, re.I):
         return None
-
-    if store == "firefox":
-        patterns = [
-            (r"version\s+submission\s+failed\s*\(409\)", "Firefox AMO returned HTTP 409 (version already exists)"),
-            (r"\b409\b.*(?:already\s+exists|duplicate|conflict|version)", "Firefox AMO returned HTTP 409 (duplicate version)"),
-            (r"(?:version|already\s+exists|duplicate).*\b409\b", "Firefox AMO returned HTTP 409 (duplicate version)"),
-            (r"version\s+[0-9.]+\s+already\s+exists", "Firefox AMO reported version already exists"),
-            (r"\bduplicate\s+version\b", "Firefox AMO reported duplicate version"),
-            (r"already\s+(?:exists|submitted|uploaded)", "Firefox AMO version already exists/submitted"),
-        ]
-        for pat, reason in patterns:
-            if re.search(pat, lower):
-                return reason
-        if version and re.search(rf"\b{re.escape(version)}\b.*already\s+exists", lower):
-            return f"Firefox AMO version {version} already exists"
-        return None
-
-    if store == "edge":
-        # Do not treat a generic operation poll timeout as already-submitted.
-        is_poll_timeout = "did not finish" in lower
-        patterns = [
-            (r"\binreview\b|\bin\s+review\b|\bmoduleinreview\b", "Microsoft Edge Add-ons submission is already InReview"),
-            (r"\bincertification\b|\bin\s+certification\b", "Microsoft Edge Add-ons submission is already in certification"),
-            (r"\bsubmissioninprogress\b|\balready\s+submitted\b|\balready\s+published\b", "Microsoft Edge Add-ons version is already submitted"),
-            (r"active\s+submission|submission\s+(?:is\s+)?already\s+in\s+progress", "Microsoft Edge Add-ons already has an active submission"),
-            (r"(?:same|duplicate)\s+version|version\s+already\s+exists|must\s+be\s+(?:greater|higher)\s+than", "Microsoft Edge Add-ons version already exists"),
-        ]
-        for pat, reason in patterns:
-            if re.search(pat, lower):
-                return reason
-        if not is_poll_timeout and re.search(r"\binprogress\b", lower):
-            return "Microsoft Edge Add-ons reported an InProgress submission"
-        return None
-
+    target = rf"(?<![\d.])v?{re.escape(version)}(?!\d|\.\d)"
+    duplicate = r"already[ _]+(?:exists|submitted|published)|duplicate[ _]+version"
+    for line in output.splitlines():
+        # Neither a generic 409 nor the version from the command's own progress log
+        # establishes that this specific version has reached the store.
+        if re.search(target, line, re.I) and re.search(duplicate, line, re.I):
+            return f"{store} reported version {version} already exists or was submitted"
     return None
 
 
@@ -476,6 +426,15 @@ def submit_extensions(
     results: list[ExtensionStoreResult] = []
 
     for store in EXTENSION_STORES:
+        # A maintainer may have submitted this exact version before enabling automation.
+        # Never let an old receipt suppress a new version or a different store.
+        recorded = effective_env.get(f"{store.upper()}_SUBMITTED_VERSION", "").strip()
+        if recorded == ext_version and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", recorded):
+            results.append(ExtensionStoreResult(
+                store=store, version=ext_version, status="already_submitted",
+                details="This manifest version was submitted separately",
+            ))
+            continue
         missing = missing_extension_env(store, effective_env)
         if missing:
             msg = f"unconfigured (missing {', '.join(missing)})"

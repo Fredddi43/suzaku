@@ -128,6 +128,34 @@ class ExtensionSubmissionTests(TempRepoMixin):
             **extra,
         )
 
+    def test_manual_submission_receipts_only_skip_an_exact_store_and_manifest_version(self) -> None:
+        seen = []
+
+        def publish(argv, env, cwd):
+            seen.append(argv[argv.index("--store") + 1])
+            return completed(argv, 0)
+
+        env = self.full_store_env(
+            CHROME_SUBMITTED_VERSION="0.2.0", EDGE_SUBMITTED_VERSION="0.1.0",
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            code, results = mod.submit_extensions(repo_root=self.root, version="0.1.0", env=env, runner=publish)
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, ["firefox", "edge"])
+        self.assertEqual([r.status for r in results], ["already_submitted", "submitted", "submitted"])
+
+    def test_unverified_pending_or_version_conflicts_do_not_report_success(self) -> None:
+        for store, message in [
+            ("chrome", "ITEM_NOT_UPDATABLE PENDING_REVIEW"),
+            ("firefox", "version submission failed (409): another upload is pending"),
+            ("edge", "InProgress"),
+            ("edge", "version 0.2.0.1 already exists"),
+            ("firefox", "version 0.2.0 already exists (403)"),
+            ("chrome", "Uploading v0.2.0\nVersion 0.1.9 already submitted"),
+        ]:
+            with self.subTest(store=store, message=message):
+                self.assertIsNone(mod.classify_extension_already_submitted(store, message, "0.2.0"))
+
     def test_unconfigured_and_already_submitted_do_not_block_other_stores(self) -> None:
         calls: list[tuple[list[str], dict[str, str]]] = []
 
@@ -139,7 +167,7 @@ class ExtensionSubmissionTests(TempRepoMixin):
             calls.append((list(argv), dict(env or {})))
             store = argv[argv.index("--store") + 1]
             if store == "chrome":
-                return completed(argv, 1, stderr="Chrome Web Store publish failed (400): ITEM_NOT_UPDATABLE PENDING_REVIEW")
+                return completed(argv, 1, stderr="Chrome Web Store publish failed (400): version 0.2.0 already submitted")
             if store == "firefox":
                 return completed(argv, 0, stdout='[firefox] OK: {"submitted":true}')
             raise AssertionError(f"Unexpected store invocation: {store}")
@@ -188,7 +216,7 @@ class ExtensionSubmissionTests(TempRepoMixin):
             if store == "firefox":
                 return completed(argv, 1, stderr="Firefox AMO version submission failed (409): Version 0.2.0 already exists.")
             if store == "edge":
-                return completed(argv, 1, stderr='Edge review submission failed (409): {"status":"InReview","message":"InProgress"}')
+                return completed(argv, 1, stderr='Edge review submission failed (409): {"status":"InReview","message":"Version 0.2.0 already submitted"}')
             raise AssertionError(store)
 
         buf = io.StringIO()
