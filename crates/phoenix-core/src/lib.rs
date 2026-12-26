@@ -16,6 +16,8 @@ pub mod image_edit;
 pub mod ingest;
 pub mod model;
 pub mod plugin_store;
+#[cfg(feature = "plugin-store-fetch")]
+pub mod plugin_store_fetch;
 pub mod query;
 
 pub use auto_filing::{

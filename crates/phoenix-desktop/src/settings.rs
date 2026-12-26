@@ -2202,10 +2202,11 @@ fn plugins_tab(
     theme: &PhoenixTheme,
     plugins: &[crate::plugins::PluginManifest],
 ) -> El {
-    let mut stack = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(12.0)
+    let mut stack = col().w_full().min_w(0.0).gap(12.0);
+    if let Some(confirm_card) = crate::plugin_store_ui::pending_command_confirm_card(state, theme) {
+        stack = stack.child(confirm_card);
+    }
+    stack = stack
         .child(install_plugin_card(state, theme))
         .child(crate::plugin_store_ui::plugin_sources_card(state, theme))
         .child(crate::plugin_store_ui::plugin_store_card(state, theme))
@@ -2347,18 +2348,32 @@ fn plugins_tab(
 
         let mut cap_row = row().w_full().flex_wrap().gap(5.0);
         for cap in &plugin.capabilities {
+            let is_cmd_hook = matches!(cap, crate::plugins::PluginCapability::CommandHook);
+            let (fill, border, fg) = if is_cmd_hook {
+                (
+                    rgba(239, 68, 68, 0.14),
+                    rgba(239, 68, 68, 0.42),
+                    rgba(248, 113, 113, 1.0),
+                )
+            } else {
+                (theme.ctl, theme.border, theme.text_secondary)
+            };
             cap_row = cap_row.child(
                 row()
                     .h(20.0)
                     .px(7.0)
                     .center()
                     .radius(5.0)
-                    .fill(theme.ctl)
-                    .border(1.0, theme.border)
+                    .fill(fill)
+                    .border(1.0, border)
                     .child(
-                        text(cap.label())
-                            .font(TYPE_MICRO_SEMIBOLD)
-                            .color(theme.text_secondary),
+                        text(if is_cmd_hook {
+                            "Script Hook (OS Commands)"
+                        } else {
+                            cap.label()
+                        })
+                        .font(TYPE_MICRO_SEMIBOLD)
+                        .color(fg),
                     ),
             );
         }
@@ -2558,33 +2573,41 @@ fn plugins_tab(
             for act in &plugin.actions {
                 let pid = plugin.id.clone();
                 let aid = act.id.clone();
+                let mut info_col = col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .gap(2.0)
+                    .child(
+                        text(&act.label)
+                            .font(TYPE_META_MEDIUM)
+                            .color(theme.text_primary)
+                            .w_full()
+                            .wrap(),
+                    )
+                    .child(
+                        text(&act.description)
+                            .font(TYPE_MICRO)
+                            .color(theme.text_tertiary)
+                            .w_full()
+                            .wrap(),
+                    );
+                if !act.command.is_empty() {
+                    info_col = info_col.child(
+                        text(format!("Command: {}", act.command.join(" ")))
+                            .font(TYPE_MICRO.mono())
+                            .color(rgba(248, 113, 113, 1.0))
+                            .w_full()
+                            .wrap(),
+                    );
+                }
                 acts = acts.child(
                     row()
                         .w_full()
                         .min_w(0.0)
                         .items_start()
                         .gap(12.0)
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .shrink()
-                                .gap(2.0)
-                                .child(
-                                    text(&act.label)
-                                        .font(TYPE_META_MEDIUM)
-                                        .color(theme.text_primary)
-                                        .w_full()
-                                        .wrap(),
-                                )
-                                .child(
-                                    text(&act.description)
-                                        .font(TYPE_MICRO)
-                                        .color(theme.text_tertiary)
-                                        .w_full()
-                                        .wrap(),
-                                ),
-                        )
+                        .child(info_col)
                         .child(
                             el().key(format!("plugin-run-{}-{}", plugin.id, act.id))
                                 .h(26.0)

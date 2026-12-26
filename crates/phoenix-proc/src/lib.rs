@@ -11,7 +11,7 @@
 //! Dropping a `TreeChild` kills the tree and reaps the child, so a job that is forgotten cannot outlive the app.
 
 use std::io;
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 
 #[cfg(windows)]
 mod win;
@@ -26,7 +26,16 @@ pub struct TreeChild {
 impl TreeChild {
     /// Spawns `cmd` with piped stdout and stderr and no stdin, as the leader of a new kill-together group.
     pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
-        cmd.stdin(Stdio::null())
+        Self::spawn_with_stdio(cmd, Stdio::null())
+    }
+
+    /// Spawns `cmd` with piped stdin, stdout, and stderr, as the leader of a new kill-together group.
+    pub fn spawn_piped_stdin(cmd: &mut Command) -> io::Result<Self> {
+        Self::spawn_with_stdio(cmd, Stdio::piped())
+    }
+
+    fn spawn_with_stdio(cmd: &mut Command, stdin: Stdio) -> io::Result<Self> {
+        cmd.stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
@@ -60,6 +69,10 @@ impl TreeChild {
 
     pub fn id(&self) -> u32 {
         self.child.id()
+    }
+
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
     }
 
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
@@ -205,5 +218,35 @@ mod tests {
     fn a_finished_child_reports_its_status() {
         let mut c = TreeChild::spawn(Command::new("sh").args(["-c", "exit 7"])).unwrap();
         assert_eq!(c.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn spawn_piped_stdin_round_trips_io_and_tears_down_grandchildren() {
+        use std::io::{Read, Write};
+
+        let mut c = TreeChild::spawn_piped_stdin(&mut Command::new("cat")).unwrap();
+        {
+            let mut stdin = c.take_stdin().expect("piped stdin");
+            stdin.write_all(b"hello-tree").unwrap();
+        }
+        let mut out = String::new();
+        c.take_stdout().unwrap().read_to_string(&mut out).unwrap();
+        assert!(c.wait().unwrap().success());
+        assert_eq!(out, "hello-tree");
+
+        let mut hanging = TreeChild::spawn_piped_stdin(
+            Command::new("sh").args(["-c", "sleep 300 & echo $!; wait"]),
+        )
+        .unwrap();
+        drop(hanging.take_stdin());
+        let mut line = String::new();
+        BufReader::new(hanging.take_stdout().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let grandchild: i32 = line.trim().parse().unwrap();
+        assert!(alive(grandchild));
+        hanging.kill_tree();
+        hanging.wait().unwrap();
+        assert!(wait_dead(grandchild), "grandchild survived kill_tree");
     }
 }

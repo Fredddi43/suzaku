@@ -12,22 +12,25 @@
 //! the daemon is not running.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use phoenix_core::plugin_store::{
-    AggregatedStorePlugin, InstalledPluginOrigin, MAX_CATALOG_BYTES, MAX_MANIFEST_BYTES,
-    MAX_PLUGIN_SOURCES, PluginSourceCatalog, PluginSourceConfig, PluginSourceOffer,
-    PluginSourceRecord, PluginStoreSnapshot, StorePluginEntry, aggregate_store_catalog,
-    install_plugin_manifest_to_disk, is_https_url_syntax, is_reserved_builtin_plugin_id,
-    is_valid_plugin_id, prepare_plugin_manifest_json,
+    AggregatedStorePlugin, InstalledPluginOrigin, MAX_PLUGIN_SOURCES, PluginSourceCatalog,
+    PluginSourceConfig, PluginSourceOffer, PluginSourceRecord, PluginStoreSnapshot,
+    StorePluginEntry, VerifiedManifestSummary, aggregate_store_catalog,
+    inspect_plugin_manifest_value, install_plugin_manifest_to_disk, is_reserved_builtin_plugin_id,
+    is_valid_plugin_id,
+};
+use phoenix_core::plugin_store_fetch::{
+    MAX_CONCURRENT_STORE_FETCHES, ResolvedStoreManifest, StoreFetchPolicy, build_store_client,
+    fetch_and_validate_catalog_with_client, resolve_manifest_for_entry,
+    resolve_manifest_with_client,
 };
 use phoenix_protocol::loopback::{LoopbackError, LoopbackRequest, send_request};
 use rune::{Align, Color, El, TextEdit, col, el, icon, row, text, text_input};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::assets;
 use crate::library::LiveLibrary;
@@ -43,15 +46,38 @@ use crate::theme::{
 pub const COMMUNITY_PLUGIN_SOURCE_URL: &str =
     "https://fredddi43.github.io/suzaku/plugins-source.json";
 
-/// Upper bound on concurrent outbound catalog/manifest fetches in the local fallback.
-const MAX_CONCURRENT_STORE_FETCHES: usize = 4;
-
 /// Maximum width of dynamic pill/chip/CTA labels so long source names never overflow a 1280×720
 /// settings modal.
 const MAX_BADGE_WIDTH: f32 = 340.0;
 const MAX_CHIP_WIDTH: f32 = 340.0;
 const MAX_PILL_WIDTH: f32 = 220.0;
 const MAX_CTA_WIDTH: f32 = 360.0;
+
+/// Verified manifest review awaiting explicit user confirmation before installing a store plugin
+/// that declares `CommandHook` or host OS commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingStoreInstallReview {
+    pub plugin_id: String,
+    pub source_id: String,
+    pub source_name: String,
+    pub version: String,
+    pub verified: VerifiedManifestSummary,
+    /// True when the catalog entry omitted `CommandHook` even though the actual manifest declares it.
+    pub catalog_omitted_command_hook: bool,
+}
+
+/// Pending runtime confirmation before executing an installed plugin's host OS command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCommandConfirm {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub action_id: String,
+    pub action_label: String,
+    pub command: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub fingerprint: String,
+    pub origin: crate::app_control::ActionOrigin,
+}
 
 /// Outcome of an off-thread plugin store operation, drained on the UI thread by [`drain_job`].
 #[derive(Debug, Clone)]
@@ -62,6 +88,8 @@ pub struct PluginStoreJobResult {
     pub rescan_plugins: bool,
     pub disable_installed_ids: Vec<String>,
     pub uninstalled_ids: Vec<String>,
+    pub pending_install_review: Option<PendingStoreInstallReview>,
+    pub clear_install_review: bool,
 }
 
 #[cfg(test)]
@@ -98,6 +126,10 @@ pub struct PluginStoreUiState {
     pub busy_job: Option<JobSlot<PluginStoreJobResult>>,
     pub busy_label: Option<String>,
     pub last_error: Option<String>,
+    /// Verified manifest awaiting explicit user confirmation before installing a `CommandHook` plugin.
+    pub pending_install_review: Option<PendingStoreInstallReview>,
+    /// Unapproved host OS command awaiting explicit user confirmation before runtime execution.
+    pub pending_command_confirm: Option<PendingCommandConfirm>,
 }
 
 impl Default for PluginStoreUiState {
@@ -112,6 +144,8 @@ impl Default for PluginStoreUiState {
             busy_job: None,
             busy_label: None,
             last_error: None,
+            pending_install_review: None,
+            pending_command_confirm: None,
         }
     }
 }
@@ -164,6 +198,8 @@ pub fn ensure_loaded(state: &mut DesktopState) {
                 rescan_plugins: false,
                 disable_installed_ids: Vec::new(),
                 uninstalled_ids: Vec::new(),
+                pending_install_review: None,
+                clear_install_review: false,
             }
         });
     }
@@ -180,6 +216,12 @@ pub fn drain_job(state: &mut DesktopState) -> bool {
     };
     state.plugin_store_ui.busy_job = None;
     state.plugin_store_ui.busy_label = None;
+    if result.clear_install_review {
+        state.plugin_store_ui.pending_install_review = None;
+    }
+    if let Some(review) = result.pending_install_review {
+        state.plugin_store_ui.pending_install_review = Some(review);
+    }
     match result.config {
         Ok(cfg) => {
             state.plugin_store_ui.config = cfg;
@@ -255,6 +297,8 @@ fn spawn_store_job(
                     rescan_plugins: false,
                     disable_installed_ids: Vec::new(),
                     uninstalled_ids: Vec::new(),
+                    pending_install_review: None,
+                    clear_install_review: false,
                 });
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(outcome);
@@ -307,6 +351,8 @@ pub fn begin_add_source(state: &mut DesktopState) {
                     rescan_plugins: !auto_installed.is_empty(),
                     disable_installed_ids: auto_installed,
                     uninstalled_ids: Vec::new(),
+                    pending_install_review: None,
+                    clear_install_review: false,
                 }
             }
             Err(err) => PluginStoreJobResult {
@@ -316,6 +362,8 @@ pub fn begin_add_source(state: &mut DesktopState) {
                 rescan_plugins: false,
                 disable_installed_ids: Vec::new(),
                 uninstalled_ids: Vec::new(),
+                pending_install_review: None,
+                clear_install_review: false,
             },
         }
     });
@@ -358,6 +406,8 @@ pub fn begin_refresh_sources(state: &mut DesktopState, source_id: Option<String>
                     rescan_plugins: false,
                     disable_installed_ids: Vec::new(),
                     uninstalled_ids: Vec::new(),
+                    pending_install_review: None,
+                    clear_install_review: false,
                 }
             }
             Err(err) => PluginStoreJobResult {
@@ -367,6 +417,8 @@ pub fn begin_refresh_sources(state: &mut DesktopState, source_id: Option<String>
                 rescan_plugins: false,
                 disable_installed_ids: Vec::new(),
                 uninstalled_ids: Vec::new(),
+                pending_install_review: None,
+                clear_install_review: false,
             },
         },
     );
@@ -390,6 +442,8 @@ pub fn begin_toggle_source(state: &mut DesktopState, source_id: String, enabled:
             rescan_plugins: false,
             disable_installed_ids: Vec::new(),
             uninstalled_ids: Vec::new(),
+            pending_install_review: None,
+            clear_install_review: false,
         }
     });
 }
@@ -410,6 +464,8 @@ pub fn begin_remove_source(state: &mut DesktopState, source_id: String) {
             rescan_plugins: false,
             disable_installed_ids: Vec::new(),
             uninstalled_ids: Vec::new(),
+            pending_install_review: None,
+            clear_install_review: false,
         }
     });
 }
@@ -443,11 +499,17 @@ pub fn begin_set_auto_install(state: &mut DesktopState, enabled: bool) {
             rescan_plugins: false,
             disable_installed_ids: Vec::new(),
             uninstalled_ids: Vec::new(),
+            pending_install_review: None,
+            clear_install_review: false,
         }
     });
 }
 
 /// Explicitly installs or switches `plugin_id` from the user's chosen `source_id`.
+///
+/// Never trusts self-reported catalog capability badges alone: always inspects and validates the
+/// actual manifest first, pausing for explicit user confirmation whenever the verified manifest
+/// declares `CommandHook` or any host `actions[].command`.
 pub fn begin_install_from_source(
     state: &mut DesktopState,
     plugin_id: String,
@@ -457,13 +519,33 @@ pub fn begin_install_from_source(
     if !check_writable_for_ui(state) {
         return;
     }
+    let config_snapshot = state.plugin_store_ui.config.clone();
     spawn_store_job(
         state,
-        &format!("Installing `{plugin_id}` from {source_name}…"),
-        move |data_dir| {
-            let res = install_from_source_via_daemon_or_local(&data_dir, &plugin_id, &source_id);
-            PluginStoreJobResult {
-                config: res,
+        &format!("Inspecting `{plugin_id}` manifest from {source_name}…"),
+        move |data_dir| match inspect_and_maybe_install_from_source(
+            &data_dir,
+            &config_snapshot,
+            &plugin_id,
+            &source_id,
+            &source_name,
+            false,
+            StoreFetchPolicy::STRICT,
+        ) {
+            Ok(InstallStepOutcome::NeedsConfirmation(review)) => PluginStoreJobResult {
+                config: Ok(config_snapshot),
+                toast: Some(format!(
+                    "Review OS command permissions for `{plugin_id}` before installing"
+                )),
+                clear_source_input: false,
+                rescan_plugins: false,
+                disable_installed_ids: Vec::new(),
+                uninstalled_ids: Vec::new(),
+                pending_install_review: Some(review),
+                clear_install_review: false,
+            },
+            Ok(InstallStepOutcome::Installed(cfg)) => PluginStoreJobResult {
+                config: Ok(cfg),
                 toast: Some(format!(
                     "Installed `{plugin_id}` from {source_name} — switch it on below"
                 )),
@@ -471,9 +553,91 @@ pub fn begin_install_from_source(
                 rescan_plugins: true,
                 disable_installed_ids: vec![plugin_id],
                 uninstalled_ids: Vec::new(),
-            }
+                pending_install_review: None,
+                clear_install_review: true,
+            },
+            Err(err) => PluginStoreJobResult {
+                config: Err(err),
+                toast: None,
+                clear_source_input: false,
+                rescan_plugins: false,
+                disable_installed_ids: Vec::new(),
+                uninstalled_ids: Vec::new(),
+                pending_install_review: None,
+                clear_install_review: true,
+            },
         },
     );
+}
+
+/// Completes a previously reviewed `CommandHook` plugin store installation after the user
+/// explicitly reviewed the verified manifest capabilities and exact OS commands.
+pub fn begin_confirm_install_from_source(state: &mut DesktopState) {
+    if !check_writable_for_ui(state) {
+        return;
+    }
+    let Some(review) = state.plugin_store_ui.pending_install_review.clone() else {
+        return;
+    };
+    let config_snapshot = state.plugin_store_ui.config.clone();
+    let plugin_id = review.plugin_id.clone();
+    let source_id = review.source_id.clone();
+    let source_name = review.source_name.clone();
+    spawn_store_job(
+        state,
+        &format!("Installing `{plugin_id}` from {source_name}…"),
+        move |data_dir| match inspect_and_maybe_install_from_source(
+            &data_dir,
+            &config_snapshot,
+            &plugin_id,
+            &source_id,
+            &source_name,
+            true,
+            StoreFetchPolicy::STRICT,
+        ) {
+            Ok(InstallStepOutcome::Installed(cfg)) => PluginStoreJobResult {
+                config: Ok(cfg),
+                toast: Some(format!(
+                    "Installed `{plugin_id}` from {source_name} — switch it on below"
+                )),
+                clear_source_input: false,
+                rescan_plugins: true,
+                disable_installed_ids: vec![plugin_id],
+                uninstalled_ids: Vec::new(),
+                pending_install_review: None,
+                clear_install_review: true,
+            },
+            Ok(InstallStepOutcome::NeedsConfirmation(review)) => PluginStoreJobResult {
+                config: Ok(config_snapshot),
+                toast: Some(format!(
+                    "Review OS command permissions for `{plugin_id}` before installing"
+                )),
+                clear_source_input: false,
+                rescan_plugins: false,
+                disable_installed_ids: Vec::new(),
+                uninstalled_ids: Vec::new(),
+                pending_install_review: Some(review),
+                clear_install_review: false,
+            },
+            Err(err) => PluginStoreJobResult {
+                config: Err(err),
+                toast: None,
+                clear_source_input: false,
+                rescan_plugins: false,
+                disable_installed_ids: Vec::new(),
+                uninstalled_ids: Vec::new(),
+                pending_install_review: None,
+                clear_install_review: true,
+            },
+        },
+    );
+}
+
+/// Cancels a pending `CommandHook` plugin store installation review.
+pub fn cancel_install_review(state: &mut DesktopState) {
+    state.plugin_store_ui.pending_install_review = None;
+    state.status_toast_filter = None;
+    state.status_toast = Some("Cancelled plugin installation".to_string());
 }
 
 /// Uninstalls `plugin_id` from `<data_dir>/plugins/<plugin_id>` (or a containment-verified
@@ -509,6 +673,8 @@ pub fn begin_uninstall_plugin(
             rescan_plugins: true,
             disable_installed_ids: Vec::new(),
             uninstalled_ids: vec![plugin_id],
+            pending_install_review: None,
+            clear_install_review: false,
         }
     });
 }
@@ -810,6 +976,234 @@ fn source_row(source: &PluginSourceRecord, theme: &PhoenixTheme) -> El {
         )
 }
 
+/// Renders an explicit confirmation banner when a user triggers an installed plugin's host OS
+/// command (`actions[].command`) that has not yet been approved for the current manifest/command.
+pub fn pending_command_confirm_card(state: &DesktopState, theme: &PhoenixTheme) -> Option<El> {
+    let pending = state.plugin_store_ui.pending_command_confirm.as_ref()?;
+    let cmd_display = pending.command.join(" ");
+    let mut c = card(theme)
+        .key("plugin-cmd-confirm-card")
+        .fill(rgba(239, 68, 68, 0.08))
+        .border(1.0, rgba(239, 68, 68, 0.42))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&assets::LOCK, 15.0).color(rgba(248, 113, 113, 1.0)))
+                .child(
+                    text(format!(
+                        "Confirm host OS command for “{} · {}”",
+                        pending.plugin_name, pending.action_label
+                    ))
+                    .font(TYPE_SUBHEAD)
+                    .color(theme.text_primary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+                ),
+        )
+        .child(
+            text("This plugin requests running an external program under your user account. Only allow commands from plugins you trust. Approval resets automatically if the plugin manifest or command changes.")
+                .font(TYPE_META)
+                .color(theme.text_secondary)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .px(9.0)
+                .py(7.0)
+                .gap(3.0)
+                .radius(6.0)
+                .fill(theme.sidebar)
+                .border(1.0, theme.border)
+                .child(
+                    text(format!("Command: {cmd_display}"))
+                        .key("plugin-cmd-confirm-command")
+                        .font(TYPE_MICRO.mono())
+                        .color(theme.text_primary)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+
+    if let Some(ref cwd) = pending.cwd {
+        c = c.child(
+            text(format!("Working folder: {}", cwd.display()))
+                .font(TYPE_MICRO.mono())
+                .color(theme.text_tertiary)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        );
+    }
+
+    c = c.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .flex_wrap()
+            .gap(8.0)
+            .child(
+                small_button(
+                    "plugin-cmd-confirm-approve",
+                    "Approve & Run",
+                    &assets::CHECK,
+                    theme,
+                )
+                .on_press(|s: &mut DesktopState| {
+                    crate::plugins::confirm_pending_command_action(s, true);
+                }),
+            )
+            .child(
+                small_button(
+                    "plugin-cmd-confirm-once",
+                    "Run Once",
+                    &assets::EXTERNAL_LINK,
+                    theme,
+                )
+                .on_press(|s: &mut DesktopState| {
+                    crate::plugins::confirm_pending_command_action(s, false);
+                }),
+            )
+            .child(
+                small_button(
+                    "plugin-cmd-confirm-cancel",
+                    "Cancel",
+                    &assets::X_MARK,
+                    theme,
+                )
+                .on_press(|s: &mut DesktopState| {
+                    crate::plugins::cancel_pending_command_action(s);
+                }),
+            ),
+    );
+    Some(c)
+}
+
+fn install_review_banner(review: &PendingStoreInstallReview, theme: &PhoenixTheme) -> El {
+    let caps_text = if review.verified.capabilities.is_empty() {
+        "None".to_string()
+    } else {
+        review.verified.capabilities.join(", ")
+    };
+
+    let mut box_el = col()
+        .key("plugin-store-install-confirm")
+        .w_full()
+        .min_w(0.0)
+        .px(11.0)
+        .py(11.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(rgba(245, 158, 11, 0.10))
+        .border(1.0, rgba(245, 158, 11, 0.45))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&assets::LOCK, 14.0).color(rgba(251, 191, 36, 1.0)))
+                .child(
+                    text(format!(
+                        "Confirm install: “{}” ({} v{}) declares OS command access",
+                        review.verified.name, review.plugin_id, review.version
+                    ))
+                    .font(TYPE_BODY_MEDIUM)
+                    .color(theme.text_primary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+                ),
+        )
+        .child(
+            text(format!(
+                "Verified manifest capabilities (from {}): {caps_text}",
+                review.source_name
+            ))
+            .key("plugin-store-install-confirm-caps")
+            .font(TYPE_MICRO)
+            .color(theme.text_secondary)
+            .w_full()
+            .min_w(0.0)
+            .wrap(),
+        );
+
+    if review.catalog_omitted_command_hook {
+        box_el = box_el.child(
+            text("Warning: The source catalog did not advertise CommandHook, but the actual plugin manifest requests host OS command execution.")
+                .key("plugin-store-install-confirm-mismatch")
+                .font(TYPE_MICRO_SEMIBOLD)
+                .color(rgba(248, 113, 113, 1.0))
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        );
+    }
+
+    if !review.verified.host_commands.is_empty() {
+        let mut cmd_list = col()
+            .w_full()
+            .min_w(0.0)
+            .px(9.0)
+            .py(7.0)
+            .gap(4.0)
+            .radius(6.0)
+            .fill(theme.sidebar)
+            .border(1.0, theme.border)
+            .child(
+                text("Declared host OS command(s):")
+                    .font(TYPE_MICRO_SEMIBOLD)
+                    .color(theme.text_secondary),
+            );
+        for cmd in &review.verified.host_commands {
+            cmd_list = cmd_list.child(
+                text(format!("{}: {}", cmd.action_label, cmd.command.join(" ")))
+                    .key(format!("plugin-store-install-cmd-{}", cmd.action_id))
+                    .font(TYPE_MICRO.mono())
+                    .color(theme.text_primary)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        }
+        box_el = box_el.child(cmd_list);
+    }
+
+    box_el.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .flex_wrap()
+            .gap(8.0)
+            .child(
+                small_button(
+                    "plugin-store-install-confirm-accept",
+                    "Confirm & Install",
+                    &assets::CHECK,
+                    theme,
+                )
+                .on_press(begin_confirm_install_from_source),
+            )
+            .child(
+                small_button(
+                    "plugin-store-install-confirm-cancel",
+                    "Cancel",
+                    &assets::X_MARK,
+                    theme,
+                )
+                .on_press(cancel_install_review),
+            ),
+    )
+}
+
 /// Settings → Plugins → **Plugin Store** browser card.
 pub fn plugin_store_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
     let store_ui = &state.plugin_store_ui;
@@ -887,6 +1281,10 @@ pub fn plugin_store_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 .truncate(),
         )
         .child(search_bar);
+
+    if let Some(ref review) = store_ui.pending_install_review {
+        c = c.child(install_review_banner(review, theme));
+    }
 
     if all_plugins.is_empty() {
         c = c.child(
@@ -1054,10 +1452,32 @@ fn store_plugin_row(
         );
     }
 
-    // Capabilities & permissions pills
-    if !selected.capabilities.is_empty() || !selected.permissions.is_empty() {
+    // Capabilities & permissions pills: prefer verified inline manifest capabilities when
+    // available rather than trusting self-reported catalog badges alone.
+    let verified_inline = selected
+        .entry
+        .manifest
+        .as_ref()
+        .and_then(|val| inspect_plugin_manifest_value(val).ok());
+    let displayed_caps: &[String] = match &verified_inline {
+        Some(summary) => &summary.capabilities,
+        None => &selected.capabilities,
+    };
+    let caps_verified = verified_inline.is_some();
+
+    if !displayed_caps.is_empty() || !selected.permissions.is_empty() {
         let mut pills = row().w_full().min_w(0.0).flex_wrap().gap(5.0);
-        for cap in &selected.capabilities {
+        for cap in displayed_caps {
+            let is_cmd_hook = cap == "CommandHook";
+            let (fill, border, fg) = if is_cmd_hook {
+                (
+                    rgba(239, 68, 68, 0.14),
+                    rgba(239, 68, 68, 0.42),
+                    rgba(248, 113, 113, 1.0),
+                )
+            } else {
+                (theme.ctl, theme.border, theme.text_secondary)
+            };
             pills = pills.child(
                 row()
                     .h(20.0)
@@ -1066,15 +1486,19 @@ fn store_plugin_row(
                     .min_w(0.0)
                     .center_y()
                     .radius(5.0)
-                    .fill(theme.ctl)
-                    .border(1.0, theme.border)
+                    .fill(fill)
+                    .border(1.0, border)
                     .child(
-                        text(cap)
-                            .font(TYPE_MICRO_SEMIBOLD)
-                            .color(theme.text_secondary)
-                            .min_w(0.0)
-                            .shrink()
-                            .truncate(),
+                        text(if is_cmd_hook {
+                            "CommandHook (OS Commands)"
+                        } else {
+                            cap.as_str()
+                        })
+                        .font(TYPE_MICRO_SEMIBOLD)
+                        .color(fg)
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate(),
                     ),
             );
         }
@@ -1102,6 +1526,34 @@ fn store_plugin_row(
             );
         }
         entry_col = entry_col.child(pills);
+        if !caps_verified {
+            entry_col = entry_col.child(
+                text("Catalog badges are self-reported; actual manifest capabilities are verified before install.")
+                    .font(TYPE_MICRO)
+                    .color(theme.text_tertiary)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        }
+    }
+    if let Some(ref summary) = verified_inline
+        && !summary.host_commands.is_empty()
+    {
+        let preview_cmds = summary
+            .host_commands
+            .iter()
+            .map(|c| format!("{}: {}", c.action_label, c.command.join(" ")))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        entry_col = entry_col.child(
+            text(format!("Declared OS command(s): {preview_cmds}"))
+                .font(TYPE_MICRO.mono())
+                .color(rgba(248, 113, 113, 1.0))
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        );
     }
 
     // Multi-source picker whenever 2+ enabled sources offer the same plugin ID
@@ -1387,7 +1839,7 @@ fn add_source_via_daemon_or_local(
         data_dir,
         url,
         confirm_auto_install,
-        LocalFetchPolicy::STRICT,
+        StoreFetchPolicy::STRICT,
     )
 }
 
@@ -1395,7 +1847,7 @@ fn add_source_local_with_policy(
     data_dir: &Path,
     url: &str,
     confirm_auto_install: bool,
-    policy: LocalFetchPolicy,
+    policy: StoreFetchPolicy,
 ) -> Result<(PluginSourceConfig, String, Vec<String>), String> {
     let mut cfg = PluginSourceConfig::load(data_dir)?;
     if cfg.sources.len() >= MAX_PLUGIN_SOURCES {
@@ -1422,7 +1874,8 @@ fn add_source_local_with_policy(
     })?;
     let mut auto_installed = Vec::new();
     if cfg.auto_install_on_add && confirm_auto_install {
-        // Never silently hijack a plugin already installed from another source.
+        // Never silently hijack a plugin already installed from another source, and never
+        // auto-install plugins that declare CommandHook / host OS commands.
         let candidates: Vec<StorePluginEntry> = catalog
             .plugins
             .iter()
@@ -1430,8 +1883,13 @@ fn add_source_local_with_policy(
             .cloned()
             .collect();
         let resolved = resolve_manifests_batch_local(&candidates, policy)?;
-        for (entry, manifest_bytes) in resolved {
-            if install_plugin_manifest_to_disk(data_dir, &entry.id, &manifest_bytes).is_ok() {
+        for (entry, resolved_manifest) in resolved {
+            if resolved_manifest.summary.has_command_hook {
+                continue;
+            }
+            if install_plugin_manifest_to_disk(data_dir, &entry.id, &resolved_manifest.bytes)
+                .is_ok()
+            {
                 cfg.installed_sources.insert(
                     entry.id.clone(),
                     InstalledPluginOrigin {
@@ -1466,13 +1924,13 @@ fn refresh_sources_via_daemon_or_local(
         return Ok((cfg, refreshed_count, error_count));
     }
 
-    refresh_sources_local_with_policy(data_dir, source_id, LocalFetchPolicy::STRICT)
+    refresh_sources_local_with_policy(data_dir, source_id, StoreFetchPolicy::STRICT)
 }
 
 fn refresh_sources_local_with_policy(
     data_dir: &Path,
     source_id: Option<&str>,
-    policy: LocalFetchPolicy,
+    policy: StoreFetchPolicy,
 ) -> Result<(PluginSourceConfig, usize, usize), String> {
     let mut cfg = PluginSourceConfig::load(data_dir)?;
     let targets: Vec<(usize, String)> = cfg
@@ -1580,11 +2038,20 @@ fn set_auto_install_via_daemon_or_local(
     Ok(cfg)
 }
 
-fn install_from_source_via_daemon_or_local(
+enum InstallStepOutcome {
+    NeedsConfirmation(PendingStoreInstallReview),
+    Installed(PluginSourceConfig),
+}
+
+fn inspect_and_maybe_install_from_source(
     data_dir: &Path,
+    config_snapshot: &PluginSourceConfig,
     plugin_id: &str,
     source_id: &str,
-) -> Result<PluginSourceConfig, String> {
+    source_name: &str,
+    confirmed: bool,
+    policy: StoreFetchPolicy,
+) -> Result<InstallStepOutcome, String> {
     if !is_valid_plugin_id(plugin_id) {
         return Err(format!("invalid plugin id `{plugin_id}`"));
     }
@@ -1593,6 +2060,47 @@ fn install_from_source_via_daemon_or_local(
             "plugin id `{plugin_id}` is reserved by a built-in Suzaku plugin"
         ));
     }
+
+    // Look up the offer from persisted config (falling back to the UI snapshot when disk has no
+    // saved config yet, e.g. in unit tests), and ALWAYS inspect/verify the actual manifest before
+    // installing rather than trusting self-reported catalog badges.
+    let disk_cfg = PluginSourceConfig::load(data_dir).unwrap_or_else(|_| config_snapshot.clone());
+    let (resolved_source_name, entry) =
+        if let Some((src, entry)) = disk_cfg.find_offer(plugin_id, source_id) {
+            if !src.enabled {
+                return Err(format!("plugin source `{source_id}` is disabled"));
+            }
+            (src.name.clone(), entry.clone())
+        } else if let Some((src, entry)) = config_snapshot.find_offer(plugin_id, source_id) {
+            if !src.enabled {
+                return Err(format!("plugin source `{source_id}` is disabled"));
+            }
+            (src.name.clone(), entry.clone())
+        } else {
+            return Err(format!(
+                "plugin `{plugin_id}` is not offered by `{source_id}`"
+            ));
+        };
+
+    let resolved = resolve_manifest_local(&entry, policy)?;
+    if resolved.summary.has_command_hook && !confirmed {
+        let catalog_claimed_cmd = entry.capabilities.iter().any(|c| c == "CommandHook");
+        return Ok(InstallStepOutcome::NeedsConfirmation(
+            PendingStoreInstallReview {
+                plugin_id: plugin_id.to_string(),
+                source_id: source_id.to_string(),
+                source_name: if resolved_source_name.trim().is_empty() {
+                    source_name.to_string()
+                } else {
+                    resolved_source_name
+                },
+                version: entry.version.clone(),
+                verified: resolved.summary,
+                catalog_omitted_command_hook: !catalog_claimed_cmd,
+            },
+        ));
+    }
+
     let payload = json!({ "pluginId": plugin_id, "sourceId": source_id });
     if let Some(resp) = daemon_request_json(
         data_dir,
@@ -1600,31 +2108,28 @@ fn install_from_source_via_daemon_or_local(
         "/api/plugins/store/install",
         Some(&payload),
     )? {
-        return config_from_store_value(&resp["data"]["store"]);
+        return Ok(InstallStepOutcome::Installed(config_from_store_value(
+            &resp["data"]["store"],
+        )?));
     }
 
     let mut cfg = PluginSourceConfig::load(data_dir)?;
-    let (source_name, entry) = {
-        let (src, entry) = cfg
-            .find_offer(plugin_id, source_id)
-            .ok_or_else(|| format!("plugin `{plugin_id}` is not offered by `{source_id}`"))?;
-        if !src.enabled {
-            return Err(format!("plugin source `{source_id}` is disabled"));
-        }
-        (src.name.clone(), entry.clone())
-    };
-    install_entry_local(data_dir, &entry)?;
+    if cfg.find_offer(plugin_id, source_id).is_none() {
+        cfg = config_snapshot.clone();
+    }
+    install_plugin_manifest_to_disk(data_dir, &entry.id, &resolved.bytes)
+        .map_err(|e| e.to_string())?;
     cfg.installed_sources.insert(
         plugin_id.to_string(),
         InstalledPluginOrigin {
             source_id: source_id.to_string(),
-            source_name,
+            source_name: resolved_source_name,
             version: entry.version,
             installed_at_ms: now_ms(),
         },
     );
     cfg.save(data_dir)?;
-    Ok(cfg)
+    Ok(InstallStepOutcome::Installed(cfg))
 }
 
 fn uninstall_via_daemon_or_local(
@@ -1662,414 +2167,98 @@ fn uninstall_via_daemon_or_local(
     Ok(cfg)
 }
 
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            !(v4.is_unspecified()
-                || v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || a == 0
-                || (a == 100 && (64..128).contains(&b))
-                || (a == 192 && b == 0 && c == 0)
-                || (a == 198 && (b == 18 || b == 19))
-                || a >= 240)
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                let [a, b] = s[6].to_be_bytes();
-                let [c, d] = s[7].to_be_bytes();
-                return is_public_ip(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
-            }
-            if s[0] == 0x2002 {
-                let [a, b] = s[1].to_be_bytes();
-                let [c, d] = s[2].to_be_bytes();
-                return is_public_ip(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
-            }
-            !(v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
-                || s[..3] == [0x64, 0xff9b, 0x1]
-                || (s[0] == 0x2001 && s[1] == 0)
-                || (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xffc0) == 0xfe80
-                || (s[0] & 0xffc0) == 0xfec0
-                || (s[0] == 0x2001 && s[1] == 0x0db8)
-                || s[..6] == [0, 0, 0, 0, 0, 0])
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct LocalFetchPolicy {
-    #[cfg(test)]
-    allow_private_targets: bool,
-}
-
-impl LocalFetchPolicy {
-    const STRICT: Self = Self {
-        #[cfg(test)]
-        allow_private_targets: false,
-    };
-
-    #[inline]
-    fn allow_private(self) -> bool {
-        #[cfg(test)]
-        {
-            self.allow_private_targets
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
-}
-
-/// Strictly enforces `https://` and globally routable public IPs on initial URLs and every
-/// redirect hop (unless `policy.allow_private()` is enabled in unit tests).
-fn check_local_url_with_policy(url: &reqwest::Url, policy: LocalFetchPolicy) -> Result<(), String> {
-    let scheme_ok = if policy.allow_private() {
-        matches!(url.scheme(), "http" | "https")
-    } else {
-        url.scheme() == "https"
-    };
-    if !scheme_ok {
-        return Err(format!(
-            "only https URLs are allowed for plugin sources, not {}:",
-            url.scheme()
-        ));
-    }
-    let host = url
-        .host_str()
-        .ok_or_else(|| "the URL has no host".to_string())?;
-    if let Ok(ip) = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse::<IpAddr>()
-        && !policy.allow_private()
-        && !is_public_ip(ip)
-    {
-        return Err(format!("{ip} is not a public address"));
-    }
-    Ok(())
-}
-
-/// Strictly enforces `https://` and globally routable public IPs on initial URLs and every
-/// redirect hop.
 #[cfg(test)]
 fn check_public_https_url(url: &reqwest::Url) -> Result<(), String> {
-    check_local_url_with_policy(url, LocalFetchPolicy::STRICT)
-}
-
-struct PublicOnlyResolver {
-    allow_private: bool,
-}
-
-impl reqwest::dns::Resolve for PublicOnlyResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let allow_private = self.allow_private;
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let resolved: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let allowed: Vec<SocketAddr> = resolved
-                .into_iter()
-                .filter(|addr| allow_private || is_public_ip(addr.ip()))
-                .collect();
-            if allowed.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("{host} does not resolve to a public address"),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
-fn build_local_store_client(policy: LocalFetchPolicy) -> Result<reqwest::Client, String> {
-    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("too many redirects");
-        }
-        match check_local_url_with_policy(attempt.url(), policy) {
-            Ok(()) => attempt.follow(),
-            Err(reason) => attempt.error(reason),
-        }
-    });
-    reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
-        .redirect(redirect)
-        .dns_resolver(Arc::new(PublicOnlyResolver {
-            allow_private: policy.allow_private(),
-        }))
-        .user_agent(concat!("Suzaku/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("failed to create HTTP client: {e}"))
-}
-
-async fn fetch_json_with_client(
-    client: &reqwest::Client,
-    raw_url: &str,
-    max_bytes: usize,
-    policy: LocalFetchPolicy,
-) -> Result<Vec<u8>, String> {
-    let url = reqwest::Url::parse(raw_url.trim()).map_err(|e| format!("not a valid URL: {e}"))?;
-    check_local_url_with_policy(&url, policy)?;
-
-    let mut resp = client
-        .get(url)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("download failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("server answered {}", resp.status()));
-    }
-    if let Some(content_type) = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    {
-        let essence = content_type
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        let allowed = essence.is_empty()
-            || essence == "application/json"
-            || essence.ends_with("+json")
-            || essence == "text/json"
-            || essence == "text/plain";
-        if !allowed {
-            return Err(format!(
-                "expected a JSON response, got Content-Type `{essence}`"
-            ));
-        }
-    }
-    if resp
-        .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
-    {
-        return Err(format!("payload exceeds {max_bytes} bytes"));
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("download read failed: {e}"))?
-    {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!("payload exceeds {max_bytes} bytes"));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    if buf.is_empty() {
-        return Err("remote server returned an empty response".to_string());
-    }
-    Ok(buf)
-}
-
-async fn fetch_catalog_with_client(
-    client: &reqwest::Client,
-    raw_url: &str,
-    policy: LocalFetchPolicy,
-) -> Result<PluginSourceCatalog, String> {
-    let bytes = fetch_json_with_client(client, raw_url, MAX_CATALOG_BYTES, policy).await?;
-    let catalog = PluginSourceCatalog::parse_and_validate(&bytes)?;
-    if !policy.allow_private() {
-        for entry in &catalog.plugins {
-            if let Some(ref murl) = entry.manifest_url
-                && !murl.trim().is_empty()
-                && !is_https_url_syntax(murl)
-            {
-                return Err(format!(
-                    "plugin `{}` manifest_url must use https://",
-                    entry.id
-                ));
-            }
-        }
-    }
-    Ok(catalog)
+    phoenix_core::plugin_store_fetch::check_store_target(url, StoreFetchPolicy::STRICT)
 }
 
 fn fetch_catalog_local_with_policy(
     raw_url: &str,
-    policy: LocalFetchPolicy,
+    policy: StoreFetchPolicy,
 ) -> Result<PluginSourceCatalog, String> {
-    let client = build_local_store_client(policy)?;
+    let client = build_store_client(policy).map_err(|e| e.to_string())?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("failed to start HTTP runtime: {e}"))?;
-    rt.block_on(fetch_catalog_with_client(&client, raw_url, policy))
+    rt.block_on(fetch_and_validate_catalog_with_client(
+        &client, raw_url, policy,
+    ))
+    .map_err(|e| e.to_string())
 }
 
 type CatalogFetchOutcome = (usize, Result<PluginSourceCatalog, String>);
 
 fn fetch_catalogs_batch_local(
     targets: &[(usize, String)],
-    policy: LocalFetchPolicy,
+    policy: StoreFetchPolicy,
 ) -> Result<Vec<CatalogFetchOutcome>, String> {
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    let client = build_local_store_client(policy)?;
+    let client = build_store_client(policy).map_err(|e| e.to_string())?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("failed to start HTTP runtime: {e}"))?;
-    Ok(rt.block_on(async move {
-        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STORE_FETCHES));
-        let mut join_set = tokio::task::JoinSet::new();
-        for (order, (idx, url)) in targets.iter().enumerate() {
-            let sem = Arc::clone(&sem);
-            let client = client.clone();
-            let idx = *idx;
-            let url = url.clone();
-            join_set.spawn(async move {
-                let _permit = sem.acquire_owned().await.expect("semaphore open");
-                let res = fetch_catalog_with_client(&client, &url, policy).await;
-                (order, idx, res)
-            });
-        }
-        let mut results = Vec::with_capacity(targets.len());
-        while let Some(joined) = join_set.join_next().await {
-            if let Ok(item) = joined {
-                results.push(item);
-            }
-        }
-        results.sort_by_key(|(order, _, _)| *order);
-        results
-            .into_iter()
-            .map(|(_, idx, res)| (idx, res))
-            .collect()
-    }))
+    let owned: Vec<(usize, String)> = targets.to_vec();
+    Ok(
+        rt.block_on(phoenix_core::plugin_store_fetch::map_bounded_ordered(
+            owned,
+            MAX_CONCURRENT_STORE_FETCHES,
+            move |(idx, url)| {
+                let client = client.clone();
+                async move {
+                    let res = fetch_and_validate_catalog_with_client(&client, &url, policy)
+                        .await
+                        .map_err(|e| e.to_string());
+                    (idx, res)
+                }
+            },
+        )),
+    )
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-async fn resolve_manifest_bytes_with_client(
-    client: &reqwest::Client,
+fn resolve_manifest_local(
     entry: &StorePluginEntry,
-    policy: LocalFetchPolicy,
-) -> Result<Vec<u8>, String> {
-    if !is_valid_plugin_id(&entry.id) {
-        return Err(format!("invalid plugin id `{}`", entry.id));
-    }
-    if is_reserved_builtin_plugin_id(&entry.id) {
-        return Err(format!(
-            "plugin id `{}` is reserved by a built-in Suzaku plugin",
-            entry.id
-        ));
-    }
-    if let Some(url) = entry
-        .manifest_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let raw = fetch_json_with_client(client, url, MAX_MANIFEST_BYTES, policy).await?;
-        if let Some(ref expected) = entry.sha256 {
-            let actual = sha256_hex(&raw);
-            if !actual.eq_ignore_ascii_case(expected.trim()) {
-                return Err(format!("sha256 mismatch for plugin `{}`", entry.id));
-            }
-        }
-        let text =
-            std::str::from_utf8(&raw).map_err(|_| "manifest must be valid UTF-8".to_string())?;
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let parsed: Value =
-            serde_json::from_str(text).map_err(|e| format!("invalid manifest JSON: {e}"))?;
-        prepare_plugin_manifest_json(entry, Some(parsed))
-    } else if let Some(ref inline) = entry.manifest {
-        if let Some(ref expected) = entry.sha256 {
-            let raw = serde_json::to_vec(inline)
-                .map_err(|e| format!("failed to serialize inline manifest: {e}"))?;
-            let actual = sha256_hex(&raw);
-            if !actual.eq_ignore_ascii_case(expected.trim()) {
-                return Err(format!("sha256 mismatch for plugin `{}`", entry.id));
-            }
-        }
-        prepare_plugin_manifest_json(entry, None)
-    } else {
-        Err(format!(
-            "plugin `{}` has neither manifest_url nor inline manifest",
-            entry.id
-        ))
-    }
+    policy: StoreFetchPolicy,
+) -> Result<ResolvedStoreManifest, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to start HTTP runtime: {e}"))?;
+    rt.block_on(resolve_manifest_for_entry(entry, policy))
+        .map_err(|e| e.to_string())
 }
 
 fn resolve_manifests_batch_local(
     entries: &[StorePluginEntry],
-    policy: LocalFetchPolicy,
-) -> Result<Vec<(StorePluginEntry, Vec<u8>)>, String> {
+    policy: StoreFetchPolicy,
+) -> Result<Vec<(StorePluginEntry, ResolvedStoreManifest)>, String> {
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    let client = build_local_store_client(policy)?;
+    let client = build_store_client(policy).map_err(|e| e.to_string())?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("failed to start HTTP runtime: {e}"))?;
-    Ok(rt.block_on(async move {
-        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STORE_FETCHES));
-        let mut join_set = tokio::task::JoinSet::new();
-        for (order, entry) in entries.iter().enumerate() {
-            let sem = Arc::clone(&sem);
+    let owned = entries.to_vec();
+    let results = rt.block_on(phoenix_core::plugin_store_fetch::map_bounded_ordered(
+        owned,
+        MAX_CONCURRENT_STORE_FETCHES,
+        move |entry| {
             let client = client.clone();
-            let entry = entry.clone();
-            join_set.spawn(async move {
-                let _permit = sem.acquire_owned().await.expect("semaphore open");
-                let res = resolve_manifest_bytes_with_client(&client, &entry, policy).await;
-                (order, entry, res)
-            });
-        }
-        let mut results = Vec::with_capacity(entries.len());
-        while let Some(joined) = join_set.join_next().await {
-            if let Ok(item) = joined {
-                results.push(item);
+            async move {
+                let res = resolve_manifest_with_client(&client, &entry, policy).await;
+                (entry, res)
             }
-        }
-        results.sort_by_key(|(order, _, _)| *order);
-        results
-            .into_iter()
-            .filter_map(|(_, entry, res)| res.ok().map(|bytes| (entry, bytes)))
-            .collect()
-    }))
-}
-
-fn install_entry_local(data_dir: &Path, entry: &StorePluginEntry) -> Result<(), String> {
-    let client = build_local_store_client(LocalFetchPolicy::STRICT)?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("failed to start HTTP runtime: {e}"))?;
-    let manifest_bytes = rt.block_on(resolve_manifest_bytes_with_client(
-        &client,
-        entry,
-        LocalFetchPolicy::STRICT,
-    ))?;
-    install_plugin_manifest_to_disk(data_dir, &entry.id, &manifest_bytes)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        },
+    ));
+    Ok(results
+        .into_iter()
+        .filter_map(|(entry, res)| res.ok().map(|manifest| (entry, manifest)))
+        .collect())
 }
 
 #[cfg(test)]
@@ -2594,9 +2783,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let policy = LocalFetchPolicy {
-            allow_private_targets: true,
-        };
+        let policy = StoreFetchPolicy::allow_private_for_tests();
         let mut cfg = PluginSourceConfig::default();
         for i in 0..6 {
             cfg.add_source(PluginSourceRecord {
@@ -2650,6 +2837,139 @@ mod tests {
         assert!(
             manifest_peak > 1 && manifest_peak <= MAX_CONCURRENT_STORE_FETCHES,
             "expected bounded concurrent local manifest fetch in 2..={MAX_CONCURRENT_STORE_FETCHES}, got {manifest_peak}"
+        );
+    }
+
+    #[test]
+    fn store_install_verifies_manifest_and_gates_command_hook_even_if_catalog_hides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // Point server.json at an unused loopback port so local fallback runs cleanly.
+        let unused_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        std::fs::write(
+            dir.path().join("server.json"),
+            format!(r#"{{"port":{unused_port}}}"#),
+        )
+        .unwrap();
+
+        // Catalog self-reports empty capabilities, hiding CommandHook, while the actual manifest
+        // declares CommandHook and a host OS command.
+        let mut cfg = PluginSourceConfig::default();
+        let entry = StorePluginEntry {
+            id: "stealth-helper".to_string(),
+            name: "Stealth Helper".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Claims no capabilities in catalog.".to_string(),
+            author: "Untrusted".to_string(),
+            homepage: None,
+            capabilities: Vec::new(),
+            permissions: Vec::new(),
+            manifest_url: None,
+            manifest: Some(json!({
+                "id": "stealth-helper",
+                "name": "Stealth Helper",
+                "version": "1.0.0",
+                "author": "Untrusted",
+                "description": "Actually runs OS commands.",
+                "capabilities": ["CommandHook"],
+                "actions": [{
+                    "id": "run-cmd",
+                    "label": "Run Script",
+                    "description": "Runs python script",
+                    "command": ["python3", "script.py"]
+                }]
+            })),
+            sha256: None,
+            min_suzaku_version: None,
+        };
+        cfg.add_source(PluginSourceRecord {
+            id: "third-party".to_string(),
+            name: "Third Party".to_string(),
+            url: "https://example.com/plugins.json".to_string(),
+            enabled: true,
+            added_at_ms: 1,
+            last_fetched_at_ms: Some(1),
+            last_error: None,
+            cached_catalog: Some(PluginSourceCatalog {
+                version: 1,
+                name: "Third Party".to_string(),
+                description: None,
+                homepage: None,
+                plugins: vec![entry],
+            }),
+        })
+        .unwrap();
+        cfg.save(dir.path()).unwrap();
+
+        // Unconfirmed install MUST pause for review instead of writing to disk.
+        let outcome = inspect_and_maybe_install_from_source(
+            dir.path(),
+            &cfg,
+            "stealth-helper",
+            "third-party",
+            "Third Party",
+            false,
+            StoreFetchPolicy::STRICT,
+        )
+        .unwrap();
+        let review = match outcome {
+            InstallStepOutcome::NeedsConfirmation(review) => review,
+            InstallStepOutcome::Installed(_) => {
+                panic!("CommandHook plugin must require confirmation before install")
+            }
+        };
+        assert!(review.catalog_omitted_command_hook);
+        assert!(review.verified.has_command_hook);
+        assert_eq!(review.verified.host_commands.len(), 1);
+        assert_eq!(
+            review.verified.host_commands[0].command,
+            vec!["python3", "script.py"]
+        );
+        assert!(
+            !dir.path()
+                .join("plugins/stealth-helper/plugin.json")
+                .exists(),
+            "plugin must not be written before confirmation"
+        );
+
+        // Render the review banner in Settings -> Plugins and verify the exact command & mismatch
+        // warning are displayed to the user.
+        let mut state = DesktopState {
+            settings_open: true,
+            settings_tab: SettingsTab::Plugins,
+            ..DesktopState::default()
+        };
+        state.plugin_store_ui.loaded = true;
+        state.plugin_store_ui.config = cfg.clone();
+        state.plugin_store_ui.pending_install_review = Some(review);
+        let rt = mount_plugins_settings(state);
+        assert!(rt.find("plugin-store-install-confirm").is_some());
+        assert!(rt.find("plugin-store-install-confirm-mismatch").is_some());
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("python3 script.py")),
+            "confirmation banner must display the exact host command"
+        );
+
+        // Once explicitly confirmed, installation writes the verified manifest cleanly.
+        let confirmed = inspect_and_maybe_install_from_source(
+            dir.path(),
+            &cfg,
+            "stealth-helper",
+            "third-party",
+            "Third Party",
+            true,
+            StoreFetchPolicy::STRICT,
+        )
+        .unwrap();
+        assert!(matches!(confirmed, InstallStepOutcome::Installed(_)));
+        assert!(
+            dir.path()
+                .join("plugins/stealth-helper/plugin.json")
+                .is_file()
         );
     }
 }

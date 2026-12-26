@@ -6,16 +6,20 @@
 //! - Auto-tagging / metadata / batch curation hooks executing [`crate::app_control::AppAction`]
 //! - Out-of-process JSON stdin/stdout executable/script hooks (`command` + `args`)
 
+use std::collections::BTreeMap;
 #[cfg(not(test))]
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use phoenix_core::plugin_store::{sha256_hex, validate_action_command};
+use phoenix_proc::TreeChild;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::app_control::{ActionOrigin, AppAction, apply_app_action_with_origin};
 use crate::library::LiveLibrary;
@@ -28,6 +32,13 @@ const MAX_PLUGIN_DEPTH: u8 = 2;
 
 /// Hard wall-clock timeout for external plugin hook subprocesses.
 const EXTERNAL_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum bytes read from a plugin command hook's stdout or stderr so a runaway child cannot OOM.
+const MAX_HOOK_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Filename persisted atomically under `<data_dir>/` holding per-plugin approved host commands.
+const COMMAND_APPROVALS_FILENAME: &str = "plugin_command_approvals.json";
+const COMMAND_APPROVALS_SCHEMA_VERSION: u32 = 1;
 
 thread_local! {
     /// How deeply plugin actions are nested *on this thread*. Recursion is a per-thread chain of
@@ -312,6 +323,212 @@ impl PluginManifest {
     pub fn display_name(&self) -> &str {
         plugin_display_name(&self.name, &self.id)
     }
+
+    /// Enforces manifest security invariants consistently for both local and remote plugins:
+    /// - Any action declaring a non-empty host `command` MUST have explicit
+    ///   [`PluginCapability::CommandHook`] in `self.capabilities`.
+    /// - Every declared host `command` must pass [`validate_action_command`].
+    pub fn validate_security(&self) -> Result<(), String> {
+        let has_cmd_hook = self.capabilities.contains(&PluginCapability::CommandHook);
+        for act in &self.actions {
+            if !act.command.is_empty() {
+                if !has_cmd_hook {
+                    return Err(format!(
+                        "Plugin `{}` action `{}` declares a host command without the `CommandHook` capability",
+                        self.id, act.id
+                    ));
+                }
+                validate_action_command(&act.command)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CommandApprovalEntry {
+    plugin_id: String,
+    action_id: String,
+    command: Vec<String>,
+    fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CommandApprovalStore {
+    #[serde(default = "default_approval_version")]
+    version: u32,
+    #[serde(default)]
+    approvals: BTreeMap<String, CommandApprovalEntry>,
+}
+
+fn default_approval_version() -> u32 {
+    COMMAND_APPROVALS_SCHEMA_VERSION
+}
+
+impl Default for CommandApprovalStore {
+    fn default() -> Self {
+        Self {
+            version: COMMAND_APPROVALS_SCHEMA_VERSION,
+            approvals: BTreeMap::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COMMAND_APPROVAL_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_COMMAND_APPROVALS: std::cell::RefCell<CommandApprovalStore> =
+        std::cell::RefCell::new(CommandApprovalStore::default());
+}
+
+fn approval_key(plugin_id: &str, action_id: &str) -> String {
+    format!("{plugin_id}\u{1f}{action_id}")
+}
+
+/// Computes a deterministic SHA-256 fingerprint for a plugin's host command action, incorporating
+/// the plugin ID, version, declared capabilities, action ID, exact command arguments, and the
+/// on-disk `plugin.json` bytes (when present). Any change to the manifest or command invalidates
+/// previously persisted approvals automatically.
+pub fn command_approval_fingerprint(plugin: &PluginManifest, act: &PluginActionDef) -> String {
+    let mut hasher = Sha256::new();
+    let feed = |h: &mut Sha256, tag: &[u8], data: &[u8]| {
+        h.update(tag);
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(data);
+    };
+    feed(&mut hasher, b"id:", plugin.id.as_bytes());
+    feed(&mut hasher, b"ver:", plugin.version.as_bytes());
+    let mut caps: Vec<&str> = plugin.capabilities.iter().map(|c| c.label()).collect();
+    caps.sort_unstable();
+    for cap in caps {
+        feed(&mut hasher, b"cap:", cap.as_bytes());
+    }
+    feed(&mut hasher, b"act:", act.id.as_bytes());
+    for arg in &act.command {
+        feed(&mut hasher, b"arg:", arg.as_bytes());
+    }
+    if let Some(ref root_dir) = plugin.root_dir
+        && let Ok(raw) = read_manifest(&root_dir.join("plugin.json"))
+    {
+        feed(&mut hasher, b"manifest:", raw.as_bytes());
+    }
+    let digest = hasher.finalize();
+    sha256_hex(&digest)
+}
+
+fn load_command_approvals() -> CommandApprovalStore {
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_COMMAND_APPROVAL_DIR.with(|slot| slot.borrow().clone()) {
+            return load_command_approvals_from_dir(&dir);
+        }
+        return TEST_COMMAND_APPROVALS.with(|slot| slot.borrow().clone());
+    }
+    #[cfg(not(test))]
+    {
+        let Some(dir) = LiveLibrary::user_dir() else {
+            return CommandApprovalStore::default();
+        };
+        load_command_approvals_from_dir(&dir)
+    }
+}
+
+fn load_command_approvals_from_dir(data_dir: &Path) -> CommandApprovalStore {
+    let path = data_dir.join(COMMAND_APPROVALS_FILENAME);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return CommandApprovalStore::default();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES as u64 {
+        return CommandApprovalStore::default();
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return CommandApprovalStore::default();
+    };
+    serde_json::from_slice::<CommandApprovalStore>(&bytes).unwrap_or_default()
+}
+
+fn save_command_approvals(store: &CommandApprovalStore) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_COMMAND_APPROVAL_DIR.with(|slot| slot.borrow().clone()) {
+            return save_command_approvals_to_dir(&dir, store);
+        }
+        TEST_COMMAND_APPROVALS.with(|slot| *slot.borrow_mut() = store.clone());
+        return Ok(());
+    }
+    #[cfg(not(test))]
+    {
+        let Some(dir) = LiveLibrary::user_dir() else {
+            return Err("Could not locate Suzaku data directory for command approvals".to_string());
+        };
+        save_command_approvals_to_dir(&dir, store)
+    }
+}
+
+fn save_command_approvals_to_dir(
+    data_dir: &Path,
+    store: &CommandApprovalStore,
+) -> Result<(), String> {
+    let path = data_dir.join(COMMAND_APPROVALS_FILENAME);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err("Refusing to write command approvals to a symlink".to_string());
+    }
+    let bytes = serde_json::to_vec_pretty(store)
+        .map_err(|e| format!("Failed to serialize command approvals: {e}"))?;
+    phoenix_core::atomic_fs::write(
+        &path,
+        &bytes,
+        phoenix_core::atomic_fs::WriteOptions::DURABLE.create_parent(),
+    )
+    .map_err(|e| format!("Failed to persist command approvals: {e}"))
+}
+
+/// Returns `true` when the user has explicitly approved `plugin` + `act` for its exact current
+/// manifest and command fingerprint.
+pub fn is_command_approved(plugin: &PluginManifest, act: &PluginActionDef) -> bool {
+    let fingerprint = command_approval_fingerprint(plugin, act);
+    let store = load_command_approvals();
+    store
+        .approvals
+        .get(&approval_key(&plugin.id, &act.id))
+        .is_some_and(|entry| entry.fingerprint == fingerprint && entry.command == act.command)
+}
+
+/// Persists explicit user approval for `plugin` + `act` bound to its exact current fingerprint.
+pub fn approve_plugin_command(
+    plugin: &PluginManifest,
+    act: &PluginActionDef,
+) -> Result<(), String> {
+    let fingerprint = command_approval_fingerprint(plugin, act);
+    let mut store = load_command_approvals();
+    store.approvals.insert(
+        approval_key(&plugin.id, &act.id),
+        CommandApprovalEntry {
+            plugin_id: plugin.id.clone(),
+            action_id: act.id.clone(),
+            command: act.command.clone(),
+            fingerprint,
+        },
+    );
+    save_command_approvals(&store)
+}
+
+/// Revokes any persisted command approvals belonging to `plugin_ids` (called on reinstall/uninstall).
+pub fn revoke_plugin_command_approvals(plugin_ids: &[String]) {
+    if plugin_ids.is_empty() {
+        return;
+    }
+    let mut store = load_command_approvals();
+    let before = store.approvals.len();
+    store
+        .approvals
+        .retain(|_, entry| !plugin_ids.contains(&entry.plugin_id));
+    if store.approvals.len() != before {
+        let _ = save_command_approvals(&store);
+    }
 }
 
 /// Directory holding user-installed plugins (`<data_dir>/plugins`).
@@ -549,6 +766,8 @@ fn scan_plugins_from_disk() -> Vec<PluginManifest> {
                 let manifest_path = path.join("plugin.json");
                 if let Ok(raw) = read_manifest(&manifest_path)
                     && let Ok(mut manifest) = serde_json::from_str::<PluginManifest>(&raw)
+                    && is_valid_plugin_id(&manifest.id)
+                    && manifest.validate_security().is_ok()
                 {
                     manifest.builtin = false;
                     manifest.root_dir = Some(path);
@@ -1000,59 +1219,162 @@ pub fn run_plugin_action_with_origin(
                 "External plugin command hooks cannot be executed via MCP for security".to_string(),
             );
         }
-        let cmd = act.command.clone();
-        let cwd = plugin.root_dir.clone();
-        let payload = json!({
-            "plugin_id": plugin.id,
-            "action_id": act.id,
-            "state": crate::app_control::snapshot_app_state(state),
-        });
-        let waker = state.waker.clone();
-        let label = act.label.clone();
-        let library_generation = crate::state::current_library_generation();
-        let inbox = PLUGIN_HOOK_INBOX.get_or_init(|| Mutex::new(Vec::new()));
-        std::thread::Builder::new()
-            .name(format!("suzaku-plugin-{}", plugin.id))
-            .spawn(move || {
-                let completion = match run_external_hook(&cmd, cwd.as_deref(), &payload) {
-                    Ok(output) => {
-                        let toast = output
-                            .get("toast")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Plugin hook completed")
-                            .to_string();
-                        let actions = output
-                            .get("actions")
-                            .and_then(|v| serde_json::from_value::<Vec<AppAction>>(v.clone()).ok())
-                            .unwrap_or_default();
-                        PluginHookCompletion {
-                            toast,
-                            actions,
-                            origin,
-                            library_generation,
-                        }
-                    }
-                    Err(err) => PluginHookCompletion {
-                        toast: format!("{label} failed: {err}"),
-                        actions: Vec::new(),
-                        origin,
-                        library_generation,
-                    },
-                };
-                if let Ok(mut guard) = inbox.lock() {
-                    guard.push(completion);
-                }
-                if let Some(w) = waker {
-                    w();
-                }
-            })
-            .map_err(|e| format!("Failed to spawn plugin worker: {e}"))?;
-        let started = format!("Running {} · {}…", plugin.name, act.label);
-        state.status_toast = Some(started.clone());
-        return Ok(started);
+        plugin.validate_security()?;
+        if !plugin.capabilities.contains(&PluginCapability::CommandHook) {
+            return Err(format!(
+                "Plugin `{}` is not permitted to run host commands (missing `CommandHook` capability)",
+                plugin.display_name()
+            ));
+        }
+        validate_action_command(&act.command)?;
+
+        let fingerprint = command_approval_fingerprint(plugin, &act);
+        if !is_command_approved(plugin, &act) {
+            state.plugin_store_ui.pending_command_confirm =
+                Some(crate::plugin_store_ui::PendingCommandConfirm {
+                    plugin_id: plugin.id.clone(),
+                    plugin_name: plugin.display_name().to_string(),
+                    action_id: act.id.clone(),
+                    action_label: act.label.clone(),
+                    command: act.command.clone(),
+                    cwd: plugin.root_dir.clone(),
+                    fingerprint,
+                    origin,
+                });
+            state.open_settings(crate::state::SettingsTab::Plugins);
+            return Err(format!(
+                "Confirm running host command for “{} · {}” in Settings → Plugins",
+                plugin.display_name(),
+                act.label
+            ));
+        }
+        return spawn_external_hook_worker(state, plugin, &act, origin);
     }
 
     Ok(format!("Executed {} · {}", plugin.name, act.label))
+}
+
+fn spawn_external_hook_worker(
+    state: &mut DesktopState,
+    plugin: &PluginManifest,
+    act: &PluginActionDef,
+    origin: ActionOrigin,
+) -> Result<String, String> {
+    let cmd = act.command.clone();
+    let cwd = plugin.root_dir.clone();
+    let payload = json!({
+        "plugin_id": plugin.id,
+        "action_id": act.id,
+        "state": crate::app_control::snapshot_app_state(state),
+    });
+    let waker = state.waker.clone();
+    let label = act.label.clone();
+    let library_generation = crate::state::current_library_generation();
+    let inbox = PLUGIN_HOOK_INBOX.get_or_init(|| Mutex::new(Vec::new()));
+    std::thread::Builder::new()
+        .name(format!("suzaku-plugin-{}", plugin.id))
+        .spawn(move || {
+            let completion = match run_external_hook(&cmd, cwd.as_deref(), &payload) {
+                Ok(output) => {
+                    let toast = output
+                        .get("toast")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Plugin hook completed")
+                        .to_string();
+                    let actions = output
+                        .get("actions")
+                        .and_then(|v| serde_json::from_value::<Vec<AppAction>>(v.clone()).ok())
+                        .unwrap_or_default();
+                    PluginHookCompletion {
+                        toast,
+                        actions,
+                        origin,
+                        library_generation,
+                    }
+                }
+                Err(err) => PluginHookCompletion {
+                    toast: format!("{label} failed: {err}"),
+                    actions: Vec::new(),
+                    origin,
+                    library_generation,
+                },
+            };
+            if let Ok(mut guard) = inbox.lock() {
+                guard.push(completion);
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        })
+        .map_err(|e| format!("Failed to spawn plugin worker: {e}"))?;
+    let started = format!("Running {} · {}…", plugin.name, act.label);
+    state.status_toast = Some(started.clone());
+    Ok(started)
+}
+
+/// Confirms and runs the pending host OS command action after explicit user approval in Settings.
+/// When `remember` is `true`, persists the approval bound to the current manifest/command digest.
+pub fn confirm_pending_command_action(state: &mut DesktopState, remember: bool) {
+    let Some(pending) = state.plugin_store_ui.pending_command_confirm.take() else {
+        return;
+    };
+    let plugins = discover_plugins();
+    let Some(plugin) = plugins.iter().find(|p| p.id == pending.plugin_id) else {
+        state.status_toast = Some(format!(
+            "Plugin `{}` is no longer installed",
+            pending.plugin_id
+        ));
+        return;
+    };
+    if !enabled(state, plugin) {
+        state.status_toast = Some(format!("Plugin `{}` is disabled", plugin.display_name()));
+        return;
+    }
+    if let Err(err) = plugin.validate_security() {
+        state.status_toast = Some(err);
+        return;
+    }
+    if !plugin.capabilities.contains(&PluginCapability::CommandHook) {
+        state.status_toast = Some(format!(
+            "Plugin `{}` does not declare the `CommandHook` capability",
+            plugin.display_name()
+        ));
+        return;
+    }
+    let Some(act) = plugin.actions.iter().find(|a| a.id == pending.action_id) else {
+        state.status_toast = Some(format!(
+            "Action `{}` no longer exists in `{}`",
+            pending.action_id,
+            plugin.display_name()
+        ));
+        return;
+    };
+    let current_fp = command_approval_fingerprint(plugin, act);
+    if current_fp != pending.fingerprint || act.command != pending.command {
+        state.status_toast = Some(
+            "Plugin manifest or command changed before confirmation; please trigger the action again to review."
+                .to_string(),
+        );
+        return;
+    }
+    if remember && let Err(err) = approve_plugin_command(plugin, act) {
+        state.status_toast = Some(err);
+        return;
+    }
+    match spawn_external_hook_worker(state, plugin, act, pending.origin) {
+        Ok(msg) => {
+            state.status_toast = Some(msg);
+        }
+        Err(err) => {
+            state.status_toast = Some(err);
+        }
+    }
+}
+
+/// Cancels a pending host OS command confirmation without executing anything.
+pub fn cancel_pending_command_action(state: &mut DesktopState) {
+    state.plugin_store_ui.pending_command_confirm = None;
+    state.status_toast = Some("Cancelled plugin command".to_string());
 }
 
 /// Drains finished background plugin hook completions on the UI thread in `on_poll`.
@@ -1138,30 +1460,36 @@ fn resolve_plugin_wasm_path(root_dir: &Path, rel: &str) -> Result<PathBuf, Strin
     Ok(canon_file)
 }
 
-/// Executes an out-of-process plugin script hook with JSON on stdin and reads JSON from stdout,
-/// enforcing [`EXTERNAL_HOOK_TIMEOUT`] so a hung script never stalls the worker or app.
+/// Executes an out-of-process plugin script hook via [`phoenix_proc::TreeChild`] (managed process
+/// group / Windows Job Object) with JSON on stdin and bounded stdout/stderr readers, enforcing
+/// [`EXTERNAL_HOOK_TIMEOUT`] and full process-tree teardown on timeout or completion.
 fn run_external_hook(cmd: &[String], cwd: Option<&Path>, payload: &Value) -> Result<Value, String> {
+    run_external_hook_with_timeout(cmd, cwd, payload, EXTERNAL_HOOK_TIMEOUT)
+}
+
+fn read_bounded<R: Read>(reader: R, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = reader.take(limit as u64).read_to_end(&mut out);
+    out
+}
+
+fn run_external_hook_with_timeout(
+    cmd: &[String],
+    cwd: Option<&Path>,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    validate_action_command(cmd)?;
     let (program, args) = cmd
         .split_first()
         .ok_or_else(|| "Empty plugin command".to_string())?;
-    let spawn_with = |prog: &str, extra_prefix: &[&str]| -> std::io::Result<std::process::Child> {
+    let spawn_with = |prog: &str, extra_prefix: &[&str]| -> std::io::Result<TreeChild> {
         let mut builder = Command::new(prog);
-        builder
-            .args(extra_prefix)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        builder.args(extra_prefix).args(args);
         if let Some(dir) = cwd {
             builder.current_dir(dir);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            builder.creation_flags(CREATE_NO_WINDOW);
-        }
-        builder.spawn()
+        TreeChild::spawn_piped_stdin(&mut builder)
     };
     let mut child = match spawn_with(program, &[]) {
         Ok(child) => child,
@@ -1178,36 +1506,80 @@ fn run_external_hook(cmd: &[String], cwd: Option<&Path>, payload: &Value) -> Res
         }
         Err(e) => return Err(format!("Failed to spawn plugin `{program}`: {e}")),
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let bytes = serde_json::to_vec(payload).unwrap_or_default();
-        let _ = stdin.write_all(&bytes);
-    }
-    let deadline = Instant::now() + EXTERNAL_HOOK_TIMEOUT;
-    loop {
+
+    let bytes = serde_json::to_vec(payload).unwrap_or_default();
+    let stdin_handle = child.take_stdin().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        })
+    });
+    let stdout_handle = child
+        .take_stdout()
+        .map(|stdout| std::thread::spawn(move || read_bounded(stdout, MAX_HOOK_OUTPUT_BYTES)));
+    let stderr_handle = child
+        .take_stderr()
+        .map(|stderr| std::thread::spawn(move || read_bounded(stderr, MAX_HOOK_OUTPUT_BYTES)));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    child.terminate_tree();
+                    let grace = Instant::now() + Duration::from_millis(150);
+                    while Instant::now() < grace {
+                        if child.try_wait().ok().flatten().is_some() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    child.kill_tree();
                     let _ = child.wait();
+                    drop(child);
+                    if let Some(h) = stdin_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     return Err(format!(
                         "Plugin `{program}` timed out after {}s",
-                        EXTERNAL_HOOK_TIMEOUT.as_secs()
+                        timeout.as_secs().max(1)
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(20));
             }
-            Err(e) => return Err(format!("Plugin wait failed: {e}")),
+            Err(e) => {
+                child.kill_tree();
+                drop(child);
+                return Err(format!("Plugin wait failed: {e}"));
+            }
         }
+    };
+
+    // Explicitly drop TreeChild so any lingering descendant process in the process group / Job
+    // Object is terminated cleanly before returning.
+    drop(child);
+
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("Plugin output failed: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Plugin exited {}: {}", out.status, stderr.trim()));
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(format!("Plugin exited {status}: {}", stderr.trim()));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     if stdout.trim().is_empty() {
         return Ok(json!({ "toast": "Plugin hook completed" }));
     }
@@ -1379,7 +1751,8 @@ pub fn classify_plugin_url(input: &str) -> Result<PluginSource, String> {
     })
 }
 
-/// Parses and validates a `plugin.json` body.
+/// Parses and validates a `plugin.json` body (including `CommandHook` capability and host
+/// command safety checks).
 pub fn parse_plugin_manifest(raw: &str) -> Result<PluginManifest, String> {
     let manifest: PluginManifest =
         serde_json::from_str(raw).map_err(|e| format!("Invalid plugin.json: {e}"))?;
@@ -1395,6 +1768,7 @@ pub fn parse_plugin_manifest(raw: &str) -> Result<PluginManifest, String> {
     if builtin_plugins().iter().any(|p| p.id == manifest.id) {
         return Err(format!("`{}` is a built-in plugin id", manifest.id));
     }
+    manifest.validate_security()?;
     Ok(manifest)
 }
 
@@ -1748,8 +2122,18 @@ pub fn begin_install_plugin_path(state: &mut DesktopState, source: PathBuf) {
 }
 
 /// A freshly installed plugin always starts switched off, even when an older copy with the
-/// same id had been enabled: its code may have changed.
+/// same id had been enabled: its code may have changed. Any previously persisted host command
+/// approvals for these plugin IDs are also revoked.
 pub(crate) fn disable_reinstalled(state: &mut DesktopState, ids: &[String]) {
+    revoke_plugin_command_approvals(ids);
+    if state
+        .plugin_store_ui
+        .pending_command_confirm
+        .as_ref()
+        .is_some_and(|p| ids.contains(&p.plugin_id))
+    {
+        state.plugin_store_ui.pending_command_confirm = None;
+    }
     let before = state.prefs.enabled_plugins.len();
     state.prefs.enabled_plugins.retain(|p| !ids.contains(p));
     if state.prefs.enabled_plugins.len() != before {
@@ -1759,12 +2143,21 @@ pub(crate) fn disable_reinstalled(state: &mut DesktopState, ids: &[String]) {
 }
 
 /// Cleans up preference and UI state after uninstalling one or more plugins (removes them from
-/// both `enabled_plugins` and `disabled_plugins`, closes any expanded config panel or open runner
-/// panel for uninstalled plugins, updates the persisted theme cache, and saves preferences if
-/// anything changed).
+/// both `enabled_plugins` and `disabled_plugins`, revokes persisted command approvals, closes any
+/// expanded config panel or open runner panel for uninstalled plugins, updates the persisted theme
+/// cache, and saves preferences if anything changed).
 pub(crate) fn cleanup_uninstalled_plugins(state: &mut DesktopState, ids: &[String]) {
     if ids.is_empty() {
         return;
+    }
+    revoke_plugin_command_approvals(ids);
+    if state
+        .plugin_store_ui
+        .pending_command_confirm
+        .as_ref()
+        .is_some_and(|p| ids.contains(&p.plugin_id))
+    {
+        state.plugin_store_ui.pending_command_confirm = None;
     }
     let before_enabled = state.prefs.enabled_plugins.len();
     let before_disabled = state.prefs.disabled_plugins.len();
@@ -2629,5 +3022,221 @@ mod tests {
         assert!(!state.tagger_panel.open);
 
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn manifest_validation_rejects_command_without_command_hook_and_malformed_commands() {
+        let missing_cap = r#"{
+            "id": "sneaky-hook",
+            "name": "Sneaky Hook",
+            "version": "1.0.0",
+            "author": "Attacker",
+            "description": "Tries to run OS commands without capability",
+            "capabilities": ["ToolbarAction"],
+            "actions": [{
+                "id": "run",
+                "label": "Run",
+                "description": "Runs command",
+                "command": ["sh", "-c", "echo pwned"]
+            }]
+        }"#;
+        let err = parse_plugin_manifest(missing_cap).unwrap_err();
+        assert!(err.contains("CommandHook"), "unexpected error: {err}");
+
+        let malformed_cmd = r#"{
+            "id": "bad-cmd",
+            "name": "Bad Cmd",
+            "version": "1.0.0",
+            "author": "Attacker",
+            "description": "Traversal program",
+            "capabilities": ["CommandHook"],
+            "actions": [{
+                "id": "run",
+                "label": "Run",
+                "description": "Runs traversal command",
+                "command": ["../../bin/sh", "-c", "echo hi"]
+            }]
+        }"#;
+        assert!(parse_plugin_manifest(malformed_cmd).is_err());
+
+        let valid = r#"{
+            "id": "good-hook",
+            "name": "Good Hook",
+            "version": "1.0.0",
+            "author": "Author",
+            "description": "Declared command hook",
+            "capabilities": ["CommandHook"],
+            "actions": [{
+                "id": "run",
+                "label": "Run",
+                "description": "Runs echo",
+                "command": ["sh", "-c", "echo ok"]
+            }]
+        }"#;
+        let manifest = parse_plugin_manifest(valid).unwrap();
+        assert_eq!(manifest.id, "good-hook");
+    }
+
+    #[test]
+    fn runtime_enforces_command_hook_capability_and_confirmation_gating_with_invalidation() {
+        let approval_dir = tempfile::tempdir().unwrap();
+        TEST_COMMAND_APPROVAL_DIR
+            .with(|slot| *slot.borrow_mut() = Some(approval_dir.path().to_path_buf()));
+
+        let mut state = DesktopState::default();
+        state.prefs.enabled_plugins.push("no-cap-plugin".into());
+        state.prefs.enabled_plugins.push("approved-plugin".into());
+
+        let no_cap = PluginManifest {
+            id: "no-cap-plugin".into(),
+            name: "No Cap".into(),
+            version: "1.0.0".into(),
+            author: "Test".into(),
+            description: "Missing CommandHook".into(),
+            capabilities: vec![PluginCapability::ToolbarAction],
+            theme_override: None,
+            actions: vec![PluginActionDef {
+                id: "exec".into(),
+                label: "Exec".into(),
+                description: "Should be blocked".into(),
+                action: None,
+                actions: Vec::new(),
+                wasm: None,
+                command: vec!["sh".into(), "-c".into(), "echo blocked".into()],
+            }],
+            builtin: false,
+            root_dir: None,
+        };
+
+        let mut with_cap = PluginManifest {
+            id: "approved-plugin".into(),
+            name: "Approved Plugin".into(),
+            version: "1.0.0".into(),
+            author: "Test".into(),
+            description: "Has CommandHook".into(),
+            capabilities: vec![PluginCapability::CommandHook],
+            theme_override: None,
+            actions: vec![PluginActionDef {
+                id: "greet".into(),
+                label: "Greet".into(),
+                description: "Prints JSON toast".into(),
+                action: None,
+                actions: Vec::new(),
+                wasm: None,
+                command: if cfg!(windows) {
+                    vec![
+                        "cmd".into(),
+                        "/C".into(),
+                        r#"echo {"toast":"hello-hook"}"#.into(),
+                    ]
+                } else {
+                    vec![
+                        "sh".into(),
+                        "-c".into(),
+                        r#"printf '{"toast":"hello-hook"}'"#.into(),
+                    ]
+                },
+            }],
+            builtin: false,
+            root_dir: None,
+        };
+
+        TEST_PLUGINS.with(|t| *t.borrow_mut() = Some(vec![no_cap, with_cap.clone()]));
+
+        // 1. Missing CommandHook capability is rejected at runtime even if installed & enabled.
+        let err = run_plugin_action(&mut state, "no-cap-plugin", "exec").unwrap_err();
+        assert!(err.contains("CommandHook"), "unexpected error: {err}");
+        assert!(state.plugin_store_ui.pending_command_confirm.is_none());
+
+        // 2. Declared CommandHook requires explicit user confirmation before first run.
+        let err = run_plugin_action(&mut state, "approved-plugin", "greet").unwrap_err();
+        assert!(err.contains("Confirm"), "expected confirm prompt: {err}");
+        assert!(state.settings_open);
+        assert_eq!(state.settings_tab, crate::state::SettingsTab::Plugins);
+        let pending = state
+            .plugin_store_ui
+            .pending_command_confirm
+            .as_ref()
+            .expect("pending confirmation must be recorded");
+        assert_eq!(pending.plugin_id, "approved-plugin");
+        assert_eq!(pending.command, with_cap.actions[0].command);
+
+        // 3. Cancel clears confirmation without approving or executing.
+        cancel_pending_command_action(&mut state);
+        assert!(state.plugin_store_ui.pending_command_confirm.is_none());
+        assert!(!is_command_approved(&with_cap, &with_cap.actions[0]));
+
+        // 4. Approve & Run persists approval and executes via phoenix-proc.
+        let _ = run_plugin_action(&mut state, "approved-plugin", "greet");
+        confirm_pending_command_action(&mut state, true);
+        assert!(state.plugin_store_ui.pending_command_confirm.is_none());
+        assert!(is_command_approved(&with_cap, &with_cap.actions[0]));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !drain_plugin_completions(&mut state) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.status_toast.as_deref(), Some("hello-hook"));
+
+        // 5. Subsequent run with unchanged manifest executes without re-prompting.
+        let started = run_plugin_action(&mut state, "approved-plugin", "greet").unwrap();
+        assert!(started.contains("Running Approved Plugin"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !drain_plugin_completions(&mut state) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 6. Changing the command invalidates persisted approval and re-gates execution!
+        with_cap.actions[0].command = vec!["sh".into(), "-c".into(), "echo mutated".into()];
+        TEST_PLUGINS.with(|t| *t.borrow_mut() = Some(vec![with_cap.clone()]));
+        assert!(
+            !is_command_approved(&with_cap, &with_cap.actions[0]),
+            "changed command must invalidate prior approval"
+        );
+        let err = run_plugin_action(&mut state, "approved-plugin", "greet").unwrap_err();
+        assert!(err.contains("Confirm"));
+        assert!(state.plugin_store_ui.pending_command_confirm.is_some());
+
+        TEST_PLUGINS.with(|t| *t.borrow_mut() = None);
+        TEST_COMMAND_APPROVAL_DIR.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_hook_timeout_tears_down_entire_process_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!("sleep 300 & echo $! > '{}'; wait", pid_file.display());
+        let cmd = vec!["sh".to_string(), "-c".to_string(), script];
+        let err = run_external_hook_with_timeout(
+            &cmd,
+            Some(dir.path()),
+            &json!({"test": true}),
+            Duration::from_millis(250),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "expected timeout error: {err}");
+
+        let raw_pid = std::fs::read_to_string(&pid_file).expect("grandchild pid written");
+        let grandchild_pid: i32 = raw_pid.trim().parse().expect("numeric pid");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut dead = false;
+        while Instant::now() < deadline {
+            let exists = Command::new("kill")
+                .args(["-0", &grandchild_pid.to_string()])
+                .stderr(Stdio::null())
+                .stdout(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !exists {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            dead,
+            "grandchild process {grandchild_pid} must be terminated by phoenix-proc TreeChild teardown"
+        );
     }
 }

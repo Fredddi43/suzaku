@@ -3,6 +3,7 @@
 //! Single-writer handle for durable mutations and FTS5 search; planned Wave 1 repositories
 //! cover batched item/folder/tag CRUD, 90-day `op_log` undo (D17), and 30-day trash (D23).
 
+pub mod auto_filing;
 pub mod comments;
 pub mod edits;
 pub mod exif;

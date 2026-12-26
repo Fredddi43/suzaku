@@ -22,7 +22,7 @@ kamadak-exif = "0.6"
 # The CPU runtime is downloaded on request and verified before loading.
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-23"] }
 phoenix-ai.workspace = true
-phoenix-core.workspace = true
+phoenix-core = { workspace = true, features = ["plugin-store-fetch"] }
 phoenix-crash.workspace = true
 phoenix-db.workspace = true
 phoenix-eagle.workspace = true

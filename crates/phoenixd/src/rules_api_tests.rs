@@ -891,10 +891,9 @@ fn apply_change_set_guarded_closes_locked_folder_toctou() {
     };
 
     let mut skipped = 0usize;
-    let state_guard = state.clone();
     let res = state
         .apply_change_set_guarded(cs, |db, ops| {
-            crate::rules_api::filter_ops_against_locked_folders(&state_guard, db, ops, &mut skipped)
+            crate::rules_api::filter_ops_against_locked_folders(db, ops, &mut skipped)
         })
         .expect("guarded apply");
     assert!(matches!(

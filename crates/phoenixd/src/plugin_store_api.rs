@@ -16,10 +16,9 @@
 //! - Installing and uninstalling use [`phoenix_core::plugin_store`]'s shared containment-checked,
 //!   symlink-refusing, clean-staging disk helpers.
 
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+#[cfg(test)]
+use std::sync::OnceLock;
 
 use axum::{
     Extension, Json,
@@ -27,50 +26,60 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+#[cfg(test)]
+use phoenix_core::plugin_store::sha256_hex;
 use phoenix_core::plugin_store::{
-    DiskOpError, InstalledPluginOrigin, MAX_CATALOG_BYTES, MAX_MANIFEST_BYTES, PluginSourceCatalog,
-    PluginSourceConfig, PluginSourceRecord, PluginStoreSnapshot, StorePluginEntry,
-    install_plugin_manifest_to_disk, is_reserved_builtin_plugin_id, is_valid_plugin_id,
-    is_valid_source_id, prepare_plugin_manifest_json, uninstall_plugin_from_disk,
+    DiskOpError, InstalledPluginOrigin, PluginSourceCatalog, PluginSourceConfig,
+    PluginSourceRecord, PluginStoreSnapshot, StorePluginEntry, install_plugin_manifest_to_disk,
+    is_reserved_builtin_plugin_id, is_valid_plugin_id, is_valid_source_id,
+    uninstall_plugin_from_disk,
+};
+use phoenix_core::plugin_store_fetch::{
+    MAX_CONCURRENT_STORE_FETCHES, ResolvedStoreManifest, StoreFetchError, StoreFetchPolicy,
+    fetch_and_validate_catalog as core_fetch_and_validate_catalog, map_bounded_ordered,
+    resolve_manifest_for_entry as core_resolve_manifest_for_entry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
-use crate::api::capture::{CapturePolicy, FETCH_TIMEOUT, MAX_REDIRECTS, is_public_ip};
+use crate::api::capture::{CapturePolicy, FETCH_TIMEOUT, MAX_REDIRECTS};
 use crate::api::{ApiError, Caller, now_ms, require_writable, success};
 use crate::state::DaemonState;
 
 const FORBID_UNTRUSTED_MUTATION: &str =
     "Only the local Suzaku daemon token may modify plugin sources or install plugins";
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Upper bound on concurrent outbound catalog/manifest fetches so refreshes and auto-installs
-/// scale without opening unbounded connections.
-const MAX_CONCURRENT_STORE_FETCHES: usize = 4;
-
-static STRICT_HTTPS_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-
 #[cfg(test)]
 static TEST_CONFIG_SAVE_COUNTS: OnceLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
 > = OnceLock::new();
 
-async fn map_bounded_ordered<T, R, F, Fut>(items: Vec<T>, max_concurrency: usize, f: F) -> Vec<R>
-where
-    F: Fn(T) -> Fut,
-    Fut: std::future::Future<Output = R>,
-{
-    let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
-    let f = &f;
-    let futs = items.into_iter().map(|item| {
-        let sem = Arc::clone(&sem);
-        async move {
-            let _permit = sem.acquire_owned().await.expect("semaphore open");
-            f(item).await
+fn to_store_fetch_policy(policy: CapturePolicy) -> StoreFetchPolicy {
+    StoreFetchPolicy {
+        allow_private_targets: policy.allow_private_targets,
+        max_bytes: policy.max_bytes,
+        timeout: FETCH_TIMEOUT,
+        max_redirects: MAX_REDIRECTS,
+        #[cfg(test)]
+        trust_first_hop: policy.trust_first_hop,
+        #[cfg(not(test))]
+        trust_first_hop: false,
+    }
+}
+
+fn map_fetch_err(err: StoreFetchError) -> ApiError {
+    match err {
+        StoreFetchError::BadRequest(msg) => ApiError::bad_request(msg),
+        StoreFetchError::Forbidden(msg) => ApiError::forbidden(msg),
+        StoreFetchError::Unprocessable(msg) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, msg),
+        StoreFetchError::UnsupportedMediaType(msg) => {
+            ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg)
         }
-    });
-    futures_util::future::join_all(futs).await
+        StoreFetchError::PayloadTooLarge(msg) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, msg),
+        StoreFetchError::Timeout(msg) => ApiError::new(StatusCode::GATEWAY_TIMEOUT, msg),
+        StoreFetchError::BadGateway(msg) => ApiError::new(StatusCode::BAD_GATEWAY, msg),
+        StoreFetchError::Internal(msg) => ApiError::internal(msg),
+    }
 }
 
 fn store_data_dir(state: &DaemonState) -> Result<PathBuf, ApiError> {
@@ -120,317 +129,22 @@ fn save_config(data_dir: &Path, config: &PluginSourceConfig) -> Result<(), ApiEr
     Ok(())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-fn verify_sha256(expected: Option<&str>, bytes: &[u8], plugin_id: &str) -> Result<(), ApiError> {
-    let Some(expected) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(());
-    };
-    let actual = sha256_hex(bytes);
-    if !actual.eq_ignore_ascii_case(expected) {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("sha256 mismatch for plugin `{plugin_id}`: expected {expected}, got {actual}"),
-        ));
-    }
-    Ok(())
-}
-
-/// Validates a remote plugin feed or manifest URL before connecting and on every redirect hop:
-/// strictly `https://` and globally routable public IP unless `policy.allow_private_targets` is
-/// explicitly enabled for local test fixtures.
-fn check_store_target(url: &reqwest::Url, policy: CapturePolicy) -> Result<(), String> {
-    let scheme_ok = if policy.allow_private_targets {
-        matches!(url.scheme(), "http" | "https")
-    } else {
-        url.scheme() == "https"
-    };
-    if !scheme_ok {
-        return Err(format!(
-            "only https URLs are allowed for plugin sources, not {}:",
-            url.scheme()
-        ));
-    }
-    let host = url
-        .host_str()
-        .ok_or_else(|| "the URL has no host".to_string())?;
-    let Ok(ip) = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse::<IpAddr>()
-    else {
-        return Ok(());
-    };
-    if policy.allow_private_targets || is_public_ip(ip) {
-        Ok(())
-    } else {
-        Err(format!("{ip} is not a public address"))
-    }
-}
-
-struct StorePublicResolver {
-    allow_private: bool,
-}
-
-impl reqwest::dns::Resolve for StorePublicResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let allow_private = self.allow_private;
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let resolved: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let allowed: Vec<SocketAddr> = resolved
-                .into_iter()
-                .filter(|addr| allow_private || is_public_ip(addr.ip()))
-                .collect();
-            if allowed.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("{host} does not resolve to a public address"),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
-fn build_store_client(policy: CapturePolicy) -> Result<reqwest::Client, String> {
-    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            return attempt.error("too many redirects");
-        }
-        match check_store_target(attempt.url(), policy) {
-            Ok(()) => attempt.follow(),
-            Err(reason) => attempt.error(reason),
-        }
-    });
-    reqwest::Client::builder()
-        .no_proxy()
-        .timeout(FETCH_TIMEOUT)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .redirect(redirect)
-        .dns_resolver(Arc::new(StorePublicResolver {
-            allow_private: policy.allow_private_targets,
-        }))
-        .user_agent(concat!("Suzaku/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|err| format!("cannot start plugin store download: {err}"))
-}
-
-fn store_client(policy: CapturePolicy) -> Result<reqwest::Client, ApiError> {
-    if !policy.allow_private_targets {
-        let cached =
-            STRICT_HTTPS_CLIENT.get_or_init(|| build_store_client(CapturePolicy::default()));
-        return cached.clone().map_err(ApiError::internal);
-    }
-    build_store_client(policy).map_err(ApiError::internal)
-}
-
-fn store_target_error(reason: String) -> ApiError {
-    if reason.contains("not a public address") {
-        ApiError::forbidden(reason)
-    } else {
-        ApiError::bad_request(reason)
-    }
-}
-
-fn store_fetch_error(error: reqwest::Error) -> ApiError {
-    let mut source: Option<&dyn std::error::Error> = Some(&error);
-    while let Some(inner) = source {
-        let text = inner.to_string();
-        if text.contains("not a public address")
-            || text.contains("only https URLs are allowed")
-            || text.contains("does not resolve to a public address")
-        {
-            return ApiError::forbidden(text);
-        }
-        source = inner.source();
-    }
-    if error.is_timeout() {
-        return ApiError::new(StatusCode::GATEWAY_TIMEOUT, "the download timed out");
-    }
-    ApiError::new(
-        StatusCode::BAD_GATEWAY,
-        format!("cannot download plugin feed: {error}"),
-    )
-}
-
-/// Fetches a JSON document over HTTPS with SSRF protection, strict HTTPS redirect validation,
-/// content-type hygiene, and a strict byte cap.
-async fn fetch_json_bytes(
-    raw_url: &str,
-    policy: CapturePolicy,
-    max_bytes: usize,
-) -> Result<Vec<u8>, ApiError> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::bad_request("url is required"));
-    }
-    let url = reqwest::Url::parse(trimmed)
-        .map_err(|err| ApiError::bad_request(format!("url is not a valid URL: {err}")))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(ApiError::bad_request(format!(
-            "only https URLs are allowed for plugin sources, not {}:",
-            url.scheme()
-        )));
-    }
-    #[cfg(test)]
-    let skip_initial = policy.trust_first_hop;
-    #[cfg(not(test))]
-    let skip_initial = false;
-    if !skip_initial {
-        check_store_target(&url, policy).map_err(store_target_error)?;
-    }
-
-    let effective_limit = (max_bytes as u64).min(policy.max_bytes) as usize;
-    let mut response = store_client(policy)?
-        .get(url)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(store_fetch_error)?;
-
-    let status = response.status();
-    if !status.is_success() {
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            format!("remote server answered {status}"),
-        ));
-    }
-
-    if let Some(content_type) = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    {
-        let essence = content_type
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        let allowed = essence.is_empty()
-            || essence == "application/json"
-            || essence.ends_with("+json")
-            || essence == "text/json"
-            || essence == "text/plain";
-        if !allowed {
-            return Err(ApiError::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                format!("expected a JSON response, got Content-Type `{essence}`"),
-            ));
-        }
-    }
-
-    if response
-        .content_length()
-        .is_some_and(|len| len > effective_limit as u64)
-    {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("payload exceeds the {effective_limit} byte limit"),
-        ));
-    }
-
-    let mut buf = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(store_fetch_error)? {
-        if buf.len().saturating_add(chunk.len()) > effective_limit {
-            return Err(ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("payload exceeds the {effective_limit} byte limit"),
-            ));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    if buf.is_empty() {
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "remote server returned an empty response",
-        ));
-    }
-    Ok(buf)
-}
-
 async fn fetch_and_validate_catalog(
     raw_url: &str,
     policy: CapturePolicy,
 ) -> Result<PluginSourceCatalog, ApiError> {
-    let bytes = fetch_json_bytes(raw_url, policy, MAX_CATALOG_BYTES).await?;
-    let catalog = PluginSourceCatalog::parse_and_validate(&bytes)
-        .map_err(|err| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, err))?;
-    if !policy.allow_private_targets {
-        for entry in &catalog.plugins {
-            if let Some(ref murl) = entry.manifest_url
-                && !murl.trim().is_empty()
-                && !phoenix_core::plugin_store::is_https_url_syntax(murl)
-            {
-                return Err(ApiError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("plugin `{}` manifest_url must use https://", entry.id),
-                ));
-            }
-        }
-    }
-    Ok(catalog)
+    core_fetch_and_validate_catalog(raw_url, to_store_fetch_policy(policy))
+        .await
+        .map_err(map_fetch_err)
 }
 
-async fn resolve_manifest_bytes_for_entry(
+async fn resolve_manifest_for_entry(
     entry: &StorePluginEntry,
     policy: CapturePolicy,
-) -> Result<Vec<u8>, ApiError> {
-    if is_reserved_builtin_plugin_id(&entry.id) {
-        return Err(ApiError::forbidden(format!(
-            "plugin id `{}` is reserved by a built-in Suzaku plugin",
-            entry.id
-        )));
-    }
-    if let Some(manifest_url) = entry
-        .manifest_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let raw_bytes = fetch_json_bytes(manifest_url, policy, MAX_MANIFEST_BYTES).await?;
-        verify_sha256(entry.sha256.as_deref(), &raw_bytes, &entry.id)?;
-        let text = std::str::from_utf8(&raw_bytes).map_err(|_| {
-            ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "plugin manifest must be valid UTF-8 JSON",
-            )
-        })?;
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let parsed: Value = serde_json::from_str(text).map_err(|err| {
-            ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("plugin manifest is not valid JSON: {err}"),
-            )
-        })?;
-        prepare_plugin_manifest_json(entry, Some(parsed))
-            .map_err(|err| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, err))
-    } else if let Some(ref inline_manifest) = entry.manifest {
-        if entry.sha256.is_some() {
-            let canonical_bytes = serde_json::to_vec(inline_manifest).map_err(|err| {
-                ApiError::internal(format!("failed to serialize manifest: {err}"))
-            })?;
-            verify_sha256(entry.sha256.as_deref(), &canonical_bytes, &entry.id)?;
-        }
-        prepare_plugin_manifest_json(entry, None)
-            .map_err(|err| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, err))
-    } else {
-        Err(ApiError::bad_request(format!(
-            "plugin `{}` has neither manifest_url nor inline manifest",
-            entry.id
-        )))
-    }
+) -> Result<ResolvedStoreManifest, ApiError> {
+    core_resolve_manifest_for_entry(entry, to_store_fetch_policy(policy))
+        .await
+        .map_err(map_fetch_err)
 }
 
 /// `GET /api/plugins/store` — returns configured `sources`, `auto_install_on_add`,
@@ -592,15 +306,20 @@ pub async fn add_source(
                 candidates,
                 MAX_CONCURRENT_STORE_FETCHES,
                 move |entry| async move {
-                    let res = resolve_manifest_bytes_for_entry(&entry, policy).await;
+                    let res = resolve_manifest_for_entry(&entry, policy).await;
                     (entry, res)
                 },
             )
             .await;
 
+            // Never silently auto-install plugins that declare CommandHook / host OS commands.
             let ready: Vec<(StorePluginEntry, Vec<u8>)> = fetched
                 .into_iter()
-                .filter_map(|(entry, res)| res.ok().map(|bytes| (entry, bytes)))
+                .filter_map(|(entry, res)| {
+                    res.ok()
+                        .filter(|resolved| !resolved.summary.has_command_hook)
+                        .map(|resolved| (entry, resolved.bytes))
+                })
                 .collect();
 
             if !ready.is_empty() {
@@ -991,11 +710,11 @@ pub async fn install_plugin(
         }
     };
 
-    let manifest_bytes = match resolve_manifest_bytes_for_entry(&entry, state.capture_policy).await
-    {
-        Ok(bytes) => bytes,
+    let resolved_manifest = match resolve_manifest_for_entry(&entry, state.capture_policy).await {
+        Ok(resolved) => resolved,
         Err(err) => return err.into_response(),
     };
+    let manifest_bytes = resolved_manifest.bytes;
 
     let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
         let _guard = lock_store(&state)?;
@@ -1128,6 +847,7 @@ mod tests {
     use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use axum::Router;
     use axum::http::{HeaderValue, StatusCode, header};

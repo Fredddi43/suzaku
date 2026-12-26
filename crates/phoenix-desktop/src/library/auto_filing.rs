@@ -4,12 +4,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use phoenix_core::auto_filing::{
-    AUTO_FILING_ACTOR, AutoFilingRule, ItemInput, evaluate_rules, scan_requirements,
-};
+use phoenix_core::auto_filing::{AUTO_FILING_ACTOR, AutoFilingRule};
 use phoenix_core::{
-    ChangeOp, ChangeSet, ChangeSetId, ChangeSetState, FolderId, ItemId, MediaKind, PhoenixError,
-    Provenance, TagId,
+    ChangeOp, ChangeSet, ChangeSetId, ChangeSetState, FolderId, ItemId, PhoenixError, Provenance,
+    TagId,
 };
 use rusqlite::OptionalExtension;
 
@@ -145,247 +143,34 @@ impl LiveLibrary {
         Ok(eagle_id.unwrap_or_else(|| id.to_string()))
     }
 
-    /// Dry-runs `rules` against all non-trashed unprotected items in the library.
+    /// Dry-runs `rules` against all non-trashed unprotected items in the library using the
+    /// shared streaming SQLite scanner in `phoenix-db`.
     pub fn preview_auto_filing_rules(
         &self,
         rules: &[AutoFilingRule],
     ) -> phoenix_core::Result<AutoFilingPreviewReport> {
         let conn = self.aux_conn.lock().unwrap_or_else(|e| e.into_inner());
-        let req = scan_requirements(rules);
-        let locked_folders = locked_folder_ids_in_conn(&conn)?;
-
-        if !req.has_active_rules {
-            let scanned_count: usize = if locked_folders.is_empty() {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM items WHERE trashed_at_ms IS NULL",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(storage_err)?
-                .max(0) as usize
-            } else {
-                let locked_json =
-                    serde_json::to_string(&locked_folders.iter().map(|f| f.0).collect::<Vec<_>>())
-                        .map_err(storage_err)?;
-                conn.query_row(
-                    "SELECT COUNT(*) FROM items i
-                     WHERE i.trashed_at_ms IS NULL
-                       AND NOT EXISTS (
-                           SELECT 1 FROM item_folders if_
-                           WHERE if_.item_id = i.id
-                             AND if_.folder_id IN (SELECT value FROM json_each(?1))
-                       )",
-                    [locked_json],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(storage_err)?
-                .max(0) as usize
-            };
-            return Ok(AutoFilingPreviewReport {
-                scanned_count,
-                skipped_locked_folders: 0,
-                matches: Vec::new(),
-            });
-        }
-
-        let mut folder_by_key: HashMap<String, (FolderId, String)> = HashMap::new();
-        if req.needs_folders() {
-            let mut stmt = conn
-                .prepare_cached("SELECT id, eagle_id, name FROM folders")
-                .map_err(storage_err)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, u32>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(storage_err)?;
-            for row in rows {
-                let (id, eagle_id, name) = row.map_err(storage_err)?;
-                let fid = FolderId(id);
-                let display = if name.trim().is_empty() {
-                    eagle_id.clone().unwrap_or_else(|| id.to_string())
-                } else {
-                    name
-                };
-                if let Some(eid) = eagle_id {
-                    folder_by_key.insert(eid, (fid, display.clone()));
-                }
-                folder_by_key.insert(id.to_string(), (fid, display));
-            }
-        }
-
-        // Only scan `item_folders` for folder IDs actually referenced by locked-folder
-        // exclusion or active `AddToFolder` actions, hitting `idx_item_folders_folder`.
-        let mut relevant_folder_ids: Vec<u32> = locked_folders.iter().map(|f| f.0).collect();
-        if req.needs_folders() {
-            for key in &req.referenced_folder_keys {
-                if let Some(&(fid, _)) = folder_by_key.get(key)
-                    && !relevant_folder_ids.contains(&fid.0)
-                {
-                    relevant_folder_ids.push(fid.0);
-                }
-            }
-        }
-        let mut item_folders: HashMap<u32, HashSet<FolderId>> = HashMap::new();
-        if !relevant_folder_ids.is_empty() {
-            let folders_json = serde_json::to_string(&relevant_folder_ids).map_err(storage_err)?;
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT item_id, folder_id FROM item_folders
-                     WHERE folder_id IN (SELECT value FROM json_each(?1))",
-                )
-                .map_err(storage_err)?;
-            let rows = stmt
-                .query_map([folders_json], |row| {
-                    Ok((row.get::<_, u32>(0)?, FolderId(row.get(1)?)))
-                })
-                .map_err(storage_err)?;
-            for row in rows {
-                let (item_id, fid) = row.map_err(storage_err)?;
-                item_folders.entry(item_id).or_default().insert(fid);
-            }
-        }
-
-        // Only scan `tags` and `item_tags` when active rules inspect or add tags, and filter
-        // `item_tags` to referenced tag IDs via `idx_item_tags_tag`.
-        let mut item_tags: HashMap<u32, Vec<String>> = HashMap::new();
-        if req.needs_tags() {
-            let mut matched_tag_names: HashMap<u32, String> = HashMap::new();
-            {
-                let mut stmt = conn
-                    .prepare_cached("SELECT id, name FROM tags")
-                    .map_err(storage_err)?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
-                    })
-                    .map_err(storage_err)?;
-                for row in rows {
-                    let (tag_id, tag_name) = row.map_err(storage_err)?;
-                    if req
-                        .referenced_tags_lower
-                        .contains(&tag_name.trim().to_lowercase())
-                    {
-                        matched_tag_names.insert(tag_id, tag_name);
-                    }
-                }
-            }
-            if !matched_tag_names.is_empty() {
-                let tag_ids_json =
-                    serde_json::to_string(&matched_tag_names.keys().copied().collect::<Vec<_>>())
-                        .map_err(storage_err)?;
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT item_id, tag_id FROM item_tags
-                         WHERE suggested = 0
-                           AND tag_id IN (SELECT value FROM json_each(?1))",
-                    )
-                    .map_err(storage_err)?;
-                let rows = stmt
-                    .query_map([tag_ids_json], |row| {
-                        Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?))
-                    })
-                    .map_err(storage_err)?;
-                for row in rows {
-                    let (item_id, tag_id) = row.map_err(storage_err)?;
-                    if let Some(tag_name) = matched_tag_names.get(&tag_id) {
-                        item_tags.entry(item_id).or_default().push(tag_name.clone());
-                    }
-                }
-            }
-        }
-
-        let mut scanned_count = 0usize;
-        let mut skipped_locked_folders = 0usize;
-        let mut matches = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT id, name, ext, kind, width, height, url, rating, favourite
-                     FROM items
-                     WHERE trashed_at_ms IS NULL
-                     ORDER BY id ASC",
-                )
-                .map_err(storage_err)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, u32>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, u32>(4)?,
-                        row.get::<_, u32>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, u8>(7)?,
-                        row.get::<_, bool>(8)?,
-                    ))
-                })
-                .map_err(storage_err)?;
-            for row in rows {
-                let (id, name, ext, kind_raw, width, height, url, rating, favourite) =
-                    row.map_err(storage_err)?;
-                let folders = item_folders.remove(&id).unwrap_or_default();
-                if !locked_folders.is_empty()
-                    && folders.iter().any(|fid| locked_folders.contains(fid))
-                {
-                    continue;
-                }
-                scanned_count += 1;
-                let tags = item_tags.remove(&id).unwrap_or_default();
-                let input = ItemInput {
-                    name: name.clone(),
-                    ext,
-                    kind: MediaKind::from_str_or_other(&kind_raw),
-                    width,
-                    height,
-                    url,
-                    tags,
-                    rating,
-                    favourite,
-                };
-                let plan = evaluate_rules(rules, &input);
-                if plan.matched_rule_ids.is_empty() {
-                    continue;
-                }
-                let mut add_folders = Vec::new();
-                for folder_key in &plan.add_folders {
-                    let Some((fid, display)) = folder_by_key.get(folder_key) else {
-                        continue;
-                    };
-                    if locked_folders.contains(fid) {
-                        skipped_locked_folders += 1;
-                        continue;
-                    }
-                    if !folders.contains(fid) && !add_folders.iter().any(|(f, _)| f == fid) {
-                        add_folders.push((*fid, display.clone()));
-                    }
-                }
-                let effective = !plan.add_tags.is_empty()
-                    || !add_folders.is_empty()
-                    || plan.set_star.is_some()
-                    || plan.set_favourite.is_some();
-                if !effective {
-                    continue;
-                }
-                matches.push(AutoFilingPreviewItem {
-                    item_id: ItemId(id),
-                    name,
-                    matched_rule_ids: plan.matched_rule_ids,
-                    add_tags: plan.add_tags,
-                    add_folders,
-                    set_star: plan.set_star,
-                    set_favourite: plan.set_favourite,
-                });
-            }
-        }
+        let report = phoenix_db::auto_filing::scan_auto_filing_in_conn(&conn, rules)?;
         Ok(AutoFilingPreviewReport {
-            scanned_count,
-            skipped_locked_folders,
-            matches,
+            scanned_count: report.scanned_count,
+            skipped_locked_folders: report.skipped_locked_folders,
+            matches: report
+                .matches
+                .into_iter()
+                .map(|m| AutoFilingPreviewItem {
+                    item_id: m.item_id,
+                    name: m.name,
+                    matched_rule_ids: m.matched_rule_ids,
+                    add_tags: m.add_tags,
+                    add_folders: m
+                        .add_folders
+                        .into_iter()
+                        .map(|f| (f.folder_id, f.display_name))
+                        .collect(),
+                    set_star: m.set_star,
+                    set_favourite: m.set_favourite,
+                })
+                .collect(),
         })
     }
 
@@ -519,33 +304,16 @@ impl LiveLibrary {
 }
 
 /// Runs under the desktop writer DB lock immediately before `apply_and_stamp` to eliminate any
-/// TOCTOU window between preview evaluation and commit: re-reads password-protected folders
-/// directly from SQLite and strips any op targeting a locked folder or any item belonging to a
-/// locked folder. Fails closed on any storage error.
+/// TOCTOU window between preview evaluation and commit, delegating to the shared privacy filter in
+/// `phoenix-db`.
 pub(crate) fn filter_desktop_ops_against_locked_folders(
     conn: &rusqlite::Connection,
     ops: &mut Vec<ChangeOp>,
     skipped_locked_folders: &mut usize,
 ) -> phoenix_core::Result<()> {
-    let locked = locked_folder_ids_in_conn(conn)?;
-    if locked.is_empty() || ops.is_empty() {
-        return Ok(());
-    }
-    let touched_items: Vec<ItemId> = ops.iter().map(ChangeOp::item_id).collect();
-    let locked_vec: Vec<FolderId> = locked.iter().copied().collect();
-    let locked_items =
-        phoenix_db::folders::locked_item_ids_among_in_conn(conn, &touched_items, &locked_vec)?;
-    ops.retain(|op| {
-        if locked_items.contains(&op.item_id()) {
-            return false;
-        }
-        if let ChangeOp::AddToFolder { folder_id, .. } = op
-            && locked.contains(folder_id)
-        {
-            *skipped_locked_folders += 1;
-            return false;
-        }
-        true
-    });
-    Ok(())
+    phoenix_db::auto_filing::filter_ops_against_locked_folders_in_conn(
+        conn,
+        ops,
+        skipped_locked_folders,
+    )
 }

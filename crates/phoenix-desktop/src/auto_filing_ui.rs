@@ -11,7 +11,7 @@ use phoenix_core::auto_filing::{
     save_rules, validate_rule, validate_ruleset,
 };
 use phoenix_core::{ChangeSet, MediaKind, eagle_style_id};
-use rune::{El, TextEdit, col, el, icon, row, text, text_input};
+use rune::{El, TextEdit, col, el, row, text, text_input};
 
 use crate::assets;
 use crate::library::auto_filing::AutoFilingApplyReport;
@@ -19,7 +19,6 @@ use crate::library::{AutoFilingPreviewReport, LiveLibrary};
 use crate::settings::{card, field_label, segmented_control, small_button, toggle_switch};
 use crate::settings_sections::{card_title, divider, form_field, tab_body};
 use crate::state::{DesktopState, JobSlot};
-use crate::theme as ui;
 use crate::theme::{
     PhoenixTheme, TYPE_BODY_MEDIUM, TYPE_META, TYPE_MICRO, TYPE_MICRO_SEMIBOLD, rgba,
 };
@@ -189,7 +188,7 @@ impl RuleEditorDraft {
     }
 }
 
-/// Preview summary shown below the rules list after clicking Preview.
+/// Preview summary shown below the rules list after clicking Preview or Apply to Library.
 #[derive(Debug, Clone)]
 pub struct DesktopPreviewState {
     pub title: String,
@@ -212,6 +211,9 @@ pub enum AutoFilingJobOutcome {
         rules: Result<Vec<AutoFilingRule>, String>,
         locked_folder_ids: std::collections::HashSet<phoenix_core::FolderId>,
         title: String,
+        active_rules_count: usize,
+        is_all_enabled_rules: bool,
+        prompt_bulk_apply: bool,
         report: Result<Option<AutoFilingPreviewReport>, String>,
     },
     Apply {
@@ -220,7 +222,7 @@ pub enum AutoFilingJobOutcome {
         report: Result<Option<AutoFilingApplyReport>, String>,
     },
     Undo {
-        /// `Ok(reverted_ops)` or `Err((already_undone, message))`.
+        /// `Ok(reverted_changes)` or `Err((already_undone, message))`.
         result: Result<u32, (bool, String)>,
     },
     Panicked(String),
@@ -251,6 +253,15 @@ pub struct AutoFilingUiState {
     pub job_generation: u64,
     pub rules_generation: u64,
     pub pending_unlock_refresh: bool,
+    /// Rule ID awaiting explicit inline delete confirmation before erasing from disk.
+    pub pending_delete_rule_id: Option<String>,
+    /// Most recently deleted rule so the user can restore it in one click.
+    pub recently_deleted_rule: Option<AutoFilingRule>,
+    /// True when **Apply to Library** is awaiting explicit scope confirmation over the current
+    /// all-enabled-rules preview.
+    pub pending_bulk_apply_confirm: bool,
+    /// Number of enabled rules covered by the current all-enabled-rules preview (if any).
+    pub preview_all_enabled_rules_count: Option<usize>,
 }
 
 /// Drains a finished background Smart Auto-Filing job into `DesktopState`.
@@ -275,19 +286,82 @@ fn generate_desktop_rule_id(existing: &[AutoFilingRule]) -> String {
     unreachable!("infinite sequence")
 }
 
+pub(crate) fn format_rule_meta(rule: &AutoFilingRule) -> String {
+    let mode_label = match rule.match_mode {
+        MatchMode::All => "Match all conditions",
+        MatchMode::Any => "Match any condition",
+    };
+    if rule.stop_on_match {
+        format!(
+            "Priority {} · {mode_label} · Stop after match",
+            rule.priority
+        )
+    } else {
+        format!("Priority {} · {mode_label}", rule.priority)
+    }
+}
+
+pub(crate) fn format_batch_summary(
+    matched_items: usize,
+    applied_changes: usize,
+    skipped_locked_folders: usize,
+) -> String {
+    let item_word = if matched_items == 1 { "item" } else { "items" };
+    let change_word = if applied_changes == 1 {
+        "change"
+    } else {
+        "changes"
+    };
+    if skipped_locked_folders > 0 {
+        format!(
+            "Last run: {matched_items} {item_word} filed ({applied_changes} {change_word}; {skipped_locked_folders} locked-folder skipped)."
+        )
+    } else {
+        format!("Last run: {matched_items} {item_word} filed ({applied_changes} {change_word}).")
+    }
+}
+
+fn count_planned_changes(report: &AutoFilingPreviewReport) -> usize {
+    report
+        .matches
+        .iter()
+        .map(|m| {
+            m.add_tags.len()
+                + m.add_folders.len()
+                + usize::from(m.set_star.is_some())
+                + usize::from(m.set_favourite.is_some())
+        })
+        .sum()
+}
+
 fn format_condition(cond: &RuleCondition) -> String {
     match cond {
         RuleCondition::DomainContains(v) => format!("Domain contains \"{v}\""),
         RuleCondition::UrlContains(v) => format!("URL contains \"{v}\""),
-        RuleCondition::ExtensionIn(v) => format!("Ext in [{}]", v.join(", ")),
-        RuleCondition::MediaKind(k) => format!("Kind = {}", k.as_str()),
+        RuleCondition::ExtensionIn(v) => format!("File type is {}", v.join(", ")),
+        RuleCondition::MediaKind(k) => {
+            let label = match k {
+                MediaKind::Image => "Image",
+                MediaKind::AnimatedImage => "Animated image",
+                MediaKind::Video => "Video",
+                MediaKind::Other => "Other",
+            };
+            format!("Media type is {label}")
+        }
         RuleCondition::NameContains(v) => format!("Name contains \"{v}\""),
-        RuleCondition::NameMatchesGlob(v) => format!("Name glob \"{v}\""),
-        RuleCondition::MinWidth(v) => format!("Width >= {v}px"),
-        RuleCondition::MaxWidth(v) => format!("Width <= {v}px"),
-        RuleCondition::MinHeight(v) => format!("Height >= {v}px"),
-        RuleCondition::MaxHeight(v) => format!("Height <= {v}px"),
-        RuleCondition::Orientation(o) => format!("Orientation = {o:?}"),
+        RuleCondition::NameMatchesGlob(v) => format!("Name matches \"{v}\""),
+        RuleCondition::MinWidth(v) => format!("Width at least {v}px"),
+        RuleCondition::MaxWidth(v) => format!("Width at most {v}px"),
+        RuleCondition::MinHeight(v) => format!("Height at least {v}px"),
+        RuleCondition::MaxHeight(v) => format!("Height at most {v}px"),
+        RuleCondition::Orientation(o) => {
+            let label = match o {
+                Orientation::Landscape => "landscape",
+                Orientation::Portrait => "portrait",
+                Orientation::Square => "square",
+            };
+            format!("Orientation is {label}")
+        }
         RuleCondition::HasTag(t) => format!("Has tag \"{t}\""),
         RuleCondition::MissingTag(t) => format!("Missing tag \"{t}\""),
     }
@@ -392,6 +466,9 @@ impl DesktopState {
         rules.sort_by_key(|r| r.priority);
         self.auto_filing.rules = rules;
         self.auto_filing.rules_generation = self.auto_filing.rules_generation.wrapping_add(1);
+        self.auto_filing.pending_bulk_apply_confirm = false;
+        self.auto_filing.preview_all_enabled_rules_count = None;
+        self.auto_filing.preview = None;
         self.auto_filing.load_error = None;
         Ok(())
     }
@@ -735,6 +812,34 @@ impl DesktopState {
         }
     }
 
+    /// Prompts for inline confirmation before deleting `rule_id` so accidental clicks near the
+    /// toggle never wipe a rule immediately.
+    pub fn auto_filing_request_delete_rule(&mut self, rule_id: &str) {
+        if self.reject_if_read_only("delete auto-filing rules") {
+            return;
+        }
+        if self.reject_auto_filing_mutation_if_busy() {
+            return;
+        }
+        if self.auto_filing.rules.iter().any(|r| r.id == rule_id) {
+            self.auto_filing.pending_delete_rule_id = Some(rule_id.to_string());
+            self.auto_filing.pending_bulk_apply_confirm = false;
+        }
+    }
+
+    /// Cancels an inline rule delete confirmation.
+    pub fn auto_filing_cancel_delete_rule(&mut self) {
+        self.auto_filing.pending_delete_rule_id = None;
+    }
+
+    /// Confirms and deletes the currently pending rule, keeping a copy for one-click Restore.
+    pub fn auto_filing_confirm_delete_rule(&mut self, rule_id: &str) {
+        if self.auto_filing.pending_delete_rule_id.as_deref() == Some(rule_id) {
+            self.auto_filing.pending_delete_rule_id = None;
+            self.auto_filing_delete_rule(rule_id);
+        }
+    }
+
     pub fn auto_filing_delete_rule(&mut self, rule_id: &str) {
         if self.reject_if_read_only("delete auto-filing rules") {
             return;
@@ -749,20 +854,64 @@ impl DesktopState {
                 return;
             }
         };
-        let before = next.len();
-        next.retain(|r| r.id != rule_id);
-        if next.len() == before {
+        let Some(pos) = next.iter().position(|r| r.id == rule_id) else {
             return;
+        };
+        let removed = next.remove(pos);
+        if self.auto_filing.pending_delete_rule_id.as_deref() == Some(rule_id) {
+            self.auto_filing.pending_delete_rule_id = None;
         }
         if self.auto_filing.editor_open
             && self.auto_filing.editor.editing_id.as_deref() == Some(rule_id)
         {
             self.auto_filing.editor_open = false;
         }
+        let removed_name = removed.name.clone();
         match self.persist_auto_filing_rules(next) {
             Ok(()) => {
-                self.auto_filing.feedback = Some("Deleted auto-filing rule.".into());
-                self.status_toast = self.auto_filing.feedback.clone();
+                self.auto_filing.recently_deleted_rule = Some(removed);
+                let msg = format!("Deleted rule “{removed_name}”.");
+                self.auto_filing.feedback = Some(msg.clone());
+                self.status_toast = Some(msg);
+            }
+            Err(err) => {
+                self.auto_filing.load_error = Some(err);
+            }
+        }
+    }
+
+    /// Restores the most recently deleted Smart Auto-Filing rule back to disk.
+    pub fn auto_filing_restore_deleted_rule(&mut self) {
+        if self.reject_if_read_only("restore auto-filing rules") {
+            return;
+        }
+        if self.reject_auto_filing_mutation_if_busy() {
+            return;
+        }
+        let Some(rule) = self.auto_filing.recently_deleted_rule.clone() else {
+            return;
+        };
+        let mut next = match self.load_latest_rules_from_disk() {
+            Ok(rules) => rules,
+            Err(err) => {
+                self.auto_filing.load_error = Some(err);
+                return;
+            }
+        };
+        if next.iter().all(|r| r.id != rule.id) {
+            if next.len() >= MAX_RULES {
+                self.auto_filing.load_error =
+                    Some(format!("Maximum of {MAX_RULES} rules reached."));
+                return;
+            }
+            next.push(rule.clone());
+        }
+        match self.persist_auto_filing_rules(next) {
+            Ok(()) => {
+                self.auto_filing.recently_deleted_rule = None;
+                let msg = format!("Restored rule “{}”.", rule.name);
+                self.auto_filing.feedback = Some(msg.clone());
+                self.status_toast = Some(msg);
             }
             Err(err) => {
                 self.auto_filing.load_error = Some(err);
@@ -862,12 +1011,17 @@ impl DesktopState {
                 rules,
                 locked_folder_ids,
                 title,
+                active_rules_count,
+                is_all_enabled_rules,
+                prompt_bulk_apply,
                 report,
             } => {
                 // Never leak preview items, titles, or toasts behind the lock screen, and never
                 // install stale previews or clobber rules edited after the job started.
                 if locked || !rules_unchanged {
                     self.auto_filing.preview = None;
+                    self.auto_filing.pending_bulk_apply_confirm = false;
+                    self.auto_filing.preview_all_enabled_rules_count = None;
                     return true;
                 }
                 self.auto_filing.locked_folder_ids = locked_folder_ids;
@@ -883,16 +1037,40 @@ impl DesktopState {
                 }
                 match report {
                     Ok(Some(report)) => {
-                        let summary = format!(
-                            "Preview matched {} of {} unprotected items.",
-                            report.matches.len(),
-                            report.scanned_count
-                        );
+                        let matched = report.matches.len();
+                        let scanned = report.scanned_count;
+                        let item_word = if scanned == 1 { "item" } else { "items" };
+                        let summary = if prompt_bulk_apply {
+                            if matched == 0 {
+                                format!(
+                                    "Preview complete: no items need updates across {scanned} unprotected {item_word}."
+                                )
+                            } else {
+                                let planned = count_planned_changes(&report);
+                                let change_word = if planned == 1 { "change" } else { "changes" };
+                                format!(
+                                    "Ready to file {matched} of {scanned} unprotected {item_word} ({planned} {change_word}) — confirm below."
+                                )
+                            }
+                        } else {
+                            format!(
+                                "Preview matched {matched} of {scanned} unprotected {item_word}."
+                            )
+                        };
+                        self.auto_filing.pending_bulk_apply_confirm =
+                            prompt_bulk_apply && is_all_enabled_rules;
+                        self.auto_filing.preview_all_enabled_rules_count =
+                            is_all_enabled_rules.then_some(active_rules_count);
                         self.auto_filing.preview = Some(DesktopPreviewState { title, report });
                         self.auto_filing.feedback = Some(summary);
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        self.auto_filing.pending_bulk_apply_confirm = false;
+                        self.auto_filing.preview_all_enabled_rules_count = None;
+                    }
                     Err(err) => {
+                        self.auto_filing.pending_bulk_apply_confirm = false;
+                        self.auto_filing.preview_all_enabled_rules_count = None;
                         self.auto_filing.feedback = Some(format!("Preview failed: {err}"));
                     }
                 }
@@ -903,6 +1081,7 @@ impl DesktopState {
                 report,
             } => {
                 self.auto_filing.locked_folder_ids = locked_folder_ids;
+                self.auto_filing.pending_bulk_apply_confirm = false;
                 if rules_unchanged {
                     match rules {
                         Ok(rules) => {
@@ -920,9 +1099,19 @@ impl DesktopState {
                         let msg = if report.matched_items == 0 {
                             "No items needed updates.".to_string()
                         } else {
+                            let item_word = if report.matched_items == 1 {
+                                "item"
+                            } else {
+                                "items"
+                            };
+                            let change_word = if report.applied_ops == 1 {
+                                "change"
+                            } else {
+                                "changes"
+                            };
                             format!(
-                                "Applied {} changes across {} items.",
-                                report.applied_ops, report.matched_items
+                                "Filed {} {} ({} {}).",
+                                report.matched_items, item_word, report.applied_ops, change_word
                             )
                         };
                         self.auto_filing.last_apply = Some(DesktopApplyState {
@@ -932,6 +1121,7 @@ impl DesktopState {
                             change_set: report.change_set,
                         });
                         self.auto_filing.preview = None;
+                        self.auto_filing.preview_all_enabled_rules_count = None;
                         self.auto_filing.feedback = Some(msg.clone());
                         if !locked {
                             self.status_toast = Some(msg);
@@ -961,7 +1151,13 @@ impl DesktopState {
                     if let Some(last) = self.auto_filing.last_apply.as_mut() {
                         last.change_set = None;
                     }
-                    let msg = format!("Undid auto-filing batch ({reverted_count} ops reverted).");
+                    let change_word = if reverted_count == 1 {
+                        "change"
+                    } else {
+                        "changes"
+                    };
+                    let msg =
+                        format!("Undid auto-filing run ({reverted_count} {change_word} reverted).");
                     self.auto_filing.feedback = Some(msg.clone());
                     if locked {
                         self.auto_filing.pending_unlock_refresh = true;
@@ -977,13 +1173,13 @@ impl DesktopState {
                         if let Some(last) = self.auto_filing.last_apply.as_mut() {
                             last.change_set = None;
                         }
-                        let msg = "Auto-filing batch was already undone.".to_string();
+                        let msg = "Auto-filing run was already undone.".to_string();
                         self.auto_filing.feedback = Some(msg.clone());
                         if !locked {
                             self.status_toast = Some(msg);
                         }
                     } else {
-                        let msg = format!("Could not undo auto-filing batch: {err}");
+                        let msg = format!("Could not undo auto-filing run: {err}");
                         self.auto_filing.feedback = Some(msg.clone());
                         if !locked {
                             self.status_toast = Some(msg);
@@ -992,6 +1188,7 @@ impl DesktopState {
                 }
             },
             AutoFilingJobOutcome::Panicked(msg) => {
+                self.auto_filing.pending_bulk_apply_confirm = false;
                 self.auto_filing.feedback = Some(msg.clone());
                 if !locked {
                     self.status_toast = Some(msg);
@@ -1004,12 +1201,25 @@ impl DesktopState {
     /// Runs a dry-run preview on a background worker thread for one rule (by id, even if
     /// disabled) or all enabled rules, never blocking the desktop UI thread.
     pub fn auto_filing_preview(&mut self, single_rule_id: Option<&str>) {
+        self.auto_filing_preview_internal(single_rule_id, false);
+    }
+
+    fn auto_filing_preview_internal(
+        &mut self,
+        single_rule_id: Option<&str>,
+        prompt_bulk_apply: bool,
+    ) {
         if self.live_library.is_none() {
             self.auto_filing.feedback = Some("Open a library to preview rules.".into());
             return;
         }
+        if !prompt_bulk_apply {
+            self.auto_filing.pending_bulk_apply_confirm = false;
+        }
         let rule_id = single_rule_id.map(str::to_string);
-        let label = if rule_id.is_some() {
+        let label = if prompt_bulk_apply {
+            "Calculating library scope before applying…"
+        } else if rule_id.is_some() {
             "Previewing auto-filing rule…"
         } else {
             "Previewing all enabled auto-filing rules…"
@@ -1024,19 +1234,34 @@ impl DesktopState {
                 Err(err) => Err(err.to_string()),
             };
             let rules_slice = loaded.as_deref().unwrap_or(&[]);
-            let (title, target_rules): (String, Option<Vec<AutoFilingRule>>) = match &rule_id {
+            let (title, active_rules_count, is_all_enabled_rules, target_rules): (
+                String,
+                usize,
+                bool,
+                Option<Vec<AutoFilingRule>>,
+            ) = match &rule_id {
                 Some(id) => match rules_slice.iter().find(|r| r.id == *id) {
                     Some(rule) => {
                         let mut forced = rule.clone();
                         forced.enabled = true;
-                        (format!("Preview: {}", rule.name), Some(vec![forced]))
+                        (
+                            format!("Preview: {}", rule.name),
+                            1,
+                            false,
+                            Some(vec![forced]),
+                        )
                     }
-                    None => (String::new(), None),
+                    None => (String::new(), 0, false, None),
                 },
-                None => (
-                    "Preview: All Enabled Rules".to_string(),
-                    Some(rules_slice.to_vec()),
-                ),
+                None => {
+                    let active = rules_slice.iter().filter(|r| r.enabled).count();
+                    (
+                        "Preview: All Enabled Rules".to_string(),
+                        active,
+                        true,
+                        Some(rules_slice.to_vec()),
+                    )
+                }
             };
             let report = match target_rules {
                 Some(target) => lib
@@ -1049,9 +1274,54 @@ impl DesktopState {
                 rules: loaded,
                 locked_folder_ids,
                 title,
+                active_rules_count,
+                is_all_enabled_rules,
+                prompt_bulk_apply,
                 report,
             }
         });
+    }
+
+    /// Safeguarded entry point for the **Apply to Library** button: requires a fresh scope
+    /// preview & explicit confirmation before running all enabled rules across the entire library.
+    pub fn auto_filing_request_apply_all(&mut self) {
+        if self.reject_if_read_only("apply auto-filing rules") {
+            return;
+        }
+        if self.live_library.is_none() {
+            self.auto_filing.feedback = Some("Open a library to apply rules.".into());
+            return;
+        }
+        let enabled_count = self.auto_filing.rules.iter().filter(|r| r.enabled).count();
+        if enabled_count == 0 {
+            let msg = "No active rules to apply. Turn on at least one rule first.".to_string();
+            self.auto_filing.feedback = Some(msg.clone());
+            self.status_toast = Some(msg);
+            self.auto_filing.pending_bulk_apply_confirm = false;
+            return;
+        }
+        self.auto_filing.pending_delete_rule_id = None;
+        if self.auto_filing.preview.is_some()
+            && self.auto_filing.preview_all_enabled_rules_count.is_some()
+        {
+            self.auto_filing.pending_bulk_apply_confirm = true;
+            return;
+        }
+        self.auto_filing_preview_internal(None, true);
+    }
+
+    /// Cancels the pending bulk **Apply to Library** confirmation prompt.
+    pub fn auto_filing_cancel_apply_all(&mut self) {
+        self.auto_filing.pending_bulk_apply_confirm = false;
+    }
+
+    /// Confirms and executes the previewed bulk **Apply to Library** run.
+    pub fn auto_filing_confirm_apply_all(&mut self) {
+        if !self.auto_filing.pending_bulk_apply_confirm {
+            return;
+        }
+        self.auto_filing.pending_bulk_apply_confirm = false;
+        self.auto_filing_apply(None);
     }
 
     /// Applies one rule or all enabled rules transactionally on a background worker thread
@@ -1201,11 +1471,10 @@ pub fn auto_filing_tab(state: &DesktopState, theme: &PhoenixTheme) -> El {
         let id_for_preview = rule.id.clone();
         let id_for_toggle = rule.id.clone();
         let id_for_delete = rule.id.clone();
-        let mode_label = match rule.match_mode {
-            MatchMode::All => "ALL",
-            MatchMode::Any => "ANY",
-        };
-        let stop_label = if rule.stop_on_match { " · Stop" } else { "" };
+        let id_for_confirm_delete = rule.id.clone();
+        let confirming_delete =
+            state.auto_filing.pending_delete_rule_id.as_deref() == Some(rule.id.as_str());
+        let meta_line = format_rule_meta(rule);
         let cond_summary = rule
             .conditions
             .iter()
@@ -1218,86 +1487,171 @@ pub fn auto_filing_tab(state: &DesktopState, theme: &PhoenixTheme) -> El {
             .map(|a| format_action(a, state))
             .collect::<Vec<_>>()
             .join(" · ");
-        list_card = list_card.child(divider(theme)).child(
-            row()
-                .key(format!("set-af-rule-{idx}"))
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .shrink()
-                        .gap(2.0)
-                        .child(
-                            text(format!(
-                                "{}  [P{} · {mode_label}{stop_label}]",
-                                rule.name, rule.priority
-                            ))
+
+        let rule_row = row()
+            .key(format!("set-af-rule-{idx}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .gap(2.0)
+                    .child(
+                        text(rule.name.clone())
                             .font(TYPE_BODY_MEDIUM)
                             .color(theme.text_primary)
                             .w_full()
                             .wrap(),
-                        )
-                        .child(
-                            text(format!("If: {cond_summary}"))
-                                .font(TYPE_MICRO)
-                                .color(theme.text_secondary)
-                                .w_full()
-                                .wrap(),
-                        )
-                        .child(
-                            text(format!("Then: {action_summary}"))
-                                .font(TYPE_MICRO)
-                                .color(theme.text_tertiary)
-                                .w_full()
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    small_button(
-                        format!("set-af-preview-{idx}"),
-                        "Preview",
-                        &assets::LOUPE_MAGNIFIER,
-                        theme,
                     )
-                    .on_press(move |s: &mut DesktopState| {
-                        s.auto_filing_preview(Some(&id_for_preview));
-                    }),
-                )
-                .child(
-                    small_button(
-                        format!("set-af-edit-{idx}"),
-                        "Edit",
-                        &assets::SLIDERS,
-                        theme,
+                    .child(
+                        text(meta_line)
+                            .key(format!("set-af-rule-meta-{idx}"))
+                            .font(TYPE_MICRO_SEMIBOLD)
+                            .color(theme.text_tertiary)
+                            .w_full()
+                            .wrap(),
                     )
-                    .on_press(move |s: &mut DesktopState| {
-                        s.auto_filing_start_edit_rule(&id_for_edit);
-                    }),
-                )
-                .child(toggle_switch(
-                    format!("set-af-toggle-{idx}"),
-                    format!("Enable {}", rule.name),
-                    rule.enabled,
+                    .child(
+                        text(format!("If: {cond_summary}"))
+                            .font(TYPE_MICRO)
+                            .color(theme.text_secondary)
+                            .w_full()
+                            .wrap(),
+                    )
+                    .child(
+                        text(format!("Then: {action_summary}"))
+                            .font(TYPE_MICRO)
+                            .color(theme.text_tertiary)
+                            .w_full()
+                            .wrap(),
+                    ),
+            )
+            // Keep the enable toggle well away from the destructive Delete control by placing
+            // Preview & Edit plus an explicit visual separator between them.
+            .child(toggle_switch(
+                format!("set-af-toggle-{idx}"),
+                format!("Enable {}", rule.name),
+                rule.enabled,
+                theme,
+                move |s: &mut DesktopState| s.auto_filing_toggle_rule(&id_for_toggle),
+            ))
+            .child(
+                small_button(
+                    format!("set-af-preview-{idx}"),
+                    "Preview",
+                    &assets::LOUPE_MAGNIFIER,
                     theme,
-                    move |s: &mut DesktopState| s.auto_filing_toggle_rule(&id_for_toggle),
-                ))
-                .child(
-                    el().key(format!("set-af-delete-{idx}"))
-                        .size(26.0, 26.0)
-                        .radius(ui::RADIUS_SMALL)
-                        .center()
-                        .role("button")
-                        .label(format!("Delete {}", rule.name))
-                        .focusable(true)
-                        .hover_fill(theme.hover)
+                )
+                .on_press(move |s: &mut DesktopState| {
+                    s.auto_filing_preview(Some(&id_for_preview));
+                }),
+            )
+            .child(
+                small_button(
+                    format!("set-af-edit-{idx}"),
+                    "Edit",
+                    &assets::SLIDERS,
+                    theme,
+                )
+                .on_press(move |s: &mut DesktopState| {
+                    s.auto_filing_start_edit_rule(&id_for_edit);
+                }),
+            )
+            .child(el().w(1.0).h(18.0).fill(theme.border))
+            .child(
+                small_button(
+                    format!("set-af-delete-{idx}"),
+                    "Delete",
+                    &assets::TRASH,
+                    theme,
+                )
+                .on_press(move |s: &mut DesktopState| {
+                    s.auto_filing_request_delete_rule(&id_for_delete);
+                }),
+            );
+
+        list_card = list_card.child(divider(theme)).child(rule_row);
+        if confirming_delete {
+            list_card = list_card.child(
+                row()
+                    .key(format!("set-af-delete-confirm-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(7.0)
+                    .fill(rgba(239, 68, 68, 0.10))
+                    .border(1.0, rgba(239, 68, 68, 0.35))
+                    .child(
+                        text(format!(
+                            "Delete rule “{}”? You can restore it right after if needed.",
+                            rule.name
+                        ))
+                        .font(TYPE_META)
+                        .color(theme.text_primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                    )
+                    .child(
+                        small_button(
+                            format!("set-af-delete-confirm-yes-{idx}"),
+                            "Confirm Delete",
+                            &assets::TRASH,
+                            theme,
+                        )
                         .on_press(move |s: &mut DesktopState| {
-                            s.auto_filing_delete_rule(&id_for_delete);
-                        })
-                        .child(icon(&assets::X_MARK, 12.0).color(theme.text_secondary)),
+                            s.auto_filing_confirm_delete_rule(&id_for_confirm_delete);
+                        }),
+                    )
+                    .child(
+                        small_button(
+                            format!("set-af-delete-confirm-no-{idx}"),
+                            "Cancel",
+                            &assets::X_MARK,
+                            theme,
+                        )
+                        .on_press(|s: &mut DesktopState| s.auto_filing_cancel_delete_rule()),
+                    ),
+            );
+        }
+    }
+
+    if let Some(deleted) = &state.auto_filing.recently_deleted_rule {
+        list_card = list_card.child(divider(theme)).child(
+            row()
+                .key("set-af-restore-deleted-banner")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(7.0)
+                .fill(theme.sidebar)
+                .border(1.0, theme.border)
+                .child(
+                    text(format!("Deleted rule “{}”.", deleted.name))
+                        .font(TYPE_META)
+                        .color(theme.text_secondary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    small_button(
+                        "set-af-restore-deleted",
+                        "Restore Rule",
+                        &assets::UNDO,
+                        theme,
+                    )
+                    .on_press(|s: &mut DesktopState| s.auto_filing_restore_deleted_rule()),
                 ),
         );
     }
@@ -1325,31 +1679,89 @@ pub fn auto_filing_tab(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 if busy {
                     "Working…"
                 } else {
-                    "Apply to Library"
+                    "Apply to Library…"
                 },
                 &assets::CHECK,
                 theme,
             )
-            .on_press(|s: &mut DesktopState| s.auto_filing_apply(None)),
+            .on_press(|s: &mut DesktopState| s.auto_filing_request_apply_all()),
         );
     list_card = list_card.child(divider(theme)).child(toolbar);
+
+    if state.auto_filing.pending_bulk_apply_confirm
+        && let (Some(preview), Some(active_rules_count)) = (
+            state.auto_filing.preview.as_ref(),
+            state.auto_filing.preview_all_enabled_rules_count,
+        )
+    {
+        let matched = preview.report.matches.len();
+        let scanned = preview.report.scanned_count;
+        let changes = count_planned_changes(&preview.report);
+        let rule_word = if active_rules_count == 1 {
+            "active rule"
+        } else {
+            "active rules"
+        };
+        let item_word = if matched == 1 { "item" } else { "items" };
+        let change_word = if changes == 1 { "change" } else { "changes" };
+        let scope_text = if matched == 0 {
+            format!(
+                "Checked {active_rules_count} {rule_word} across {scanned} unprotected items: no items need updates."
+            )
+        } else {
+            format!(
+                "Run {active_rules_count} {rule_word} on the library? This will file {matched} of {scanned} unprotected {item_word} ({changes} {change_word}). Password-locked folders are excluded, and you can undo the run afterwards."
+            )
+        };
+        let mut confirm_row = row()
+            .key("set-af-apply-confirm-banner")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(9.0)
+            .gap(8.0)
+            .center_y()
+            .radius(7.0)
+            .fill(rgba(245, 158, 11, 0.10))
+            .border(1.0, rgba(245, 158, 11, 0.40))
+            .child(
+                text(scope_text)
+                    .key("set-af-apply-confirm-text")
+                    .font(TYPE_META)
+                    .color(theme.text_primary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        if matched > 0 {
+            confirm_row = confirm_row.child(
+                small_button(
+                    "set-af-apply-confirm-yes",
+                    if busy { "Working…" } else { "Apply Changes" },
+                    &assets::CHECK,
+                    theme,
+                )
+                .on_press(|s: &mut DesktopState| s.auto_filing_confirm_apply_all()),
+            );
+        }
+        confirm_row = confirm_row.child(
+            small_button("set-af-apply-confirm-no", "Cancel", &assets::X_MARK, theme)
+                .on_press(|s: &mut DesktopState| s.auto_filing_cancel_apply_all()),
+        );
+        list_card = list_card.child(divider(theme)).child(confirm_row);
+    }
+
     if let Some(last) = state
         .auto_filing
         .last_apply
         .as_ref()
         .filter(|a| a.change_set.is_some())
     {
-        let summary = if last.skipped_locked_folders > 0 {
-            format!(
-                "Last batch: {} items, {} ops ({} locked skipped).",
-                last.matched_items, last.applied_ops, last.skipped_locked_folders
-            )
-        } else {
-            format!(
-                "Last batch: {} items, {} ops.",
-                last.matched_items, last.applied_ops
-            )
-        };
+        let summary = format_batch_summary(
+            last.matched_items,
+            last.applied_ops,
+            last.skipped_locked_folders,
+        );
         list_card = list_card.child(divider(theme)).child(
             row()
                 .key("set-af-undo-banner")
@@ -1368,11 +1780,7 @@ pub fn auto_filing_tab(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 .child(
                     small_button(
                         "set-af-undo",
-                        if busy {
-                            "Working…"
-                        } else {
-                            "Undo Last Apply"
-                        },
+                        if busy { "Working…" } else { "Undo Last Run" },
                         &assets::UNDO,
                         theme,
                     )
@@ -1816,11 +2224,11 @@ fn preview_card(preview: &DesktopPreviewState, theme: &PhoenixTheme) -> El {
     for item in report.matches.iter().take(10) {
         let mut changes = Vec::new();
         if !item.add_tags.is_empty() {
-            changes.push(format!("+tags [{}]", item.add_tags.join(", ")));
+            changes.push(format!("Add tags: {}", item.add_tags.join(", ")));
         }
         if !item.add_folders.is_empty() {
             let names: Vec<&str> = item.add_folders.iter().map(|(_, n)| n.as_str()).collect();
-            changes.push(format!("+folders [{}]", names.join(", ")));
+            changes.push(format!("Add to folders: {}", names.join(", ")));
         }
         if let Some(star) = item.set_star {
             changes.push(format!("{star}★"));
@@ -1828,7 +2236,9 @@ fn preview_card(preview: &DesktopPreviewState, theme: &PhoenixTheme) -> El {
         if let Some(fav) = item.set_favourite {
             changes.push(if fav { "favourite" } else { "unfavourite" }.to_string());
         }
-        changes.push(format!("({} rule(s))", item.matched_rule_ids.len()));
+        let rule_count = item.matched_rule_ids.len();
+        let rule_word = if rule_count == 1 { "rule" } else { "rules" };
+        changes.push(format!("({rule_count} {rule_word})"));
         c = c.child(divider(theme)).child(
             row()
                 .key(format!("af-preview-row-{}", item.item_id.0))
@@ -2554,6 +2964,9 @@ mod tests {
                     rules: Ok(Vec::new()),
                     locked_folder_ids: Default::default(),
                     title: "Stale".into(),
+                    active_rules_count: 0,
+                    is_all_enabled_rules: true,
+                    prompt_bulk_apply: false,
                     report: Ok(Some(AutoFilingPreviewReport::default())),
                 },
             })));
@@ -2575,6 +2988,9 @@ mod tests {
                     rules: Ok(Vec::new()),
                     locked_folder_ids: Default::default(),
                     title: "OldLib".into(),
+                    active_rules_count: 0,
+                    is_all_enabled_rules: true,
+                    prompt_bulk_apply: false,
                     report: Ok(Some(AutoFilingPreviewReport::default())),
                 },
             })));
@@ -2701,6 +3117,9 @@ mod tests {
                 rules: Ok(Vec::new()),
                 locked_folder_ids: Default::default(),
                 title: "Stale Preview".into(),
+                active_rules_count: 0,
+                is_all_enabled_rules: true,
+                prompt_bulk_apply: false,
                 report: Ok(Some(AutoFilingPreviewReport::default())),
             },
         }))));
@@ -2734,6 +3153,9 @@ mod tests {
                 rules: Ok(Vec::new()),
                 locked_folder_ids: Default::default(),
                 title: "Secret Preview".into(),
+                active_rules_count: 0,
+                is_all_enabled_rules: true,
+                prompt_bulk_apply: false,
                 report: Ok(Some(AutoFilingPreviewReport {
                     scanned_count: 1,
                     skipped_locked_folders: 0,
@@ -2789,6 +3211,147 @@ mod tests {
         assert_eq!(
             state.status_toast.as_deref(),
             Some("Auto-filing worker interrupted.")
+        );
+    }
+
+    #[test]
+    fn delete_safeguard_restore_bulk_apply_confirm_and_plain_language_formatting() {
+        let (_dir, lib) = test_library();
+        let rule = AutoFilingRule {
+            id: "r-safe".into(),
+            name: "Pixiv Art".into(),
+            enabled: true,
+            priority: 10,
+            match_mode: MatchMode::All,
+            conditions: vec![RuleCondition::DomainContains("pixiv.net".into())],
+            actions: vec![RuleAction::AddTags {
+                tags: vec!["pixiv".into()],
+            }],
+            stop_on_match: true,
+        };
+        save_rules(lib.data_dir(), std::slice::from_ref(&rule)).expect("save");
+
+        // 1. Plain-language formatting (zero P10 / ALL / ANY / ops jargon).
+        let meta = format_rule_meta(&rule);
+        assert_eq!(
+            meta,
+            "Priority 10 · Match all conditions · Stop after match"
+        );
+        assert!(!meta.contains("P10") && !meta.contains("ALL"));
+
+        let any_rule = AutoFilingRule {
+            match_mode: MatchMode::Any,
+            stop_on_match: false,
+            ..rule.clone()
+        };
+        assert_eq!(
+            format_rule_meta(&any_rule),
+            "Priority 10 · Match any condition"
+        );
+
+        let batch_summary = format_batch_summary(1, 3, 0);
+        assert_eq!(batch_summary, "Last run: 1 item filed (3 changes).");
+        assert!(!batch_summary.contains("ops"));
+        let batch_locked = format_batch_summary(2, 1, 1);
+        assert_eq!(
+            batch_locked,
+            "Last run: 2 items filed (1 change; 1 locked-folder skipped)."
+        );
+
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut state = DesktopState::from_library(Arc::clone(&lib), boot);
+        state.open_settings(crate::state::SettingsTab::AutoFiling);
+        assert_eq!(state.auto_filing.rules.len(), 1);
+
+        // 2. Delete safeguard: requesting delete does NOT erase immediately; confirm deletes and
+        //    offers one-click Restore back to disk.
+        state.auto_filing_request_delete_rule("r-safe");
+        assert_eq!(
+            state.auto_filing.pending_delete_rule_id.as_deref(),
+            Some("r-safe")
+        );
+        assert_eq!(state.auto_filing.rules.len(), 1);
+
+        state.auto_filing_cancel_delete_rule();
+        assert!(state.auto_filing.pending_delete_rule_id.is_none());
+        assert_eq!(state.auto_filing.rules.len(), 1);
+
+        state.auto_filing_request_delete_rule("r-safe");
+        state.auto_filing_confirm_delete_rule("r-safe");
+        assert!(state.auto_filing.rules.is_empty());
+        assert!(state.auto_filing.recently_deleted_rule.is_some());
+        assert!(load_rules(lib.data_dir()).unwrap().is_empty());
+
+        state.auto_filing_restore_deleted_rule();
+        assert_eq!(state.auto_filing.rules.len(), 1);
+        assert_eq!(state.auto_filing.rules[0].id, "r-safe");
+        assert!(state.auto_filing.recently_deleted_rule.is_none());
+        assert_eq!(load_rules(lib.data_dir()).unwrap().len(), 1);
+
+        // 3. Apply-to-Library preview/confirmation gate: requesting apply runs a preview first
+        //    without mutating the library, then waits for explicit confirmation.
+        state.auto_filing_request_apply_all();
+        assert!(state.auto_filing.busy_job.is_some());
+        wait_for_auto_filing_job(&mut state);
+        assert!(state.auto_filing.pending_bulk_apply_confirm);
+        assert!(
+            state.auto_filing.last_apply.is_none(),
+            "requesting Apply to Library must preview first without mutating"
+        );
+        assert_eq!(
+            state
+                .auto_filing
+                .preview
+                .as_ref()
+                .map(|p| p.report.matches.len()),
+            Some(1)
+        );
+
+        // Mount Settings -> Auto-Filing to verify plain-language UI, separated delete button, and
+        // scope confirmation banner.
+        let mut rt = rune::Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut rune::Cx<DesktopState>| {
+                crate::settings::settings_modal_view(s, &PhoenixTheme::for_mode(s.dark), cx)
+            },
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.5);
+        assert!(rt.find("set-af-apply-confirm-banner").is_some());
+        assert!(rt.find("set-af-apply-confirm-yes").is_some());
+        let toggle_pos = rt.find("set-af-toggle-0").expect("toggle");
+        let preview_pos = rt.find("set-af-preview-0").expect("preview");
+        let delete_pos = rt.find("set-af-delete-0").expect("delete");
+        assert!(
+            toggle_pos.0 < preview_pos.0 && preview_pos.0 < delete_pos.0,
+            "toggle and delete must be clearly separated by Preview/Edit controls"
+        );
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Priority 10 · Match all conditions · Stop after match")
+        );
+        assert!(!texts.iter().any(|t| t.contains("[P10")));
+
+        // Confirming applies transactionally.
+        rt.state.auto_filing_confirm_apply_all();
+        assert!(!rt.state.auto_filing.pending_bulk_apply_confirm);
+        wait_for_auto_filing_job(&mut rt.state);
+        let applied = rt
+            .state
+            .auto_filing
+            .last_apply
+            .as_ref()
+            .expect("confirmed apply must commit");
+        assert_eq!(applied.matched_items, 1);
+        assert!(
+            rt.state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("Filed 1 item") && !t.contains("ops"))
         );
     }
 }

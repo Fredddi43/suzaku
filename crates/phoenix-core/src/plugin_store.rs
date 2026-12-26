@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::atomic_fs::{self, WriteOptions};
 
@@ -69,6 +70,10 @@ const MAX_VERSION_LEN: usize = 64;
 const MAX_DESCRIPTION_LEN: usize = 4_000;
 const MAX_CAPABILITIES_PER_ENTRY: usize = 32;
 const MAX_PERMISSIONS_PER_ENTRY: usize = 64;
+/// Maximum number of arguments (including program name) accepted in an action's `command` array.
+pub const MAX_COMMAND_ARGS: usize = 64;
+/// Maximum byte length of any single program/argument string in an action's `command` array.
+pub const MAX_COMMAND_ARG_LEN: usize = 4_096;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -106,6 +111,256 @@ fn is_valid_slug(id: &str) -> bool {
 /// Returns `true` when `hash` is a 64-character ASCII hexadecimal SHA-256 digest.
 pub fn is_valid_sha256_hex(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Computes the lowercase 64-character hexadecimal SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Strictly verifies `bytes` against an optional declared `expected` SHA-256 hex digest.
+///
+/// - `None`: no digest declared; returns `Ok(())`.
+/// - `Some(raw)`: rejects empty, whitespace-only, or syntactically invalid digests, then compares
+///   case-insensitively against [`sha256_hex`].
+pub fn verify_sha256(expected: Option<&str>, bytes: &[u8], plugin_id: &str) -> Result<(), String> {
+    let Some(raw) = expected else {
+        return Ok(());
+    };
+    let trimmed = raw.trim();
+    if !is_valid_sha256_hex(trimmed) {
+        return Err(format!(
+            "plugin `{plugin_id}` sha256 must be a non-empty 64-character hex digest"
+        ));
+    }
+    let actual = sha256_hex(bytes);
+    if !actual.eq_ignore_ascii_case(trimmed) {
+        return Err(format!(
+            "sha256 mismatch for plugin `{plugin_id}`: expected {trimmed}, got {actual}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a host `actions[].command` array for safety and well-formedness.
+///
+/// An empty slice means the action does not invoke a host command and is accepted.
+/// Non-empty commands must have a non-empty program name without leading/trailing whitespace,
+/// control characters, NUL bytes, leading `-` flag prefixes, or `..` path traversal segments,
+/// and all arguments must be bounded and free of control characters / NUL bytes.
+pub fn validate_action_command(cmd: &[String]) -> Result<(), String> {
+    if cmd.is_empty() {
+        return Ok(());
+    }
+    if cmd.len() > MAX_COMMAND_ARGS {
+        return Err(format!(
+            "plugin action `command` exceeds maximum of {MAX_COMMAND_ARGS} arguments"
+        ));
+    }
+    let program = &cmd[0];
+    if program.trim().is_empty() || program != program.trim() {
+        return Err(
+            "plugin action `command` program must be non-empty without leading or trailing whitespace"
+                .to_string(),
+        );
+    }
+    if program.len() > MAX_COMMAND_ARG_LEN {
+        return Err(format!(
+            "plugin action `command` program exceeds {MAX_COMMAND_ARG_LEN} bytes"
+        ));
+    }
+    if program.starts_with('-') {
+        return Err("plugin action `command` program must not start with `-`".to_string());
+    }
+    if program.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(
+            "plugin action `command` program must not contain control or NUL characters"
+                .to_string(),
+        );
+    }
+    if program.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(
+            "plugin action `command` program must not contain `..` path traversal segments"
+                .to_string(),
+        );
+    }
+    for (idx, arg) in cmd.iter().enumerate().skip(1) {
+        if arg.len() > MAX_COMMAND_ARG_LEN {
+            return Err(format!(
+                "plugin action `command` argument {idx} exceeds {MAX_COMMAND_ARG_LEN} bytes"
+            ));
+        }
+        if arg.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err(format!(
+                "plugin action `command` argument {idx} must not contain control or NUL characters"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One host OS command action extracted from a verified plugin manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedHostCommand {
+    pub action_id: String,
+    pub action_label: String,
+    pub command: Vec<String>,
+}
+
+/// Verified capabilities and host commands extracted directly from a validated `plugin.json`
+/// manifest (never trusting self-reported catalog metadata alone).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedManifestSummary {
+    pub plugin_id: String,
+    pub name: String,
+    pub version: String,
+    pub capabilities: Vec<String>,
+    pub host_commands: Vec<VerifiedHostCommand>,
+    pub has_command_hook: bool,
+}
+
+/// Validates a `plugin.json` JSON object (capabilities, `theme_override`, `actions`, safe `.wasm`
+/// paths, safe host `command` arrays, and explicit `CommandHook` capability requirement whenever
+/// any action declares a non-empty `command`) and returns its [`VerifiedManifestSummary`].
+pub fn inspect_plugin_manifest_value(value: &Value) -> Result<VerifiedManifestSummary, String> {
+    let Some(obj) = value.as_object() else {
+        return Err("plugin manifest must be a JSON object".to_string());
+    };
+    let plugin_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let version = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let mut capabilities = Vec::new();
+    if let Some(caps_val) = obj.get("capabilities") {
+        let Some(caps) = caps_val.as_array() else {
+            return Err("plugin manifest `capabilities` must be an array".to_string());
+        };
+        if caps.len() > MAX_CAPABILITIES_PER_ENTRY {
+            return Err("plugin manifest declares too many capabilities".to_string());
+        }
+        for cap in caps {
+            let Some(cap_name) = cap.as_str() else {
+                return Err("plugin manifest capability entries must be strings".to_string());
+            };
+            if !KNOWN_PLUGIN_CAPABILITIES.contains(&cap_name) {
+                return Err(format!(
+                    "unknown plugin capability `{cap_name}` in manifest"
+                ));
+            }
+            if !capabilities.iter().any(|existing| existing == cap_name) {
+                capabilities.push(cap_name.to_string());
+            }
+        }
+    }
+    let has_command_hook_cap = capabilities.iter().any(|c| c == "CommandHook");
+
+    if let Some(theme_val) = obj.get("theme_override")
+        && !theme_val.is_null()
+    {
+        let Some(theme_obj) = theme_val.as_object() else {
+            return Err("plugin manifest `theme_override` must be an object".to_string());
+        };
+        for (k, v) in theme_obj {
+            if !v.is_null() && !v.is_string() {
+                return Err(format!(
+                    "plugin manifest `theme_override.{k}` must be a string or null"
+                ));
+            }
+        }
+    }
+
+    let mut host_commands = Vec::new();
+    if let Some(actions_val) = obj.get("actions") {
+        let Some(actions) = actions_val.as_array() else {
+            return Err("plugin manifest `actions` must be an array".to_string());
+        };
+        for act in actions {
+            let Some(act_obj) = act.as_object() else {
+                return Err("plugin manifest action entry must be an object".to_string());
+            };
+            for req_field in ["id", "label", "description"] {
+                if !act_obj
+                    .get(req_field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Err(format!(
+                        "plugin manifest action is missing non-empty string `{req_field}`"
+                    ));
+                }
+            }
+            let action_id = act_obj["id"].as_str().unwrap_or_default().to_string();
+            let action_label = act_obj["label"].as_str().unwrap_or_default().to_string();
+            if let Some(wasm_val) = act_obj.get("wasm")
+                && !wasm_val.is_null()
+            {
+                let Some(wasm_path) = wasm_val.as_str() else {
+                    return Err("plugin manifest action `wasm` must be a string".to_string());
+                };
+                if !is_safe_relative_plugin_path(wasm_path) {
+                    return Err(format!(
+                        "plugin manifest action `wasm` path `{wasm_path}` is not a safe relative path"
+                    ));
+                }
+            }
+            if let Some(cmd_val) = act_obj.get("command")
+                && !cmd_val.is_null()
+            {
+                let Some(cmd_arr) = cmd_val.as_array() else {
+                    return Err("plugin manifest action `command` must be an array".to_string());
+                };
+                let mut cmd = Vec::with_capacity(cmd_arr.len());
+                for item in cmd_arr {
+                    let Some(s) = item.as_str() else {
+                        return Err(
+                            "plugin manifest action `command` entries must be strings".to_string()
+                        );
+                    };
+                    cmd.push(s.to_string());
+                }
+                if !cmd.is_empty() {
+                    if !has_command_hook_cap {
+                        return Err(format!(
+                            "plugin manifest action `{action_id}` declares a host `command` but manifest does not declare the `CommandHook` capability"
+                        ));
+                    }
+                    validate_action_command(&cmd)?;
+                    host_commands.push(VerifiedHostCommand {
+                        action_id,
+                        action_label,
+                        command: cmd,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(VerifiedManifestSummary {
+        plugin_id,
+        name,
+        version,
+        has_command_hook: has_command_hook_cap || !host_commands.is_empty(),
+        capabilities,
+        host_commands,
+    })
 }
 
 /// Returns `true` when `raw` looks like an `https://` URL without control characters or whitespace.
@@ -372,6 +627,8 @@ impl StorePluginEntry {
                     self.id
                 ));
             }
+            inspect_plugin_manifest_value(manifest)
+                .map_err(|err| format!("plugin `{}` inline manifest invalid: {err}", self.id))?;
         }
         if let Some(ref hash) = self.sha256
             && !is_valid_sha256_hex(hash.trim())
@@ -449,85 +706,10 @@ pub fn prepare_plugin_manifest_json(
     ensure_str(&mut obj, "author", &entry.author)?;
     ensure_str(&mut obj, "description", &entry.description)?;
 
-    if let Some(caps_val) = obj.get("capabilities") {
-        let Some(caps) = caps_val.as_array() else {
-            return Err("plugin manifest `capabilities` must be an array".to_string());
-        };
-        if caps.len() > MAX_CAPABILITIES_PER_ENTRY {
-            return Err("plugin manifest declares too many capabilities".to_string());
-        }
-        for cap in caps {
-            let Some(name) = cap.as_str() else {
-                return Err("plugin manifest capability entries must be strings".to_string());
-            };
-            if !KNOWN_PLUGIN_CAPABILITIES.contains(&name) {
-                return Err(format!("unknown plugin capability `{name}` in manifest"));
-            }
-        }
-    }
+    let normalized = Value::Object(obj);
+    inspect_plugin_manifest_value(&normalized)?;
 
-    if let Some(theme_val) = obj.get("theme_override")
-        && !theme_val.is_null()
-    {
-        let Some(theme_obj) = theme_val.as_object() else {
-            return Err("plugin manifest `theme_override` must be an object".to_string());
-        };
-        for (k, v) in theme_obj {
-            if !v.is_null() && !v.is_string() {
-                return Err(format!(
-                    "plugin manifest `theme_override.{k}` must be a string or null"
-                ));
-            }
-        }
-    }
-
-    if let Some(actions_val) = obj.get("actions") {
-        let Some(actions) = actions_val.as_array() else {
-            return Err("plugin manifest `actions` must be an array".to_string());
-        };
-        for act in actions {
-            let Some(act_obj) = act.as_object() else {
-                return Err("plugin manifest action entry must be an object".to_string());
-            };
-            for req_field in ["id", "label", "description"] {
-                if !act_obj
-                    .get(req_field)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
-                {
-                    return Err(format!(
-                        "plugin manifest action is missing non-empty string `{req_field}`"
-                    ));
-                }
-            }
-            if let Some(wasm_val) = act_obj.get("wasm")
-                && !wasm_val.is_null()
-            {
-                let Some(wasm_path) = wasm_val.as_str() else {
-                    return Err("plugin manifest action `wasm` must be a string".to_string());
-                };
-                if !is_safe_relative_plugin_path(wasm_path) {
-                    return Err(format!(
-                        "plugin manifest action `wasm` path `{wasm_path}` is not a safe relative path"
-                    ));
-                }
-            }
-            if let Some(cmd_val) = act_obj.get("command")
-                && !cmd_val.is_null()
-            {
-                let Some(cmd_arr) = cmd_val.as_array() else {
-                    return Err("plugin manifest action `command` must be an array".to_string());
-                };
-                if !cmd_arr.iter().all(Value::is_string) {
-                    return Err(
-                        "plugin manifest action `command` entries must be strings".to_string()
-                    );
-                }
-            }
-        }
-    }
-
-    let pretty = serde_json::to_vec_pretty(&Value::Object(obj))
+    let pretty = serde_json::to_vec_pretty(&normalized)
         .map_err(|err| format!("failed to serialize plugin manifest: {err}"))?;
     if pretty.len() > MAX_MANIFEST_BYTES {
         return Err(format!(
@@ -1610,6 +1792,86 @@ mod tests {
         );
         assert!(cfg.remove_source("src-0").is_some());
         assert!(cfg.installed_sources.contains_key("kept-plugin"));
+    }
+
+    #[test]
+    fn manifest_command_hooks_require_command_hook_capability_and_safe_commands() {
+        let mut entry = sample_entry("host-helper", "1.0.0");
+        entry.manifest_url = None;
+
+        // Action declaring a host `command` without `CommandHook` in capabilities is rejected.
+        let missing_cap = json!({
+            "id": "host-helper",
+            "capabilities": ["ToolbarAction"],
+            "actions": [{
+                "id": "run",
+                "label": "Run",
+                "description": "Runs host script",
+                "command": ["python3", "hook.py"]
+            }]
+        });
+        let err = prepare_plugin_manifest_json(&entry, Some(missing_cap.clone())).unwrap_err();
+        assert!(err.contains("CommandHook"), "unexpected error: {err}");
+
+        // Inline manifest in catalog entry is rejected with the same rule.
+        entry.manifest = Some(missing_cap);
+        assert!(entry.validate().is_err());
+
+        // Malformed / unsafe commands are rejected even when CommandHook is declared.
+        for bad_cmd in [
+            vec!["".to_string()],
+            vec!["  python3".to_string()],
+            vec!["-flag".to_string()],
+            vec!["../bin/sh".to_string()],
+            vec!["python3".to_string(), "bad\0arg".to_string()],
+            vec!["python3".to_string(), "line1\nline2".to_string()],
+            vec!["arg".to_string(); MAX_COMMAND_ARGS + 1],
+        ] {
+            assert!(
+                validate_action_command(&bad_cmd).is_err(),
+                "expected invalid command to be rejected: {bad_cmd:?}"
+            );
+        }
+
+        // Valid manifest with CommandHook capability and safe command succeeds and reports summary.
+        let valid_manifest = json!({
+            "id": "host-helper",
+            "capabilities": ["CommandHook", "ToolbarAction"],
+            "actions": [{
+                "id": "run",
+                "label": "Run Helper",
+                "description": "Runs verified helper script",
+                "command": ["python3", "hook.py", "--mode", "fast"]
+            }]
+        });
+        entry.manifest = Some(valid_manifest.clone());
+        entry.validate().unwrap();
+        let bytes = prepare_plugin_manifest_json(&entry, None).unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        let summary = inspect_plugin_manifest_value(&parsed).unwrap();
+        assert!(summary.has_command_hook);
+        assert_eq!(summary.host_commands.len(), 1);
+        assert_eq!(
+            summary.host_commands[0].command,
+            vec!["python3", "hook.py", "--mode", "fast"]
+        );
+    }
+
+    #[test]
+    fn verify_sha256_strictly_rejects_empty_and_malformed_digests() {
+        let payload = br#"{"id":"demo"}"#;
+        let digest = sha256_hex(payload);
+
+        assert!(verify_sha256(None, payload, "demo").is_ok());
+        assert!(verify_sha256(Some(&digest), payload, "demo").is_ok());
+        assert!(verify_sha256(Some(&digest.to_uppercase()), payload, "demo").is_ok());
+
+        for bad in ["", "   ", "abc123", &"z".repeat(64), &"0".repeat(64)] {
+            assert!(
+                verify_sha256(Some(bad), payload, "demo").is_err(),
+                "expected sha256 `{bad}` to be rejected"
+            );
+        }
     }
 
     #[test]

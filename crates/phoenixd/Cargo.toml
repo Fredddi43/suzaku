@@ -12,7 +12,7 @@ name = "suzakud"
 path = "src/main.rs"
 
 [dependencies]
-phoenix-core.workspace = true
+phoenix-core = { workspace = true, features = ["plugin-store-fetch"] }
 phoenix-crash.workspace = true
 phoenix-protocol.workspace = true
 phoenix-db.workspace = true
