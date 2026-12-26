@@ -145,6 +145,27 @@ def collect(releases, required_tag=""):
     return list(versions.values()), links
 
 
+def render_readme(text, links):
+    """Update only direct installer links. Leave stable filenames and historical prose alone."""
+    for platform, filename in [
+        ("macos", r"Suzaku-\1-macos-arm64(?:-unnotarized)?\.dmg"),
+        ("ios", r"Suzaku-\1\.ipa"),
+        ("android", r"Suzaku-\1\.apk"),
+        ("chocolatey", r"suzaku\.\1\.nupkg"),
+    ]:
+        if platform not in links:
+            continue
+        url = links[platform]
+        asset = re.escape(RELEASES) + "/download/" + VERSION.pattern + "/" + filename
+        if not re.fullmatch(asset, url):
+            raise ValueError(f"Unexpected {platform} release asset")
+        link = r'(?:(?<=href=")|(?<=\]\())' + asset + r'(?=["\)])'
+        text, count = re.subn(link, url, text)
+        if not count:
+            raise ValueError(f"Missing README download for {platform}")
+    return text
+
+
 def render(site, versions, links):
     root_source = site / "altstore-source.json"
     source = json.loads(root_source.read_text(encoding="utf-8"))
@@ -161,6 +182,8 @@ def render(site, versions, links):
         html = html.replace(marker, f'data-release="{platform}" href="{url}"')
     if "-unnotarized.dmg" in links.get("macos", ""):
         html = html.replace("Apple Silicon · DMG", "Apple Silicon · Unnotarized DMG")
+    elif links.get("macos", "").endswith("-macos-arm64.dmg"):
+        html = html.replace("Apple Silicon · DMG", "Apple Silicon · Notarized DMG")
     page.write_text(html, encoding="utf-8")
 
 
@@ -168,9 +191,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("site", type=Path)
     parser.add_argument("--require-tag", default="")
+    parser.add_argument("--readme", type=Path, help="Refresh versioned README installer links")
     args = parser.parse_args()
     releases = public_releases()
     versions, links = collect(releases, args.require_tag)
     repositories(args.site, releases, args.require_tag)
     render(args.site, versions, links)
+    if args.readme:
+        text = args.readme.read_text(encoding="utf-8")
+        args.readme.write_text(render_readme(text, links), encoding="utf-8")
     print(f"Published source includes {len(versions)} iOS versions and {len(links)} direct downloads.")

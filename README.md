@@ -81,11 +81,11 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 </p>
 
 <p align="center">
-  <a href="https://fredddi43.github.io/suzaku/#linux"><img src="website/assets/install/linux.svg" width="158" alt="Linux downloads"></a>
-  <a href="https://fredddi43.github.io/suzaku/#flatpak"><img src="website/assets/install/flatpak.svg" width="158" alt="Install with Flatpak"></a>
-  <a href="https://fredddi43.github.io/suzaku/#apt"><img src="website/assets/install/apt.svg" width="158" alt="Install with APT"></a>
-  <a href="https://fredddi43.github.io/suzaku/#homebrew"><img src="website/assets/install/homebrew.svg" width="158" alt="Install with Homebrew"></a>
-  <a href="https://fredddi43.github.io/suzaku/#chocolatey"><img src="website/assets/install/chocolatey.svg" width="158" alt="Install with Chocolatey"></a>
+  <a href="docs/guides/getting-started.md#linux"><img src="website/assets/install/linux.svg" width="158" alt="Linux downloads"></a>
+  <a href="https://fredddi43.github.io/suzaku/suzaku.flatpakref"><img src="website/assets/install/flatpak.svg" width="158" alt="Install with Flatpak"></a>
+  <a href="https://fredddi43.github.io/suzaku/suzaku.sources"><img src="website/assets/install/apt.svg" width="158" alt="Install with APT"></a>
+  <a href="docs/guides/getting-started.md#homebrew"><img src="website/assets/install/homebrew.svg" width="158" alt="Install with Homebrew"></a>
+  <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/suzaku.0.1.1.nupkg"><img src="website/assets/install/chocolatey.svg" width="158" alt="Install with Chocolatey"></a>
 </p>
 
 [Installation instructions](docs/guides/getting-started.md#1-install) cover each package manager. On iPhone or iPad, you can also copy the [source URL](https://fredddi43.github.io/suzaku/altstore-source.json) into Feather, SideStore or AltStore Classic. On Android, add this repository to Obtainium or import the [configuration file](https://fredddi43.github.io/suzaku/obtainium-config.json).

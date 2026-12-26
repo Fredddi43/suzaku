@@ -98,6 +98,9 @@ test('only a published package can replace the all-platform fallback', () => {
   assert.equal(version.textContent, 'v1.2.3');
   assert.equal(version.parentElement.href, repo + '/releases/tag/v1.2.3');
   assert.ok(!all.hidden && !version.hidden);
+  file.getAttribute = () => url.replace('-unnotarized', '');
+  initDownload(doc, mac);
+  assert.match(detail.textContent, /Apple Silicon.*Notarized DMG/);
 });
 
 test('the Edge install links open the same published Clipper listing', () => {
@@ -163,11 +166,23 @@ test('Windows visitors can choose an MSI or the portable ZIP', () => {
   assert.match(html, /data-release="windows-portable"[^>]*>Windows portable ZIP/);
 });
 
-test('desktop badges link to unique installer panels and show the public installation commands', () => {
+test('desktop badges open the setup file or guide on GitHub and matching panels on Pages', () => {
+  const installers = {
+    linux: 'docs/guides/getting-started.md#linux',
+    homebrew: 'docs/guides/getting-started.md#homebrew',
+    flatpak: site + 'suzaku.flatpakref',
+    apt: site + 'suzaku.sources',
+  };
   for (const id of ['linux', 'homebrew', 'flatpak', 'chocolatey', 'apt']) {
     const svg = read('../assets/install/' + id + '.svg');
     assert.doesNotMatch(svg, /<script|<image|<foreignObject|href=/i);
-    assert.ok(readme.includes('href="' + site + '#' + id + '"><img src="website/assets/install/' + id + '.svg"'));
+    const target = readme.split('"><img src="website/assets/install/' + id + '.svg"')[0].split('<a href="').at(-1);
+    if (id === 'chocolatey') {
+      assert.ok(target.startsWith(repo + '/releases/download/'));
+      assert.match(target, /\/v(\d+\.\d+\.\d+)\/suzaku\.\1\.nupkg$/);
+    } else {
+      assert.equal(target, installers[id]);
+    }
     assert.ok(html.includes('href="#' + id + '"><img src="./assets/install/' + id + '.svg"'));
     assert.equal(html.split('id="' + id + '" class="package-panel"').length, 2);
   }

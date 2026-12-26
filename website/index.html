@@ -170,7 +170,7 @@
           <a aria-label="Download for Windows (x64 MSI)" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon windows" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-windows.svg#mark"/></svg>Windows</a>
           <a aria-label="Download for macOS (Apple Silicon DMG)" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon macos" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-macos.svg#mark"/></svg>macOS</a>
           <a aria-label="Download for Linux (x64 AppImage)" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon linux" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-linux.svg#mark"/></svg>Linux</a>
-          <a aria-label="App Store for iPhone and iPad (in review)" href="https://apps.apple.com/app/id6844010636"><svg class="platform-icon app-store" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-app-store.svg#mark"/></svg>App Store</a>
+          <a aria-label="App Store for iPhone and iPad (in review)" href="https://apps.apple.com/app/id6844010636"><svg class="platform-icon app-store" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-app-store.svg#mark"/></svg><span>App Store<small>In review</small></span></a>
           <a aria-label="Download for iPhone and iPad (IPA)" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon ios" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-ios.svg#mark"/></svg>iOS · IPA</a>
           <a aria-label="Download for Android (ARM64 APK)" data-release="android" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon android" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-android.svg#mark"/></svg>Android</a>
         </nav>
@@ -443,7 +443,7 @@ sudo apt install suzaku</code></pre>
 brew install --cask fredddi43/suzaku/suzaku</code></pre>
                 <button type="button" data-action="copy-package" aria-label="Copy Homebrew commands" hidden>Copy</button>
               </div>
-              <p class="package-note">If macOS blocks the first launch, review the app in System Settings → Privacy &amp; Security.</p>
+              <p class="package-note">Homebrew installs Suzaku.app and links the bundled command-line tools.</p>
             </article>
             <article id="chocolatey" class="package-panel" tabindex="-1">
               <h4>Chocolatey for Windows</h4>
@@ -459,7 +459,7 @@ brew install --cask fredddi43/suzaku/suzaku</code></pre>
         </section>
         <p class="section-sub download-trust">
           Direct desktop downloads update automatically. You can turn this off in Settings.
-          Windows builds are unsigned until SignPath Foundation approves the project.
+          Windows downloads are unsigned. We’re seeking code signing through SignPath Foundation.
         </p>
         <p class="downloads-footer">
           <a href="https://github.com/Fredddi43/suzaku/releases">All releases &amp; checksums ↗</a>

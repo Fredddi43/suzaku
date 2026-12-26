@@ -31,6 +31,38 @@ def fixture(version="0.1.0"):
 
 
 class PublicDownloads(unittest.TestCase):
+    def test_readme_keeps_both_button_rows_and_table_on_the_published_assets(self):
+        release, entry = fixture("1.2.3")
+        release["assets"][3]["name"] = "Suzaku-1.2.3-macos-arm64.dmg"
+        release["assets"].append({"name": "suzaku.1.2.3.nupkg", "state": "uploaded", "size": 4096})
+        with patch.object(site, "read_metadata", return_value=entry):
+            _, links = site.collect([release], "v1.2.3")
+        old = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        updated = site.render_readme(old, links)
+        for platform in ("macos", "ios", "android"):
+            self.assertEqual(updated.count(links[platform]), 3)
+        self.assertEqual(updated.count(links["chocolatey"]), 1)
+        self.assertNotIn("-unnotarized.dmg", updated)
+        self.assertIn("/latest/download/suzaku-windows-x86_64.msi", updated)
+        self.assertIn("https://apps.apple.com/app/id6844010636", updated)
+        self.assertEqual(site.render_readme(updated, links), updated)
+
+    def test_partial_release_only_replaces_exact_readme_links(self):
+        old = site.RELEASES + "/download/v0.1.0/Suzaku-0.1.0.apk"
+        new = site.RELEASES + "/download/v0.1.2/Suzaku-0.1.2.apk"
+        other = old + ".sig"
+        past = f"Previous release {old}. [Signature]({other}) [IPA]({old[:-3]}ipa)"
+        text = f'<a href="{old}">Android</a> [APK]({old}) {past}'
+        expected = f'<a href="{new}">Android</a> [APK]({new}) {past}'
+        self.assertEqual(site.render_readme(text, {"android": new}), expected)
+        self.assertEqual(site.render_readme(text, {}), text)
+        with self.assertRaisesRegex(ValueError, "Missing README"):
+            site.render_readme(past, {"android": new})
+        for bad in [new.replace("github.com", "example.org"), new.replace("v0.1.2", "v1.0.0"),
+                    new + "?other", new[:-3] + "ipa"]:
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "Unexpected"):
+                site.render_readme(text, {"android": bad})
+
     def test_package_repositories_do_not_replace_site_content_or_follow_links(self):
         with tempfile.TemporaryDirectory() as work:
             output = Path(work) / "site"

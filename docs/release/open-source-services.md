@@ -28,6 +28,8 @@ The `linux-packages` environment restricts `LINUX_REPOSITORY_SIGNING_KEY` to rel
 
 The [installation guide](../guides/getting-started.md#homebrew) uses the main repository as a Homebrew tap. The macOS release job tests the generated cask against the same disk image it uploads. After publication, a separate job checks the latest release version and DMG digest before updating `Casks/suzaku.rb` on `main`. This uses the repository's own workflow token.
 
+The release also dispatches GitHub Pages on `main`. The read-only build checks the published assets, renders the public installer links and updates the versioned DMG, IPA, APK and Chocolatey links in a copy of the README. A separate job commits only that file if the release is still the latest and the original README is unchanged. If a concurrent README edit prevents the update, run GitHub Pages from `main` with the latest public tag as `release_tag`.
+
 The Windows release job installs and removes the Chocolatey package on a fresh runner. The package embeds the verified MSI and checks its SHA-256 before installation. Download the `.nupkg` from the GitHub release and use it as a local package source.
 
 ## 1. SignPath Foundation for Windows

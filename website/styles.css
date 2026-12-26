@@ -872,6 +872,15 @@ html[data-page-theme="light"] .hero-ambient {
   color: var(--ink-2);
 }
 
+.hero-platforms small {
+  display: block;
+  text-align: center;
+  font-size: .72rem;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--ink-3);
+}
+
 .hero-platforms a:hover {
   color: var(--ink);
   text-decoration: underline;
@@ -3979,6 +3988,8 @@ html[data-motion-paused="true"] *::after {
 
   .hero-platforms a {
     flex-direction: column;
+    align-self: stretch;
+    justify-content: flex-start;
     gap: 4px;
     min-width: 44px;
     padding-inline: 1px;

@@ -74,8 +74,9 @@ export function initDownload(doc, device) {
   version.parentElement.href = `https://github.com/Fredddi43/suzaku/releases/tag/${release[1]}`;
   button.href = url;
   button.querySelector('[data-download-label]').textContent = key === 'ios' ? 'Download IPA' : `Download for ${name}`;
-  doc.getElementById('download-detail').textContent = url.endsWith('-unnotarized.dmg')
-    ? requirements.replace('DMG', 'Unnotarized DMG') : requirements;
+  const imageLabel = url.endsWith('-unnotarized.dmg') ? 'Unnotarized DMG' : 'Notarized DMG';
+  doc.getElementById('download-detail').textContent = key === 'macos'
+    ? requirements.replace('DMG', imageLabel) : requirements;
   doc.querySelector('[data-all-downloads]').hidden = false;
 }
 

@@ -22,7 +22,7 @@ brew tap fredddi43/suzaku https://github.com/Fredddi43/suzaku.git
 brew install --cask fredddi43/suzaku/suzaku
 ```
 
-Homebrew may ask you to trust the Suzaku cask. Check that the source is `github.com/Fredddi43/suzaku`. If macOS blocks the unnotarized download, review it in **System Settings → Privacy & Security**.
+Homebrew may ask you to trust the Suzaku cask. Check that the source is `github.com/Fredddi43/suzaku`. The original 0.1.0 and 0.1.1 disk images were unnotarized. Use the latest release and check the signing information in its release notes.
 
 The cask declares built-in updates. For a manual Homebrew upgrade, run `brew upgrade --cask --greedy fredddi43/suzaku/suzaku`. Remove it with `brew uninstall --cask fredddi43/suzaku/suzaku`.
 

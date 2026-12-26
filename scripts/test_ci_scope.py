@@ -54,6 +54,20 @@ class ScopeTests(unittest.TestCase):
 
 
 class HostedWorkflows(unittest.TestCase):
+    def test_readme_update_is_limited_to_the_current_release_on_main(self):
+        pages = (ROOT / ".github/workflows/pages.yml").read_text()
+        before, writer = pages.split("\n  update-readme:\n")
+        self.assertNotIn("contents: write", before)
+        self.assertIn("--readme README.md", before)
+        self.assertIn("needs: build", writer)
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", writer)
+        self.assertIn("inputs.release_tag != ''", writer)
+        self.assertIn("contents: write", writer)
+        self.assertNotIn("actions/checkout", writer)
+        self.assertIn('releases/latest" --jq .tag_name)" = "$RELEASE_TAG"', writer)
+        self.assertIn('contents/README.md?ref=$GITHUB_SHA', writer)
+        self.assertIn('-f "sha=$previous"', writer)
+
     def test_desktop_update_key_is_isolated_and_required_for_publication(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
         before, rest = release.split("  sign-desktop-updates:\n", 1)
