@@ -335,6 +335,9 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
     if "extensions" in targets:
         lines.append("- **Suzaku Clipper** · `suzaku-clipper-chrome.zip` for Chrome and Edge, "
                      "`suzaku-clipper-firefox.zip` for Firefox. The Firefox archive is unsigned.")
+    if "desktop" in targets:
+        lines += ["", "Desktop builds check GitHub daily and install verified updates on quit. "
+                  "Turn this off or check manually in **Settings → General → Software updates**."]
     lines += ["", "`SHA256SUMS.txt` has the checksum of every file.", ""]
     return "\n".join(lines)
 

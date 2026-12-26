@@ -112,6 +112,7 @@ mod theme;
 mod tray_app;
 mod undo;
 mod undo_journal;
+mod updates;
 mod video_scrub;
 mod view_options;
 mod viewer;
@@ -3936,6 +3937,7 @@ fn on_setup(state: &mut DesktopState, waker: Waker) {
         if mode == LaunchMode::Desktop {
             state.apply_loaded_prefs(crate::state::DesktopPreferences::load());
             state.prefs.save_if_missing();
+            updates::setup(state);
             state.refresh_wd3();
             plugins::setup_discovery(state, waker.clone());
             plugin_jobs::global().set_waker(waker.clone());
@@ -4270,7 +4272,8 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
         tx.wake_after(wait);
     }
     state.sync_tray_menu();
-    let installed = plugins::drain_plugin_install(state)
+    let installed = updates::poll(state, tx)
+        | plugins::drain_plugin_install(state)
         | plugins::drain_plugins_folder(state, tx)
         | plugin_store_ui::drain_job(state)
         | auto_filing_ui::drain_job(state)
@@ -4462,6 +4465,7 @@ fn main() {
     // Devices must not keep moving after the window is gone.
     funscript::shutdown();
     tray_app::remove_tray();
+    updates::install_on_exit();
     // Let a launch that arrived while quitting start the next process right away.
     rune::release_instance();
 }

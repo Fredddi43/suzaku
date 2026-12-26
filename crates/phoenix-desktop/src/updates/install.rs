@@ -1,0 +1,573 @@
+//! Install only after the desktop event loop has returned. Never unpack an archive over a library.
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tempfile::TempDir;
+
+use super::feed::version;
+use super::feed::{Manifest, Package};
+
+const INVALID: &str = "The update package does not match this installation.";
+const DISK: &str =
+    "Cannot update this installation. Check permissions or use the release download.";
+#[cfg(windows)]
+const BINARIES: [&str; 3] = ["suzakud.exe", "suzaku-cli.exe", "suzaku.exe"];
+#[cfg(not(windows))]
+const BINARIES: [&str; 3] = ["suzakud", "suzaku-cli", "suzaku"];
+
+const MSI: &str = "suzaku-windows-x86_64.msi";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Portable(PathBuf),
+    #[cfg(target_os = "macos")]
+    App(PathBuf),
+    #[cfg(windows)]
+    Msi {
+        per_user: bool,
+    },
+}
+
+impl Target {
+    fn current() -> Result<Self, &'static str> {
+        let exe = std::env::current_exe().map_err(|_| DISK)?;
+        let folder = exe.parent().ok_or(INVALID)?;
+        if !exe.ends_with(BINARIES[2]) {
+            return Err(INVALID);
+        }
+        #[cfg(windows)]
+        for (root, per_user) in [
+            (windows_registry::LOCAL_MACHINE, false),
+            (windows_registry::CURRENT_USER, true),
+        ] {
+            if let Ok(path) = root
+                .open(r"Software\Suzaku")
+                .and_then(|key| key.get_string("DesktopInstallDir"))
+                && let Ok(installed) = fs::canonicalize(path.trim_end_matches('\0'))
+                && fs::canonicalize(folder).is_ok_and(|p| p == installed)
+            {
+                return Ok(Self::Msi { per_user });
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if folder.ends_with("Contents/MacOS") {
+            let app = folder.ancestors().nth(2).ok_or(INVALID)?;
+            if app.extension().is_none_or(|ext| ext != "app") || app.starts_with("/Volumes") {
+                return Err("Move Suzaku to Applications before installing updates.");
+            }
+            return Ok(Self::App(app.to_owned()));
+        }
+        Ok(Self::Portable(folder.to_owned()))
+    }
+
+    fn asset(&self, _manifest: &Manifest) -> String {
+        match self {
+            #[cfg(windows)]
+            Self::Msi { .. } => MSI.into(),
+            #[cfg(windows)]
+            Self::Portable(_) => "suzaku-windows-x86_64.zip".into(),
+            #[cfg(target_os = "macos")]
+            Self::App(_) => {
+                let signed = format!("Suzaku-{}-macos-arm64.dmg", _manifest.version);
+                if _manifest.packages.contains_key(&signed) {
+                    signed
+                } else {
+                    format!("Suzaku-{}-macos-arm64-unnotarized.dmg", _manifest.version)
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Self::Portable(_) => "suzaku-macos-aarch64.tar.gz".into(),
+            #[cfg(not(any(windows, target_os = "macos")))]
+            Self::Portable(_) => "suzaku-linux-x86_64.tar.gz".into(),
+        }
+    }
+}
+
+pub(super) struct Pending {
+    pub version: String,
+    pub name: String,
+    package: Package,
+    target: Target,
+    folder: TempDir,
+}
+
+impl Pending {
+    pub fn new(manifest: &Manifest) -> Result<Self, &'static str> {
+        let target = Target::current()?;
+        let name = target.asset(manifest);
+        let package = manifest.packages.get(&name).ok_or(INVALID)?.clone();
+        match &target {
+            Target::Portable(dir) => {
+                validate_installed(dir).map_err(|_| DISK)?;
+                tempfile::tempdir_in(dir).map_err(|_| DISK)?;
+            }
+            #[cfg(target_os = "macos")]
+            Target::App(path) => {
+                tempfile::tempdir_in(path.parent().ok_or(DISK)?).map_err(|_| DISK)?;
+            }
+            #[cfg(windows)]
+            Target::Msi { .. } => {}
+        }
+        let root = crate::library::LiveLibrary::user_dir()
+            .ok_or(DISK)?
+            .join("updates");
+        fs::create_dir_all(&root).map_err(|_| DISK)?;
+        let folder = tempfile::Builder::new()
+            .prefix("download-")
+            .tempdir_in(root)
+            .map_err(|_| DISK)?;
+        Ok(Self {
+            version: manifest.version.clone(),
+            name,
+            package,
+            target,
+            folder,
+        })
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.folder.path().join(&self.name)
+    }
+
+    pub fn install(self) -> Result<(), &'static str> {
+        if Target::current()? != self.target {
+            return Err(INVALID);
+        }
+        let path = self.path();
+        self.package.verify_file(&path)?;
+        match &self.target {
+            Target::Portable(dir) => install_portable(dir, &path, &self.name).map_err(|_| DISK),
+            #[cfg(target_os = "macos")]
+            Target::App(app) => install_app(app, &path, self.folder.path()).map_err(|_| DISK),
+            #[cfg(windows)]
+            Target::Msi { per_user } => {
+                let system = std::env::var_os("SystemRoot").ok_or(DISK)?;
+                let mut cmd =
+                    std::process::Command::new(PathBuf::from(system).join("System32/msiexec.exe"));
+                cmd.arg("/i")
+                    .arg(&path)
+                    .args(["/passive", "/norestart", "ALLUSERS=2"]);
+                if *per_user {
+                    cmd.arg("MSIINSTALLPERUSER=1");
+                }
+                // The main process must exit before Windows Installer can update the running file.
+                let marker = if *per_user {
+                    "user.install"
+                } else {
+                    "machine.install"
+                };
+                fs::write(self.folder.path().join(marker), &self.version).map_err(|_| DISK)?;
+                cmd.spawn().map_err(|_| DISK)?;
+                let _ = self.folder.keep();
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A crash can leave a partial download. Windows Installer also consumes its package after
+/// we exit. Never follow a directory link, remove an unknown file, or trust a saved filepath.
+#[cfg(not(test))]
+pub(super) fn cleanup(root: &Path) -> bool {
+    #[cfg(windows)]
+    let scope = match Target::current() {
+        Ok(Target::Msi { per_user: true }) => Some("user.install"),
+        Ok(Target::Msi { per_user: false }) => Some("machine.install"),
+        Ok(Target::Portable(folder)) => {
+            cleanup_backups(&folder);
+            None
+        }
+        _ => None,
+    };
+    #[cfg(not(windows))]
+    let scope = None;
+    cleanup_downloads(
+        root,
+        scope,
+        super::VERSION,
+        Duration::from_secs(24 * 60 * 60),
+    )
+}
+
+fn subdirectories(root: &Path, prefix: &str) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(move |entry| {
+            (entry.file_name().to_str()?.starts_with(prefix) && entry.file_type().ok()?.is_dir())
+                .then(|| entry.path())
+        })
+}
+
+fn cleanup_downloads(root: &Path, scope: Option<&str>, current: &str, max_age: Duration) -> bool {
+    let mut failed = false;
+    for dir in subdirectories(root, "download-") {
+        let mut expired = dir
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if let Some(scope) = scope
+            && let Ok(expected) = fs::read_to_string(dir.join(scope))
+            && let (Ok(expected), Ok(actual)) = (version(&expected), version(current))
+        {
+            // Do not remove an installer during a prompt or a quick relaunch of the old app.
+            expired |= actual >= expected;
+            failed |= expired && actual < expected;
+        }
+        if !expired {
+            continue;
+        }
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let dmg = name.strip_prefix("Suzaku-").and_then(|n| {
+                n.strip_suffix("-macos-arm64.dmg")
+                    .or_else(|| n.strip_suffix("-macos-arm64-unnotarized.dmg"))
+            });
+            if matches!(
+                name,
+                MSI | "user.install"
+                    | "machine.install"
+                    | "suzaku-windows-x86_64.zip"
+                    | "suzaku-macos-aarch64.tar.gz"
+                    | "suzaku-linux-x86_64.tar.gz"
+            ) || dmg.is_some_and(|v| version(v).is_ok())
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let _ = fs::remove_dir(dir);
+    }
+    failed
+}
+
+/// Windows may keep the old executable mapped until process exit. A backup without
+/// the success marker might be the only working copy after a failed rollback.
+#[cfg(any(windows, test))]
+fn cleanup_backups(folder: &Path) {
+    for dir in subdirectories(folder, ".suzaku-backup-") {
+        let marker = dir.join("replaced");
+        if !marker.is_file() {
+            continue;
+        }
+        for name in BINARIES {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        if BINARIES.iter().all(|name| !dir.join(name).exists()) {
+            let _ = fs::remove_file(marker);
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+fn validate_installed(folder: &Path) -> io::Result<()> {
+    for binary in BINARIES {
+        if !folder.join(binary).symlink_metadata()?.is_file() {
+            return Err(io::Error::other(INVALID));
+        }
+    }
+    Ok(())
+}
+
+fn stage_file(input: impl Read, path: &Path) -> io::Result<()> {
+    const LIMIT: u64 = 512 * 1024 * 1024;
+    // create_new also rejects a second archive entry for the same executable.
+    let mut out = File::create_new(path)?;
+    let size = io::copy(&mut input.take(LIMIT + 1), &mut out)?;
+    if size == 0 || size > LIMIT {
+        return Err(io::Error::other(INVALID));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        out.set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
+    out.sync_all()
+}
+
+#[cfg(not(windows))]
+fn unpack(path: &Path, name: &str, staging: &Path) -> io::Result<()> {
+    let prefix = name
+        .strip_suffix(".tar.gz")
+        .ok_or_else(|| io::Error::other(INVALID))?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(File::open(path)?));
+    for entry in archive.entries()? {
+        let entry = entry?;
+        for binary in BINARIES {
+            if entry.path()?.as_ref() == Path::new(prefix).join(binary) {
+                if !entry.header().entry_type().is_file() {
+                    return Err(io::Error::other(INVALID));
+                }
+                stage_file(entry, &staging.join(binary))?;
+                break;
+            }
+        }
+    }
+    validate_installed(staging)
+}
+
+#[cfg(windows)]
+fn unpack(path: &Path, name: &str, staging: &Path) -> io::Result<()> {
+    let prefix = name
+        .strip_suffix(".zip")
+        .ok_or_else(|| io::Error::other(INVALID))?;
+    let mut zip = zip::ZipArchive::new(File::open(path)?)?;
+    for index in 0..zip.len() {
+        let file = zip.by_index(index)?;
+        for binary in BINARIES {
+            if file.name() == format!("{prefix}/{binary}") {
+                if !file.is_file() || file.is_symlink() {
+                    return Err(io::Error::other(INVALID));
+                }
+                stage_file(file, &staging.join(binary))?;
+                break;
+            }
+        }
+    }
+    validate_installed(staging)
+}
+
+fn install_portable(folder: &Path, package: &Path, name: &str) -> io::Result<()> {
+    validate_installed(folder)?;
+    let staging = tempfile::tempdir_in(folder)?;
+    unpack(package, name, staging.path())?;
+    replace(folder, staging.path(), &BINARIES)
+}
+
+/// Only replace the known programs. Keep backups on the same volume until every move succeeds.
+fn replace(folder: &Path, staging: &Path, names: &[&str]) -> io::Result<()> {
+    let backup = tempfile::Builder::new()
+        .prefix(".suzaku-backup-")
+        .tempdir_in(folder)?;
+    for (i, name) in names.iter().enumerate() {
+        let dest = folder.join(name);
+        let result = fs::rename(&dest, backup.path().join(name))
+            .and_then(|()| fs::rename(staging.join(name), &dest));
+        if let Err(err) = result {
+            for prior in names[..=i].iter().rev() {
+                let old = backup.path().join(prior);
+                if !old.exists() {
+                    continue;
+                }
+                let target = folder.join(prior);
+                if (target.exists() && fs::rename(&target, staging.join(prior)).is_err())
+                    || fs::rename(old, target).is_err()
+                {
+                    // A failed rollback must never discard the last working copy.
+                    let _ = backup.keep();
+                    return Err(io::Error::other(
+                        "Could not restore the original program files",
+                    ));
+                }
+            }
+            return Err(err);
+        }
+    }
+    #[cfg(windows)]
+    if names == BINARIES {
+        // Do not let TempDir remove the success marker while the old executable is locked.
+        let _ = File::create_new(backup.path().join("replaced"));
+        let _ = backup.keep();
+        cleanup_backups(folder);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn install_app(app: &Path, image: &Path, work: &Path) -> io::Result<()> {
+    use std::process::Command;
+    let parent = app.parent().ok_or_else(|| io::Error::other(INVALID))?;
+    let name = app
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other(INVALID))?;
+    let staging = tempfile::tempdir_in(parent)?;
+    let mount = work.join("mount");
+    fs::create_dir(&mount)?;
+    if !Command::new("/usr/bin/hdiutil")
+        .args(["attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint"])
+        .arg(&mount)
+        .arg(image)
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other(INVALID));
+    }
+    let staged = staging.path().join(name);
+    let copy = Command::new("/usr/bin/ditto")
+        .arg(mount.join("Suzaku.app"))
+        .arg(&staged)
+        .status();
+    let detached = Command::new("/usr/bin/hdiutil")
+        .args(["detach", "-quiet"])
+        .arg(&mount)
+        .status()?;
+    if !detached.success()
+        || !copy?.success()
+        || !Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&staged)
+            .status()?
+            .success()
+    {
+        return Err(io::Error::other(INVALID));
+    }
+    validate_installed(&staged.join("Contents/MacOS"))?;
+    replace(parent, staging.path(), &[name])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires SUZAKU_RELEASE_FIXTURE pointing to a complete signed release"]
+    fn signed_release_updates_a_disposable_portable_installation() {
+        let files = PathBuf::from(std::env::var_os("SUZAKU_RELEASE_FIXTURE").unwrap());
+        let release = super::super::feed::release_fixture(&files);
+        assert_eq!(release.packages.len(), 5);
+        for (name, package) in &release.packages {
+            assert_eq!(Path::new(name).file_name().unwrap(), name.as_str());
+            package.verify_file(&files.join(name)).unwrap();
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let name = Target::Portable(dir.to_owned()).asset(&release);
+        for binary in BINARIES {
+            fs::write(dir.join(binary), b"old").unwrap();
+        }
+        fs::write(dir.join("notes"), b"keep").unwrap();
+        install_portable(dir, &files.join(&name), &name).unwrap();
+        for binary in BINARIES {
+            assert!(dir.join(binary).metadata().unwrap().len() > 1024);
+        }
+        assert_eq!(fs::read(dir.join("notes")).unwrap(), b"keep");
+        assert!(!dir.join("README.md").exists());
+    }
+
+    #[test]
+    fn staged_installers_live_until_the_upgrade_completes_or_expires() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("download-msi");
+        fs::create_dir(&dir).unwrap();
+        let scope = Some("machine.install");
+        for (current, expire, failed) in [
+            ("0.1.0", Duration::MAX, false),
+            ("0.2.0", Duration::MAX, false),
+            ("0.1.0", Duration::ZERO, true),
+        ] {
+            fs::write(dir.join("machine.install"), "0.2.0").unwrap();
+            fs::write(dir.join(MSI), b"installer").unwrap();
+            fs::write(dir.join("unrelated"), b"keep").unwrap();
+            assert_eq!(cleanup_downloads(root, scope, current, expire), failed);
+            assert_eq!(dir.join(MSI).exists(), current == "0.1.0" && !failed);
+            assert!(dir.join("unrelated").is_file());
+        }
+    }
+
+    #[test]
+    fn only_explicitly_replaced_programs_can_be_cleaned_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join(".suzaku-backup-old");
+        fs::create_dir(&dir).unwrap();
+        for name in BINARIES {
+            fs::write(dir.join(name), b"old").unwrap();
+        }
+        cleanup_backups(root);
+        validate_installed(&dir).unwrap();
+        fs::write(dir.join("replaced"), b"").unwrap();
+        cleanup_backups(root);
+        assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_ignores_directory_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let actual = tmp.path().join("library");
+        fs::create_dir(&actual).unwrap();
+        fs::write(actual.join(MSI), b"keep").unwrap();
+        std::os::unix::fs::symlink(&actual, tmp.path().join("download-link")).unwrap();
+        cleanup_downloads(tmp.path(), None, "0.1.0", Duration::ZERO);
+        assert_eq!(fs::read(actual.join(MSI)).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn failure_partway_through_an_upgrade_restores_every_program_and_leaves_user_files_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir_in(root.path()).unwrap();
+        let names = ["desktop", "server", "cli"];
+        for name in names {
+            fs::write(root.path().join(name), b"old").unwrap();
+        }
+        fs::write(root.path().join("notes"), b"keep").unwrap();
+        for name in &names[..2] {
+            fs::write(stage.path().join(name), b"new").unwrap();
+        }
+        assert!(replace(root.path(), stage.path(), &names).is_err());
+        for name in names {
+            assert_eq!(fs::read(root.path().join(name)).unwrap(), b"old");
+        }
+        fs::write(stage.path().join("cli"), b"new").unwrap();
+        replace(root.path(), stage.path(), &names).unwrap();
+        for name in names {
+            assert_eq!(fs::read(root.path().join(name)).unwrap(), b"new");
+        }
+        assert_eq!(fs::read(root.path().join("notes")).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_updates_extract_only_the_expected_binaries_and_reject_incomplete_sets() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("app.tar.gz");
+        let install = root.path().join("programs");
+        fs::create_dir(&install).unwrap();
+        for binary in BINARIES {
+            fs::write(install.join(binary), b"old").unwrap();
+        }
+        for complete in [false, true] {
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+                File::create(&path).unwrap(),
+                flate2::Compression::fast(),
+            ));
+            for name in BINARIES
+                .into_iter()
+                .take(if complete { 3 } else { 2 })
+                .chain(["unrelated", "notes"])
+            {
+                let mut header = tar::Header::new_gnu();
+                header.set_mode(0o644);
+                header.set_size(3);
+                header.set_cksum();
+                tar.append_data(&mut header, format!("app/{name}"), b"new".as_slice())
+                    .unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+            assert_eq!(
+                install_portable(&install, &path, "app.tar.gz").is_ok(),
+                complete
+            );
+            for binary in BINARIES {
+                let file = install.join(binary);
+                assert_eq!(
+                    fs::read(&file).unwrap(),
+                    if complete { b"new" } else { b"old" }
+                );
+                if complete {
+                    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+                }
+            }
+            assert!(!install.join("notes").exists());
+            assert!(!install.join("unrelated").exists());
+        }
+    }
+}

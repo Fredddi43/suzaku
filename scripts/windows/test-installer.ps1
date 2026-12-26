@@ -47,8 +47,11 @@ function Test-SuzakuFiles([string]$Folder) {
 
 function Invoke-SuzakuInstaller([string]$Action, [string]$Package, [string]$Scope, [string]$Step) {
     $log = Join-Path $work "$Scope-$Step.log"
-    $arguments = @($Action, ('"{0}"' -f $Package), '/qn', '/norestart', '/l*v', ('"{0}"' -f $log))
+    # Exercise the same passive Windows Installer UI that the in-app updater requests.
+    $ui = if ($Step -eq 'upgrade') { '/passive' } else { '/qn' }
+    $arguments = @($Action, ('"{0}"' -f $Package), $ui, '/norestart', '/l*v', ('"{0}"' -f $log))
     if ($Scope -eq 'user') { $arguments += @('ALLUSERS=2', 'MSIINSTALLPERUSER=1') }
+    elseif ($Step -eq 'upgrade') { $arguments += 'ALLUSERS=2' }
     $process = Start-Process msiexec.exe -ArgumentList $arguments -Wait -PassThru
     if ($process.ExitCode -ne 0) {
         Select-String -Path $log -Pattern 'Return value 3|error [0-9]{4}' -Context 8,1 | Select-Object -First 4
@@ -63,9 +66,11 @@ $previous = Join-Path $work 'previous.msi'
 & "$PSScriptRoot/build-installer.ps1" -Version '0.0.0' -Payload $portable -Output $previous
 foreach ($scope in @('machine', 'user')) {
     if ($scope -eq 'machine') {
+        $registry = 'HKLM:\Software\Suzaku'
         $folder = Join-Path $env:ProgramFiles 'Suzaku'
         $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Suzaku.lnk'
     } else {
+        $registry = 'HKCU:\Software\Suzaku'
         $folder = Join-Path $env:LOCALAPPDATA 'Programs/Suzaku'
         $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Suzaku.lnk'
     }
@@ -74,6 +79,11 @@ foreach ($scope in @('machine', 'user')) {
     if (!(Test-Path "$folder/suzaku.exe")) { throw "Initial $scope install did not use $folder" }
     Invoke-SuzakuInstaller '/i' $msi $scope 'upgrade'
     Test-SuzakuFiles $folder
+    $installDir = Get-ItemPropertyValue -Path $registry -Name DesktopInstallDir
+    if ([IO.Path]::TrimEndingDirectorySeparator((Resolve-Path -LiteralPath $installDir).Path) -ne
+        [IO.Path]::TrimEndingDirectorySeparator((Resolve-Path -LiteralPath $folder).Path)) {
+        throw "Incorrect $scope updater registration"
+    }
     if (!(Test-Path $shortcut)) { throw "Missing Start menu shortcut at $shortcut" }
     # Removing an installed program must never remove unrelated user files.
     Set-Content -LiteralPath "$folder/keep-me.txt" -Value 'User data'
@@ -82,6 +92,9 @@ foreach ($scope in @('machine', 'user')) {
         if (Test-Path "$folder/$file") { throw "Uninstall left $file in $folder" }
     }
     if ((Test-Path $shortcut) -or !(Test-Path "$folder/keep-me.txt")) { throw "Unsafe $scope uninstall" }
+    if (Get-ItemPropertyValue -Path $registry -Name DesktopInstallDir -ErrorAction SilentlyContinue) {
+        throw "Uninstall left the $scope update registration"
+    }
     Remove-Item -LiteralPath "$folder/keep-me.txt"
     Write-Host "Verified $scope installation, upgrade, file metadata, Start menu shortcut and uninstall."
 }

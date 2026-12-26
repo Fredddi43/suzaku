@@ -85,6 +85,8 @@ Tap a badge above, then confirm your choice on the [downloads page](https://fred
 
 > **Pricing & open-source note:** Suzaku Desktop (Windows, macOS, Linux), Android, Chrome/Firefox/Edge extensions, **macOS Safari Clipper**, Feather/SideStore/AltStore Classic sideloads, and building from source are **100% free**. The iOS App Store build is a **$3.99 USD one-time purchase** (no subscription, no IAP, includes the iOS/iPadOS Safari Web Extension) that directly supports ongoing open-source development.
 
+**Desktop updates** are on by default in official downloads. Suzaku checks GitHub daily, verifies the signed release information and package checksum, and installs the update when you quit. Use **Settings → General → Software updates** to turn this off or check manually. [How updates work](docs/guides/getting-started.md#desktop-updates)
+
 > **Mobile companion note:** Suzaku Mobile pairs with Suzaku Desktop over your local network or private VPN/Tailscale via QR code and also includes a built-in demo library so you can explore the app before pairing.
 
 ---

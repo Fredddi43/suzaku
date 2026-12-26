@@ -329,7 +329,7 @@ pub const SETTINGS_INDEX: &[(SettingsTab, &str, &str)] = &[
          french portuguese russian italian library multiselect expand subfolders by default include subfolder items \
          descendant folder items browsing parent folder library path database items count \
          tray boot startup login minimized background eagle sync auto-sync another app import recent libraries switch \
-         adopt read-only",
+         adopt read-only software updates automatic updates check for updates version release notes",
     ),
     (
         SettingsTab::Appearance,
@@ -1578,6 +1578,7 @@ fn general_tab(state: &DesktopState, theme: &PhoenixTheme) -> El {
         )
         .children(library_storage_card(state, theme))
         .child(background_startup_card(state, theme))
+        .child(crate::updates::settings(state, theme))
         .child(library_access_card(state, theme))
         .children(crate::crash_reports::card(state, theme))
 }
@@ -3516,6 +3517,7 @@ mod tests {
             ("plugin", SettingsTab::Plugins),
             ("auto-filing", SettingsTab::AutoFiling),
             ("rules", SettingsTab::AutoFiling),
+            ("check for updates", SettingsTab::General),
         ] {
             assert!(settings_tab_matches(tab, query), "{query} → {tab:?}");
         }
@@ -3803,6 +3805,30 @@ mod tests {
         "set-keep-running",
         "set-eagle-auto-sync",
     ];
+
+    #[test]
+    fn updates_can_be_disabled_without_losing_the_manual_check_in_general() {
+        for size in [(1440.0, 900.0), (1280.0, 720.0)] {
+            let mut rt = modal_at(
+                DesktopState {
+                    settings_open: true,
+                    settings_tab: SettingsTab::General,
+                    ..DesktopState::default()
+                },
+                size,
+            );
+            assert!(rt.state.prefs.automatic_updates);
+            let [x, y, w, h] = reveal(&mut rt, "set-auto-update");
+            click_at(&mut rt, x + w * 0.5, y + h * 0.5);
+            assert!(!rt.state.prefs.automatic_updates);
+            let [x, _, width, _] = reveal(&mut rt, "set-check-update");
+            let [left, _, available, _] = rect_of(&rt, "settings-scroll");
+            assert!(x >= left - 0.5 && x + width <= left + available + 0.5);
+            let [x, y, w, h] = reveal(&mut rt, "set-auto-update");
+            click_at(&mut rt, x + w * 0.5, y + h * 0.5);
+            assert!(rt.state.prefs.automatic_updates && rt.state.settings_open);
+        }
+    }
 
     #[test]
     fn general_lists_background_startup_and_eagle_sync_controls_inside_the_modal() {

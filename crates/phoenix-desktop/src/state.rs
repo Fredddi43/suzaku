@@ -2182,6 +2182,7 @@ pub struct DesktopState {
     // ── Desktop Settings, Autocomplete, Breadcrumbs, Loupe, Plugins & Studio ────────────
     /// Persistent user settings (`<data_dir>/desktop_settings.json`).
     pub prefs: DesktopPreferences,
+    pub updates: crate::updates::Updates,
     /// Unified Settings modal (`Ctrl+,` or header/sidebar gear button).
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
@@ -2929,6 +2930,8 @@ pub struct DesktopPreferences {
     /// instead of quitting. Quit from the tray menu or `Ctrl+Q`.
     #[serde(default = "default_true")]
     pub keep_running_in_background: bool,
+    pub automatic_updates: bool,
+    pub last_update_check: i64,
     /// Keep an adopted Eagle library in sync automatically: a quiet catch-up sync on launch, on
     /// library switch and when Read-Only Mode ends, plus the live watcher that follows Eagle's
     /// changes while Suzaku runs. Off leaves only the manual "Sync from another app".
@@ -3232,6 +3235,8 @@ impl Default for DesktopPreferences {
             start_minimized: false,
             daemon_autostart_removed: None,
             keep_running_in_background: true,
+            automatic_updates: true,
+            last_update_check: 0,
             eagle_auto_sync: true,
             quick_tags: HashMap::new(),
             sidebar: Default::default(),
@@ -3948,6 +3953,7 @@ impl Default for DesktopState {
             task_busy: false,
             drop_hover: false,
             prefs: DesktopPreferences::default(),
+            updates: Default::default(),
             settings_open: false,
             settings_tab: SettingsTab::General,
             settings_language_open: false,

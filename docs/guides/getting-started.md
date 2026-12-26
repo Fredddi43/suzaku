@@ -8,11 +8,21 @@ Download the latest build for your platform from [GitHub Releases](https://githu
 
 - **macOS (Apple Silicon, 13+):** Open the `.dmg` and drag **Suzaku.app** into Applications.
 - On **Windows x64**, [verify the download](../release/code-signing-policy.md#verify-a-download) and open `suzaku-windows-x86_64.msi`. **Everyone on this PC** is the default and needs administrator access. Choose **Just me** to install without administrator access. Open Suzaku from the Start menu.
-  - To update, close Suzaku and its server, then run the new MSI with the same scope. To remove Suzaku, use **Settings → Apps → Installed apps → Suzaku → Uninstall**.
+  - To update manually, close Suzaku and its server, then run the new MSI with the same scope. To remove Suzaku, use **Settings → Apps → Installed apps → Suzaku → Uninstall**.
   - For a portable copy, extract `suzaku-windows-x86_64.zip` and run `suzaku.exe`. Keep `suzakud.exe` and `suzaku-cli.exe` alongside it. To remove the portable version, close both programs and delete the extracted program folder. Keep your library in a separate folder.
 - **Linux (x64):** Extract the `.tar.gz` (`suzaku`, `suzakud`, and `suzaku-cli` in the same folder).
 
 For optimal video thumbnailing and metadata probing, ensure `ffmpeg` and `ffprobe` are available on your `PATH`.
+
+### Desktop updates
+
+Official desktop downloads check GitHub for a stable release once a day while Suzaku is running. In **Settings → General → Software updates**, switch off **Automatic updates** to stop background checks and cancel any pending installation. **Check for updates** still works. When an update is available, select **Download update** to install it on quit or **View release notes** to read about the changes.
+
+Suzaku verifies the release signature and checks the package against its signed size and SHA-256 digest. It installs only a newer version. Choose **Quit** to finish the update. Closing the window to the tray leaves Suzaku running. You can cancel a queued update before quitting.
+
+- The Windows installer keeps the same scope. Windows may ask for administrator approval for **Everyone on this PC**.
+- Portable installs need a writable folder with all three programs together. On macOS, move the app out of the disk image first.
+- Builds from source offer manual checks. Update them with the same method you used to install them.
 
 ## 2. Create a Library or Adopt an Existing Eagle `.library`
 

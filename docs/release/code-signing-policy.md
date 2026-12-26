@@ -26,11 +26,13 @@ Everyone with a role must use multi-factor authentication on both GitHub and Sig
 
 ## Privacy policy
 
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+Suzaku requires no account and has no usage analytics. The [privacy policy](https://fredddi43.github.io/suzaku/privacy.html) covers the app and website.
 
-Suzaku has no account, telemetry, analytics or automatic update check. Your library stays on your computer, and nothing about you or your library is sent to the Suzaku project.
+Official desktop downloads check GitHub daily for newer releases and download available updates by default. You can switch off **Automatic updates** under **Settings → General → Software updates** and check manually. [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) receives the IP address, a common updater user agent and the requested file path, which can identify the package and version. Checks send no library data or unique device ID.
 
-The desktop app and its background server talk to each other on your own computer. They contact other systems only for something you set up or start:
+Suzaku checks the update manifest's Ed25519 signature and verifies the selected package's size and SHA-256 digest before installing on quit. Windows Authenticode separately identifies the publisher to Windows. Until SignPath approves the project, Windows may show an unknown publisher warning even for an update verified by Suzaku.
+
+The desktop app and its background server talk to each other on your computer. Other connections depend on the features you use.
 
 | When you… | Suzaku contacts… |
 | --- | --- |

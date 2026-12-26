@@ -6,6 +6,18 @@ This guide documents the free open-source services configured (or planned) for *
 
 ---
 
+## Desktop update signing
+
+The desktop release workflow sets `SUZAKU_OFFICIAL_DESKTOP_BUILD=1`. Official downloads check for updates by default. Source builds check only on request and leave installation to the user or package manager.
+
+For a release tag, a separate job verifies the assembled checksums and signs a manifest covering the app ID, stable version and the names, sizes and SHA-256 digests of the five desktop packages. Publication requires a valid signing key. The signed envelope `suzaku-update.json` is itself listed in `SHA256SUMS.txt`. Desktop clients use GitHub's latest stable release and validate the envelope before selecting a package.
+
+- The GitHub environment `desktop-updates` is restricted to `v*` tags. Its only secret is `DESKTOP_UPDATE_PRIVATE_KEY`, a PEM-encoded Ed25519 private key. The signing job compares the matching public key with [the pinned public key](../../scripts/desktop-update-public.key). Only the signing step receives the secret. Dry runs never use it.
+- Keep the same key for future releases. To rotate it, first ship clients that trust the new public key using a release signed with the existing key. Losing the old key requires older clients to reinstall manually.
+- Update signing is independent of Windows Authenticode and Apple notarization. A platform signature cannot replace the update signature.
+
+To test a published desktop release, download the five desktop packages and `suzaku-update.json` into an empty folder. Set `SUZAKU_RELEASE_FIXTURE` to that folder's absolute path and run `cargo test --locked -p phoenix-desktop --bin suzaku signed_release_updates_a_disposable_portable_installation -- --ignored`. The test verifies the signed package list and all five files, then updates a temporary portable installation for the current platform.
+
 ## 1. SignPath Foundation for Windows
 
 Suzaku ships an x64 MSI and a portable ZIP. Both packages are unsigned pending approval. The public [code signing policy](code-signing-policy.md) describes what the project will sign, who can approve requests and how to verify each download.

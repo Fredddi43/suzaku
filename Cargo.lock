@@ -3854,6 +3854,7 @@ dependencies = [
  "qrcode",
  "rayon",
  "reqwest",
+ "ring",
  "roaring",
  "rune",
  "rune-kit",

@@ -36,6 +36,8 @@
             <File Id="CliExe" Source="$(var.Payload)\suzaku-cli.exe" KeyPath="yes" />
           </Component>
           <Component Id="Docs" Win64="yes" Guid="FF6982D0-5A3A-49E8-9910-6AC6C9F0CD83">
+            <RegistryValue Root="HKMU" Key="Software\Suzaku" Name="DesktopInstallDir"
+                           Type="string" Value="[INSTALLFOLDER]" />
             <File Id="Readme" Source="$(var.Payload)\README.md" KeyPath="yes" />
             <File Id="License" Source="$(var.Payload)\LICENSE" />
           </Component>
@@ -69,7 +71,7 @@
           </RadioButtonGroup>
         </Control>
         <Control Id="Hint" Type="Text" X="20" Y="152" Width="330" Height="30"
-                 Text="Setup adds Suzaku to the Start menu. To update an existing installation, choose the same option you used last time." />
+                 Text="Suzaku checks GitHub daily and installs updates when you quit. Turn this off in Settings > General > Software updates." />
         <Control Id="BottomRule" Type="Line" X="0" Y="190" Width="370" Height="0" />
         <Control Id="Install" Type="PushButton" X="204" Y="198" Width="71" Height="19" Default="yes" Text="&amp;Install">
           <Publish Property="ALLUSERS" Value="2" Order="1">1</Publish>
