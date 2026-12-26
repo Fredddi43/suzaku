@@ -180,7 +180,8 @@ const LOCAL_DESKTOP_PATHS: [&str; 15] = [
 ];
 
 /// Routes that require the bearer token whenever one is configured.
-const AUTH_REQUIRED_PATHS: [&str; 15] = [
+const AUTH_REQUIRED_PATHS: [&str; 16] = [
+    "/api/item/infos",
     "/api/item/similar",
     "/api/item/scrubPreview",
     "/api/changeset/status",
@@ -373,6 +374,10 @@ pub fn build_router_with_options(state: DaemonState, options: RouterOptions) -> 
         .route("/api/folder/lock", post(folder_api::folder_lock))
         .route("/api/item/list", get(api::item_list))
         .route("/api/item/info", get(api::item_info))
+        .route(
+            "/api/item/infos",
+            post(api::item_infos).layer(DefaultBodyLimit::max(api::MAX_BATCH_INFO_BODY_BYTES)),
+        )
         .route("/api/item/thumbnail", get(api::item_thumbnail))
         .route("/api/item/scrubPreview", get(video_frame::scrub_preview))
         .route("/api/item/captureFrame", post(video_frame::capture_frame))

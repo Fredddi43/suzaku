@@ -85,8 +85,6 @@ export const RAIL_GAP_CLUSTER = 12;
 export const RAIL_GAP_SEARCH = 10;
 /** Minimum free space between the top group and the bottom group. */
 export const RAIL_GAP_GROUPS_MIN = 16;
-/** Preferred gap when bottom-packing the top group above the nav group for thumb reach. */
-export const RAIL_GAP_GROUPS_PACKED = 24;
 /** Rail content keeps this far from the bottom inset line. */
 export const RAIL_EDGE_MARGIN = 8;
 

@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { PhoenixClient } from "../src/ui/api.ts";
 import {
   BOARD_NOTE_ITEM_ID,
+  DEFAULT_CULL_MARGIN_PT,
   MAX_BOARD_NAME_CHARS,
   MAX_BOARD_NOTE_CHARS,
   MAX_COORD_ABS,
@@ -20,10 +21,12 @@ import {
   boardCacheKey,
   bringItemToFront,
   createEmptyBoard,
+  cullBoardItems,
   demoBoards,
   fitAllViewport,
   focalZoom,
   isBoardItemCurrentlyLocked,
+  isBoardItemInBounds,
   isBoardItemProtectedForCache,
   isStickyNoteItem,
   loadCachedBoards,
@@ -60,6 +63,7 @@ import {
   toggleBoardItemGrayscale,
   updateBoardItemNote,
   upsertCachedBoard,
+  visibleWorldBounds,
   worldToScreen,
 } from "../src/ui/boards.ts";
 import { SuzakuApiError } from "../src/ui/protocol.ts";
@@ -763,10 +767,116 @@ test("moodboard navigation, Viewer, ActionDrawer, store lifecycle, and canvas gu
   assert.match(boardsScreen, /pinchFocusToCanvasPoint/);
   assert.match(boardsScreen, /PanGestureRecognizer/);
   assert.match(boardsScreen, /fitAllViewport/);
+  assert.match(boardsScreen, /cullBoardItems/);
+  assert.match(boardsScreen, /const BoardCanvasCard = memo\(/);
+  assert.match(boardsScreen, /const BoardCardContent = memo\(/);
   assert.match(boardsScreen, /openViewer/);
   assert.match(boardsScreen, /fullResolution=\{false\}/);
   assert.match(boardsScreen, /store\.isItemLocked/);
+  // Card removal button uses clear non-destructive "Remove from Board" label & neutral styling (not red "Delete")
+  const removeBlockMatch = boardsScreen.match(
+    /label=\{t\("boards\.remove_from_board"\)\}[\s\S]*?<\/Tap>/,
+  );
+  assert.ok(removeBlockMatch, "expected card removal button in BoardsScreen");
+  assert.match(removeBlockMatch[0], /\{t\("boards\.remove_from_board"\)\}/);
+  assert.doesNotMatch(removeBlockMatch[0], /common\.delete/);
+  assert.doesNotMatch(removeBlockMatch[0], /palette\.danger/);
+  assert.doesNotMatch(removeBlockMatch[0], /name="trash"/);
   assert.match(storeSrc, /isBoardItemProtectedForDisk/);
   assert.match(storeSrc, /if \(removed\?\.serverUrl\) purgeCachedBoards\(removed\.serverUrl\)/);
   assert.match(storeSrc, /latchIfReadOnlyResult/);
+});
+
+test("viewport culling computes world bounds across pan/zoom states and retains selected or dragging cards", () => {
+  const canvas = { width: 400, height: 600 };
+
+  // Default zoom = 1.0 with default screen-space overscan margin
+  const baseBounds = visibleWorldBounds({ x: 0, y: 0, zoom: 1 }, canvas);
+  assert.deepEqual(baseBounds, {
+    minX: -DEFAULT_CULL_MARGIN_PT,
+    minY: -DEFAULT_CULL_MARGIN_PT,
+    maxX: 400 + DEFAULT_CULL_MARGIN_PT,
+    maxY: 600 + DEFAULT_CULL_MARGIN_PT,
+  });
+
+  // Zoomed in (2x): world-space visible span and overscan shrink by 2x
+  const zoomedIn = visibleWorldBounds({ x: 100, y: -50, zoom: 2 }, canvas, 100);
+  assert.deepEqual(zoomedIn, {
+    minX: 50,
+    minY: -100,
+    maxX: 350,
+    maxY: 300,
+  });
+
+  // Zoomed out (0.25x): world-space visible span and overscan expand by 4x
+  const zoomedOut = visibleWorldBounds({ x: -200, y: 100, zoom: 0.25 }, canvas, 100);
+  assert.deepEqual(zoomedOut, {
+    minX: -600,
+    minY: -300,
+    maxX: 1800,
+    maxY: 2900,
+  });
+
+  // Edge / corner intersection checks with zero margin
+  const exact = visibleWorldBounds({ x: 0, y: 0, zoom: 1 }, canvas, 0);
+  assert.equal(isBoardItemInBounds({ x: -200, y: 0, width: 200, height: 100 }, exact), true); // touches left edge
+  assert.equal(isBoardItemInBounds({ x: -201, y: 0, width: 200, height: 100 }, exact), false); // strictly left
+  assert.equal(isBoardItemInBounds({ x: 401, y: 0, width: 100, height: 100 }, exact), false); // strictly right
+  assert.equal(isBoardItemInBounds({ x: 0, y: -101, width: 100, height: 100 }, exact), false); // strictly above
+  assert.equal(isBoardItemInBounds({ x: 0, y: 601, width: 100, height: 100 }, exact), false); // strictly below
+  assert.equal(isBoardItemInBounds({ x: -500, y: -500, width: 2000, height: 2000 }, exact), true); // spans viewport
+
+  // 500-card grid laid out across world space: culling mounts only a small visible window
+  const placements = Array.from({ length: 500 }, (_, i) => {
+    const col = i % 25;
+    const row = Math.floor(i / 25);
+    return {
+      id: `bi-${i}`,
+      item_id: `ITEM-${i}`,
+      x: col * 300,
+      y: row * 300,
+      width: 240,
+      height: 240,
+      z_index: i + 1,
+      flip_h: false,
+      grayscale: false,
+      rotation_deg: 0,
+      opacity: 1,
+    };
+  });
+
+  const nearOrigin = cullBoardItems(placements, { x: 0, y: 0, zoom: 1 }, canvas, { marginPt: 160 });
+  assert.ok(nearOrigin.length > 0 && nearOrigin.length < 30, `expected small culled set, got ${nearOrigin.length}`);
+  assert.equal(nearOrigin[0].id, "bi-0");
+  // Preserves ascending z_index order
+  for (let i = 1; i < nearOrigin.length; i += 1) {
+    assert.ok(nearOrigin[i].z_index > nearOrigin[i - 1].z_index);
+  }
+
+  // Panning far across the canvas shifts the culled subset to cards near the panned region
+  const panned = cullBoardItems(placements, { x: 3000, y: 2400, zoom: 1 }, canvas, { marginPt: 100 });
+  assert.ok(panned.length > 0 && panned.length < 30);
+  assert.equal(panned.some((p) => p.id === "bi-0"), false);
+  assert.equal(panned.some((p) => p.x === 3000 && p.y === 2400), true);
+
+  // Zooming in reduces visible count; zooming out increases it
+  const tight = cullBoardItems(placements, { x: 3000, y: 2400, zoom: 2.5 }, canvas, { marginPt: 100 });
+  const wide = cullBoardItems(placements, { x: 3000, y: 2400, zoom: 0.25 }, canvas, { marginPt: 100 });
+  assert.ok(tight.length <= panned.length);
+  assert.ok(wide.length > panned.length);
+
+  // Selected and actively dragging cards stay mounted even when scrolled completely offscreen
+  const farOffscreenSelected = "bi-499";
+  const farOffscreenDragging = "bi-0";
+  const kept = cullBoardItems(placements, { x: 3000, y: 2400, zoom: 1 }, canvas, {
+    marginPt: 100,
+    keepIds: [farOffscreenSelected, farOffscreenDragging, null, undefined],
+  });
+  assert.equal(kept.some((p) => p.id === farOffscreenSelected), true);
+  assert.equal(kept.some((p) => p.id === farOffscreenDragging), true);
+  assert.equal(kept[0].id, farOffscreenDragging);
+  assert.equal(kept[kept.length - 1].id, farOffscreenSelected);
+
+  // Empty list short-circuits cleanly
+  assert.deepEqual(cullBoardItems([], { x: 0, y: 0, zoom: 1 }, canvas), []);
 });

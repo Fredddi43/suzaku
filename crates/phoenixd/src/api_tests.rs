@@ -9683,6 +9683,185 @@ async fn concurrent_svg_thumbnail_requests_coalesce_via_single_flight() {
     assert_eq!(state.svg_thumb_flight.in_flight_count(), 0);
 }
 
+#[tokio::test]
+async fn item_infos_batches_dedups_enforces_cap_auth_and_locked_folder_isolation() {
+    use argon2::password_hash::{PasswordHasher as _, SaltString};
+
+    let data = tempfile::tempdir().expect("data dir");
+    let control =
+        std::sync::Arc::new(ServerControl::new(data.path(), 47121, true).expect("control"));
+    let token_a = control.mobile_token();
+
+    let state = DaemonState::open_in_memory().expect("open state");
+    seed_folder(&state, 1, None, "Public", None);
+    seed_folder(&state, 2, None, "Vault", None);
+    seed_item(
+        &state,
+        1,
+        "PUBITEM0001",
+        "alpha",
+        "png",
+        &["study"],
+        &[FolderId(1)],
+    );
+    seed_item(&state, 2, "PUBITEM0002", "beta", "jpg", &[], &[FolderId(1)]);
+    seed_item(
+        &state,
+        3,
+        "VAULTITEM03",
+        "secret",
+        "png",
+        &[],
+        &[FolderId(2)],
+    );
+    let salt = SaltString::from_b64("c2FsdHlzYWx0eXNhbHQ").expect("salt");
+    let params = argon2::Params::new(1024, 1, 1, None).expect("argon2 params");
+    let phc = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+        .hash_password(b"vault-pass", &salt)
+        .expect("hash password")
+        .to_string();
+    sql(
+        &state,
+        &format!(
+            "UPDATE folders SET eagle_extra_json = '{{\"password\":\"{phc}\"}}' WHERE id = 2;"
+        ),
+    );
+
+    let router = build_router_with_options(
+        state.clone(),
+        RouterOptions {
+            bearer_token: Some("rpc-token".to_string()),
+            extra_bearer_tokens: Vec::new(),
+            allow_non_loopback_host: true,
+            disable_browser_extensions: false,
+            server: Some(control.clone()),
+            listen_addr: Some(SocketAddr::from(([0, 0, 0, 0], 47121))),
+        },
+    );
+    let addr = spawn_router(router).await;
+    let client = reqwest::Client::new();
+
+    // 1. Unauthenticated caller is rejected with 401.
+    let unauth = client
+        .post(rpc_url(addr, "/api/item/infos"))
+        .json(&json!({ "ids": ["PUBITEM0001"] }))
+        .send()
+        .await
+        .expect("unauth item infos");
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Pair Device A and Device B so we can verify per-session unlock isolation.
+    let resp = client
+        .get(rpc_url(addr, "/api/library/info"))
+        .bearer_auth(&token_a)
+        .header("X-Suzaku-Device-Name", "Device A")
+        .send()
+        .await
+        .expect("pair A");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (st, _) = get_authed_json(addr, "/api/server/pairing", "rpc-token").await;
+    assert_eq!(st, StatusCode::OK);
+    let token_b = control.mobile_token();
+    let resp = client
+        .get(rpc_url(addr, "/api/library/info"))
+        .bearer_auth(&token_b)
+        .header("X-Suzaku-Device-Name", "Device B")
+        .send()
+        .await
+        .expect("pair B");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 3. Batch lookup deduplicates raw IDs and Eagle/numeric aliases, omits missing & locked items.
+    let resp = client
+        .post(rpc_url(addr, "/api/item/infos"))
+        .bearer_auth(&token_a)
+        .json(&json!({
+            "ids": ["PUBITEM0002", "VAULTITEM03", "MISSING999", "PUBITEM0001", "PUBITEM0002", 1]
+        }))
+        .send()
+        .await
+        .expect("batch lookup locked");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.expect("parse batch body");
+    assert_eq!(ids_of(&body["data"]), ["PUBITEM0002", "PUBITEM0001"]);
+
+    // 4. Empty ids array returns empty array.
+    let resp = client
+        .post(rpc_url(addr, "/api/item/infos"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "ids": [] }))
+        .send()
+        .await
+        .expect("empty batch lookup");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.expect("parse empty body");
+    assert_eq!(body["data"], json!([]));
+
+    // 5. Cap enforcement: > MAX_BATCH_INFO_ITEMS (64) returns 400 Bad Request.
+    let too_many: Vec<String> = (0..=crate::api::MAX_BATCH_INFO_ITEMS)
+        .map(|i| format!("ID{i}"))
+        .collect();
+    let resp = client
+        .post(rpc_url(addr, "/api/item/infos"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "ids": too_many }))
+        .send()
+        .await
+        .expect("over cap");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Invalid payloads return 400 Bad Request.
+    let resp = client
+        .post(rpc_url(addr, "/api/item/infos"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "ids": "not-an-array" }))
+        .send()
+        .await
+        .expect("non-array ids");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp = client
+        .post(rpc_url(addr, "/api/item/infos"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "ids": [true] }))
+        .send()
+        .await
+        .expect("invalid id element");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 7. Unlock folder 2 ONLY for Device A: Device A sees VAULTITEM03, Device B still does NOT.
+    let unlock = client
+        .post(rpc_url(addr, "/api/folder/unlock"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "folderId": "2", "password": "vault-pass" }))
+        .send()
+        .await
+        .expect("unlock vault for A");
+    assert_eq!(unlock.status(), StatusCode::OK);
+
+    let resp_a = client
+        .post(rpc_url(addr, "/api/item/infos"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "ids": ["PUBITEM0001", "VAULTITEM03"] }))
+        .send()
+        .await
+        .expect("device A after unlock");
+    assert_eq!(resp_a.status(), StatusCode::OK);
+    let body_a: Value = resp_a.json().await.expect("parse A");
+    assert_eq!(ids_of(&body_a["data"]), ["PUBITEM0001", "VAULTITEM03"]);
+
+    let resp_b = client
+        .post(rpc_url(addr, "/api/item/infos"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "ids": ["PUBITEM0001", "VAULTITEM03"] }))
+        .send()
+        .await
+        .expect("device B stays isolated");
+    assert_eq!(resp_b.status(), StatusCode::OK);
+    let body_b: Value = resp_b.json().await.expect("parse B");
+    assert_eq!(ids_of(&body_b["data"]), ["PUBITEM0001"]);
+}
+
 #[path = "library_api_tests.rs"]
 mod library_api;
 #[path = "rules_api_tests.rs"]

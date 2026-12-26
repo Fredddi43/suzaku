@@ -3,7 +3,7 @@
 // zoom, card drag-to-reposition, sticky notes & card captions, z-order bring-to-front, auto-arrange
 // grid, tapping image cards to open in Viewer, locked-item safety, and Read-Only Mode (423) guards.
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   GestureRecognizerState,
   PanGestureRecognizer,
@@ -23,6 +23,7 @@ import {
   bringItemToFront,
   clampBoardCoord,
   createEmptyBoard,
+  cullBoardItems,
   fitAllViewport,
   focalZoom,
   isStickyNoteItem,
@@ -76,64 +77,27 @@ export interface BoardsBodyProps {
 const CANVAS_TOOLBAR_HEIGHT = 52;
 const MIN_CARD_SCREEN_PX = 20;
 
-interface BoardCardProps {
+interface BoardCardContentProps {
   readonly item: BoardItem;
   readonly resolved: PhoenixItem | undefined;
   readonly isLockedOrHidden: boolean;
-  readonly viewport: BoardViewport;
-  readonly selected: boolean;
-  readonly canEdit: boolean;
-  readonly onSelect: (placementId: string) => void;
-  readonly onOpenViewer: (itemId: string) => void;
-  readonly onMoveEnd: (placementId: string, nextX: number, nextY: number) => void;
-  readonly onBlockedEdit: () => void;
+  readonly width: number;
+  readonly height: number;
+  readonly onTap: () => void;
 }
 
-function BoardCanvasCard({
+const BoardCardContent = memo(function BoardCardContent({
   item,
   resolved,
   isLockedOrHidden,
-  viewport,
-  selected,
-  canEdit,
-  onSelect,
-  onOpenViewer,
-  onMoveEnd,
-  onBlockedEdit,
-}: BoardCardProps) {
+  width,
+  height,
+  onTap,
+}: BoardCardContentProps) {
   const t = useT();
   const { mode, palette } = useTheme();
   const isNote = isStickyNoteItem(item);
   const flipRef = useRef<ViewRef>(null);
-
-  const [dragDelta, setDragDelta] = useState<{ readonly dx: number; readonly dy: number } | null>(null);
-  const dragActiveRef = useRef(false);
-  const liveRef = useRef({
-    item,
-    viewport,
-    selected,
-    canEdit,
-    isNote,
-    isLockedOrHidden,
-    resolved,
-    onSelect,
-    onOpenViewer,
-    onMoveEnd,
-    onBlockedEdit,
-  });
-  liveRef.current = {
-    item,
-    viewport,
-    selected,
-    canEdit,
-    isNote,
-    isLockedOrHidden,
-    resolved,
-    onSelect,
-    onOpenViewer,
-    onMoveEnd,
-    onBlockedEdit,
-  };
 
   const showImage = Boolean(resolved && !isLockedOrHidden);
   useLayoutEffect(() => {
@@ -141,6 +105,164 @@ function BoardCanvasCard({
     if (!view) return;
     view.setScale(item.flip_h ? -1 : 1, 1, 1);
   }, [item.flip_h, showImage]);
+
+  const noteInk = mode === "dark" ? rgba(254, 243, 199, 0.96) : rgba(69, 44, 6, 0.95);
+
+  return (
+    <Tap
+      label={
+        isNote
+          ? item.note ?? t("boards.add_note")
+          : resolved && !isLockedOrHidden
+            ? resolved.name
+            : t("boards.item_unavailable")
+      }
+      onTap={onTap}
+      layout={{ width, height }}
+    >
+      {isNote ? (
+        <View layout={{ flex: 1, padding: 10, justifyContent: "flex-start" }}>
+          <View layout={{ flexDirection: "row", alignItems: "center", gap: 5, marginBottom: 4 }}>
+            <SvgIcon name="note" size={13} color={noteInk} />
+            <Label role="micro" weight={600} oneLine color={noteInk}>
+              {t("inspector.notes")}
+            </Label>
+          </View>
+          <Label role="meta" lines={Math.max(2, Math.floor((height - 34) / 17))} color={noteInk}>
+            {item.note ?? ""}
+          </Label>
+        </View>
+      ) : resolved && !isLockedOrHidden ? (
+        <View layout={{ width, height, overflow: "hidden" }}>
+          <View ref={flipRef} layout={{ width, height, overflow: "hidden" }}>
+            <Thumb item={resolved} contain fullResolution={false} badges={false} cornerRadius={0} height={height} />
+          </View>
+          {item.grayscale || item.rotation_deg !== 0 ? (
+            <View
+              isUserInteractionEnabled={false}
+              layout={{ position: "absolute", top: 6, right: 6, paddingHorizontal: 6, paddingVertical: 2 }}
+              style={{ cornerRadius: 6, background: "rgba(12, 13, 16, 0.72)" }}
+            >
+              <Label role="micro" oneLine color={palette.onScrim}>
+                {[item.grayscale ? "B&W" : "", item.rotation_deg ? `${Math.round(item.rotation_deg)}°` : ""]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </Label>
+            </View>
+          ) : null}
+        </View>
+      ) : (
+        <View
+          layout={{ flex: 1, padding: 8, alignItems: "center", justifyContent: "center", gap: 4 }}
+          style={{ background: css(palette.ctlStrong) }}
+        >
+          <SvgIcon name="lock" size={16} color={palette.text3} />
+          <Label role="micro" align="center" lines={2} color={palette.text3}>
+            {t("boards.item_unavailable")}
+          </Label>
+        </View>
+      )}
+
+      {!isNote && item.note && width >= 60 ? (
+        <View
+          isUserInteractionEnabled={false}
+          layout={{
+            position: "absolute",
+            left: 6,
+            right: 6,
+            bottom: 6,
+            paddingHorizontal: 7,
+            paddingVertical: 3,
+          }}
+          style={{ cornerRadius: 6, background: "rgba(12, 13, 16, 0.76)" }}
+        >
+          <Label role="micro" oneLine color={palette.onScrim}>
+            {item.note}
+          </Label>
+        </View>
+      ) : null}
+    </Tap>
+  );
+});
+
+interface BoardCardProps {
+  readonly item: BoardItem;
+  readonly resolved: PhoenixItem | undefined;
+  readonly isLockedOrHidden: boolean;
+  readonly screenX: number;
+  readonly screenY: number;
+  readonly screenWidth: number;
+  readonly screenHeight: number;
+  readonly zoom: number;
+  readonly selected: boolean;
+  readonly canEdit: boolean;
+  readonly onSelect: (placementId: string) => void;
+  readonly onOpenViewer: (itemId: string) => void;
+  readonly onDragStateChange: (placementId: string, dragging: boolean) => void;
+  readonly onMoveEnd: (placementId: string, nextX: number, nextY: number) => void;
+  readonly onBlockedEdit: () => void;
+}
+
+const BoardCanvasCard = memo(function BoardCanvasCard({
+  item,
+  resolved,
+  isLockedOrHidden,
+  screenX,
+  screenY,
+  screenWidth,
+  screenHeight,
+  zoom,
+  selected,
+  canEdit,
+  onSelect,
+  onOpenViewer,
+  onDragStateChange,
+  onMoveEnd,
+  onBlockedEdit,
+}: BoardCardProps) {
+  const { mode, palette } = useTheme();
+  const isNote = isStickyNoteItem(item);
+
+  const [dragDelta, setDragDelta] = useState<{ readonly dx: number; readonly dy: number } | null>(null);
+  const dragActiveRef = useRef(false);
+  const liveRef = useRef({
+    item,
+    zoom,
+    selected,
+    canEdit,
+    isNote,
+    isLockedOrHidden,
+    resolved,
+    onSelect,
+    onOpenViewer,
+    onDragStateChange,
+    onMoveEnd,
+    onBlockedEdit,
+  });
+  liveRef.current = {
+    item,
+    zoom,
+    selected,
+    canEdit,
+    isNote,
+    isLockedOrHidden,
+    resolved,
+    onSelect,
+    onOpenViewer,
+    onDragStateChange,
+    onMoveEnd,
+    onBlockedEdit,
+  };
+
+  useEffect(
+    () => () => {
+      if (dragActiveRef.current) {
+        dragActiveRef.current = false;
+        liveRef.current.onDragStateChange(liveRef.current.item.id, false);
+      }
+    },
+    [],
+  );
 
   const dragGesture = useMemo(() => {
     const pan = new PanGestureRecognizer();
@@ -154,6 +276,7 @@ function BoardCanvasCard({
           return;
         }
         dragActiveRef.current = true;
+        cur.onDragStateChange(cur.item.id, true);
         cur.onSelect(cur.item.id);
         setDragDelta({ dx: 0, dy: 0 });
         return;
@@ -170,9 +293,10 @@ function BoardCanvasCard({
         state === GestureRecognizerState.Failed
       ) {
         dragActiveRef.current = false;
+        cur.onDragStateChange(cur.item.id, false);
         setDragDelta(null);
         if (state === GestureRecognizerState.Ended && (Math.abs(tr.x) > 1 || Math.abs(tr.y) > 1)) {
-          const z = Math.max(0.05, cur.viewport.zoom);
+          const z = Math.max(0.05, cur.zoom);
           cur.onMoveEnd(
             cur.item.id,
             clampBoardCoord(cur.item.x + tr.x / z, cur.item.x),
@@ -184,11 +308,8 @@ function BoardCanvasCard({
     return [pan];
   }, []);
 
-  const screenPos = worldToScreen(item.x, item.y, viewport);
-  const left = Math.round(screenPos.x + (dragDelta?.dx ?? 0));
-  const top = Math.round(screenPos.y + (dragDelta?.dy ?? 0));
-  const width = Math.max(MIN_CARD_SCREEN_PX, Math.round(item.width * viewport.zoom));
-  const height = Math.max(MIN_CARD_SCREEN_PX, Math.round(item.height * viewport.zoom));
+  const left = screenX + Math.round(dragDelta?.dx ?? 0);
+  const top = screenY + Math.round(dragDelta?.dy ?? 0);
 
   const borderColor = selected
     ? css(palette.accent)
@@ -201,10 +322,9 @@ function BoardCanvasCard({
         : "rgba(0, 0, 0, 0.12)";
 
   const noteBg = mode === "dark" ? "rgb(66, 56, 26)" : "rgb(254, 243, 199)";
-  const noteInk = mode === "dark" ? rgba(254, 243, 199, 0.96) : rgba(69, 44, 6, 0.95);
   const cardBg = isNote ? noteBg : css(palette.panel);
 
-  const handleTap = () => {
+  const handleTap = useCallback(() => {
     const cur = liveRef.current;
     if (cur.selected && !cur.isNote && cur.resolved && !cur.isLockedOrHidden) {
       cur.onOpenViewer(cur.resolved.id);
@@ -212,7 +332,7 @@ function BoardCanvasCard({
       void triggerHaptic("selection");
       cur.onSelect(cur.item.id);
     }
-  };
+  }, []);
 
   return (
     <View
@@ -221,8 +341,8 @@ function BoardCanvasCard({
         position: "absolute",
         left,
         top,
-        width,
-        height,
+        width: screenWidth,
+        height: screenHeight,
         borderWidth: selected ? 2.5 : 1,
         overflow: "hidden",
       }}
@@ -237,82 +357,17 @@ function BoardCanvasCard({
           : [{ offsetX: 0, offsetY: 2, blurRadius: 8, color: "rgba(0, 0, 0, 0.22)" }],
       }}
     >
-      <Tap
-        label={
-          isNote
-            ? item.note ?? t("boards.add_note")
-            : resolved && !isLockedOrHidden
-              ? resolved.name
-              : t("boards.item_unavailable")
-        }
+      <BoardCardContent
+        item={item}
+        resolved={resolved}
+        isLockedOrHidden={isLockedOrHidden}
+        width={screenWidth}
+        height={screenHeight}
         onTap={handleTap}
-        layout={{ width, height }}
-      >
-        {isNote ? (
-          <View layout={{ flex: 1, padding: 10, justifyContent: "flex-start" }}>
-            <View layout={{ flexDirection: "row", alignItems: "center", gap: 5, marginBottom: 4 }}>
-              <SvgIcon name="note" size={13} color={noteInk} />
-              <Label role="micro" weight={600} oneLine color={noteInk}>
-                {t("inspector.notes")}
-              </Label>
-            </View>
-            <Label role="meta" lines={Math.max(2, Math.floor((height - 34) / 17))} color={noteInk}>
-              {item.note ?? ""}
-            </Label>
-          </View>
-        ) : resolved && !isLockedOrHidden ? (
-          <View layout={{ width, height, overflow: "hidden" }}>
-            <View ref={flipRef} layout={{ width, height, overflow: "hidden" }}>
-              <Thumb item={resolved} contain fullResolution={false} badges={false} cornerRadius={0} height={height} />
-            </View>
-            {item.grayscale || item.rotation_deg !== 0 ? (
-              <View
-                isUserInteractionEnabled={false}
-                layout={{ position: "absolute", top: 6, right: 6, paddingHorizontal: 6, paddingVertical: 2 }}
-                style={{ cornerRadius: 6, background: "rgba(12, 13, 16, 0.72)" }}
-              >
-                <Label role="micro" oneLine color={palette.onScrim}>
-                  {[item.grayscale ? "B&W" : "", item.rotation_deg ? `${Math.round(item.rotation_deg)}°` : ""]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </Label>
-              </View>
-            ) : null}
-          </View>
-        ) : (
-          <View
-            layout={{ flex: 1, padding: 8, alignItems: "center", justifyContent: "center", gap: 4 }}
-            style={{ background: css(palette.ctlStrong) }}
-          >
-            <SvgIcon name="lock" size={16} color={palette.text3} />
-            <Label role="micro" align="center" lines={2} color={palette.text3}>
-              {t("boards.item_unavailable")}
-            </Label>
-          </View>
-        )}
-
-        {!isNote && item.note && width >= 60 ? (
-          <View
-            isUserInteractionEnabled={false}
-            layout={{
-              position: "absolute",
-              left: 6,
-              right: 6,
-              bottom: 6,
-              paddingHorizontal: 7,
-              paddingVertical: 3,
-            }}
-            style={{ cornerRadius: 6, background: "rgba(12, 13, 16, 0.76)" }}
-          >
-            <Label role="micro" oneLine color={palette.onScrim}>
-              {item.note}
-            </Label>
-          </View>
-        ) : null}
-      </Tap>
+      />
     </View>
   );
-}
+});
 
 export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, onNavigate }: BoardsBodyProps = {}) {
   const t = useT();
@@ -328,6 +383,7 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
 
   const [activeBoardId, setActiveBoardId] = useState<string | null>(initialBoardId ?? null);
   const [selectedPlacementId, setSelectedPlacementId] = useState<string | null>(null);
+  const [draggingPlacementId, setDraggingPlacementId] = useState<string | null>(null);
   const [viewport, setViewport] = useState<BoardViewport>(() => resetViewport());
   const [canvasSize, setCanvasSize] = useState<{ readonly width: number; readonly height: number }>({
     width: Math.max(240, frame.width),
@@ -366,11 +422,13 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
       lastNavSeqRef.current = boardNavSeq;
       setActiveBoardId(initialBoardId ?? null);
       setSelectedPlacementId(null);
+      setDraggingPlacementId(null);
       return;
     }
     if (initialBoardId) {
       setActiveBoardId(initialBoardId);
       setSelectedPlacementId(null);
+      setDraggingPlacementId(null);
     }
   }, [initialBoardId, boardNavSeq]);
 
@@ -390,11 +448,13 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
     if (!activeBoard) {
       lastOpenedBoardRef.current = null;
       setSelectedPlacementId(null);
+      setDraggingPlacementId(null);
       return;
     }
     if (lastOpenedBoardRef.current === activeBoard.id) return;
     lastOpenedBoardRef.current = activeBoard.id;
     setSelectedPlacementId(null);
+    setDraggingPlacementId(null);
     const nextW = Math.max(240, frame.width);
     const nextH = Math.max(240, frame.height - frame.scrollTop - frame.scrollBottom - CANVAS_TOOLBAR_HEIGHT);
     setCanvasSize({ width: nextW, height: nextH });
@@ -566,6 +626,14 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
     return [...activeBoard.items].sort((a, b) => a.z_index - b.z_index);
   }, [activeBoard]);
 
+  const visibleItems = useMemo(
+    () =>
+      cullBoardItems(sortedItems, viewport, canvasSize, {
+        keepIds: [selectedPlacementId, draggingPlacementId],
+      }),
+    [sortedItems, viewport, canvasSize, selectedPlacementId, draggingPlacementId],
+  );
+
   const isLocked = useCallback(
     (itemId: string) => store.isItemLocked?.(itemId) ?? false,
     [store],
@@ -627,6 +695,30 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
     [activeBoard, persistBoard],
   );
 
+  // Stable callback refs so React.memo on BoardCanvasCard is never defeated by store/handler churn.
+  const cardActionsRef = useRef({
+    openItemInViewer,
+    handleMoveEnd,
+    notifyBlocked,
+  });
+  cardActionsRef.current = {
+    openItemInViewer,
+    handleMoveEnd,
+    notifyBlocked,
+  };
+  const stableOpenItemInViewer = useCallback((itemId: string) => {
+    cardActionsRef.current.openItemInViewer(itemId);
+  }, []);
+  const stableMoveEnd = useCallback((placementId: string, nextX: number, nextY: number) => {
+    cardActionsRef.current.handleMoveEnd(placementId, nextX, nextY);
+  }, []);
+  const stableBlockedEdit = useCallback(() => {
+    cardActionsRef.current.notifyBlocked();
+  }, []);
+  const handleDragStateChange = useCallback((placementId: string, dragging: boolean) => {
+    setDraggingPlacementId((prev) => (dragging ? placementId : prev === placementId ? null : prev));
+  }, []);
+
   const handleBringToFront = () => {
     if (!activeBoard || !selectedPlacement) return;
     void triggerHaptic("selection");
@@ -659,7 +751,7 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
 
   const handleRemoveSelected = async () => {
     if (!activeBoard || !selectedPlacement) return;
-    void triggerHaptic("warning");
+    void triggerHaptic("selection");
     const next = removeBoardItem(activeBoard, selectedPlacement.id);
     const saved = await persistBoard(next);
     if (saved) setSelectedPlacementId(null);
@@ -942,23 +1034,33 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
               />
             </View>
           ) : (
-            sortedItems.map((placement) => (
-              <BoardCanvasCard
-                key={placement.id}
-                item={placement}
-                resolved={resolvedItemMap.get(placement.item_id)}
-                isLockedOrHidden={
-                  !isStickyNoteItem(placement) && isLocked(placement.item_id)
-                }
-                viewport={viewport}
-                selected={selectedPlacementId === placement.id}
-                canEdit={canEdit}
-                onSelect={setSelectedPlacementId}
-                onOpenViewer={openItemInViewer}
-                onMoveEnd={handleMoveEnd}
-                onBlockedEdit={notifyBlocked}
-              />
-            ))
+            visibleItems.map((placement) => {
+              const screenPos = worldToScreen(placement.x, placement.y, viewport);
+              const screenWidth = Math.max(MIN_CARD_SCREEN_PX, Math.round(placement.width * viewport.zoom));
+              const screenHeight = Math.max(MIN_CARD_SCREEN_PX, Math.round(placement.height * viewport.zoom));
+              return (
+                <BoardCanvasCard
+                  key={placement.id}
+                  item={placement}
+                  resolved={resolvedItemMap.get(placement.item_id)}
+                  isLockedOrHidden={
+                    !isStickyNoteItem(placement) && isLocked(placement.item_id)
+                  }
+                  screenX={Math.round(screenPos.x)}
+                  screenY={Math.round(screenPos.y)}
+                  screenWidth={screenWidth}
+                  screenHeight={screenHeight}
+                  zoom={viewport.zoom}
+                  selected={selectedPlacementId === placement.id}
+                  canEdit={canEdit}
+                  onSelect={setSelectedPlacementId}
+                  onOpenViewer={stableOpenItemInViewer}
+                  onDragStateChange={handleDragStateChange}
+                  onMoveEnd={stableMoveEnd}
+                  onBlockedEdit={stableBlockedEdit}
+                />
+              );
+            })
           )}
 
           {/* Floating Viewport Controls (Zoom − / % / + / Fit All / Auto-Arrange) */}
@@ -1159,9 +1261,9 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
                       }}
                       style={{ cornerRadius: 18, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
                     >
-                      <SvgIcon name="trash" size={15} color={palette.danger} />
-                      <Label role="micro" weight={500} oneLine color={palette.danger}>
-                        {t("common.delete")}
+                      <SvgIcon name="xmark" size={15} color={palette.text2} />
+                      <Label role="micro" weight={500} oneLine color={palette.text}>
+                        {t("boards.remove_from_board")}
                       </Label>
                     </Tap>
                   </View>

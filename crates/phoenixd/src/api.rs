@@ -3131,6 +3131,66 @@ pub async fn item_info(
     .await
 }
 
+/// Most items one `POST /api/item/infos` call may request.
+pub const MAX_BATCH_INFO_ITEMS: usize = 64;
+
+/// Maximum JSON request body accepted by `POST /api/item/infos`.
+pub const MAX_BATCH_INFO_BODY_BYTES: usize = 16 * 1024;
+
+/// `POST /api/item/infos` `{ "ids": [...] }` — fetches item metadata for up to
+/// [`MAX_BATCH_INFO_ITEMS`] items in a single round-trip.
+///
+/// Deduplicates requested IDs (including Eagle + numeric aliases for the same item) while
+/// preserving first-seen request order. Missing items and items inside folders currently locked
+/// for the caller's session are silently omitted so locked items remain indistinguishable from
+/// absent IDs.
+pub async fn item_infos(State(state): State<DaemonState>, Json(body): Json<Value>) -> Response {
+    run_json(move || item_infos_impl(&state, &body)).await
+}
+
+fn item_infos_impl(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
+    let raw_ids = match body.get("ids") {
+        Some(Value::Array(ids)) => ids,
+        _ => return Err(ApiError::bad_request("ids must be an array of item ids")),
+    };
+    if raw_ids.len() > MAX_BATCH_INFO_ITEMS {
+        return Err(ApiError::bad_request(format!(
+            "at most {MAX_BATCH_INFO_ITEMS} ids per request"
+        )));
+    }
+    if raw_ids.is_empty() {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let mut raws = Vec::with_capacity(raw_ids.len());
+    let mut seen_raw = HashSet::with_capacity(raw_ids.len());
+    for entry in raw_ids {
+        let raw = item_id_from_json(&json!({ "id": entry }))
+            .ok_or_else(|| ApiError::bad_request("ids must hold item ids"))?;
+        if seen_raw.insert(raw.clone()) {
+            raws.push(raw);
+        }
+    }
+    let db = read_db(state)?;
+    let _view = snapshot(&db)?;
+    let resolved_ids = resolve_item_ids(&db, &raws)?;
+    if resolved_ids.is_empty() {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let item_ids: Vec<ItemId> = resolved_ids.iter().copied().map(ItemId).collect();
+    let locked_items = state
+        .locked_item_ids_among(&db, current_session_id(), &item_ids)
+        .map_err(storage)?;
+    let visible_ids: Vec<u32> = resolved_ids
+        .into_iter()
+        .filter(|id| !locked_items.contains(&ItemId(*id)))
+        .collect();
+    if visible_ids.is_empty() {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let records = load_records(&db, &visible_ids)?;
+    Ok(Value::Array(records.iter().map(item_json).collect()))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Sync delta
 // ---------------------------------------------------------------------------------------------

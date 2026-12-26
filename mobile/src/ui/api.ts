@@ -316,6 +316,7 @@ export interface EtagStore {
  */
 export const MAX_PERSISTED_ETAG_BYTES = 2 * 1024 * 1024;
 const MAX_PERSISTED_ETAG_FOLDERS = 4_000;
+const MAX_BATCH_INFO_ITEMS = 64;
 
 /** Client for one server + token pair. Cheap to create; holds no connection state. */
 export class PhoenixClient {
@@ -324,6 +325,7 @@ export class PhoenixClient {
   private resumable = false;
   private batchStatus = false;
   private batchUpdateMax = 0;
+  private batchItemInfoSupported = true;
   private copyFormats: readonly string[] = [];
   private stripLocation = false;
   private readonly etagStore?: EtagStore;
@@ -645,8 +647,68 @@ export class PhoenixClient {
   }
 
   /** `GET /api/item/info`. */
-  async item(id: string): Promise<PhoenixItem | null> {
-    return normalizeItem(unwrapEnvelope(await this.getJson("/api/item/info", { id })));
+  async item(id: string, signal?: AbortSignal): Promise<PhoenixItem | null> {
+    return normalizeItem(unwrapEnvelope(await this.getJson("/api/item/info", { id }, { signal })));
+  }
+
+  /**
+   * `POST /api/item/infos`: fetches metadata for multiple item IDs in a single round-trip
+   * (chunked to 64 IDs per request with deduplication). Falls back gracefully to parallel
+   * `GET /api/item/info` lookups via `Promise.allSettled` when talking to an older `phoenixd`
+   * that answers `404` or `405` on the batch route.
+   */
+  async itemInfos(ids: readonly string[], signal?: AbortSignal): Promise<PhoenixItem[]> {
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of ids) {
+      const trimmed = raw.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      unique.push(trimmed);
+    }
+    if (unique.length === 0) return [];
+
+    const fetchParallel = async (chunk: readonly string[]): Promise<PhoenixItem[]> => {
+      const settled = await Promise.allSettled(chunk.map((id) => this.item(id, signal)));
+      const found: PhoenixItem[] = [];
+      for (const entry of settled) {
+        if (entry.status === "fulfilled" && entry.value) {
+          found.push(entry.value);
+        }
+      }
+      return found;
+    };
+
+    const out: PhoenixItem[] = [];
+    for (let offset = 0; offset < unique.length; offset += MAX_BATCH_INFO_ITEMS) {
+      const chunk = unique.slice(offset, offset + MAX_BATCH_INFO_ITEMS);
+      if (!this.batchItemInfoSupported) {
+        out.push(...await fetchParallel(chunk));
+        continue;
+      }
+      try {
+        const data = unwrapEnvelope(
+          await send(buildApiUrl(this.baseUrl, "/api/item/infos"), this.token, readJson, {
+            method: "POST",
+            body: JSON.stringify({ ids: chunk }),
+            signal,
+          }),
+        );
+        out.push(...normalizeItems(data));
+      } catch (error) {
+        if (
+          error instanceof SuzakuApiError &&
+          !(error instanceof NetworkError) &&
+          (error.status === 404 || error.status === 405)
+        ) {
+          this.batchItemInfoSupported = false;
+          out.push(...await fetchParallel(chunk));
+          continue;
+        }
+        throw error;
+      }
+    }
+    return out;
   }
 
   /** `GET /api/item/thumbnail` URL for an item. */

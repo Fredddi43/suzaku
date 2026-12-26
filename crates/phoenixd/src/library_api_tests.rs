@@ -231,6 +231,7 @@ async fn library_writes_are_refused_while_read_only_mode_is_on() {
 
 /// `POST` routes that never change the library, so they work in Read-Only Mode too.
 const POST_ROUTES_THAT_ONLY_READ: &[&str] = &[
+    "/api/item/infos",
     "/api/item/similar",
     "/api/rules/preview",
     "/api/assistant/chat",

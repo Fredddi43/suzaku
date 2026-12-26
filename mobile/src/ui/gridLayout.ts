@@ -14,9 +14,8 @@ import {
 } from "./logic.ts";
 import { formatBytes, type PhoenixItem } from "./protocol.ts";
 
-/** Canonical outer horizontal screen gutter and card interior padding across the entire app. */
+/** Canonical outer horizontal screen gutter across the entire app. */
 export const GUTTER = 16;
-export const CARD_PAD = 16;
 /** Gap between cells (and the outer edge) in points for edge-to-edge justified and masonry walls. */
 export const GAP = 4;
 /** Outer horizontal padding, horizontal gap, and vertical row spacing for the dense uniform grid. */

@@ -28,6 +28,8 @@ export const DEFAULT_NOTE_WIDTH = 240;
 export const DEFAULT_NOTE_HEIGHT = 160;
 export const DEFAULT_GRID_GAP = 28;
 export const FIT_PADDING_PT = 48;
+/** Screen-space overscan margin (pt) kept mounted outside the viewport for smooth panning. */
+export const DEFAULT_CULL_MARGIN_PT = 160;
 
 /**
  * Sentinel `BoardItem.item_id` for standalone sticky notes placed on a moodboard canvas.
@@ -765,6 +767,85 @@ export function resetViewport(): BoardViewport {
   return { x: 0, y: 0, zoom: 1 };
 }
 
+export interface BoardWorldBounds {
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+}
+
+/**
+ * Computes the visible world-space rectangle for `vp` and `canvasSize`, expanded by `marginPt`
+ * screen points on every edge so cards mount just before panning into view.
+ */
+export function visibleWorldBounds(
+  vp: BoardViewport,
+  canvasSize: { readonly width: number; readonly height: number },
+  marginPt: number = DEFAULT_CULL_MARGIN_PT,
+): BoardWorldBounds {
+  const z = clampViewportZoom(vp.zoom);
+  const w = Number.isFinite(canvasSize.width) && canvasSize.width > 0 ? canvasSize.width : 0;
+  const h = Number.isFinite(canvasSize.height) && canvasSize.height > 0 ? canvasSize.height : 0;
+  const safeMargin = Number.isFinite(marginPt) ? Math.max(0, marginPt) : DEFAULT_CULL_MARGIN_PT;
+  const padWorld = safeMargin / z;
+  const vx = Number.isFinite(vp.x) ? vp.x : 0;
+  const vy = Number.isFinite(vp.y) ? vp.y : 0;
+  return {
+    minX: vx - padWorld,
+    minY: vy - padWorld,
+    maxX: vx + w / z + padWorld,
+    maxY: vy + h / z + padWorld,
+  };
+}
+
+/** Returns `true` when a placement's world-space AABB intersects `bounds`. */
+export function isBoardItemInBounds(
+  item: Pick<BoardItem, "x" | "y" | "width" | "height">,
+  bounds: BoardWorldBounds,
+): boolean {
+  return (
+    item.x + item.width >= bounds.minX &&
+    item.x <= bounds.maxX &&
+    item.y + item.height >= bounds.minY &&
+    item.y <= bounds.maxY
+  );
+}
+
+/**
+ * Filters `items` to those intersecting the visible world bounds (plus overscan margin), always
+ * retaining any placement IDs in `keepIds` (such as the currently selected or actively dragged
+ * card) and preserving the original order.
+ */
+export function cullBoardItems(
+  items: readonly BoardItem[],
+  vp: BoardViewport,
+  canvasSize: { readonly width: number; readonly height: number },
+  options: {
+    readonly marginPt?: number;
+    readonly keepIds?: ReadonlySet<string> | readonly (string | null | undefined)[];
+  } = {},
+): BoardItem[] {
+  if (items.length === 0) return [];
+  const bounds = visibleWorldBounds(vp, canvasSize, options.marginPt);
+  let keepSet: ReadonlySet<string> | null = null;
+  if (options.keepIds instanceof Set) {
+    keepSet = options.keepIds.size > 0 ? options.keepIds : null;
+  } else if (Array.isArray(options.keepIds) && options.keepIds.length > 0) {
+    const built = new Set<string>();
+    for (const id of options.keepIds) {
+      if (typeof id === "string" && id.length > 0) built.add(id);
+    }
+    if (built.size > 0) keepSet = built;
+  }
+  const visible: BoardItem[] = [];
+  for (const item of items) {
+    if ((keepSet !== null && keepSet.has(item.id)) || isBoardItemInBounds(item, bounds)) {
+      visible.push(item);
+    }
+  }
+  return visible;
+}
+
 // ---------------------------------------------------------------------------
 // Pure Board Mutations
 // ---------------------------------------------------------------------------
@@ -1123,8 +1204,6 @@ export function autoArrangeBoardGrid(
 // ---------------------------------------------------------------------------
 // Sync Helpers (with Read-Only 423 + Locked-Folder 403 + Offline Cache)
 // ---------------------------------------------------------------------------
-
-export const isBoardReadOnlyError = isReadOnlyError;
 
 export function isBoardLockedFolderError(error: unknown): boolean {
   return error instanceof SuzakuApiError && error.status === 403;
