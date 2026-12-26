@@ -5,7 +5,7 @@ use super::{JobManager, JobSpec, valid_plugin_id};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{self, Seek};
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -18,8 +18,19 @@ pub(super) struct JobInput {
 fn digest(mut file: &File) -> io::Result<[u8; 32]> {
     file.rewind()?;
     let mut hash = Sha256::new();
-    if io::copy(&mut file, &mut hash)? == 0 {
-        return Err(io::Error::other("the job input is empty"));
+    let mut buf = [0; 16 * 1024];
+    let mut empty = true;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) if empty => return Err(io::Error::other("the job input is empty")),
+            Ok(0) => break,
+            Ok(n) => {
+                hash.update(&buf[..n]);
+                empty = false;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
     Ok(hash.finalize().into())
 }
@@ -27,8 +38,16 @@ fn digest(mut file: &File) -> io::Result<[u8; 32]> {
 impl JobInput {
     // Never take a deletion target from the persisted command line or environment.
     fn path(&self, dir: &Path, plugin: &str) -> PathBuf {
-        let hash = format!("{:x}", sha2::digest::Output::<Sha256>::from(self.digest));
-        dir.join(format!("{plugin}-{hash}.input"))
+        use std::fmt::Write;
+
+        let mut name = String::with_capacity(plugin.len() + 1 + 64 + 6);
+        name.push_str(plugin);
+        name.push('-');
+        for byte in self.digest {
+            write!(name, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        name.push_str(".input");
+        dir.join(name)
     }
 }
 
@@ -113,6 +132,29 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const VAR: &str = "SUZAKU_TEST_INPUT";
+
+    #[test]
+    fn staged_input_retains_its_filename_and_streams_large_selections() {
+        let mut file = tempfile::tempfile().unwrap();
+        assert!(digest(&file).is_err());
+        file.write_all(b"abc").unwrap();
+        let input = JobInput {
+            variable: VAR.into(),
+            digest: digest(&file).unwrap(),
+        };
+        assert_eq!(
+            input.path(Path::new("jobs"), "example"),
+            Path::new("jobs").join(
+                "example-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.input"
+            )
+        );
+
+        let data = vec![42; 64 * 1024 + 17];
+        file.rewind().unwrap();
+        file.write_all(&data).unwrap();
+        let expected: [u8; 32] = Sha256::digest(&data).into();
+        assert_eq!(digest(&file).unwrap(), expected);
+    }
 
     #[test]
     fn input_reader() {

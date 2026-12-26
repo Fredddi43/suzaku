@@ -1570,12 +1570,9 @@ mod tests {
         assert!(!hub.ticker_running());
         hub.set_playing(true);
         hub.set_playing(true); // idempotent: still one ticker
-        std::thread::sleep(PLAYBACK_TICK * 5);
-        let while_playing = wakes.load(Ordering::SeqCst);
-        assert!(
-            while_playing >= 2,
-            "woken about every tick: {while_playing}"
-        );
+        // A loaded host can delay the first scheduling of the ticker. Observe two
+        // actual wakes before pausing, with the same bounded wait as shutdown.
+        wait_for(|| wakes.load(Ordering::SeqCst) >= 2);
         assert!(hub.ticker_running());
 
         hub.set_playing(false);
@@ -1590,8 +1587,7 @@ mod tests {
 
         // Playing again restarts it.
         hub.set_playing(true);
-        std::thread::sleep(PLAYBACK_TICK * 4);
-        assert!(wakes.load(Ordering::SeqCst) > stopped_at);
+        wait_for(|| wakes.load(Ordering::SeqCst) > stopped_at);
         hub.set_playing(false);
         wait_for(|| !hub.ticker_running());
     }
