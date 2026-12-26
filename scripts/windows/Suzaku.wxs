@@ -12,6 +12,8 @@
     <Property Id="ALLUSERS" Value="2" />
     <Property Id="MSIINSTALLPERUSER" Secure="yes" />
     <Property Id="ScopeChoice" Value="everyone" />
+    <Property Id="AutoUpdateChoice" Value="1" />
+    <Property Id="SUZAKUAUTOUPDATE" Value="1" Secure="yes" />
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPURLINFOABOUT" Value="https://fredddi43.github.io/suzaku/" />
     <Property Id="ARPHELPLINK" Value="https://github.com/Fredddi43/suzaku/issues" />
@@ -38,6 +40,8 @@
           <Component Id="Docs" Win64="yes" Guid="FF6982D0-5A3A-49E8-9910-6AC6C9F0CD83">
             <RegistryValue Root="HKMU" Key="Software\Suzaku" Name="DesktopInstallDir"
                            Type="string" Value="[INSTALLFOLDER]" />
+            <RegistryValue Root="HKMU" Key="Software\Suzaku" Name="DefaultAutomaticUpdates"
+                           Type="integer" Value="[SUZAKUAUTOUPDATE]" />
             <File Id="Readme" Source="$(var.Payload)\README.md" KeyPath="yes" />
             <File Id="License" Source="$(var.Payload)\LICENSE" />
           </Component>
@@ -58,7 +62,7 @@
       <TextStyle Id="SuzakuHeading" FaceName="Segoe UI" Size="14" Bold="yes" />
       <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
       <Property Id="WixUI_Mode" Value="Minimal" />
-      <Dialog Id="SuzakuScopeDlg" Width="370" Height="225" Title="Install Suzaku">
+      <Dialog Id="SuzakuScopeDlg" Width="370" Height="275" Title="Install Suzaku">
         <Control Id="AppIcon" Type="Icon" X="17" Y="15" Width="34" Height="34" IconSize="48" Text="SuzakuLogo" />
         <Control Id="Heading" Type="Text" X="61" Y="13" Width="288" Height="22" Text="{\SuzakuHeading}Install Suzaku" />
         <Control Id="Version" Type="Text" X="62" Y="37" Width="285" Height="16" Text="Version [ProductVersion]  |  Windows 64-bit" />
@@ -70,16 +74,23 @@
             <RadioButton Value="me" X="0" Y="23" Width="330" Height="18" Text="&amp;Just me (no administrator access required)" />
           </RadioButtonGroup>
         </Control>
-        <Control Id="Hint" Type="Text" X="20" Y="152" Width="330" Height="30"
-                 Text="Suzaku checks GitHub daily and installs updates when you quit. Turn this off in Settings > General > Software updates." />
-        <Control Id="BottomRule" Type="Line" X="0" Y="190" Width="370" Height="0" />
-        <Control Id="Install" Type="PushButton" X="204" Y="198" Width="71" Height="19" Default="yes" Text="&amp;Install">
+        <Control Id="Updates" Type="CheckBox" X="20" Y="151" Width="330" Height="19"
+                 Property="AutoUpdateChoice" CheckBoxValue="1"
+                 Text="Check GitHub daily and install &amp;updates when Suzaku quits" />
+        <Control Id="Hint" Type="Text" X="20" Y="175" Width="330" Height="40"
+                 Text="GitHub receives your IP address and the requested file name. Your library stays private. This sets the default for new users. You can change it in Settings > General > Software updates." />
+        <Control Id="Privacy" Type="Hyperlink" X="20" Y="217" Width="330" Height="17"
+                 Text="&lt;a href=&quot;https://fredddi43.github.io/suzaku/privacy.html&quot;&gt;Read the privacy policy&lt;/a&gt;" />
+        <Control Id="BottomRule" Type="Line" X="0" Y="240" Width="370" Height="0" />
+        <Control Id="Install" Type="PushButton" X="204" Y="248" Width="71" Height="19" Default="yes" Text="&amp;Install">
           <Publish Property="ALLUSERS" Value="2" Order="1">1</Publish>
           <Publish Property="MSIINSTALLPERUSER" Value="1" Order="2">ScopeChoice = "me"</Publish>
           <Publish Property="MSIINSTALLPERUSER" Value="{}" Order="3">ScopeChoice = "everyone"</Publish>
-          <Publish Event="EndDialog" Value="Return" Order="4">1</Publish>
+          <Publish Property="SUZAKUAUTOUPDATE" Value="0" Order="4">NOT AutoUpdateChoice</Publish>
+          <Publish Property="SUZAKUAUTOUPDATE" Value="1" Order="5">AutoUpdateChoice</Publish>
+          <Publish Event="EndDialog" Value="Return" Order="6">1</Publish>
         </Control>
-        <Control Id="Cancel" Type="PushButton" X="282" Y="198" Width="71" Height="19" Cancel="yes" Text="Cancel">
+        <Control Id="Cancel" Type="PushButton" X="282" Y="248" Width="71" Height="19" Cancel="yes" Text="Cancel">
           <Publish Event="EndDialog" Value="Exit">1</Publish>
         </Control>
       </Dialog>

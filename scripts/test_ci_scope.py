@@ -54,6 +54,18 @@ class ScopeTests(unittest.TestCase):
 
 
 class HostedWorkflows(unittest.TestCase):
+    def test_desktop_update_key_is_isolated_and_required_for_publication(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        before, rest = release.split("  sign-desktop-updates:\n", 1)
+        signing, publish = rest.split("  publish-release:\n", 1)
+        self.assertNotIn("secrets.DESKTOP_UPDATE_PRIVATE_KEY", before + publish)
+        self.assertEqual(signing.count("secrets.DESKTOP_UPDATE_PRIVATE_KEY"), 1)
+        self.assertIn("environment: desktop-updates", signing)
+        self.assertIn("github.event_name == 'push'", signing)
+        self.assertIn("startsWith(github.ref, 'refs/tags/v')", signing)
+        self.assertIn("needs.sign-desktop-updates.result == 'success'", publish)
+        self.assertLess(publish.index("sha256sum suzaku-update.json"), publish.index("gh release upload"))
+
     def test_only_standard_github_runners(self):
         workflows = ROOT / ".github/workflows"
         hosted = {"ubuntu-latest", "windows-latest", "macos-latest", "xcode-27"}

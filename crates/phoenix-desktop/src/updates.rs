@@ -26,6 +26,14 @@ const RELEASES: &str = "https://github.com/Fredddi43/suzaku/releases/latest";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 static ON_QUIT: Mutex<Option<Pending>> = Mutex::new(None);
 
+pub fn default_enabled() -> bool {
+    #[cfg(windows)]
+    if OFFICIAL && !cfg!(test) {
+        return install::default_updates();
+    }
+    true
+}
+
 #[derive(Default, Clone)]
 pub struct Updates {
     active: bool,

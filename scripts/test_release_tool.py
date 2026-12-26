@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -209,6 +210,26 @@ class PeTests(TempCase):
         self.fails("same files", tool.check_pe, signed, True, unsigned)
 
 
+class WindowsInstallerTests(unittest.TestCase):
+    def test_interactive_setup_offers_both_scopes_and_a_real_opt_out(self):
+        ns = {"w": "http://schemas.microsoft.com/wix/2006/wi"}
+        product = ET.parse(SCRIPTS / "windows/Suzaku.wxs").find("w:Product", ns)
+        props = {p.get("Id"): p.get("Value") for p in product.findall("w:Property", ns)}
+        self.assertEqual((props["ALLUSERS"], props["ScopeChoice"]), ("2", "everyone"))
+        self.assertIsNone(props["MSIINSTALLPERUSER"])
+        self.assertEqual(props["SUZAKUAUTOUPDATE"], "1")
+        dialog = product.find("w:UI/w:Dialog[@Id='SuzakuScopeDlg']", ns)
+        check = dialog.find("w:Control[@Type='CheckBox']", ns)
+        self.assertEqual(check.get("CheckBoxValue"), props[check.get("Property")])
+        events = dialog.findall("w:Control[@Id='Install']/w:Publish", ns)
+        settings = {(e.get("Property"), e.get("Value")): e.text for e in events}
+        self.assertEqual(settings["MSIINSTALLPERUSER", "1"], 'ScopeChoice = "me"')
+        self.assertEqual(settings["MSIINSTALLPERUSER", "{}"], 'ScopeChoice = "everyone"')
+        self.assertEqual(settings["SUZAKUAUTOUPDATE", "0"], "NOT " + check.get("Property"))
+        self.assertEqual(settings["SUZAKUAUTOUPDATE", "1"], check.get("Property"))
+        self.assertEqual(max(events, key=lambda e: int(e.get("Order"))).get("Event"), "EndDialog")
+
+
 class AssembleTests(TempCase):
     def inputs(self, dmg="Suzaku-0.1.0-macos-arm64-unnotarized.dmg", apk=False, signed=False):
         source = self.dir / "in"
@@ -248,6 +269,7 @@ class AssembleTests(TempCase):
         self.assertIn("Everyone on this PC", notes)
         self.assertIn("Just me", notes)
         self.assertIn("Code signing policy", notes)
+        self.assertIn("Settings → General → Software updates", notes)
         self.assertNotIn(".apk", notes)
         self.assertIn("No Android `.apk`", (self.dir / "out/summary.md").read_text())
 

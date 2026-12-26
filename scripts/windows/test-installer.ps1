@@ -50,7 +50,7 @@ function Invoke-SuzakuInstaller([string]$Action, [string]$Package, [string]$Scop
     # Exercise the same passive Windows Installer UI that the in-app updater requests.
     $ui = if ($Step -eq 'upgrade') { '/passive' } else { '/qn' }
     $arguments = @($Action, ('"{0}"' -f $Package), $ui, '/norestart', '/l*v', ('"{0}"' -f $log))
-    if ($Scope -eq 'user') { $arguments += @('ALLUSERS=2', 'MSIINSTALLPERUSER=1') }
+    if ($Scope -eq 'user') { $arguments += @('ALLUSERS=2', 'MSIINSTALLPERUSER=1', 'SUZAKUAUTOUPDATE=0') }
     elseif ($Step -eq 'upgrade') { $arguments += 'ALLUSERS=2' }
     $process = Start-Process msiexec.exe -ArgumentList $arguments -Wait -PassThru
     if ($process.ExitCode -ne 0) {
@@ -77,9 +77,16 @@ foreach ($scope in @('machine', 'user')) {
     if ((Test-Path $folder) -or (Test-Path $shortcut)) { throw "Unexpected existing installation in $folder" }
     Invoke-SuzakuInstaller '/i' $previous $scope 'install'
     if (!(Test-Path "$folder/suzaku.exe")) { throw "Initial $scope install did not use $folder" }
+    $updates = [int]($scope -eq 'machine')
+    if ((Get-ItemPropertyValue -Path $registry -Name DefaultAutomaticUpdates) -ne $updates) {
+        throw "Incorrect initial $scope update preference"
+    }
     Invoke-SuzakuInstaller '/i' $msi $scope 'upgrade'
     Test-SuzakuFiles $folder
     $installDir = Get-ItemPropertyValue -Path $registry -Name DesktopInstallDir
+    if ((Get-ItemPropertyValue -Path $registry -Name DefaultAutomaticUpdates) -ne $updates) {
+        throw "The $scope upgrade changed the default update preference"
+    }
     if ([IO.Path]::TrimEndingDirectorySeparator((Resolve-Path -LiteralPath $installDir).Path) -ne
         [IO.Path]::TrimEndingDirectorySeparator((Resolve-Path -LiteralPath $folder).Path)) {
         throw "Incorrect $scope updater registration"
@@ -92,7 +99,8 @@ foreach ($scope in @('machine', 'user')) {
         if (Test-Path "$folder/$file") { throw "Uninstall left $file in $folder" }
     }
     if ((Test-Path $shortcut) -or !(Test-Path "$folder/keep-me.txt")) { throw "Unsafe $scope uninstall" }
-    if (Get-ItemPropertyValue -Path $registry -Name DesktopInstallDir -ErrorAction SilentlyContinue) {
+    if ($null -ne (Get-ItemPropertyValue -Path $registry -Name DesktopInstallDir -ErrorAction SilentlyContinue) -or
+        $null -ne (Get-ItemPropertyValue -Path $registry -Name DefaultAutomaticUpdates -ErrorAction SilentlyContinue)) {
         throw "Uninstall left the $scope update registration"
     }
     Remove-Item -LiteralPath "$folder/keep-me.txt"

@@ -152,7 +152,7 @@ A ready-to-import template is committed at [`docs/release/obtainium-config.json`
 
 #### Release `.apk` — *waiting on a keystore*
 
-`release.yml` builds the minified release APK for `arm64-v8a` inside the CI sandbox on every run. Without a keystore it stays unsigned in the `unsigned-android` workflow artifact and is **not** attached to the GitHub Release, because Android refuses to install it. Obtainium has nothing to offer until the keystore exists.
+`release.yml` builds the minified `arm64-v8a` APK on GitHub-hosted Ubuntu whenever Android is selected. A separate job signs it on release tags. Dry runs and builds without a keystore leave the unsigned APK in the `unsigned-android` workflow artifact. Only signed APKs are published for Android and Obtainium.
 
 1. Create one release keystore, and keep a backup outside GitHub. Android only accepts updates signed with the same key, so a lost key means every user has to reinstall:
    ```bash

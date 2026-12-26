@@ -27,6 +27,7 @@ enum Target {
     #[cfg(windows)]
     Msi {
         per_user: bool,
+        default_updates: bool,
     },
 }
 
@@ -42,13 +43,15 @@ impl Target {
             (windows_registry::LOCAL_MACHINE, false),
             (windows_registry::CURRENT_USER, true),
         ] {
-            if let Ok(path) = root
-                .open(r"Software\Suzaku")
-                .and_then(|key| key.get_string("DesktopInstallDir"))
+            if let Ok(key) = root.open(r"Software\Suzaku")
+                && let Ok(path) = key.get_string("DesktopInstallDir")
                 && let Ok(installed) = fs::canonicalize(path.trim_end_matches('\0'))
                 && fs::canonicalize(folder).is_ok_and(|p| p == installed)
             {
-                return Ok(Self::Msi { per_user });
+                return Ok(Self::Msi {
+                    per_user,
+                    default_updates: !matches!(key.get_u32("DefaultAutomaticUpdates"), Ok(0)),
+                });
             }
         }
         #[cfg(target_os = "macos")]
@@ -142,7 +145,10 @@ impl Pending {
             #[cfg(target_os = "macos")]
             Target::App(app) => install_app(app, &path, self.folder.path()).map_err(|_| DISK),
             #[cfg(windows)]
-            Target::Msi { per_user } => {
+            Target::Msi {
+                per_user,
+                default_updates,
+            } => {
                 let system = std::env::var_os("SystemRoot").ok_or(DISK)?;
                 let mut cmd =
                     std::process::Command::new(PathBuf::from(system).join("System32/msiexec.exe"));
@@ -151,6 +157,9 @@ impl Pending {
                     .args(["/passive", "/norestart", "ALLUSERS=2"]);
                 if *per_user {
                     cmd.arg("MSIINSTALLPERUSER=1");
+                }
+                if !*default_updates {
+                    cmd.arg("SUZAKUAUTOUPDATE=0");
                 }
                 // The main process must exit before Windows Installer can update the running file.
                 let marker = if *per_user {
@@ -167,14 +176,32 @@ impl Pending {
     }
 }
 
+/// An explicit preference in desktop_settings.json always takes precedence. An MSI can
+/// change the initial default for new users without writing to anybody's settings file.
+#[cfg(windows)]
+pub(super) fn default_updates() -> bool {
+    static DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        !matches!(
+            Target::current(),
+            Ok(Target::Msi {
+                default_updates: false,
+                ..
+            })
+        )
+    })
+}
+
 /// A crash can leave a partial download. Windows Installer also consumes its package after
 /// we exit. Never follow a directory link, remove an unknown file, or trust a saved filepath.
 #[cfg(not(test))]
 pub(super) fn cleanup(root: &Path) -> bool {
     #[cfg(windows)]
     let scope = match Target::current() {
-        Ok(Target::Msi { per_user: true }) => Some("user.install"),
-        Ok(Target::Msi { per_user: false }) => Some("machine.install"),
+        Ok(Target::Msi { per_user: true, .. }) => Some("user.install"),
+        Ok(Target::Msi {
+            per_user: false, ..
+        }) => Some("machine.install"),
         Ok(Target::Portable(folder)) => {
             cleanup_backups(&folder);
             None

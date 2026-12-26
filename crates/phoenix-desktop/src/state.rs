@@ -3235,7 +3235,7 @@ impl Default for DesktopPreferences {
             start_minimized: false,
             daemon_autostart_removed: None,
             keep_running_in_background: true,
-            automatic_updates: true,
+            automatic_updates: crate::updates::default_enabled(),
             last_update_check: 0,
             eagle_auto_sync: true,
             quick_tags: HashMap::new(),

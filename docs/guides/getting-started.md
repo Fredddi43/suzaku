@@ -8,6 +8,7 @@ Download the latest build for your platform from [GitHub Releases](https://githu
 
 - **macOS (Apple Silicon, 13+):** Open the `.dmg` and drag **Suzaku.app** into Applications.
 - On **Windows x64**, [verify the download](../release/code-signing-policy.md#verify-a-download) and open `suzaku-windows-x86_64.msi`. **Everyone on this PC** is the default and needs administrator access. Choose **Just me** to install without administrator access. Open Suzaku from the Start menu.
+  - Clear the update checkbox during setup to start with automatic updates off. The choice applies to new profiles. Existing users keep their saved preferences.
   - To update manually, close Suzaku and its server, then run the new MSI with the same scope. To remove Suzaku, use **Settings → Apps → Installed apps → Suzaku → Uninstall**.
   - For a portable copy, extract `suzaku-windows-x86_64.zip` and run `suzaku.exe`. Keep `suzakud.exe` and `suzaku-cli.exe` alongside it. To remove the portable version, close both programs and delete the extracted program folder. Keep your library in a separate folder.
 - **Linux (x64):** Extract the `.tar.gz` (`suzaku`, `suzakud`, and `suzaku-cli` in the same folder).
