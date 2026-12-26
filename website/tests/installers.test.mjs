@@ -24,7 +24,12 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
   })) {
     const file = 'assets/install/download-' + name + '.svg';
     assert.ok(beforeScreenshot.includes('href="' + target + '"><img src="website/' + file + '"'), name);
-    assert.doesNotMatch(read('../' + file), /<script|<image|<foreignObject|href=/i);
+    const badge = read('../' + file);
+    assert.doesNotMatch(badge, /<script|<image|<foreignObject|href=/i);
+    assert.match(badge, /id="mark"/);
+    const icon = '<use href="./' + file + '#mark"/>';
+    assert.ok(hero.includes(icon), name);
+    assert.ok(html.split('<div class="download-grid">')[1].includes(icon), name);
     const anchor = name === 'windows' ? 'windows-download' : target.split('#')[1];
     assert.ok(hero.includes('href="#' + anchor + '"'));
     assert.ok(html.includes('id="' + anchor + '"'));
@@ -135,7 +140,7 @@ test('Windows visitors can choose an MSI or the portable ZIP', () => {
     ['Windows installer', repo + '/releases/latest/download/suzaku-windows-x86_64.msi'],
     ['Portable ZIP', repo + '/releases/latest/download/suzaku-windows-x86_64.zip'],
   ]);
-  assert.match(html, /data-release="windows"[^>]*>\s*<span><strong>Windows installer/);
+  assert.match(html, /data-release="windows"[^>]*>\s*(?:<svg[^>]*>.*?<\/svg>\s*)?<span><strong>Windows installer/);
   assert.match(html, /data-release="windows-portable"[^>]*>Windows portable ZIP/);
 });
 

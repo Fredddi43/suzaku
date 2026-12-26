@@ -1,16 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="184" height="62" viewBox="0 0 184 62" role="img" aria-label="Download for Linux (x64 &amp; ARM64)">
+<svg xmlns="http://www.w3.org/2000/svg" width="164" height="56" viewBox="0 0 164 56" role="img" aria-label="Download for Linux (x64 &amp; ARM64)">
   <title>Download for Linux (x64 &amp; ARM64)</title>
   <defs>
-    <linearGradient id="ember" x2="1" y2=".65">
-      <stop stop-color="#c63a1b"/>
-      <stop offset="1" stop-color="#a52610"/>
+    <linearGradient id="gold" x2=".85" y2="1">
+      <stop stop-color="#ffe8a3"/>
+      <stop offset="1" stop-color="#ffbd46"/>
     </linearGradient>
   </defs>
-  <rect x=".5" y=".5" width="183" height="61" rx="16" fill="url(#ember)" stroke="#e57356"/>
-  <circle cx="34" cy="31" r="20" fill="#fff" fill-opacity=".15"/>
-  <path d="M34 20v15m-6-6 6 6 6-6m-15 6v6h18v-6" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-  <g font-family="system-ui, sans-serif" fill="#fff">
-    <text x="64" y="28" font-size="17" font-weight="700">Linux</text>
-    <text x="64" y="45" font-size="12" font-weight="500">x64 &amp; ARM64</text>
+  <rect x=".5" y=".5" width="163" height="55" rx="12" fill="url(#gold)" stroke="#db9629"/>
+  <g transform="translate(10 10) scale(1.125)">
+    <g id="mark">
+      <path fill="#181a22" d="M16 1c-5 0-7 3.8-7 9 0 3.8-6 7.6-6 14 0 4.7 6.8 6 13 6s13-1.3 13-6c0-6.4-6-10.2-6-14 0-5.2-2-9-7-9Z"/>
+      <g fill="#fff">
+        <path d="M16 10c-3.5 0-8 8-8 13s4 5.5 8 5.5 8-.5 8-5.5-4.5-13-8-13Z"/>
+        <ellipse cx="13.4" cy="8.9" rx="2.1" ry="3.1"/>
+        <ellipse cx="18.6" cy="8.9" rx="2.1" ry="3.1"/>
+      </g>
+      <g fill="#181a22">
+        <ellipse cx="14" cy="9.3" rx="1" ry="1.6"/>
+        <ellipse cx="18" cy="9.3" rx="1" ry="1.6"/>
+      </g>
+      <g fill="#ffae19" stroke="#35271c" stroke-width=".9" stroke-linejoin="round">
+        <path d="M11.4 12q4.6-4 9.2 0-4.6 4.7-9.2 0Z"/>
+        <path d="M3.4 24.5q2-4.3 4.9-1.6l4.3 5.3c1.5 2-.8 3.3-3.4 2.7l-6.9-1.8q-2.6-1 .1-2.4Z"/>
+        <path d="M28.6 24.5q-2-4.3-4.9-1.6l-4.3 5.3c-1.5 2 .8 3.3 3.4 2.7l6.9-1.8q2.6-1-.1-2.4Z"/>
+      </g>
+    </g>
+  </g>
+  <g font-family="system-ui, sans-serif" fill="#271a0b">
+    <text x="54" y="25" font-size="16" font-weight="700">Linux</text>
+    <text x="54" y="42" font-size="12" font-weight="500">x64 &amp; ARM64</text>
   </g>
 </svg>

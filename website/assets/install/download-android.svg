@@ -1,16 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="184" height="62" viewBox="0 0 184 62" role="img" aria-label="Download for Android (ARM64 · APK)">
+<svg xmlns="http://www.w3.org/2000/svg" width="164" height="56" viewBox="0 0 164 56" role="img" aria-label="Download for Android (ARM64 · APK)">
   <title>Download for Android (ARM64 · APK)</title>
   <defs>
-    <linearGradient id="ember" x2="1" y2=".65">
-      <stop stop-color="#c63a1b"/>
-      <stop offset="1" stop-color="#a52610"/>
+    <linearGradient id="mint" x2="1" y2=".8">
+      <stop stop-color="#86f3b7"/>
+      <stop offset="1" stop-color="#3dda89"/>
     </linearGradient>
   </defs>
-  <rect x=".5" y=".5" width="183" height="61" rx="16" fill="url(#ember)" stroke="#e57356"/>
-  <circle cx="34" cy="31" r="20" fill="#fff" fill-opacity=".15"/>
-  <path d="M34 20v15m-6-6 6 6 6-6m-15 6v6h18v-6" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-  <g font-family="system-ui, sans-serif" fill="#fff">
-    <text x="64" y="28" font-size="17" font-weight="700">Android</text>
-    <text x="64" y="45" font-size="12" font-weight="500">ARM64 · APK</text>
+  <rect x=".5" y=".5" width="163" height="55" rx="12" fill="url(#mint)" stroke="#24ac71"/>
+  <g transform="translate(11 11) scale(1.06)" color="#073926">
+    <g id="mark" fill="currentColor">
+      <path d="M8.6 13 4.8 6.4M23.4 13l3.8-6.6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+      <path fill-rule="evenodd" d="M.5 25.5a15.5 15.5 0 0 1 31 0ZM9 18a1.55 1.55 0 1 0 0 3.1A1.55 1.55 0 1 0 9 18Zm14 0a1.55 1.55 0 1 0 0 3.1 1.55 1.55 0 1 0 0-3.1Z"/>
+    </g>
+  </g>
+  <g font-family="system-ui, sans-serif" fill="#062b20">
+    <text x="54" y="25" font-size="16" font-weight="700">Android</text>
+    <text x="54" y="42" font-size="12" font-weight="500">ARM64 · APK</text>
   </g>
 </svg>

@@ -851,21 +851,36 @@ html[data-page-theme="light"] .hero-ambient {
   column-gap: 6px;
 }
 
+.platform-icon {
+  flex: none;
+  color: var(--ink);
+}
+
+.platform-icon.windows { color: var(--accent-sky); }
+.platform-icon.ios { color: var(--accent-violet); }
+.platform-icon.android { color: var(--accent-jade); }
+
 .hero-platforms a {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  gap: 7px;
   min-height: 44px;
   padding-inline: 10px;
   font-size: 0.9rem;
   font-weight: 600;
-  color: var(--ember-ink);
-  text-decoration: underline;
-  text-decoration-color: var(--ember-ring);
-  text-underline-offset: 0.25em;
+  color: var(--ink-2);
 }
 
 .hero-platforms a:hover {
-  text-decoration-color: currentColor;
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 0.25em;
+}
+
+.hero-platforms .platform-icon {
+  width: 20px;
+  height: 20px;
 }
 
 .hero-platforms span + span {
@@ -1776,6 +1791,10 @@ html[data-page-theme="light"] .hero-ambient {
   text-align: start;
   cursor: pointer;
   transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out), transform 150ms var(--ease-press);
+}
+
+.dl-btn > span:last-child {
+  margin-inline-start: auto;
 }
 
 .dl-btn:hover {
@@ -3912,6 +3931,29 @@ html[data-motion-paused="true"] *::after {
 }
 
 @media (max-width: 640px) {
+  .hero-platforms {
+    width: min(100%, 400px);
+    margin: 12px auto 24px;
+    justify-content: space-between;
+    column-gap: 2px;
+  }
+
+  .hero-platforms a {
+    flex-direction: column;
+    gap: 4px;
+    min-width: 44px;
+    padding-inline: 1px;
+    font-size: clamp(.75rem, 3.4vw, .875rem);
+  }
+
+  .hero-platforms span:first-of-type {
+    display: none;
+  }
+
+  .hero-platforms span + span {
+    display: inline;
+  }
+
   .nav-pill-tag,
   .nav-actions .gh-star-btn {
     display: none;
@@ -4255,15 +4297,6 @@ html[data-motion-paused="true"] *::after {
     font-size: 0.8rem;
   }
 
-  .hero-platforms {
-    column-gap: 2px;
-  }
-
-  .hero-platforms a {
-    padding-inline: 6px;
-    font-size: 0.82rem;
-  }
-
   .metric-card {
     padding: 14px;
     border-radius: 14px;
@@ -4346,19 +4379,5 @@ html[data-motion-paused="true"] *::after {
 
   .nav-actions .nav-download {
     padding-inline: 9px;
-  }
-
-  .hero-platforms a {
-    padding-inline: 4px;
-    min-width: 44px;
-    justify-content: center;
-  }
-
-  .hero-platforms span:first-child {
-    display: none;
-  }
-
-  .hero-platforms span + span {
-    display: inline;
   }
 }

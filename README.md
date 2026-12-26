@@ -16,9 +16,7 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 <p align="center">
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi"><img src="website/assets/install/download-windows.svg" width="164" alt="Download for Windows (x64 · MSI)"></a>
   <a href="https://fredddi43.github.io/suzaku/#macos-download"><img src="website/assets/install/download-macos.svg" width="164" alt="Download for macOS (Apple Silicon)"></a>
-  <a href="https://fredddi43.github.io/suzaku/#linux"><img src="website/assets/install/download-linux.svg" width="164" alt="Download for Linux (x64 &amp; ARM64)"></a>
-</p>
-<p align="center">
+  <a href="https://fredddi43.github.io/suzaku/#linux"><img src="website/assets/install/download-linux.svg" width="164" alt="Download for Linux (x64 &amp; ARM64)"></a><br>
   <a href="https://fredddi43.github.io/suzaku/#ios-downloads"><img src="website/assets/install/download-ios.svg" width="164" alt="Download for iPhone &amp; iPad (Sideload · IPA)"></a>
   <a href="https://fredddi43.github.io/suzaku/#android-downloads"><img src="website/assets/install/download-android.svg" width="164" alt="Download for Android (ARM64 · APK)"></a>
 </p>
