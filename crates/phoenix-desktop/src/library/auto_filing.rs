@@ -25,6 +25,24 @@ pub struct AutoFilingPreviewItem {
     pub set_favourite: Option<bool>,
 }
 
+impl From<phoenix_db::auto_filing::AutoFilingMatch> for AutoFilingPreviewItem {
+    fn from(m: phoenix_db::auto_filing::AutoFilingMatch) -> Self {
+        Self {
+            item_id: m.item_id,
+            name: m.name,
+            matched_rule_ids: m.matched_rule_ids,
+            add_tags: m.add_tags,
+            add_folders: m
+                .add_folders
+                .into_iter()
+                .map(|f| (f.folder_id, f.display_name))
+                .collect(),
+            set_star: m.set_star,
+            set_favourite: m.set_favourite,
+        }
+    }
+}
+
 /// Summary of a desktop Smart Auto-Filing dry-run preview.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutoFilingPreviewReport {
@@ -150,37 +168,42 @@ impl LiveLibrary {
         rules: &[AutoFilingRule],
     ) -> phoenix_core::Result<AutoFilingPreviewReport> {
         let conn = self.aux_conn.lock().unwrap_or_else(|e| e.into_inner());
-        let report = phoenix_db::auto_filing::scan_auto_filing_in_conn(&conn, rules)?;
+        let mut matches = Vec::new();
+        let stats = phoenix_db::auto_filing::stream_auto_filing_in_conn(&conn, rules, |item| {
+            matches.push(AutoFilingPreviewItem::from(item));
+        })?;
         Ok(AutoFilingPreviewReport {
-            scanned_count: report.scanned_count,
-            skipped_locked_folders: report.skipped_locked_folders,
-            matches: report
-                .matches
-                .into_iter()
-                .map(|m| AutoFilingPreviewItem {
-                    item_id: m.item_id,
-                    name: m.name,
-                    matched_rule_ids: m.matched_rule_ids,
-                    add_tags: m.add_tags,
-                    add_folders: m
-                        .add_folders
-                        .into_iter()
-                        .map(|f| (f.folder_id, f.display_name))
-                        .collect(),
-                    set_star: m.set_star,
-                    set_favourite: m.set_favourite,
-                })
-                .collect(),
+            scanned_count: stats.scanned_count,
+            skipped_locked_folders: stats.skipped_locked_folders,
+            matches,
         })
     }
 
-    /// Applies `rules` transactionally via [`Self::apply_change_set`] with full `op_log` undo
-    /// support, skipping password-protected folders and items.
+    /// Check the approved set against the current library before creating even a single tag.
+    /// The scanner visits items in ID order, so checking the preview takes constant extra space.
     pub fn apply_auto_filing_rules(
         &self,
         rules: &[AutoFilingRule],
+        preview: &AutoFilingPreviewReport,
     ) -> phoenix_core::Result<AutoFilingApplyReport> {
-        let preview = self.preview_auto_filing_rules(rules)?;
+        {
+            let conn = self.aux_conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut approved = preview.matches.iter();
+            let mut unchanged = true;
+            let stats =
+                phoenix_db::auto_filing::stream_auto_filing_in_conn(&conn, rules, |item| {
+                    unchanged &= approved.next() == Some(&AutoFilingPreviewItem::from(item));
+                })?;
+            if !unchanged
+                || approved.next().is_some()
+                || stats.scanned_count != preview.scanned_count
+                || stats.skipped_locked_folders != preview.skipped_locked_folders
+            {
+                return Err(PhoenixError::InvalidInput(
+                    "The library changed. Preview the rules again before applying them.".into(),
+                ));
+            }
+        }
         if preview.matches.is_empty() {
             return Ok(AutoFilingApplyReport {
                 matched_items: 0,

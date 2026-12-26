@@ -219,7 +219,7 @@ pub enum AutoFilingJobOutcome {
     Apply {
         rules: Result<Vec<AutoFilingRule>, String>,
         locked_folder_ids: std::collections::HashSet<phoenix_core::FolderId>,
-        report: Result<Option<AutoFilingApplyReport>, String>,
+        report: Result<AutoFilingApplyReport, String>,
     },
     Undo {
         /// `Ok(reverted_changes)` or `Err((already_undone, message))`.
@@ -421,6 +421,10 @@ impl DesktopState {
 
     /// Reloads `<data_dir>/auto_filing_rules.json` for the currently open library.
     pub fn reload_auto_filing_rules(&mut self) {
+        self.auto_filing.preview = None;
+        self.auto_filing.preview_all_enabled_rules_count = None;
+        self.auto_filing.pending_bulk_apply_confirm = false;
+        self.auto_filing.pending_delete_rule_id = None;
         self.auto_filing.load_error = None;
         self.refresh_auto_filing_locked_folders();
         let Some(lib) = self.live_library.as_ref() else {
@@ -1095,7 +1099,7 @@ impl DesktopState {
                     }
                 }
                 match report {
-                    Ok(Some(report)) => {
+                    Ok(report) => {
                         let msg = if report.matched_items == 0 {
                             "No items needed updates.".to_string()
                         } else {
@@ -1136,7 +1140,6 @@ impl DesktopState {
                             }
                         }
                     }
-                    Ok(None) => {}
                     Err(err) => {
                         let msg = format!("Apply failed: {err}");
                         self.auto_filing.feedback = Some(msg.clone());
@@ -1317,48 +1320,39 @@ impl DesktopState {
 
     /// Confirms and executes the previewed bulk **Apply to Library** run.
     pub fn auto_filing_confirm_apply_all(&mut self) {
-        if !self.auto_filing.pending_bulk_apply_confirm {
+        if !self.auto_filing.pending_bulk_apply_confirm
+            || self.auto_filing.busy_job.is_some()
+            || self.auto_filing.preview_all_enabled_rules_count.is_none()
+            || self.lock.locked
+            || self.reject_if_read_only("apply auto-filing rules")
+        {
             return;
         }
         self.auto_filing.pending_bulk_apply_confirm = false;
-        self.auto_filing_apply(None);
-    }
-
-    /// Applies one rule or all enabled rules transactionally on a background worker thread
-    /// (with Undo), preserving Read-Only Mode and locked-folder guards.
-    pub fn auto_filing_apply(&mut self, single_rule_id: Option<&str>) {
-        if self.reject_if_read_only("apply auto-filing rules") {
+        self.auto_filing.preview_all_enabled_rules_count = None;
+        let Some(preview) = self.auto_filing.preview.take() else {
+            return;
+        };
+        if preview.report.matches.is_empty() {
             return;
         }
-        if self.live_library.is_none() {
-            self.auto_filing.feedback = Some("Open a library to apply rules.".into());
-            return;
-        }
-        let rule_id = single_rule_id.map(str::to_string);
+        let approved_rules = self.auto_filing.rules.clone();
         self.spawn_auto_filing_job("Applying auto-filing rules to library…", move |lib| {
             let locked_folder_ids = lib.locked_folder_ids().unwrap_or_default();
-            let loaded = match load_rules(lib.data_dir()) {
-                Ok(mut rules) => {
+            let loaded = load_rules(lib.data_dir())
+                .map(|mut rules| {
                     rules.sort_by_key(|r| r.priority);
-                    Ok(rules)
+                    rules
+                })
+                .map_err(|e| e.to_string());
+            let report = match &loaded {
+                Err(err) => Err(err.clone()),
+                Ok(rules) if rules != &approved_rules => {
+                    Err("The rules changed. Preview them again before applying.".to_string())
                 }
-                Err(err) => Err(err.to_string()),
-            };
-            let rules_slice = loaded.as_deref().unwrap_or(&[]);
-            let target_rules: Option<Vec<AutoFilingRule>> = match &rule_id {
-                Some(id) => rules_slice.iter().find(|r| r.id == *id).map(|rule| {
-                    let mut forced = rule.clone();
-                    forced.enabled = true;
-                    vec![forced]
-                }),
-                None => Some(rules_slice.to_vec()),
-            };
-            let report = match target_rules {
-                Some(target) => lib
-                    .apply_auto_filing_rules(&target)
-                    .map(Some)
+                Ok(rules) => lib
+                    .apply_auto_filing_rules(rules, &preview.report)
                     .map_err(|e| e.to_string()),
-                None => Ok(None),
             };
             AutoFilingJobOutcome::Apply {
                 rules: loaded,
@@ -2523,7 +2517,9 @@ mod tests {
         assert_eq!(preview.report.matches[0].item_id, ItemId(1));
 
         // Apply mutates DB off-thread and retains ChangeSet for undo.
-        state.auto_filing_apply(None);
+        state.auto_filing_request_apply_all();
+        wait_for_auto_filing_job(&mut state);
+        state.auto_filing_confirm_apply_all();
         assert!(state.auto_filing.busy_job.is_some());
         wait_for_auto_filing_job(&mut state);
         let last_apply = state.auto_filing.last_apply.as_ref().expect("apply");
@@ -2674,7 +2670,9 @@ mod tests {
         state.open_settings(crate::state::SettingsTab::AutoFiling);
 
         // 1. Apply records AUTO_FILING_ACTOR (not "assistant").
-        state.auto_filing_apply(None);
+        state.auto_filing_request_apply_all();
+        wait_for_auto_filing_job(&mut state);
+        state.auto_filing_confirm_apply_all();
         wait_for_auto_filing_job(&mut state);
         let cs = state
             .auto_filing
@@ -2723,7 +2721,9 @@ mod tests {
         }
 
         // 2. Re-apply, then permanently delete the target item: undo fails AND preserves change_set!
-        state.auto_filing_apply(None);
+        state.auto_filing_request_apply_all();
+        wait_for_auto_filing_job(&mut state);
+        state.auto_filing_confirm_apply_all();
         wait_for_auto_filing_job(&mut state);
         assert!(
             state
@@ -2935,7 +2935,7 @@ mod tests {
 
         // Read-Only Mode blocks Apply and Undo without spawning a job, while allowing Preview.
         state.prefs.read_only_mode = true;
-        state.auto_filing_apply(None);
+        state.auto_filing_request_apply_all();
         assert!(state.auto_filing.busy_job.is_none());
         state.auto_filing_preview(None);
         assert!(state.auto_filing.busy_job.is_some());
@@ -3053,7 +3053,10 @@ mod tests {
             }],
             stop_on_match: false,
         }];
-        let applied = lib.apply_auto_filing_rules(&multi_tag_rule).expect("apply");
+        let confirmed = lib.preview_auto_filing_rules(&multi_tag_rule).unwrap();
+        let applied = lib
+            .apply_auto_filing_rules(&multi_tag_rule, &confirmed)
+            .expect("apply");
         assert_eq!(applied.matched_items, 1);
         assert_eq!(applied.applied_ops, 4);
         // Re-previewing after apply sees existing tags via indexed tag lookup and proposes 0 ops.
@@ -3177,12 +3180,12 @@ mod tests {
             outcome: AutoFilingJobOutcome::Apply {
                 rules: Ok(Vec::new()),
                 locked_folder_ids: Default::default(),
-                report: Ok(Some(AutoFilingApplyReport {
+                report: Ok(AutoFilingApplyReport {
                     matched_items: 1,
                     applied_ops: 2,
                     skipped_locked_folders: 0,
                     change_set: None,
-                })),
+                }),
             },
         }))));
         assert!(drain_job(&mut state));
@@ -3336,7 +3339,71 @@ mod tests {
         );
         assert!(!texts.iter().any(|t| t.contains("[P10")));
 
-        // Confirming applies transactionally.
+        // A second client can edit a rule without changing its ID or the number of enabled rules.
+        // The original approval cannot authorize the replacement, even if it matches the same item.
+        let mut replacement = rule.clone();
+        replacement.actions = vec![RuleAction::SetStar {
+            star: 5,
+            only_if_unrated: false,
+        }];
+        save_rules(lib.data_dir(), &[replacement]).unwrap();
+        rt.state.auto_filing_confirm_apply_all();
+        wait_for_auto_filing_job(&mut rt.state);
+        assert!(rt.state.auto_filing.last_apply.is_none());
+        assert!(
+            rt.state
+                .auto_filing
+                .feedback
+                .as_deref()
+                .unwrap()
+                .contains("rules changed")
+        );
+        assert!(rt.state.auto_filing.preview.is_none());
+
+        save_rules(lib.data_dir(), &[rule]).unwrap();
+        rt.state.auto_filing_request_apply_all();
+        wait_for_auto_filing_job(&mut rt.state);
+        assert!(rt.state.auto_filing.pending_bulk_apply_confirm);
+        // A second writer changes the scope without changing any rule. The newly
+        // eligible item was outside the confirmed set and must not receive a tag.
+        let db = PhoenixDb::open(&lib.db_path).unwrap();
+        assert_eq!(
+            db.conn()
+                .execute(
+                    "DELETE FROM item_folders WHERE item_id = 2 AND folder_id = 2",
+                    []
+                )
+                .unwrap(),
+            1
+        );
+        rt.state.auto_filing_confirm_apply_all();
+        wait_for_auto_filing_job(&mut rt.state);
+        assert!(rt.state.auto_filing.last_apply.is_none());
+        assert!(
+            rt.state
+                .auto_filing
+                .feedback
+                .as_deref()
+                .unwrap()
+                .contains("library changed")
+        );
+
+        let tagged: u32 = db
+            .conn()
+            .query_row("SELECT count(*) FROM item_tags", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tagged, 0);
+        db.conn()
+            .execute(
+                "INSERT INTO item_folders (item_id, folder_id, position) VALUES (2, 2, 0)",
+                [],
+            )
+            .unwrap();
+        drop(db);
+
+        // Confirming a fresh, unchanged preview applies transactionally.
+        rt.state.auto_filing_request_apply_all();
+        wait_for_auto_filing_job(&mut rt.state);
         rt.state.auto_filing_confirm_apply_all();
         assert!(!rt.state.auto_filing.pending_bulk_apply_confirm);
         wait_for_auto_filing_job(&mut rt.state);
