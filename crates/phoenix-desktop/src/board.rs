@@ -11,9 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use phoenix_core::board::{
     BoardItem, MAX_BOARDS, MAX_COORD_ABS, MAX_ITEM_EXTENT, MAX_ITEMS_PER_BOARD, MAX_VIEWPORT_ZOOM,
-    MIN_ITEM_EXTENT, MIN_VIEWPORT_ZOOM, Moodboard, delete_board_by_id, load_boards, upsert_board,
+    MIN_ITEM_EXTENT, MIN_VIEWPORT_ZOOM, Moodboard, load_boards, mutate_boards, upsert_board,
 };
-use phoenix_core::{FolderId, ItemEdit, ItemId};
+use phoenix_core::{FolderId, ItemEdit, ItemId, PhoenixError};
 use rune::{
     Color, Cursor, Cx, Drag, El, Key, KeyEvent, MagnifyEvent, Phase, PointerButton, PointerPress,
     PopupItem, PopupMenu, SurfaceFit, Tx, WheelEvent, col, el, icon, row, text,
@@ -43,6 +43,11 @@ const VIEWPORT_CULL_MARGIN_PT: f32 = 160.0;
 const HANDLE_SIZE: f32 = 12.0;
 
 static BOARD_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+enum BoardEdit<'a> {
+    Rename(&'a str),
+    Delete,
+}
 
 /// Corner identifier for interactive item resizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -950,7 +955,66 @@ impl DesktopState {
         added
     }
 
-    /// Renames a moodboard by id and persists via per-board cross-process locked upsert.
+    /// A phone can change the board while the desktop dialog is open. Patch the latest
+    /// name under the boards lock, or require the exact board shown before deleting it.
+    fn apply_board_edit(&mut self, idx: usize, edit: BoardEdit<'_>) -> bool {
+        let Some(dir) = self.boards_data_dir() else {
+            match edit {
+                BoardEdit::Rename(name) => {
+                    self.board.boards[idx].name = name.into();
+                    self.board.boards[idx].updated_at_ms = now_epoch_ms();
+                }
+                BoardEdit::Delete => {
+                    self.board.boards.remove(idx);
+                }
+            }
+            return true;
+        };
+        let expected = &self.board.boards[idx];
+        let mut stale = false;
+        let result = mutate_boards(&dir, |boards| {
+            let current = boards.iter().position(|board| board.id == expected.id);
+            match (current, edit) {
+                (Some(i), BoardEdit::Rename(name))
+                    if boards[i].created_at_ms == expected.created_at_ms
+                        && boards[i].name == expected.name =>
+                {
+                    boards[i].name = name.into();
+                    boards[i].updated_at_ms = now_epoch_ms();
+                }
+                (Some(i), BoardEdit::Delete) if boards[i] == *expected => {
+                    boards.remove(i);
+                }
+                _ => {
+                    stale = true;
+                    return Err(PhoenixError::InvalidInput("moodboard changed".into()));
+                }
+            }
+            Ok(boards.clone())
+        });
+        match result {
+            Ok(boards) => {
+                self.board.boards = boards;
+                true
+            }
+            Err(_) if stale => {
+                self.close_dialog();
+                self.load_boards_from_library();
+                if !self.board.load_failed {
+                    self.status_toast = Some(
+                        "This moodboard changed elsewhere. Review the latest version and try again.".into(),
+                    );
+                }
+                false
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("Could not save moodboards: {err}"));
+                false
+            }
+        }
+    }
+
+    /// Renames an existing moodboard without writing back a stale copy of its layout.
     /// Returns `false` (keeping the dialog open) when the name is blank, read-only mode is on,
     /// or saving fails.
     pub fn rename_board(&mut self, board_id: &str, new_name: &str) -> bool {
@@ -978,23 +1042,11 @@ impl DesktopState {
         if self.board.boards[idx].name == sanitized {
             return true;
         }
-        let mut updated_board = self.board.boards[idx].clone();
-        let old_name = updated_board.name.clone();
-        updated_board.name = sanitized.clone();
-        updated_board.updated_at_ms = now_epoch_ms();
-
-        if let Some(dir) = self.boards_data_dir() {
-            match upsert_board(&dir, updated_board) {
-                Ok(merged) => self.board.boards = merged,
-                Err(err) => {
-                    self.status_toast = Some(format!("Could not rename moodboard: {err}"));
-                    return false;
-                }
-            }
-        } else {
-            self.board.boards[idx] = updated_board;
+        let old_name = self.board.boards[idx].name.clone();
+        if !self.apply_board_edit(idx, BoardEdit::Rename(&sanitized)) {
+            return false;
         }
-        self.board.dirty_board_ids.remove(board_id);
+        self.invalidate_board_item_cache();
         self.status_toast = Some(format!("Renamed moodboard “{old_name}” to “{sanitized}”"));
         true
     }
@@ -1031,18 +1083,8 @@ impl DesktopState {
             return false;
         };
         let removed_name = self.board.boards[idx].name.clone();
-        self.board.dirty_board_ids.remove(board_id);
-
-        if let Some(dir) = self.boards_data_dir() {
-            match delete_board_by_id(&dir, board_id) {
-                Ok((_, remaining)) => self.board.boards = remaining,
-                Err(err) => {
-                    self.status_toast = Some(format!("Could not delete moodboard: {err}"));
-                    return false;
-                }
-            }
-        } else {
-            self.board.boards.remove(idx);
+        if !self.apply_board_edit(idx, BoardEdit::Delete) {
+            return false;
         }
 
         if self.board.active_board_id.as_deref() == Some(board_id) {
@@ -1050,7 +1092,6 @@ impl DesktopState {
             self.board.drag = None;
             if let Some(next) = self.board.boards.first().map(|b| b.id.clone()) {
                 self.board.active_board_id = Some(next);
-                self.invalidate_board_item_cache();
             } else {
                 self.board.active_board_id = None;
                 self.purge_board_item_cache();
@@ -1059,6 +1100,7 @@ impl DesktopState {
                 }
             }
         }
+        self.invalidate_board_item_cache();
         self.status_toast = Some(format!("Deleted moodboard “{removed_name}”"));
         true
     }
@@ -3324,6 +3366,64 @@ mod tests {
             true
         });
         assert_eq!(checked, Some(true));
+    }
+
+    #[test]
+    fn board_dialogs_preserve_edits_made_after_the_prompt_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = DesktopState::default();
+        state.board.data_dir_override = Some(dir.path().to_owned());
+        let id = state.create_board(Some("Spring".into()), &[]).unwrap();
+        state.open_rename_board(&id);
+        let mut remote = state.active_board().unwrap().clone();
+        remote.items.push(item("new", 10.0, 20.0, 300.0, 120.0, 1));
+        remote.background_hex = Some("#AABBCC".into());
+        remote.viewport_x = 140.0;
+        remote.updated_at_ms += 1;
+        upsert_board(dir.path(), remote.clone()).unwrap();
+        state.dialog_text = "Tokyo".into();
+        assert!(state.dialog_confirm());
+        let renamed = load_boards(dir.path()).unwrap().remove(0);
+        assert_eq!(renamed.name, "Tokyo");
+        assert_eq!(renamed.items, remote.items);
+        assert_eq!(renamed.background_hex, remote.background_hex);
+        assert_eq!(renamed.viewport_x, remote.viewport_x);
+        assert_eq!(state.active_board(), Some(&renamed));
+
+        state.open_delete_board(&id);
+        let mut changed = renamed;
+        // A client can save twice in the same millisecond. Compare the contents too.
+        changed.items[0].note = Some("Keep this edit".into());
+        upsert_board(dir.path(), changed.clone()).unwrap();
+        assert!(!state.dialog_confirm());
+        assert!(state.dialog.is_none());
+        assert_eq!(state.active_board(), Some(&changed));
+        assert_eq!(load_boards(dir.path()).unwrap(), [changed]);
+        state.open_delete_board(&id);
+        assert!(state.dialog_confirm());
+        assert!(load_boards(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn board_rename_never_recreates_a_deleted_board_or_overwrites_a_new_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = DesktopState::default();
+        state.board.data_dir_override = Some(dir.path().to_owned());
+        let id = state.create_board(Some("Spring".into()), &[]).unwrap();
+        state.open_rename_board(&id);
+        let mut remote = state.active_board().unwrap().clone();
+        remote.name = "Already renamed".into();
+        upsert_board(dir.path(), remote.clone()).unwrap();
+        state.dialog_text = "Tokyo".into();
+        assert!(!state.dialog_confirm());
+        assert_eq!(load_boards(dir.path()).unwrap(), [remote]);
+        assert!(state.dialog.is_none());
+        state.open_rename_board(&id);
+        phoenix_core::board::delete_board_by_id(dir.path(), &id).unwrap();
+        state.dialog_text = "Do not recreate".into();
+        assert!(!state.dialog_confirm());
+        assert!(state.active_board().is_none());
+        assert!(load_boards(dir.path()).unwrap().is_empty());
     }
 
     #[test]

@@ -630,7 +630,7 @@ impl DesktopState {
     /// Opens the New Moodboard naming modal (prefilled with the next default numbered name) and
     /// remembers `item_ids` to seed the board upon confirmation.
     pub fn open_create_board(&mut self, item_ids: Vec<ItemId>) {
-        if !self.can_create_board() {
+        if !self.can_create_board() || !self.flush_dirty_boards_save() {
             return;
         }
         self.board.dialog_board_id = None;
@@ -641,6 +641,7 @@ impl DesktopState {
     /// Opens the Rename Moodboard dialog for `board_id`.
     pub fn open_rename_board(&mut self, board_id: &str) {
         if self.reject_if_read_only("rename moodboards")
+            || !self.flush_dirty_boards_save()
             || !self.board.boards.iter().any(|b| b.id == board_id)
         {
             return;
@@ -653,6 +654,7 @@ impl DesktopState {
     /// confirmed.
     pub fn open_delete_board(&mut self, board_id: &str) {
         if self.reject_if_read_only("delete moodboards")
+            || !self.flush_dirty_boards_save()
             || !self.board.boards.iter().any(|b| b.id == board_id)
         {
             return;
@@ -1016,7 +1018,7 @@ fn dialog_body(state: &DesktopState, theme: &PhoenixTheme, dialog: Dialog) -> El
             confirm_dialog(
                 theme,
                 &format!(
-                    "Delete the moodboard “{name}”? Only this board layout is removed; your library items stay untouched."
+                    "Delete the moodboard “{name}”? This removes the board layout. Your library items stay untouched."
                 ),
                 "Delete Board",
                 |s: &mut DesktopState, _tx: &mut Tx| {
