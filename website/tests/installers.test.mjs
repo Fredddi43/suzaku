@@ -30,8 +30,9 @@ test('README badges reach the same named installer and local badge on Pages', ()
       assert.equal(name === 'feather' ? url.pathname.slice(1) : url.searchParams.get('url'), source);
     }
   }
-  assert.ok(readme.indexOf('https://github.com/Fredddi43/suzaku-plugins') < readme.indexOf('## Why Suzaku'));
-  assert.ok(readme.includes('https://github.com/Fredddi43/suzaku-plugins'));
+  const header = readme.split('## Why Suzaku?')[0];
+  const pluginsLink = header.match(/\[Official plugins ↗\]\(([^)]+)\)/);
+  assert.equal(pluginsLink?.[1], 'https://github.com/Fredddi43/suzaku-plugins');
 });
 
 test('manual mobile installation uses the same public source, bundle ID and signed APK', () => {

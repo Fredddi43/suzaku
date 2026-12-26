@@ -10,3 +10,9 @@ slow-timeout = { period = "30s", terminate-after = 10 }
 failure-output = "final"
 status-level = "fail"
 final-status-level = "slow"
+
+# This test measures a 30 ms SQLite lock probe against a 60 ms median budget.
+# Run it alone so process scheduling under concurrent GUI tests doesn't dominate the measurement.
+[[profile.ci.overrides]]
+filter = 'test(=library::tests::a_write_waiting_for_another_process_does_not_hold_the_writer_mutex)'
+threads-required = "num-test-threads"
