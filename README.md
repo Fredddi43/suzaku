@@ -92,7 +92,7 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 
 | Platform | Package / Distribution | Link |
 | --- | --- | --- |
-| **macOS** (Apple Silicon, 13+) | `.dmg` installer & CLI `.tar.gz` | [Download DMG](https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/Suzaku-0.1.1-macos-arm64-unnotarized.dmg) · [CLI archive](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-macos-aarch64.tar.gz) |
+| **macOS** (Apple Silicon, 13+) | Open the disk image and drag **Suzaku.app** to Applications. | [Download DMG](https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/Suzaku-0.1.1-macos-arm64-unnotarized.dmg) |
 | **Windows** (x64) | Install for everyone (administrator) or just for yourself. The portable ZIP needs no setup. | [Windows installer](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi) · [Portable ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) |
 | **Linux** (x64 and ARM64) | AppImage, Flatpak, Debian, desktop archives and CLI-only archives | [x64 AppImage](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.AppImage) · [ARM64 AppImage](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-aarch64.AppImage) · [Flatpak installer](https://fredddi43.github.io/suzaku/suzaku.flatpakref) · [APT setup](docs/guides/getting-started.md#linux) |
 | **iOS** (iPhone & iPad) | App Store (in review, `$3.99` one-time, includes Safari Web Extension) · Free Feather / SideStore / AltStore Classic & source builds | [App Store (in review)](https://apps.apple.com/app/id6844010636) · [Download IPA](https://github.com/Fredddi43/suzaku/releases/download/v0.1.1/Suzaku-0.1.1.ipa) · [AltStore Source JSON](https://fredddi43.github.io/suzaku/altstore-source.json) |
@@ -160,7 +160,9 @@ To install a plugin, open **Settings → Plugins → Plugin Store** in Suzaku De
 
 ### Using a Desktop Build
 
-On Windows, run the MSI and open **Suzaku** from the Start menu. For a portable build, keep `suzaku`, `suzakud` and `suzaku-cli` together (`.exe` on Windows). The first Windows release is unsigned. [Verify the download](docs/release/code-signing-policy.md#verify-a-download) before running it.
+On Mac, open the DMG and drag **Suzaku.app** to Applications. The background server and command-line tool are bundled inside the app.
+
+On Windows, run the MSI and open **Suzaku** from the Start menu. In the portable ZIP, keep `suzaku.exe`, `suzakud.exe` and `suzaku-cli.exe` together. Windows builds are currently unsigned. [Verify the download](docs/release/code-signing-policy.md#verify-a-download) before running it.
 
 1. **Adopt an existing Eagle library:** Choose **Import from Another App… → Eagle**. Suzaku keeps originals in place and stores its own data under `<library>/suzaku/`. On slow or removable drives, keep the working SQLite database on a local SSD with a portable snapshot inside the library.
 2. **Import folders:** Open a destination folder and drag-and-drop directories onto the grid — nested hierarchy and empty folders are preserved, and matching sibling folders are reused.

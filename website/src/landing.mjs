@@ -58,12 +58,22 @@ export function initDownload(doc, device) {
   const url = doc.querySelector(`[data-release="${key}"]`)?.getAttribute('href');
   const release = url?.match(/^https:\/\/github\.com\/Fredddi43\/suzaku\/releases\/download\/(v\d+\.\d+\.\d+)\/[\w.-]+$/);
   if (!release) return;
+  if (key === 'linux-arm-appimage') {
+    // Keep the explicit x64 and ARM64 choices in the full list unchanged.
+    for (const link of doc.querySelectorAll('.hero-platforms .linux, .dl-btn .linux')) {
+      const download = link.closest('a');
+      download.href = url;
+      download.setAttribute('aria-label', 'Download for Linux (ARM64 AppImage)');
+      const detail = download.querySelector('small');
+      if (detail) detail.textContent = 'ARM64 · AppImage';
+    }
+  }
   const version = doc.querySelector('[data-release-version]');
   version.textContent = release[1];
   version.hidden = false;
   version.parentElement.href = `https://github.com/Fredddi43/suzaku/releases/tag/${release[1]}`;
   button.href = url;
-  button.querySelector('[data-download-label]').textContent = `Download for ${name}`;
+  button.querySelector('[data-download-label]').textContent = key === 'ios' ? 'Download IPA' : `Download for ${name}`;
   doc.getElementById('download-detail').textContent = url.endsWith('-unnotarized.dmg')
     ? requirements.replace('DMG', 'Unnotarized DMG') : requirements;
   doc.querySelector('[data-all-downloads]').hidden = false;

@@ -156,8 +156,8 @@ def render(site, versions, links):
     html = page.read_text(encoding="utf-8")
     for platform, url in links.items():
         marker = f'data-release="{platform}" href="{RELEASES}"'
-        if html.count(marker) != 1:
-            raise ValueError(f"Expected exactly one download link for {platform}")
+        if marker not in html:
+            raise ValueError(f"Missing download link for {platform}")
         html = html.replace(marker, f'data-release="{platform}" href="{url}"')
     if "-unnotarized.dmg" in links.get("macos", ""):
         html = html.replace("Apple Silicon · DMG", "Apple Silicon · Unnotarized DMG")

@@ -31,16 +31,28 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
     assert.equal(url.origin, 'https://github.com');
     assert.match(url.pathname, new RegExp('^/Fredddi43/suzaku/releases/download/v(\\d+\\.\\d+\\.\\d+)/Suzaku-\\1' + extension + '$'));
   }
+  const cards = html.split('<div class="download-grid">')[1].split('<section class="package-options"')[0];
+  const more = html.split('<nav class="direct-downloads"')[1].split('</nav>')[0];
   for (const [name] of top) {
     const file = 'assets/install/download-' + name + '.svg';
     const badge = read('../' + file);
     assert.doesNotMatch(badge, /<script|<image|<foreignObject|href=/i);
     assert.match(badge, /id="mark"/);
-    if (name === 'app-store') continue;
     const icon = '<use href="./' + file + '#mark"/>';
-    assert.ok(hero.includes(icon), name);
-    assert.ok(html.split('<div class="download-grid">')[1].includes(icon), name);
+    const platform = name === 'linux' ? 'linux-appimage' : name;
+    const target = name === 'app-store'
+      ? 'href="' + direct[name] + '"'
+      : 'data-release="' + platform + '" href="' + repo + '/releases"';
+    for (const [section, mark] of [[hero, icon], [cards, icon], [more, 'src="./' + file + '"']]) {
+      const anchors = section.match(/<a [^>]+>[\s\S]*?<\/a>/g).filter(link => link.includes(mark));
+      assert.equal(anchors.length, 1, name);
+      assert.ok(anchors[0].includes(target), anchors[0]);
+      if (name === 'app-store') assert.match(anchors[0], /in review/i);
+    }
   }
+  const extras = html.split('<div class="extra-downloads">')[1].split('</div>')[0];
+  assert.match(extras, /data-release="windows-portable"[^>]+>Windows portable ZIP/);
+  assert.match(extras, /data-release="linux-arm-appimage"[^>]+>Linux ARM64 AppImage/);
 });
 
 test('the suggested package distinguishes phone, tablet, desktop and Linux CPU types', () => {

@@ -856,7 +856,7 @@ html[data-page-theme="light"] .hero-ambient {
   color: var(--ink);
 }
 
-.platform-icon.windows { color: var(--accent-sky); }
+.platform-icon.windows, .platform-icon.app-store { color: var(--accent-sky); }
 .platform-icon.ios { color: var(--accent-violet); }
 .platform-icon.android { color: var(--accent-jade); }
 
@@ -881,10 +881,6 @@ html[data-page-theme="light"] .hero-ambient {
 .hero-platforms .platform-icon {
   width: 20px;
   height: 20px;
-}
-
-.hero-platforms span + span {
-  display: none;
 }
 
 .dl-btn:target {
@@ -1828,6 +1824,48 @@ html[data-page-theme="light"] .hero-ambient {
   text-align: center;
   font-size: 1.45rem;
   letter-spacing: -0.035em;
+}
+
+.download-trust {
+  margin: 18px auto 0;
+  text-align: center;
+  font-size: .875rem;
+}
+
+.direct-downloads {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 164px));
+  justify-content: center;
+  gap: 12px;
+}
+
+.extra-downloads {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  column-gap: 24px;
+  margin: 6px auto 22px;
+}
+
+.extra-downloads a {
+  padding: 12px 0;
+  font-size: .875rem;
+  color: var(--ember-ink);
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+
+@media (max-width: 980px) {
+  .direct-downloads {
+    grid-template-columns: repeat(3, minmax(0, 164px));
+  }
+}
+
+@media (max-width: 520px) {
+  .direct-downloads {
+    grid-template-columns: repeat(2, minmax(0, 164px));
+    gap: 8px;
+  }
 }
 
 .package-nav {
@@ -3930,12 +3968,13 @@ html[data-motion-paused="true"] *::after {
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 800px) {
   .hero-platforms {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     width: min(100%, 400px);
     margin: 12px auto 24px;
-    justify-content: space-between;
-    column-gap: 2px;
+    gap: 8px 2px;
   }
 
   .hero-platforms a {
@@ -3945,15 +3984,9 @@ html[data-motion-paused="true"] *::after {
     padding-inline: 1px;
     font-size: clamp(.75rem, 3.4vw, .875rem);
   }
+}
 
-  .hero-platforms span:first-of-type {
-    display: none;
-  }
-
-  .hero-platforms span + span {
-    display: inline;
-  }
-
+@media (max-width: 640px) {
   .nav-pill-tag,
   .nav-actions .gh-star-btn {
     display: none;

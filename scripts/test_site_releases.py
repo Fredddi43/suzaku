@@ -79,7 +79,7 @@ class PublicDownloads(unittest.TestCase):
         html = (Path(__file__).resolve().parents[1] / "website/index.html").read_text()
         for platform, name in extra.items():
             self.assertEqual(links[platform], f"{site.RELEASES}/download/v0.1.0/{name}")
-            self.assertEqual(html.count(f'data-release="{platform}" href="{site.RELEASES}"'), 1)
+            self.assertIn(f'data-release="{platform}" href="{site.RELEASES}"', html)
 
     def test_only_stable_uploaded_assets_newest_version_first(self):
         older, old_entry = fixture("0.9.0")
@@ -108,9 +108,15 @@ class PublicDownloads(unittest.TestCase):
             site.render(output, versions, links)
             self.assertEqual(json.loads(source.read_text())["apps"][0]["versions"], versions)
             self.assertEqual(source.read_bytes(), (output / "altstore/altstore-source.json").read_bytes())
-            for value in links.values():
-                self.assertIn(f'href="{value}"', page.read_text())
-            self.assertIn("Unnotarized DMG", page.read_text())
+            html = page.read_text()
+            for platform, value in links.items():
+                self.assertIn(f'href="{value}"', html)
+                self.assertNotIn(f'data-release="{platform}" href="{site.RELEASES}"', html)
+            self.assertEqual(html.count(f'href="{links["windows"]}"'), 4)
+            for platform in ("macos", "ios", "android"):
+                self.assertEqual(html.count(f'href="{links[platform]}"'), 3)
+            self.assertEqual(html.count('href="https://apps.apple.com/app/id6844010636"'), 3)
+            self.assertIn("Unnotarized DMG", html)
 
     def test_refuses_broken_or_untrusted_source_entries(self):
         release, entry = fixture()
