@@ -10,10 +10,13 @@ name: Release
 #   Suzaku-<version>.apk               only with a release keystore
 #   SHA256SUMS.txt
 #
-# Pushing a version tag (v*) is the only thing that signs or publishes. A manual run is a dry run
-# on any ref, a tag included: it builds the same files, never receives a signing secret and stops
-# at workflow artifacts. A `release: published` trigger used to start a second full build for the
-# same tag, so publish-release creates the GitHub Release itself.
+# Pushing a version tag (v*) is the only thing that signs, publishes, or submits to stores.
+# After publish-release succeeds on a pushed v* tag, three post-release jobs submit cleanly
+# and idempotently to Chrome Web Store, Firefox AMO, Microsoft Edge Add-ons, Apple iOS/iPadOS
+# App Store, and Mac App Store (Suzaku Clipper for Safari). A manual run is a dry run on any
+# ref, a tag included: it builds the same files, never receives a signing or store secret, and
+# stops at workflow artifacts. A `release: published` trigger used to start a second full build
+# for the same tag, so publish-release creates the GitHub Release itself.
 #
 # Missing accounts never break a release. The sign jobs always run and pass the unsigned file
 # through with a notice, so publish-release has no skipped jobs to reason about. A partly
@@ -702,3 +705,159 @@ jobs:
           esac
           gh release upload "$GITHUB_REF_NAME" ./*
           gh release edit "$GITHUB_REF_NAME" --draft=false
+
+  submit-browser-extensions:
+    name: Submit Browser Extensions (Chrome, Firefox, Edge)
+    needs: [gate, publish-release]
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Submit browser extensions to Chrome, Firefox, and Edge stores
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_ITEM_ID: ${{ secrets.CWS_ITEM_ID }}
+          CWS_SA_JSON: ${{ secrets.CWS_SA_JSON }}
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          AMO_ADDON_ID: ${{ secrets.AMO_ADDON_ID }}
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release_submit_stores.py --target extensions --version "$VERSION"
+
+  submit-ios-appstore:
+    name: Submit iOS / iPadOS App Store
+    needs: [gate, publish-release]
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: [self-hosted, macOS, ARM64, macos-ci]
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare mobile JavaScript dependencies and Nitro config
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          bun install --frozen-lockfile
+          test -f .nitro/NitroUI.xcconfig
+          grep -Fq "NITRO_PROJECT_ROOT = $PWD" .nitro/NitroUI.xcconfig
+          test -f .nitro/app/Package.swift
+          test -d .nitro/native
+
+      # Re-enter the user's Aqua GUI session so codesign can access login.keychain-db.
+      - name: Build, upload, validate, and submit iOS / iPadOS App Store release
+        env:
+          PHOENIX_WORKDIR: ${{ github.workspace }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          RELEASE_NOTES_FILE: fastlane/metadata/ios/en-US/release_notes.txt
+        run: |
+          set -euo pipefail
+          sudo launchctl asuser "$(id -u)" sudo -u "$(whoami)" \
+            env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 \
+              GITHUB_RUN_NUMBER="${GITHUB_RUN_NUMBER:-}" \
+              GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" \
+              RUNNER_TEMP="${RUNNER_TEMP:-}" \
+              PHOENIX_WORKDIR="$PHOENIX_WORKDIR" \
+              VERSION="$VERSION" \
+              RELEASE_NOTES_FILE="$RELEASE_NOTES_FILE" \
+            /bin/zsh -lc '
+              cd "$PHOENIX_WORKDIR"
+              args=(--target ios --version "$VERSION")
+              if [ -f "$RELEASE_NOTES_FILE" ]; then args+=(--release-notes-file "$RELEASE_NOTES_FILE"); fi
+              python3 -B scripts/release_submit_stores.py "${args[@]}"
+            '
+
+      - name: Clean the mobile workspace
+        if: always()
+        run: git clean -ffdxq -- mobile
+
+  submit-macos-safari-appstore:
+    name: Submit Mac App Store (Suzaku Clipper for Safari)
+    needs: [gate, publish-release]
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: [self-hosted, macOS, ARM64, macos-ci]
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Re-enter the user's Aqua GUI session so codesign and temporary installer keychain work cleanly.
+      - name: Archive, sign, export, upload, validate, and submit Mac App Store release
+        env:
+          PHOENIX_WORKDIR: ${{ github.workspace }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          RELEASE_NOTES_FILE: fastlane/metadata/macos-safari/en-US/release_notes.txt
+        run: |
+          set -euo pipefail
+          sudo launchctl asuser "$(id -u)" sudo -u "$(whoami)" \
+            env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 \
+              GITHUB_RUN_NUMBER="${GITHUB_RUN_NUMBER:-}" \
+              GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" \
+              RUNNER_TEMP="${RUNNER_TEMP:-}" \
+              PHOENIX_WORKDIR="$PHOENIX_WORKDIR" \
+              VERSION="$VERSION" \
+              RELEASE_NOTES_FILE="$RELEASE_NOTES_FILE" \
+            /bin/zsh -lc '
+              cd "$PHOENIX_WORKDIR"
+              args=(--target macos-safari --version "$VERSION")
+              if [ -f "$RELEASE_NOTES_FILE" ]; then args+=(--release-notes-file "$RELEASE_NOTES_FILE"); fi
+              python3 -B scripts/release_submit_stores.py "${args[@]}"
+            '
+
+      # The script cleans up its temp keychain in finally/SIGTERM. This covers SIGKILL or cancellation.
+      - name: Clean temporary signing keychain and Safari build staging
+        if: always()
+        env:
+          PHOENIX_WORKDIR: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          sudo launchctl asuser "$(id -u)" sudo -u "$(whoami)" \
+            env RUNNER_TEMP="${RUNNER_TEMP:-}" \
+              PHOENIX_WORKDIR="$PHOENIX_WORKDIR" \
+            /bin/zsh -lc '
+              setopt null_glob
+              login_kc="$HOME/Library/Keychains/login.keychain-db"
+              clean_kcs=()
+              has_login=0
+              while IFS= read -r line; do
+                kc="${line#*\"}"; kc="${kc%\"*}"
+                [ -z "$kc" ] && continue
+                case "$kc" in
+                  *suzaku-mac-installer-*) continue ;;
+                esac
+                clean_kcs+=("$kc")
+                if [ "${kc:t}" = "login.keychain-db" ]; then has_login=1; fi
+              done < <(security list-keychains -d user 2>/dev/null || true)
+              if [ "$has_login" -eq 0 ]; then clean_kcs+=("$login_kc"); fi
+              security list-keychains -d user -s "${clean_kcs[@]}" >/dev/null 2>&1 || true
+              if [ -n "${RUNNER_TEMP:-}" ]; then
+                for kc in "$RUNNER_TEMP"/suzaku-mac-installer-*/mac-installer.keychain-db; do
+                  security delete-keychain "$kc" >/dev/null 2>&1 || true
+                done
+                rm -rf "$RUNNER_TEMP"/suzaku-mac-installer-*
+              fi
+              rm -rf "$PHOENIX_WORKDIR/extensions/safari-macos/build"
+            '
