@@ -10,6 +10,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -211,6 +212,35 @@ class PeTests(TempCase):
 
 
 class WindowsInstallerTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is required to exercise Chocolatey scripts")
+    def test_chocolatey_checks_the_msi_even_without_get_file_hash(self):
+        script = SCRIPTS / "windows/chocolatey/tools/chocolateyinstall.ps1"
+        with tempfile.TemporaryDirectory() as tmp:
+            installer = Path(tmp) / tool.WINDOWS_INSTALLER
+            installer.write_bytes(b"verified installer")
+            (Path(tmp) / script.name).write_text(
+                script.read_text().replace("@SHA256@", tool.sha256(installer).upper())
+            )
+            command = """
+                $ErrorActionPreference = 'Stop'
+                function Get-FileHash { throw 'Unavailable in the Chocolatey host' }
+                function Install-ChocolateyInstallPackage {
+                    param($PackageName, $FileType, $File, $SilentArgs, $ValidExitCodes)
+                    if ($FileType -ne 'msi' -or $SilentArgs -notmatch 'ALLUSERS=1') { throw 'Unexpected scope' }
+                    'MSI accepted'
+                }
+                & ./chocolateyinstall.ps1
+            """
+            args = ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command]
+            good = subprocess.run(args, cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertIn("MSI accepted", good.stdout)
+            installer.write_bytes(b"modified installer")
+            bad = subprocess.run(args, cwd=tmp, capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertNotIn("MSI accepted", bad.stdout)
+            self.assertIn("does not match the release checksum", bad.stderr)
+
     def test_interactive_setup_offers_both_scopes_and_a_real_opt_out(self):
         ns = {"w": "http://schemas.microsoft.com/wix/2006/wi"}
         product = ET.parse(SCRIPTS / "windows/Suzaku.wxs").find("w:Product", ns)
