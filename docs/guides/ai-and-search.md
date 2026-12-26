@@ -1,6 +1,6 @@
 # AI Capabilities, Auto-Tagging & Search
 
-Suzaku pairs local-first AI workflows with fast deterministic search and filtering. Nothing leaves your machine unless you explicitly configure a remote AI provider.
+You can search, filter and tag images on your device. Installing models or plugins contacts their download hosts. If you choose a remote AI provider, it receives your requests and the library details needed to answer them.
 
 ## 1. Local AI & Bring-Your-Own Providers
 

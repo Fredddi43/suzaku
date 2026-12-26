@@ -143,7 +143,7 @@
             <p>
               Suzaku is built from the ground up to be <strong>100% local-first</strong>. This policy applies to
               <strong>Suzaku Desktop</strong> (Windows, macOS, Linux), <strong>Suzaku Mobile</strong> (iOS &amp; Android),
-              <strong>Suzaku Clipper</strong> (Chrome, Firefox, and Edge browser extensions), and this static website.
+              <strong>Suzaku Clipper</strong> (Chrome, Firefox, Edge and Safari), and this static website.
             </p>
 
             <div class="prose-summary-grid">
@@ -164,7 +164,7 @@
             <h2>1. Suzaku Desktop (Windows, macOS &amp; Linux)</h2>
             <ul>
               <li><strong>Local files &amp; index:</strong> All imported media, Eagle <code>.library</code> catalogs, thumbnails, tags, notes, moodboards, and password-locked vaults remain strictly on local storage chosen by you.</li>
-              <li><strong>Local AI auto-tagging:</strong> Built-in WD3 ONNX auto-tagging executes locally on your machine. No images or metadata are transmitted to external servers. If you manually configure a third-party vision endpoint or community plugin, network access occurs only when you explicitly invoke it.</li>
+              <li><strong>AI and plugins</strong> · The optional WD3 auto-tagger processes images on your device. Installing plugins, models or runtimes contacts their download hosts. If you configure a remote AI provider, it receives the prompts and relevant library details you send. Suzaku asks before sending an image to a remote vision model. Plugins that run external programs can make their own network requests.</li>
               <li><strong>Desktop updates:</strong> Official downloads check GitHub daily for new versions and download available updates. GitHub and its download servers receive your IP address, an updater identifier shared by all users and the requested file path. A package request identifies the platform and release. No library data or device identifier is sent. Turn off <strong>Automatic updates</strong> under <strong>Settings → General → Software updates</strong> to check only when you choose. See the <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub Privacy Statement</a>.</li>
               <li><strong>Optional crash reporting:</strong> Disabled by default. Crash diagnostics are never sent automatically; if opt-in reporting is offered in a build, it remains strictly opt-in and off unless you explicitly enable it.</li>
             </ul>
@@ -176,7 +176,7 @@
               <li><strong>Offline cache:</strong> Items you pin for offline access are stored locally in the app’s private device storage and cleared when you unpin or uninstall the app.</li>
             </ul>
 
-            <h2>3. Suzaku Clipper (Chrome, Firefox &amp; Edge)</h2>
+            <h2>3. Suzaku Clipper (Chrome, Firefox, Edge &amp; Safari)</h2>
             <ul>
               <li><strong>Strictly local communication:</strong> Suzaku Clipper communicates exclusively with your local Suzaku daemon on <code>127.0.0.1</code> (loopback) or a remote LAN host that you explicitly pair and authorize.</li>
               <li><strong>Only what you save:</strong> The extension accesses image URLs, page titles, source URLs, or screenshot captures only when you explicitly trigger a save, drag-and-drop onto the drop zone, or run Batch Save / Capture.</li>
@@ -194,8 +194,8 @@
             <h2>5. Open Source Verification &amp; Contact</h2>
             <p>
               Suzaku is open source under <strong>AGPL-3.0-only</strong>, so you can inspect the exact network and storage behavior in source code at any time.
-              If you have privacy questions or want to report a security concern, please open an issue on GitHub at
-              <a href="https://github.com/Fredddi43/suzaku/issues" target="_blank" rel="noopener noreferrer" style="text-decoration:underline;">github.com/Fredddi43/suzaku/issues</a>.
+              For general privacy questions, <a href="https://github.com/Fredddi43/suzaku/issues" style="text-decoration:underline;">open a GitHub issue</a>.
+              Please <a href="https://github.com/Fredddi43/suzaku/security/advisories/new" style="text-decoration:underline;">report security concerns privately</a> through GitHub.
             </p>
           </article>
         </div>
