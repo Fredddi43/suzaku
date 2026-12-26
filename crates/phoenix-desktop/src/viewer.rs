@@ -672,7 +672,7 @@ fn anim_cache() -> &'static Mutex<AnimDecodeCache> {
 
 #[derive(Clone)]
 enum PdfPageState {
-    Loading,
+    Loading(Arc<()>),
     Ready(Pixels),
     Failed,
 }
@@ -693,6 +693,30 @@ struct PdfDecodeCache {
     counts: HashMap<PathBuf, Option<usize>>,
     pages: HashMap<(PathBuf, usize), PdfPageState>,
     order: std::collections::VecDeque<(PathBuf, usize)>,
+}
+
+impl PdfDecodeCache {
+    // A retry or an eviction can replace the same page while its old renderer is running.
+    // Only the worker that installed this exact Loading entry may complete it.
+    fn finish_page(
+        &mut self,
+        key: &(PathBuf, usize),
+        request: &Arc<()>,
+        result: PdfPageState,
+    ) -> bool {
+        if let Some(slot) = self.pages.get_mut(key)
+            && matches!(slot, PdfPageState::Loading(active) if Arc::ptr_eq(active, request))
+        {
+            *slot = result;
+            return true;
+        }
+        false
+    }
+
+    fn remove_page(&mut self, key: &(PathBuf, usize)) {
+        self.pages.remove(key);
+        self.order.retain(|k| k != key);
+    }
 }
 
 fn pdf_cache() -> &'static Mutex<PdfDecodeCache> {
@@ -1735,32 +1759,45 @@ fn ensure_pdf_page_requested(path: &Path, page: usize, wake: Option<rune::Waker>
             }
         }
         cache.order.push_back(key.clone());
-        cache.pages.insert(key.clone(), PdfPageState::Loading);
+        let request = Arc::new(());
+        let loading = PdfPageState::Loading(request.clone());
+        cache.pages.insert(key.clone(), loading.clone());
         let req_gen = cache.generation;
-        let worker_path = path.to_path_buf();
-        std::thread::Builder::new()
+        let worker_key = key.clone();
+        let spawned = std::thread::Builder::new()
             .name("suzaku-pdf-render".into())
             .spawn(move || {
-                let current_gen = pdf_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .generation;
-                if current_gen != req_gen {
+                {
                     let mut guard = pdf_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    guard.pages.remove(&(worker_path, page));
-                    return;
+                    if !matches!(guard.pages.get(&worker_key),
+                        Some(PdfPageState::Loading(active)) if Arc::ptr_eq(active, &request))
+                    {
+                        return;
+                    }
+                    if guard.generation != req_gen {
+                        guard.remove_page(&worker_key);
+                        drop(guard);
+                        wake();
+                        return;
+                    }
                 }
-                let result = match render_pdf_page_pixels(&worker_path, page) {
+                let result = match render_pdf_page_pixels(&worker_key.0, page) {
                     Some(px) => PdfPageState::Ready(px),
                     None => PdfPageState::Failed,
                 };
-                let mut guard = pdf_cache().lock().unwrap_or_else(|e| e.into_inner());
-                guard.pages.insert((worker_path, page), result);
-                drop(guard);
-                wake();
-            })
-            .ok();
-        PdfPageState::Loading
+                let updated = pdf_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .finish_page(&worker_key, &request, result);
+                if updated {
+                    wake();
+                }
+            });
+        if spawned.is_err() {
+            cache.pages.insert(key, PdfPageState::Failed);
+            return PdfPageState::Failed;
+        }
+        loading
     } else {
         let result = match render_pdf_page_pixels(path, page) {
             Some(px) => PdfPageState::Ready(px),
@@ -1782,8 +1819,7 @@ fn ensure_pdf_page_requested(path: &Path, page: usize, wake: Option<rune::Waker>
 fn evict_pdf_page(path: &Path, page: usize) {
     let mut cache = pdf_cache().lock().unwrap_or_else(|e| e.into_inner());
     let key = (path.to_path_buf(), page);
-    cache.pages.remove(&key);
-    cache.order.retain(|k| k != &key);
+    cache.remove_page(&key);
     if matches!(cache.counts.get(path), Some(None)) {
         cache.counts.remove(path);
     }
@@ -4827,11 +4863,7 @@ fn file_card(
         let pdf_info = PDF_PREVIEW.with(|slot| {
             let guard = slot.borrow();
             guard.as_ref().filter(|s| s.item_id == item.id).map(|s| {
-                let state = s
-                    .pages
-                    .get(&s.current_page)
-                    .cloned()
-                    .unwrap_or(PdfPageState::Loading);
+                let state = s.pages.get(&s.current_page).cloned();
                 (s.current_page, s.page_count, state)
             })
         });
@@ -4844,7 +4876,7 @@ fn file_card(
         let mut is_loading = false;
         if let Some((cur, total, ref page_state)) = pdf_info {
             match page_state {
-                PdfPageState::Ready(page_px) => {
+                Some(PdfPageState::Ready(page_px)) => {
                     box_el = box_el.child(
                         el().key("viewer-pdf-page")
                             .w(preview_stage.0)
@@ -4853,7 +4885,7 @@ fn file_card(
                     );
                     show_nav = total.unwrap_or(1) > 1;
                 }
-                PdfPageState::Loading => {
+                None | Some(PdfPageState::Loading(_)) => {
                     is_loading = true;
                     show_nav = total.unwrap_or(1) > 1;
                     box_el = box_el.child(media_box(
@@ -4864,7 +4896,7 @@ fn file_card(
                         preview_stage,
                     ));
                 }
-                PdfPageState::Failed => {
+                Some(PdfPageState::Failed) => {
                     show_nav = total.unwrap_or(1) > 1;
                     box_el = box_el.child(media_box(
                         "viewer-media",
@@ -12892,6 +12924,33 @@ mod tests {
     }
 
     #[test]
+    fn an_evicted_pdf_render_cannot_replace_a_retry_or_repopulate_the_cache() {
+        let mut cache = PdfDecodeCache::default();
+        let key = (PathBuf::from("sample.pdf"), 1);
+        let old = Arc::new(());
+        let retry = Arc::new(());
+        cache
+            .pages
+            .insert(key.clone(), PdfPageState::Loading(old.clone()));
+        cache.order.push_back(key.clone());
+        cache.remove_page(&key);
+        assert!(!cache.finish_page(&key, &old, PdfPageState::Failed));
+        assert!(cache.pages.is_empty() && cache.order.is_empty());
+
+        cache
+            .pages
+            .insert(key.clone(), PdfPageState::Loading(retry.clone()));
+        assert!(!cache.finish_page(&key, &old, PdfPageState::Failed));
+        let pixel = Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        assert!(cache.finish_page(&key, &retry, PdfPageState::Ready(pixel)));
+        assert!(!cache.finish_page(&key, &old, PdfPageState::Failed));
+        assert!(matches!(
+            cache.pages.get(&key),
+            Some(PdfPageState::Ready(_))
+        ));
+    }
+
+    #[test]
     fn failed_and_loading_pdf_pages_keep_nav_and_retry_recovers_to_loading() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("sample.pdf");
@@ -12906,7 +12965,9 @@ mod tests {
         {
             let mut cache = pdf_cache().lock().unwrap_or_else(|e| e.into_inner());
             cache.counts.insert(path.clone(), Some(3));
-            cache.pages.insert((path.clone(), 1), PdfPageState::Loading);
+            cache
+                .pages
+                .insert((path.clone(), 1), PdfPageState::Loading(Arc::new(())));
         }
 
         // Loading state on a multi-page PDF keeps navigation visible even before any page is ready.
@@ -12946,7 +13007,7 @@ mod tests {
                 .and_then(|s| s.pages.get(&1).cloned())
         });
         assert!(
-            matches!(after_retry, Some(PdfPageState::Loading))
+            matches!(after_retry, Some(PdfPageState::Loading(_)))
                 || rt.presented("viewer-pdf-loading").is_some()
                 || woken.load(std::sync::atomic::Ordering::SeqCst) > before_wakes,
             "clicking viewer-pdf-retry must transition page back to Loading and re-trigger render"
@@ -12980,12 +13041,12 @@ mod tests {
             (sess.count_loaded, sess.pages.get(&1).cloned())
         });
         assert!(!count_loaded, "count_loaded resets so next sync re-probes");
-        assert!(matches!(page_state, Some(PdfPageState::Loading)));
+        assert!(matches!(page_state, Some(PdfPageState::Loading(_))));
 
         PDF_PREVIEW.with(|slot| *slot.borrow_mut() = None);
         let mut cache = pdf_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.counts.remove(&path);
-        cache.pages.remove(&(path, 1));
+        cache.remove_page(&(path, 1));
     }
 
     #[test]
