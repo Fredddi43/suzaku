@@ -1506,32 +1506,27 @@ mod tests {
         lib.install_fresh_catalog_for_test(cat);
         let lib = Arc::new(lib);
 
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Start each read and write together. The next write waits for the preceding
+        // read, so even a fast writer cannot finish before the reader gets scheduled.
+        let (start_round, rounds) = std::sync::mpsc::sync_channel(0);
         let reader_lib = Arc::clone(&lib);
-        let reader_done = Arc::clone(&done);
         let reader = std::thread::spawn(move || {
-            let mut reads = 0usize;
-            while !reader_done.load(Ordering::Acquire) {
+            for () in rounds {
                 let _ = reader_lib.with_fresh_catalog(|c| c.ids.len());
                 let _ = reader_lib.cached_folder_covers(&[FolderId(1), FolderId(2)]);
                 let _ = reader_lib.current_data_version();
-                reads += 1;
             }
-            reads
         });
 
         for i in 0..80i64 {
             let row = ItemExifRow::empty_probe(ItemId(1), 1000 + i, 512, 2000 + i);
+            start_round.send(()).expect("catalog reader stopped early");
             let written = lib.write_exif_rows(&[row]).expect("write exif");
             assert_eq!(written, 1);
         }
 
-        done.store(true, Ordering::Release);
-        let reads = reader.join().unwrap();
-        assert!(
-            reads > 0,
-            "reader thread must exercise catalog concurrently"
-        );
+        drop(start_round);
+        reader.join().unwrap();
         assert_eq!(
             lib.foreign_commit_triggers.load(Ordering::Relaxed),
             0,
