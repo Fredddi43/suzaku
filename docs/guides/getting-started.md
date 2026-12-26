@@ -22,7 +22,9 @@ brew tap fredddi43/suzaku https://github.com/Fredddi43/suzaku.git
 brew install --cask fredddi43/suzaku/suzaku
 ```
 
-The cask declares built-in updates. For a manual Homebrew upgrade, run `brew upgrade --cask --greedy fredddi43/suzaku/suzaku`. Remove it with `brew uninstall --cask fredddi43/suzaku/suzaku`. If macOS blocks the unnotarized download, review it in **System Settings → Privacy & Security**.
+Homebrew may ask you to trust the Suzaku cask. Check that the source is `github.com/Fredddi43/suzaku`. If macOS blocks the unnotarized download, review it in **System Settings → Privacy & Security**.
+
+The cask declares built-in updates. For a manual Homebrew upgrade, run `brew upgrade --cask --greedy fredddi43/suzaku/suzaku`. Remove it with `brew uninstall --cask fredddi43/suzaku/suzaku`.
 
 ### Chocolatey
 

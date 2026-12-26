@@ -96,4 +96,7 @@ test -x "$work/squashfs-root/AppRun"
 for program in suzaku suzakud suzaku-cli; do
   cmp "$work/squashfs-root/usr/bin/$program" "$programs/$program"
 done
+for library in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+  cmp "$work/squashfs-root/usr/lib/$library" "$libraries/$library"
+done
 "$work/squashfs-root/usr/bin/suzaku-cli" --version

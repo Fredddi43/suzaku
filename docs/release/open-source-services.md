@@ -8,15 +8,25 @@ This guide documents the free open-source services configured (or planned) for *
 
 ## Desktop update signing
 
-The desktop release workflow sets `SUZAKU_OFFICIAL_DESKTOP_BUILD=1`. Official downloads check for updates by default. Source builds check only on request and leave installation to the user or package manager.
+The desktop release workflow sets `SUZAKU_OFFICIAL_DESKTOP_BUILD=1`. Direct downloads check for updates by default. Source, Debian and Flatpak builds offer manual checks and leave installation to the user or package manager.
 
-For a release tag, a separate job verifies the assembled checksums and signs a manifest covering the app ID, stable version and the names, sizes and SHA-256 digests of the five desktop packages. Publication requires a valid signing key. The signed envelope `suzaku-update.json` is itself listed in `SHA256SUMS.txt`. Desktop clients use GitHub's latest stable release and validate the envelope before selecting a package.
+For a release tag, a separate job verifies the assembled checksums and signs a manifest covering the app ID, stable version and the names, sizes and SHA-256 digests of eight desktop packages. These are the Windows MSI and ZIP, macOS DMG and archive, and Linux AppImage and desktop archive for each of x64 and ARM64. Publication requires a valid signing key. The signed envelope `suzaku-update.json` is itself listed in `SHA256SUMS.txt`. Desktop clients use GitHub's latest stable release and validate the envelope before selecting a package.
 
 - The GitHub environment `desktop-updates` is restricted to `v*` tags. Its only secret is `DESKTOP_UPDATE_PRIVATE_KEY`, a PEM-encoded Ed25519 private key. The signing job compares the matching public key with [the pinned public key](../../scripts/desktop-update-public.key). Only the signing step receives the secret. Dry runs never use it.
 - Keep the same key for future releases. To rotate it, first ship clients that trust the new public key using a release signed with the existing key. Losing the old key requires older clients to reinstall manually.
 - Update signing is independent of Windows Authenticode and Apple notarization. A platform signature cannot replace the update signature.
 
-To test a published desktop release, download the five desktop packages and `suzaku-update.json` into an empty folder. Set `SUZAKU_RELEASE_FIXTURE` to that folder's absolute path and run `cargo test --locked -p phoenix-desktop --bin suzaku signed_release_updates_a_disposable_portable_installation -- --ignored`. The test verifies the signed package list and all five files, then updates a temporary portable installation for the current platform.
+To test a published desktop release, download the eight desktop packages and `suzaku-update.json` into an empty folder. Set `SUZAKU_RELEASE_FIXTURE` to that folder's absolute path and run `cargo test --locked -p phoenix-desktop --bin suzaku signed_release_updates_a_disposable_portable_installation -- --ignored`. The test verifies the signed package list and every file, then updates a temporary portable installation for the current platform.
+
+### Linux package repositories
+
+The `linux-packages` environment restricts `LINUX_REPOSITORY_SIGNING_KEY` to release tags. Its OpenPGP public key must match [the repository key](../../scripts/linux/repository-key.asc). The release job signs the APT index, Flatpak commits and Flatpak summary. It checks both architectures and packages the repositories in `suzaku-linux-repositories.tar.gz`. Pages verifies the archive digest, the APT signature, the keys in both installation descriptors and the two Debian package digests before deployment. Manual builds use a disposable key. Keep those builds out of the public feed.
+
+### Homebrew and Chocolatey
+
+The [installation guide](../guides/getting-started.md#homebrew) uses the main repository as a Homebrew tap. The macOS release job tests the generated cask against the same disk image it uploads. After publication, a separate job checks the latest release version and DMG digest before updating `Casks/suzaku.rb` on `main`. This uses the repository's own workflow token.
+
+The Windows release job installs and removes the Chocolatey package on a fresh runner. The package embeds the verified MSI and checks its SHA-256 before installation. Download the `.nupkg` from the GitHub release and use it as a local package source.
 
 ## 1. SignPath Foundation for Windows
 
@@ -214,7 +224,7 @@ This needs a paid Apple Developer Program membership.
    | `APPLE_NOTARY_KEY_ID` | The key ID |
    | `APPLE_NOTARY_ISSUER_ID` | The issuer ID above the key list |
 
-`release.yml` hands these secrets only to a pushed `v*` tag. That guards against accidents, not against people: anyone who can push to the repository can change a workflow and read its secrets, and builds of any branch run as the same user on the same machines. Give push access only to people you trust with the signing keys. The certificate goes into a temporary keychain that is deleted when the job ends, also when it fails.
+`release.yml` passes these secrets to the packaging step only on a pushed `v*` tag. Each job runs on a fresh GitHub-hosted machine. Restrict who can change workflows and push release tags. The packaging job deletes its temporary keychain even if signing fails.
 
 ### What the App Declares
 

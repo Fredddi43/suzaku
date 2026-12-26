@@ -14,6 +14,9 @@ git -C "$work/tap" -c user.name='Friedemann Lipphardt' -c user.email=fredddi43@g
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_CASK_OPTS="--appdir=$work/Applications"
 brew tap fredddi43/suzaku "file://$work/tap"
 item=fredddi43/suzaku/suzaku
+# A fully qualified install offers to trust this cask. The earlier cache
+# lookup on a noninteractive runner needs the same, narrowly scoped trust.
+brew trust --cask "$item"
 # Seed the same cached download Homebrew will use once the release becomes public.
 cache=$(brew --cache --cask "$item")
 mkdir -p "$(dirname "$cache")"
