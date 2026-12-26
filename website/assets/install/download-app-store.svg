@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="164" height="56" viewBox="0 0 164 56" role="img" aria-label="App Store for iPhone and iPad (in review)">
+  <title>App Store for iPhone and iPad (in review)</title>
+  <defs>
+    <linearGradient id="slate" x2=".8" y2="1">
+      <stop stop-color="#293c5d"/>
+      <stop offset="1" stop-color="#101b32"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="163" height="55" rx="12" fill="url(#slate)" stroke="#7185a5"/>
+  <g transform="translate(12 12)" color="#a0d8ff">
+    <g id="mark" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <rect x="2.5" y="8.5" width="27" height="21" rx="5"/>
+      <path d="M10 11V8a6 6 0 0 1 12 0v3M11 20h10m-4-4 4 4-4 4"/>
+    </g>
+  </g>
+  <g font-family="system-ui, sans-serif" fill="#fff">
+    <text x="54" y="25" font-size="16" font-weight="700">App Store</text>
+    <text x="54" y="42" font-size="12" font-weight="500" fill="#c9e5ff">In review</text>
+  </g>
+</svg>

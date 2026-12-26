@@ -17,22 +17,29 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
   assert.doesNotMatch(html.split('id="downloads"')[0], /href="#demo"|jump-demo/);
   assert.ok(html.indexOf('id="downloads"') < html.indexOf('id="why-suzaku"'));
   assert.match(html, /id="contribute"[\s\S]*<details id="demo" class="demo-section">/);
-  for (const [name, target] of Object.entries({
-    windows: repo + '/releases/latest/download/suzaku-windows-x86_64.msi',
-    macos: site + '#macos-download', linux: site + '#linux',
-    ios: site + '#ios-downloads', android: site + '#android-downloads',
-  })) {
+  const buttons = /<a href="([^"]+)"><img src="website\/assets\/install\/download-([a-z-]+)\.svg"/g;
+  const top = [...beforeScreenshot.matchAll(buttons)].map(([, href, name]) => [name, href]);
+  const downloads = [...readme.split('## Downloads\n')[1].matchAll(buttons)].map(([, href, name]) => [name, href]);
+  assert.deepEqual(downloads, top);
+  assert.deepEqual(top.map(([name]) => name), ['windows', 'macos', 'linux', 'app-store', 'ios', 'android']);
+  const direct = Object.fromEntries(top);
+  assert.equal(direct.windows, repo + '/releases/latest/download/suzaku-windows-x86_64.msi');
+  assert.equal(direct.linux, repo + '/releases/latest/download/suzaku-linux-x86_64.AppImage');
+  assert.equal(direct['app-store'], 'https://apps.apple.com/app/id6844010636');
+  for (const [name, extension] of [['macos', '-macos-arm64(?:-unnotarized)?\\.dmg'], ['ios', '\\.ipa'], ['android', '\\.apk']]) {
+    const url = new URL(direct[name]);
+    assert.equal(url.origin, 'https://github.com');
+    assert.match(url.pathname, new RegExp('^/Fredddi43/suzaku/releases/download/v(\\d+\\.\\d+\\.\\d+)/Suzaku-\\1' + extension + '$'));
+  }
+  for (const [name] of top) {
     const file = 'assets/install/download-' + name + '.svg';
-    assert.ok(beforeScreenshot.includes('href="' + target + '"><img src="website/' + file + '"'), name);
     const badge = read('../' + file);
     assert.doesNotMatch(badge, /<script|<image|<foreignObject|href=/i);
     assert.match(badge, /id="mark"/);
+    if (name === 'app-store') continue;
     const icon = '<use href="./' + file + '#mark"/>';
     assert.ok(hero.includes(icon), name);
     assert.ok(html.split('<div class="download-grid">')[1].includes(icon), name);
-    const anchor = name === 'windows' ? 'windows-download' : target.split('#')[1];
-    assert.ok(hero.includes('href="#' + anchor + '"'));
-    assert.ok(html.includes('id="' + anchor + '"'));
   }
 });
 

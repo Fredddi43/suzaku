@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="164" height="56" viewBox="0 0 164 56" role="img" aria-label="Download for macOS (Apple Silicon)">
-  <title>Download for macOS (Apple Silicon)</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="164" height="56" viewBox="0 0 164 56" role="img" aria-label="Download for macOS (Apple Silicon DMG)">
+  <title>Download for macOS (Apple Silicon DMG)</title>
   <defs>
     <linearGradient id="silver" x2=".32" y2="1">
       <stop stop-color="#fcfdff"/>
@@ -12,6 +12,6 @@
   </g>
   <g font-family="system-ui, sans-serif" fill="#181b21">
     <text x="54" y="25" font-size="16" font-weight="700">macOS</text>
-    <text x="54" y="42" font-size="12" font-weight="500">Apple Silicon</text>
+    <text x="54" y="42" font-size="12" font-weight="500">M-series · DMG</text>
   </g>
 </svg>

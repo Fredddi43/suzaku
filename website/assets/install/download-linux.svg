@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="164" height="56" viewBox="0 0 164 56" role="img" aria-label="Download for Linux (x64 &amp; ARM64)">
-  <title>Download for Linux (x64 &amp; ARM64)</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="164" height="56" viewBox="0 0 164 56" role="img" aria-label="Download for Linux (x64 · AppImage)">
+  <title>Download for Linux (x64 · AppImage)</title>
   <defs>
     <linearGradient id="gold" x2=".85" y2="1">
       <stop stop-color="#ffe8a3"/>
@@ -28,6 +28,6 @@
   </g>
   <g font-family="system-ui, sans-serif" fill="#271a0b">
     <text x="54" y="25" font-size="16" font-weight="700">Linux</text>
-    <text x="54" y="42" font-size="12" font-weight="500">x64 &amp; ARM64</text>
+    <text x="54" y="42" font-size="12" font-weight="500">x64 · AppImage</text>
   </g>
 </svg>
