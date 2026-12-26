@@ -1,13 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>jp.lipphardt.suzaku</id>
-  <name>Suzaku</name>
-  <summary>Organize, search and view your local media library</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>AGPL-3.0-only</project_license>
   <developer id="io.github.fredddi43">
     <name>Friedemann Lipphardt</name>
   </developer>
+  <!-- Flatpak 1.12 displays the last name, including nested developer names. -->
+  <name>Suzaku</name>
+  <summary>Organize, search and view your local media library</summary>
   <description>
     <p>Browse photos, illustrations and videos in a fast desktop viewer. Organize large libraries with tags, folders and moodboards.</p>
     <p>Open an existing Eagle library in place, find duplicates and use optional local AI features to search your collection.</p>
