@@ -41,14 +41,22 @@ For a personal installation, replace `--scope machine` with `--scope user`. You 
 
 ### Scoop
 
-Add the Suzaku repository as a bucket once, then install the x64 portable build in your user account. This adds a Start menu shortcut and the `suzaku`, `suzaku-cli` and `suzakud` commands.
+In PowerShell, install the x64 portable build for your account. Scoop adds a Start menu shortcut and the `suzaku`, `suzaku-cli` and `suzakud` commands.
+
+```powershell
+scoop install https://raw.githubusercontent.com/Fredddi43/suzaku/main/bucket/suzaku.json
+```
+
+Scoop remembers this URL for updates. Close Suzaku before running `scoop update suzaku` or `scoop uninstall suzaku`.
+
+If you prefer to add the full repository as a Scoop bucket, use these commands instead.
 
 ```powershell
 scoop bucket add suzaku https://github.com/Fredddi43/suzaku.git
 scoop install suzaku/suzaku
 ```
 
-Close Suzaku before running `scoop update suzaku` or `scoop uninstall suzaku`. The bucket follows each verified GitHub release. For a one-time install, save the [Scoop manifest](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku.json) and run `scoop install .\suzaku.json` in its folder.
+Both methods follow verified GitHub releases. For a one-time install, save the [Scoop manifest](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku.json) and run `scoop install .\suzaku.json` in its folder.
 
 ### Chocolatey
 

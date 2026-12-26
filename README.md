@@ -93,7 +93,7 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/suzaku.0.1.2.nupkg"><img src="website/assets/install/chocolatey.svg" width="158" alt="Install with Chocolatey"></a>
 </p>
 
-**Windows package managers** · [WinGet setup](docs/guides/getting-started.md#winget) · [Add the Scoop bucket](docs/guides/getting-started.md#scoop) · [Chocolatey setup](docs/guides/getting-started.md#chocolatey)
+**Windows package managers** · [WinGet setup](docs/guides/getting-started.md#winget) · [Install with Scoop](docs/guides/getting-started.md#scoop) · [Chocolatey setup](docs/guides/getting-started.md#chocolatey)
 
 [Installation instructions](docs/guides/getting-started.md#1-install) cover each package manager. On iPhone or iPad, you can also copy the [source URL](https://fredddi43.github.io/suzaku/altstore-source.json) into Feather, SideStore or AltStore Classic. On Android, add this repository to Obtainium or import the [configuration file](https://fredddi43.github.io/suzaku/obtainium-config.json).
 

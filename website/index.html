@@ -450,7 +450,7 @@ brew install --cask fredddi43/suzaku/suzaku</code></pre>
             <article id="winget" class="package-panel" tabindex="-1">
               <h4>WinGet for Windows</h4>
               <p>Save the ZIP to an empty folder. With WinGet 1.28 or later and local manifests enabled, open PowerShell in that folder and install for everyone.</p>
-              <a class="package-download" data-release="winget" href="https://github.com/Fredddi43/suzaku/releases">Download the WinGet manifests ↓</a>
+              <a class="package-download" data-release="winget" href="https://github.com/Fredddi43/suzaku/releases">Download WinGet ZIP ↓</a>
               <div class="package-command">
                 <pre><code>Expand-Archive .\suzaku-winget.zip -DestinationPath .\suzaku-winget
 winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
@@ -460,13 +460,12 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
             </article>
             <article id="scoop" class="package-panel" tabindex="-1">
               <h4>Scoop for Windows</h4>
-              <p>Add the Suzaku bucket once to install the portable app, Start menu shortcut and command-line tools in your account.</p>
+              <p>Run this command in PowerShell to install the portable app, Start menu shortcut and command-line tools for your account.</p>
               <div class="package-command">
-                <pre><code>scoop bucket add suzaku https://github.com/Fredddi43/suzaku.git
-scoop install suzaku/suzaku</code></pre>
-                <button type="button" data-action="copy-package" aria-label="Copy Scoop commands" hidden>Copy</button>
+                <pre><code>scoop install https://raw.githubusercontent.com/Fredddi43/suzaku/main/bucket/suzaku.json</code></pre>
+                <button type="button" data-action="copy-package" aria-label="Copy Scoop command" hidden>Copy</button>
               </div>
-              <p class="package-note">Close Suzaku and run <code>scoop update suzaku</code> to update. For a one-time install, <a data-release="scoop" href="https://github.com/Fredddi43/suzaku/releases">download the Scoop manifest ↓</a> and run <code>scoop install .\suzaku.json</code>.</p>
+              <p class="package-note">Close Suzaku before running <code>scoop update suzaku</code>. You can also <a href="https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md#scoop">add the bucket</a> or <a data-release="scoop" href="https://github.com/Fredddi43/suzaku/releases">download the Scoop manifest ↓</a>.</p>
             </article>
             <article id="chocolatey" class="package-panel" tabindex="-1">
               <h4>Chocolatey for Windows</h4>

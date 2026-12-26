@@ -191,7 +191,7 @@ test('desktop badges open the setup file or guide on GitHub and matching panels 
   for (const command of [
     'brew tap fredddi43/suzaku ' + repo + '.git', 'brew install --cask fredddi43/suzaku/suzaku',
     'choco install suzaku --source .', 'flatpak install --user ' + site + 'suzaku.flatpakref',
-    'scoop bucket add suzaku ' + repo + '.git', 'scoop install suzaku/suzaku', 'scoop update suzaku',
+    'scoop install https://raw.githubusercontent.com/Fredddi43/suzaku/main/bucket/suzaku.json', 'scoop update suzaku',
     'Expand-Archive .\\suzaku-winget.zip -DestinationPath .\\suzaku-winget',
     'winget install --manifest .\\suzaku-winget --scope machine --silent', '--scope user',
     'sudo apt install suzaku', 'curl -fsSLO ' + site + 'suzaku.sources',
@@ -199,5 +199,7 @@ test('desktop badges open the setup file or guide on GitHub and matching panels 
     assert.ok(html.includes(command), command);
     assert.ok(read('../../docs/guides/getting-started.md').includes(command), command);
   }
+  const guide = read('../../docs/guides/getting-started.md');
+  assert.ok(guide.includes('scoop bucket add suzaku ' + repo + '.git\nscoop install suzaku/suzaku'));
   assert.equal(html.match(/data-action="copy-package"/g)?.length, 6);
 });
