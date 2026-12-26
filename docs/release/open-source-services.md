@@ -150,16 +150,13 @@ A ready-to-import template is committed at [`docs/release/obtainium-config.json`
 - **Source URL:** `https://github.com/Fredddi43/suzaku`
 - **Asset filter:** `apkFilterRegEx` set to `\.apk$` with `autoApkFilterByArch: true`
 
-#### Release `.apk` — *waiting on a keystore*
+#### Android release signing
 
 `release.yml` builds the minified `arm64-v8a` APK on GitHub-hosted Ubuntu whenever Android is selected. A separate job signs it on release tags. Dry runs and builds without a keystore leave the unsigned APK in the `unsigned-android` workflow artifact. Only signed APKs are published for Android and Obtainium.
 
-1. Create one release keystore, and keep a backup outside GitHub. Android only accepts updates signed with the same key, so a lost key means every user has to reinstall:
-   ```bash
-   keytool -genkeypair -v -keystore suzaku-release.jks -alias suzaku -keyalg RSA -keysize 4096 -validity 10000
-   ```
-2. Add four Actions secrets: `ANDROID_KEYSTORE_BASE64` (`base64 -w0 suzaku-release.jks`), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. With only some of them set the release fails. A debug keystore is refused.
-3. On the next `v*` tag, the `sign-android` job signs the finished APK with `apksigner`, verifies it and attaches `Suzaku-<version>.apk`. Gradle and npm code never run in the job that has the key.
+1. Keep the original release keystore and its backup outside GitHub. Replacing the key would prevent existing installations from accepting updates.
+2. Suzaku uses four configured Actions secrets, `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. The signing job rejects partial configuration and debug certificates.
+3. On a pushed `v*` tag, the `sign-android` job signs the finished APK with `apksigner`, verifies it and attaches `Suzaku-<version>.apk`. Gradle and npm code never run in the job that has the key.
 4. Raise `versionCode` in `mobile/android/app/build.gradle.kts` for every release. From the second release on, the version check fails when it is not higher than at the previous tag.
 5. Users import `obtainium-config.json` in Obtainium via **Import/Export → Obtainium Import**, or manually add `https://github.com/Fredddi43/suzaku`. Both need the repository to be public.
 
@@ -169,7 +166,7 @@ A ready-to-import template is committed at [`docs/release/obtainium-config.json`
 
 **What exists:** the Fastlane listing in [`fastlane/metadata/android/en-US/`](../../fastlane/metadata/android/en-US/). IzzyOnDroid and F-Droid clients read the title, summary, description, changelog and icon from there.
 
-**What is missing:** screenshots, a signed release APK and the inclusion request.
+Before requesting inclusion, check the signed release APK against the size and network policy below and add current Android screenshots.
 
 #### Keep the Listing Current
 
