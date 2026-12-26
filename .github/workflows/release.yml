@@ -2,8 +2,8 @@ name: Release
 
 # Builds the GitHub Releases lineup:
 #
-#   Suzaku-<version>-macos-arm64.dmg   signed and notarized with a Developer ID, else "-unnotarized"
-#   suzaku-macos-aarch64.tar.gz        the same three binaries for the command line
+#   Suzaku-<version>-macos-arm64.dmg   one signed and notarized Suzaku.app
+#   suzaku-macos-aarch64.tar.gz        signed standalone programs for portable installs
 #   suzaku-windows-x86_64.msi          all users or current user, signed with SignPath when configured
 #   suzaku-windows-x86_64.zip          portable build of the same three Windows executables
 #   suzaku.<version>.nupkg            Chocolatey package with the verified release MSI
@@ -17,16 +17,11 @@ name: Release
 #   suzaku-update.json                  signed desktop update metadata for release tags
 #   SHA256SUMS.txt
 #
-# Only a pushed version tag (v*) can use release keys, publish or submit to stores.
-# After publish-release succeeds on a pushed v* tag, three post-release jobs submit cleanly
-# and idempotently to Chrome Web Store, Firefox AMO, Microsoft Edge Add-ons, Apple iOS/iPadOS
-# App Store, and Mac App Store (Suzaku Clipper for Safari). A manual run is a dry run on any
-# ref, a tag included. It uses a throwaway Linux repository key, receives no release secrets and
-# stops at workflow artifacts. A `release: published` trigger used to start a second full build
-# for the same tag, so publish-release creates the GitHub Release itself.
-#
-# Windows Authenticode and macOS notarization are optional. The signed desktop manifest
-# and Linux package repositories are required. See docs/release/open-source-services.md.
+# Only pushed v* tags publish or contact stores. A manual verify-macos run on main
+# signs the desktop build and submits it for notarization, then stops at artifacts.
+# All other manual builds are dry runs without production signing credentials.
+# Windows Authenticode requires SignPath approval. Public desktop releases require
+# Apple notarization, a signed update manifest and signed Linux repositories.
 on:
   push:
     tags:
@@ -34,9 +29,9 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: 'What to build (dry run with no release credentials or publication)'
+        description: 'No publication. Only verify-macos on main uses Developer ID and Apple notarization.'
         type: choice
-        options: [all, desktop, ios, android, extensions]
+        options: [all, desktop, ios, android, extensions, verify-macos]
         default: all
       skip_ci:
         description: 'Skip the full CI gate (dry runs only, tag releases always run it)'
@@ -56,7 +51,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   SUZAKU_OFFICIAL_DESKTOP_BUILD: "1"
-  # 'true' only for a pushed version tag. Signing secrets are masked with the same expression.
+  # Publication is limited to pushed version tags.
   IS_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
   # Where opt-in crash reports go (repository variable, docs/release/open-source-services.md).
   # Unset leaves crash reporting out of the build's behaviour and its Settings.
@@ -87,6 +82,11 @@ jobs:
           case "$TARGETS" in
             all) targets=desktop,ios,android,extensions ;;
             desktop|ios|android|extensions) targets="$TARGETS" ;;
+            verify-macos)
+              [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]] ||
+                { echo "::error::Notarization verification requires a manual run on main."; exit 1; }
+              targets=verify-macos
+              ;;
             *) echo "::error::unknown targets: $TARGETS"; exit 1 ;;
           esac
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
@@ -375,7 +375,8 @@ jobs:
     name: Release macOS (aarch64)
     needs: [gate, ci]
     if: >-
-      ${{ !cancelled() && needs.gate.result == 'success' && contains(needs.gate.outputs.targets, 'desktop') &&
+      ${{ !cancelled() && needs.gate.result == 'success' && (contains(needs.gate.outputs.targets, 'desktop') ||
+      needs.gate.outputs.targets == 'verify-macos') &&
       (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && github.event_name == 'workflow_dispatch')) }}
     runs-on: macos-latest
     timeout-minutes: 100
@@ -407,10 +408,10 @@ jobs:
              dist/suzaku-macos-aarch64/
           tar -C dist -czf dist/suzaku-macos-aarch64.tar.gz suzaku-macos-aarch64
 
-      - name: Upload macOS archive
+      - name: Upload unsigned macOS build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-macos-archive
+          name: unsigned-macos
           path: dist/suzaku-macos-aarch64.tar.gz
           if-no-files-found: error
 
@@ -420,8 +421,13 @@ jobs:
     needs: [gate, build-macos]
     if: ${{ !cancelled() && needs.build-macos.result == 'success' }}
     runs-on: macos-latest
-    # Notarization runs twice (app, then disk image) and can wait on Apple.
-    timeout-minutes: 120
+    environment: ${{ (github.event_name == 'push' || needs.gate.outputs.targets == 'verify-macos') && 'apple-signing' || 'package-rehearsal' }}
+    env:
+      REQUIRE_NOTARIZATION: >-
+        ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.gate.outputs.targets == 'verify-macos') }}
+    # Apple issues separate tickets for the programs and the disk image.
+    timeout-minutes: 270
     outputs:
       signing: ${{ steps.package.outputs.signing }}
     steps:
@@ -432,18 +438,18 @@ jobs:
       - name: Download macOS archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-macos-archive
+          name: unsigned-macos
           path: archive
 
       - name: Build, sign and notarize the disk image
         id: package
         env:
           VERSION: ${{ needs.gate.outputs.version }}
-          MACOS_DEVELOPER_ID_P12_BASE64: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_DEVELOPER_ID_P12_BASE64 || '' }}
-          MACOS_DEVELOPER_ID_P12_PASSWORD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_DEVELOPER_ID_P12_PASSWORD || '' }}
-          APPLE_NOTARY_KEY_P8_BASE64: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_NOTARY_KEY_P8_BASE64 || '' }}
-          APPLE_NOTARY_KEY_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_NOTARY_KEY_ID || '' }}
-          APPLE_NOTARY_ISSUER_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_NOTARY_ISSUER_ID || '' }}
+          MACOS_DEVELOPER_ID_KEY_BASE64: ${{ env.REQUIRE_NOTARIZATION == 'true' && secrets.MACOS_DEVELOPER_ID_KEY_BASE64 || '' }}
+          MACOS_DEVELOPER_ID_PEM_BASE64: ${{ env.REQUIRE_NOTARIZATION == 'true' && secrets.MACOS_DEVELOPER_ID_PEM_BASE64 || '' }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ env.REQUIRE_NOTARIZATION == 'true' && secrets.ASC_PRIVATE_KEY_BASE64 || '' }}
+          APPLE_NOTARY_KEY_ID: ${{ env.REQUIRE_NOTARIZATION == 'true' && secrets.ASC_KEY_ID || '' }}
+          APPLE_NOTARY_ISSUER_ID: ${{ env.REQUIRE_NOTARIZATION == 'true' && secrets.ASC_ISSUER_ID || '' }}
         run: |
           set -euo pipefail
           export SUZAKU_SIGNING_KEYCHAIN="$RUNNER_TEMP/suzaku-signing.keychain-db"
@@ -456,6 +462,19 @@ jobs:
           keychain="$RUNNER_TEMP/suzaku-signing.keychain-db"
           security delete-keychain "$keychain" >/dev/null 2>&1 || true
           rm -rf "$keychain" "$RUNNER_TEMP"/suzaku-macos.*
+
+      - name: Require both notarization tickets
+        if: env.REQUIRE_NOTARIZATION == 'true'
+        env:
+          SIGNING: ${{ steps.package.outputs.signing }}
+        run: test "$SIGNING" = notarized
+
+      - name: Upload portable programs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-archive
+          path: dist/suzaku-macos-aarch64.tar.gz
+          if-no-files-found: error
 
       - name: Upload disk image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -481,7 +500,7 @@ jobs:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
-          for image in dist/*.dmg; do ./scripts/check_macos_dmg.sh "$image" "$VERSION"; done
+          ./scripts/check_macos_dmg.sh dist/*.dmg "$VERSION" dist/suzaku-macos-aarch64.tar.gz
           bash scripts/test_homebrew.sh dist/*.dmg "$VERSION"
 
   build-ios:
@@ -627,6 +646,7 @@ jobs:
     needs: [gate, linux-repositories, sign-windows, verify-windows, build-macos, package-macos, build-ios, sign-android]
     if: >-
       ${{ !cancelled() && needs.gate.result == 'success' &&
+      needs.gate.outputs.targets != 'verify-macos' &&
       (!contains(needs.gate.outputs.targets, 'desktop') || (needs.linux-repositories.result == 'success' &&
       needs.verify-windows.result == 'success' && needs.package-macos.result == 'success')) &&
       (!contains(needs.gate.outputs.targets, 'ios') || needs.build-ios.result == 'success') &&

@@ -1,0 +1,1 @@
+This release keeps the Android app in sync with Suzaku Desktop 0.1.2. Android features are unchanged.

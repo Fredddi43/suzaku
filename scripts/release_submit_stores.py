@@ -49,9 +49,9 @@ EXTENSION_STORES: tuple[str, ...] = ("chrome", "firefox", "edge")
 STORE_ENV_PREFIX = {"chrome": "CWS_", "firefox": "AMO_", "edge": "EDGE_"}
 # Only the launch release sent Clipper 0.2.1 to GitHub and Edge alone.
 DEFERRED_EXTENSION_STORES = {("0.1.0", "0.2.1"): {"chrome", "firefox"}}
-# Keep store reviews intact for this desktop hotfix. Report the previous Apple
+# Keep store reviews intact for these desktop hotfixes. Report the previous Apple
 # version's state and never upload anything, even if a browser receipt is missing.
-GITHUB_ONLY_RELEASES = {"0.1.1": "0.1.0"}
+GITHUB_ONLY_RELEASES = {"0.1.1": "0.1.0", "0.1.2": "0.1.0"}
 DEFAULT_EXTENSION_MANIFEST = REPO_ROOT / "extensions" / "browser" / "manifest.json"
 DEFAULT_SAFARI_MAC_DIR = REPO_ROOT / "extensions" / "safari-macos"
 DEFAULT_SAFARI_MAC_SCHEME = "Suzaku Clipper for Safari"

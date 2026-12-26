@@ -325,8 +325,8 @@
 				CODE_SIGN_STYLE = Automatic;
 				CODE_SIGN_ENTITLEMENTS = NitroUI/NitroUI.entitlements;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lipphardt.suzaku;
-				MARKETING_VERSION = 0.1.1;
-				CURRENT_PROJECT_VERSION = 2;
+				MARKETING_VERSION = 0.1.2;
+				CURRENT_PROJECT_VERSION = 3;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "NitroUI/Info.plist";
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -360,8 +360,8 @@
 				"PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]" = "Suzaku TestFlight";
 				CODE_SIGN_ENTITLEMENTS = NitroUI/NitroUI.entitlements;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lipphardt.suzaku;
-				MARKETING_VERSION = 0.1.1;
-				CURRENT_PROJECT_VERSION = 2;
+				MARKETING_VERSION = 0.1.2;
+				CURRENT_PROJECT_VERSION = 3;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "NitroUI/Info.plist";
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -512,9 +512,9 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = SuzakuShare/SharedStorage.entitlements;
 				DEVELOPMENT_TEAM = C8ADLLAK57;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				INFOPLIST_FILE = SuzakuShare/Info.plist;
-				MARKETING_VERSION = 0.1.1;
+				MARKETING_VERSION = 0.1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lipphardt.suzaku.share;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -532,9 +532,9 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = SuzakuShare/SharedStorage.entitlements;
 				DEVELOPMENT_TEAM = C8ADLLAK57;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				INFOPLIST_FILE = SuzakuShare/Info.plist;
-				MARKETING_VERSION = 0.1.1;
+				MARKETING_VERSION = 0.1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lipphardt.suzaku.share;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -548,7 +548,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = C8ADLLAK57;
 				INFOPLIST_FILE = SuzakuSafari/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
@@ -557,7 +557,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.1;
+				MARKETING_VERSION = 0.1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lipphardt.suzaku.safari;
 				PRODUCT_NAME = SuzakuSafari;
 				SKIP_INSTALL = YES;
@@ -572,7 +572,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "Apple Distribution";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = C8ADLLAK57;
 				INFOPLIST_FILE = SuzakuSafari/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
@@ -581,7 +581,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.1;
+				MARKETING_VERSION = 0.1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lipphardt.suzaku.safari;
 				PRODUCT_NAME = SuzakuSafari;
 				"PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]" = "Suzaku Safari TestFlight";

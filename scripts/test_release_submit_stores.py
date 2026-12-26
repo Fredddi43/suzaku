@@ -158,14 +158,16 @@ class ExtensionSubmissionTests(TempRepoMixin):
 
         self.assertEqual(submit("0.2.1", "0.1.0"), ["deferred", "deferred", "submitted"])
         self.assertEqual(calls, ["edge"])
-        self.assertEqual(submit("0.2.1", "0.1.1"), ["deferred"] * 3)
-        self.assertEqual(calls, [])
+        for patch in ("0.1.1", "0.1.2"):
+            self.assertEqual(submit("0.2.1", patch), ["deferred"] * 3)
+            self.assertEqual(calls, [])
         env["EDGE_SUBMITTED_VERSION"] = "0.2.1"
-        self.assertEqual(submit("0.2.1", "0.1.1"), ["deferred", "deferred", "already_submitted"])
-        self.assertEqual(calls, [])
-        self.assertEqual(submit("0.2.1", "0.1.2"), ["submitted", "submitted", "already_submitted"])
+        for patch in ("0.1.1", "0.1.2"):
+            self.assertEqual(submit("0.2.1", patch), ["deferred", "deferred", "already_submitted"])
+            self.assertEqual(calls, [])
+        self.assertEqual(submit("0.2.1", "0.1.3"), ["submitted", "submitted", "already_submitted"])
         self.assertEqual(calls, ["chrome", "firefox"])
-        self.assertEqual(submit("0.2.2", "0.1.2"), ["submitted"] * 3)
+        self.assertEqual(submit("0.2.2", "0.1.3"), ["submitted"] * 3)
         self.assertEqual(calls, ["chrome", "firefox", "edge"])
 
     def test_manual_submission_receipts_only_skip_an_exact_store_and_manifest_version(self) -> None:
@@ -341,28 +343,29 @@ class ExtensionSubmissionTests(TempRepoMixin):
 
 class AscIosSubmissionTests(TempRepoMixin):
     def test_github_only_hotfix_only_reads_both_apple_reviews(self) -> None:
-        for target, platform in (("ios", "IOS"), ("macos-safari", "MAC_OS")):
-            for state in ("WAITING_FOR_REVIEW", "IN_REVIEW", "PREPARE_FOR_SUBMISSION", "READY_FOR_SALE", None):
-                with self.subTest(target=target, state=state):
-                    calls = []
+        for patch in ("0.1.1", "0.1.2"):
+            for target, platform in (("ios", "IOS"), ("macos-safari", "MAC_OS")):
+                for state in ("WAITING_FOR_REVIEW", "IN_REVIEW", "PREPARE_FOR_SUBMISSION", "READY_FOR_SALE", None):
+                    with self.subTest(target=target, state=state, patch=patch):
+                        calls = []
 
-                    def read_only(argv, env, cwd):
-                        self.assertEqual(argv[:3], ["asc", "versions", "list"])
-                        self.assertEqual(argv[argv.index("--platform") + 1], platform)
-                        calls.append(argv)
-                        versions = [{"attributes": {
-                            "platform": platform, "versionString": "0.1.0", "appStoreState": state,
-                        }}] if state else []
-                        return completed(argv, stdout=json.dumps({"data": versions}))
+                        def read_only(argv, env, cwd):
+                            self.assertEqual(argv[:3], ["asc", "versions", "list"])
+                            self.assertEqual(argv[argv.index("--platform") + 1], platform)
+                            calls.append(argv)
+                            versions = [{"attributes": {
+                                "platform": platform, "versionString": "0.1.0", "appStoreState": state,
+                            }}] if state else []
+                            return completed(argv, stdout=json.dumps({"data": versions}))
 
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        code, receipt = mod.submit_asc_app(
-                            target=target, version="0.1.1", repo_root=self.root,
-                            env=self.base_env(), runner=read_only,
-                        )
-                    self.assertEqual(len(calls), 1)
-                    self.assertEqual((code, receipt.status), (0, "deferred"))
-                    self.assertIn(state or "not listed", receipt.details)
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            code, receipt = mod.submit_asc_app(
+                                target=target, version=patch, repo_root=self.root,
+                                env=self.base_env(), runner=read_only,
+                            )
+                        self.assertEqual(len(calls), 1)
+                        self.assertEqual((code, receipt.status), (0, "deferred"))
+                        self.assertIn(state or "not listed", receipt.details)
 
     def test_new_release_attempts_submission_without_withdrawing_an_older_apple_review(self) -> None:
         for target, platform in (("ios", "IOS"), ("macos-safari", "MAC_OS")):
@@ -378,13 +381,13 @@ class AscIosSubmissionTests(TempRepoMixin):
                             }}
                             return completed(argv, stdout=json.dumps({"data": [item]}))
                         self.assertEqual(argv[:3], ["asc", "versions", "create"])
-                        self.assertEqual(argv[argv.index("--version") + 1], "0.1.2")
+                        self.assertEqual(argv[argv.index("--version") + 1], "0.1.3")
                         return completed(argv, 1, stderr="409: Previous review still active")
 
                     with contextlib.redirect_stdout(io.StringIO()):
                         with self.assertRaisesRegex(mod.SubmissionError, "Previous review still active"):
                             mod.submit_asc_app(
-                                target=target, version="0.1.2", repo_root=self.root,
+                                target=target, version="0.1.3", repo_root=self.root,
                                 env=self.base_env(), runner=apple,
                             )
                     self.assertEqual(calls, [["asc", "versions", "list"], ["asc", "versions", "create"]])

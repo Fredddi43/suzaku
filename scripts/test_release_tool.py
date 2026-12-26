@@ -136,6 +136,22 @@ class VersionTests(TempCase):
 
 
 class MacTests(TempCase):
+    def test_packager_stops_before_building_with_missing_or_incomplete_release_credentials(self):
+        archive = self.dir / "placeholder.tar.gz"
+        archive.touch()
+        for settings in [{"REQUIRE_NOTARIZATION": "true"}, {"IS_RELEASE": "true"},
+                         {"APPLE_NOTARY_KEY_ID": "missing-other-credentials"}]:
+            with self.subTest(settings=settings):
+                result = subprocess.run(
+                    ["bash", str(SCRIPTS / "package_macos.sh"), "--archive", str(archive),
+                     "--version", "1.2.3", "--out", str(self.dir / "dist")],
+                    env={"PATH": os.environ["PATH"], **settings}, text=True, capture_output=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("requires all credentials", result.stderr)
+                self.assertNotIn("missing-other-credentials", result.stderr)
+                self.assertFalse((self.dir / "dist").exists())
+
     def test_info_plist(self):
         target = self.dir / "Info.plist"
         self.assertEqual(tool.main(["macos-plist", "--version", "1.2.3", "--output", str(target)]), 0)
@@ -263,13 +279,17 @@ class WindowsInstallerTests(unittest.TestCase):
 class AssembleTests(TempCase):
     def test_release_buttons_only_link_to_this_tags_files_and_scope_the_manual_upgrade_note(self):
         targets = {"desktop", "ios", "android"}
-        for version, signed in [("0.1.1", True), ("0.1.2", False)]:
+        for version, signed in [("0.1.1", True), ("0.1.2", True), ("0.1.3", False)]:
             url = f"https://github.com/Fredddi43/suzaku/releases/download/v{version}"
-            notes = tool.release_notes(version, targets, False, False, signed, url)
+            notarized = version != "0.1.1"
+            notes = tool.release_notes(version, targets, notarized, False, signed, url)
             downloads = re.findall(r"\]\(" + re.escape(url) + r"/([^)]+)\)", notes)
             self.assertEqual(len(downloads), 7 if signed else 6)
-            self.assertTrue(set(downloads) <= set(tool.expected_files(version, targets, False, signed)))
-            self.assertEqual("Install this update manually once" in notes, version == "0.1.1")
+            self.assertTrue(set(downloads) <= set(tool.expected_files(version, targets, notarized, signed)))
+            self.assertEqual("Install this update manually once" in notes, version in {"0.1.1", "0.1.2"})
+            self.assertEqual("Apple notarization" in notes, notarized)
+            self.assertNotIn(tool.MACOS_ARCHIVE, downloads)
+            self.assertIn(tool.dmg_name(version, notarized), downloads)
             self.assertLess(notes.index("**[Windows installer]"), notes.index("- **macOS**"))
         self.assertNotIn("releases/download/", tool.release_notes("0.1.1", targets, False, False, False))
 
@@ -298,9 +318,25 @@ class AssembleTests(TempCase):
             ])
         return code, errors.getvalue()
 
-    def test_without_any_account(self):
+    def test_public_desktop_release_cannot_fall_back_to_an_adhoc_image(self):
         self.inputs()
-        self.assertEqual(self.run_tool("--release"), (0, ""))
+        self.assertIn("require a notarized macOS", self.run_tool("--release")[1])
+        self.assertIn("require a signed APK", self.run_tool("--release", "--macos-signing", "notarized")[1])
+        self.assertFalse((self.dir / "out").exists())
+
+    def test_tagged_release_with_notarization_and_unsigned_windows(self):
+        self.inputs(dmg=tool.dmg_name("0.1.0", True), apk=True)
+        result = self.run_tool("--release", "--macos-signing", "notarized", "--android-signing", "signed")
+        self.assertEqual(result, (0, ""))
+        notes = (self.dir / "out/notes.md").read_text()
+        self.assertIn("not code-signed", notes)
+        self.assertIn("Chocolatey payload", notes)
+        self.assertNotIn("-unnotarized.dmg", notes)
+        self.assertIn("drag **Suzaku.app** to Applications", notes)
+
+    def test_dry_run_without_any_account(self):
+        self.inputs()
+        self.assertEqual(self.run_tool(), (0, ""))
         files = self.dir / "out/files"
         names = sorted(p.name for p in files.iterdir() if p.name != "SHA256SUMS.txt")
         sums = [line.split("  ") for line in (files / "SHA256SUMS.txt").read_text().splitlines()]

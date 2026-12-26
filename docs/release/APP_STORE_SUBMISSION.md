@@ -235,7 +235,7 @@ Every pushed `v*` tag on `main` automatically publishes the GitHub Release (`pub
 if: ${{ !cancelled() && needs.publish-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
 ```
 
-Manual `workflow_dispatch` dry runs never run these jobs and never receive store secrets. All three jobs run with read-only `permissions: { contents: read }` and invoke `scripts/release_submit_stores.py`:
+Manual releases never run these store jobs. Only the separate `verify-macos` target on `main` receives Apple credentials for desktop notarization. All three jobs run with read-only `permissions: { contents: read }` and invoke `scripts/release_submit_stores.py`:
 
 | Workflow Job | Runner | Target Flag | Stores / App ID |
 | --- | --- | --- | --- |
@@ -260,9 +260,9 @@ Each App Store profile must include the distribution certificate and use its loc
 To verify signing without a store upload, run **iOS TestFlight and Apple signing** on `main`. Choose `ios` and enable `skip_upload` to validate the signed IPA. Choose `macos-safari` to export the signed installer. A manual Safari run never submits to the store.
 
 ### Idempotency & Safety Guarantees (`scripts/release_submit_stores.py`)
-- Suzaku `0.1.1` is a GitHub-only desktop fix. The two Apple jobs read the state of `0.1.0` without uploading or editing either submission. The browser job leaves all three stores untouched, even if a submission receipt is missing. Later versions resume the usual submission process.
+- Suzaku `0.1.1` and `0.1.2` are GitHub-only desktop fixes. The two Apple jobs read the state of `0.1.0` without uploading or editing either submission. The browser job leaves all three stores untouched, even if a submission receipt is missing. Later versions resume the usual submission process.
 - Each browser store receives the version in `extensions/browser/manifest.json`. Bump this version when shipping extension changes. A missing account is reported as skipped. A failed upload to one store still allows the other stores to run.
-- The Suzaku `0.1.0` launch sent Clipper `0.2.1` to GitHub and Edge only. After the GitHub-only `0.1.1` patch, the next release submits that Clipper version to Chrome and Firefox even if the manifest is unchanged.
+- The Suzaku `0.1.0` launch sent Clipper `0.2.1` to GitHub and Edge only. After the GitHub-only `0.1.1` and `0.1.2` patches, the next ordinary release submits that Clipper version to Chrome and Firefox even if the manifest is unchanged.
 - Later releases submit newer versions through each store’s normal submission process. Stores decide whether the new version supersedes a pending one. The workflow never cancels a review. If a store blocks the submission, the job reports the failure and can be retried once the store accepts updates.
 - A version already submitted by hand can be recorded in the `extension-publish` environment with `CHROME_SUBMITTED_VERSION`, `FIREFOX_SUBMITTED_VERSION` or `EDGE_SUBMITTED_VERSION`. Only an exact match skips that store’s upload. Clear the matching entry before retrying a rejected manual submission with the same version. Generic conflicts, a pending review or a timeout alone cannot confirm that the intended version reached the store.
 - **iOS & macOS Safari (`--target ios`, `--target macos-safari`):**

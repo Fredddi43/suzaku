@@ -97,6 +97,26 @@ class HostedWorkflows(unittest.TestCase):
         self.assertIn("startsWith(github.ref, 'refs/tags/v') && secrets.LINUX_REPOSITORY_SIGNING_KEY", signing)
         self.assertIn("needs.linux-repositories.result == 'success'", after)
 
+    def test_macos_verification_is_main_only_and_cannot_publish(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        before, rest = release.split("\n  package-macos:\n")
+        package, after = rest.split("\n  build-ios:\n")
+        self.assertIn('[[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]', before)
+        self.assertIn("needs.gate.outputs.targets != 'verify-macos'", after)
+        self.assertIn("name: unsigned-macos", before)
+        self.assertNotIn("name: release-macos-archive", before)
+        self.assertIn("name: release-macos-archive", package)
+        self.assertIn("&& 'apple-signing' || 'package-rehearsal'", package)
+        self.assertIn("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", package)
+        self.assertIn("github.ref == 'refs/heads/main' && needs.gate.outputs.targets == 'verify-macos'", package)
+        for name in ("MACOS_DEVELOPER_ID_PEM_BASE64", "MACOS_DEVELOPER_ID_KEY_BASE64"):
+            self.assertNotIn(name, before + after)
+        for name in ("MACOS_DEVELOPER_ID_PEM_BASE64", "MACOS_DEVELOPER_ID_KEY_BASE64",
+                     "ASC_PRIVATE_KEY_BASE64", "ASC_ISSUER_ID", "ASC_KEY_ID"):
+            self.assertEqual(package.count("env.REQUIRE_NOTARIZATION == 'true' && secrets." + name), 1)
+        self.assertIn('test "$SIGNING" = notarized', package)
+        self.assertLess(package.index("Delete the signing keychain"), package.index("check_macos_dmg.sh"))
+
     def test_pull_requests_cannot_receive_store_keys(self):
         workflows = ROOT / ".github/workflows"
         ci = (workflows / "ci.yml").read_text()

@@ -4,14 +4,13 @@
 # Usage: ./scripts/package_macos.sh --archive <suzaku-macos-aarch64.tar.gz> --version <x.y.z> --out <dir>
 #
 # With these set, the app is signed with Developer ID, notarized and stapled:
-#   MACOS_DEVELOPER_ID_P12_BASE64    "Developer ID Application" certificate and key (.p12)
-#   MACOS_DEVELOPER_ID_P12_PASSWORD
+#   MACOS_DEVELOPER_ID_KEY_BASE64    the dedicated Developer ID Application private key (PEM)
+#   MACOS_DEVELOPER_ID_PEM_BASE64    matching certificate followed by its Apple intermediate
 #   APPLE_NOTARY_KEY_P8_BASE64       App Store Connect API key (.p8) for notarytool
 #   APPLE_NOTARY_KEY_ID
 #   APPLE_NOTARY_ISSUER_ID
-# With none of them the app is ad-hoc signed and the file name says it is not notarized. With
-# only some of them the script fails. SUZAKU_SIGNING_KEYCHAIN names the temporary keychain, so
-# the workflow can delete it even if this script is killed.
+# A normal dry run receives no credentials. Releases and main's verification run require
+# all five. SUZAKU_SIGNING_KEYCHAIN lets the workflow clean up even on cancellation.
 #
 # suzaku, suzakud and suzaku-cli all go in Contents/MacOS: each looks for the others beside its
 # own executable.
@@ -42,18 +41,18 @@ done
 [ -f "$ARCHIVE" ] || die "--archive must name the macOS release archive"
 [ -n "$VERSION" ] || die "--version is required"
 [ -n "$OUT" ] || die "--out is required"
-[ "$(uname -s)" = "Darwin" ] || die "macOS only"
 
 # ---- Signing configuration ---------------------------------------------------------------
 
 present="" missing=""
-for name in MACOS_DEVELOPER_ID_P12_BASE64 MACOS_DEVELOPER_ID_P12_PASSWORD \
+for name in MACOS_DEVELOPER_ID_KEY_BASE64 MACOS_DEVELOPER_ID_PEM_BASE64 \
     APPLE_NOTARY_KEY_P8_BASE64 APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID; do
     if [ -n "${!name:-}" ]; then present="$present $name"; else missing="$missing $name"; fi
 done
-if [ -n "$present" ] && [ -n "$missing" ]; then
-    die "macOS signing is only partly configured. Missing:$missing"
+if [ -n "$missing" ] && { [ -n "$present" ] || [ "${REQUIRE_NOTARIZATION:-}" = true ] || [ "${IS_RELEASE:-}" = true ]; }; then
+    die "macOS signing requires all credentials. Missing:$missing"
 fi
+[ "$(uname -s)" = "Darwin" ] || die "macOS only"
 NOTARIZE=0
 [ -z "$present" ] || NOTARIZE=1
 
@@ -71,13 +70,14 @@ trap cleanup EXIT
 
 # ---- Bundle ------------------------------------------------------------------------------
 
-mkdir "$WORK/bin"
-tar -xzf "$ARCHIVE" -C "$WORK/bin" --strip-components 1
-APP="$WORK/dmg/Suzaku.app"
+PORTABLE="$WORK/notary/suzaku-macos-aarch64"
+mkdir -p "$PORTABLE" "$WORK/dmg"
+tar -xzf "$ARCHIVE" -C "$PORTABLE" --strip-components 1
+APP="$WORK/notary/Suzaku.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 for bin in suzaku suzakud suzaku-cli; do
-    [ -f "$WORK/bin/$bin" ] || die "$ARCHIVE has no $bin"
-    install -m 0755 "$WORK/bin/$bin" "$APP/Contents/MacOS/$bin"
+    [ -f "$PORTABLE/$bin" ] && [ ! -L "$PORTABLE/$bin" ] || die "$ARCHIVE has no regular $bin"
+    install -m 0755 "$PORTABLE/$bin" "$APP/Contents/MacOS/$bin"
     [ "$(lipo -archs "$APP/Contents/MacOS/$bin")" = "arm64" ] || die "$bin is not an arm64 binary"
     # A library from Homebrew on the build machine would be missing on everyone else's Mac.
     foreign="$(otool -L "$APP/Contents/MacOS/$bin" | sed '1d' | awk '{print $1}' \
@@ -105,15 +105,22 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Suzaku.icns"
 
 if [ "$NOTARIZE" -eq 1 ]; then
     # $WORK is 0700.
-    printf '%s' "$MACOS_DEVELOPER_ID_P12_BASE64" | base64 -D > "$WORK/certificate.p12"
+    # Use Apple's LibreSSL for a PKCS#12 format supported by Keychain. Feed the key via stdin.
+    printf '%s' "$MACOS_DEVELOPER_ID_PEM_BASE64" | base64 -D > "$WORK/chain.pem"
+    p12_password="$(openssl rand -hex 24)"
+    printf '%s' "$MACOS_DEVELOPER_ID_KEY_BASE64" | base64 -D | \
+        SUZAKU_P12_PASS="$p12_password" /usr/bin/openssl pkcs12 -export -inkey /dev/stdin \
+            -in "$WORK/chain.pem" -out "$WORK/certificate.p12" -passout env:SUZAKU_P12_PASS
     printf '%s' "$APPLE_NOTARY_KEY_P8_BASE64" | base64 -D > "$WORK/notary.p8"
+    unset MACOS_DEVELOPER_ID_KEY_BASE64 MACOS_DEVELOPER_ID_PEM_BASE64 APPLE_NOTARY_KEY_P8_BASE64
     keychain_password="$(openssl rand -hex 24)"
     security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
     security create-keychain -p "$keychain_password" "$KEYCHAIN"
-    security set-keychain-settings -lut 7200 "$KEYCHAIN"
+    security set-keychain-settings -lut 18000 "$KEYCHAIN"
     security unlock-keychain -p "$keychain_password" "$KEYCHAIN"
     security import "$WORK/certificate.p12" -k "$KEYCHAIN" -f pkcs12 \
-        -P "$MACOS_DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+        -P "$p12_password" -T /usr/bin/codesign >/dev/null
+    unset p12_password
     rm -f "$WORK/certificate.p12"
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$KEYCHAIN" >/dev/null
     # codesign only builds the certificate chain from keychains on the search list. Append ours
@@ -125,8 +132,8 @@ if [ "$NOTARIZE" -eq 1 ]; then
     done < <(security list-keychains -d user)
     security list-keychains -d user -s ${search_list[@]+"${search_list[@]}"} "$KEYCHAIN"
     IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
-        | awk '/"Developer ID Application: / { print $2; exit }')"
-    [ -n "$IDENTITY" ] || die "the .p12 holds no valid \"Developer ID Application\" identity (check expiry, and that the export includes the private key and the Developer ID intermediate)"
+        | awk '/"Developer ID Application: .*\(C8ADLLAK57\)"/ { print $2; exit }')"
+    [ -n "$IDENTITY" ] || die "No valid Developer ID Application identity for the Suzaku team"
     sign() { codesign --force --timestamp --options runtime --keychain "$KEYCHAIN" --sign "$IDENTITY" "$@"; }
 else
     echo "::notice::No Developer ID configured: Suzaku.app is ad-hoc signed and not notarized."
@@ -154,26 +161,37 @@ sign --identifier "$BUNDLE_ID.suzaku-cli" "$APP/Contents/MacOS/suzaku-cli"
 sign --entitlements "$WORK/entitlements.plist" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
+# Portable installs update from the tarball. The bundle's main executable is sealed
+# against Info.plist, so give the standalone executable its own signature.
+for bin in suzakud suzaku-cli; do
+    cp "$APP/Contents/MacOS/$bin" "$PORTABLE/$bin"
+done
+sign --identifier "$BUNDLE_ID" --entitlements "$WORK/entitlements.plist" "$PORTABLE/suzaku"
+codesign --verify --strict "$PORTABLE"/{suzaku,suzakud,suzaku-cli}
+
 # check_macos_dmg.sh starts the programs later, in a step without the signing secrets.
 
 notarize() {
-    # notarize <file>: submit, wait, and print Apple's log when it is not accepted.
+    # Record the request ID before waiting so an interrupted run can be checked with Apple.
     local result status id
+    local auth=(--key "$WORK/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID")
     log "Notarizing $(basename "$1")"
-    result="$(xcrun notarytool submit "$1" --key "$WORK/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" \
-        --issuer "$APPLE_NOTARY_ISSUER_ID" --wait --timeout 45m --output-format json)" || true
+    result="$(xcrun notarytool submit "$1" "${auth[@]}" --no-wait --output-format plist)"
+    id="$(printf '%s' "$result" | plutil -extract id raw -o - -)"
+    [ -n "$id" ] || die "Missing Apple notarization request ID"
+    log "Apple notarization request $id"
+    result="$(xcrun notarytool wait "$id" "${auth[@]}" --timeout 120m --output-format plist)" || true
     status="$(printf '%s' "$result" | plutil -extract status raw -o - - 2>/dev/null || true)"
     if [ "$status" != "Accepted" ]; then
-        id="$(printf '%s' "$result" | plutil -extract id raw -o - - 2>/dev/null || true)"
-        [ -z "$id" ] || xcrun notarytool log "$id" --key "$WORK/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" \
-            --issuer "$APPLE_NOTARY_ISSUER_ID" >&2 || true
+        xcrun notarytool log "$id" "${auth[@]}" >&2 || true
         die "Apple did not accept $(basename "$1") (status: ${status:-no answer})"
     fi
+    log "Apple accepted $(basename "$1")"
 }
 
 # The app gets its own ticket before it goes in the image, so it also opens offline once copied out.
 if [ "$NOTARIZE" -eq 1 ]; then
-    ditto -c -k --keepParent "$APP" "$WORK/Suzaku.zip"
+    ditto -c -k "$WORK/notary" "$WORK/Suzaku.zip"
     notarize "$WORK/Suzaku.zip"
     xcrun stapler staple "$APP"
     xcrun stapler validate "$APP"
@@ -185,6 +203,8 @@ fi
 SUFFIX="-unnotarized"
 [ "$NOTARIZE" -eq 0 ] || SUFFIX=""
 mkdir -p "$OUT"
+COPYFILE_DISABLE=1 tar -C "$WORK/notary" -czf "$OUT/suzaku-macos-aarch64.tar.gz" suzaku-macos-aarch64
+mv "$APP" "$WORK/dmg/Suzaku.app"
 DMG="$OUT/Suzaku-$VERSION-macos-arm64$SUFFIX.dmg"
 rm -f "$DMG"
 chmod 0755 "$WORK/dmg"

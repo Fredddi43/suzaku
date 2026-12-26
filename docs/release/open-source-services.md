@@ -201,32 +201,27 @@ Check these against the [inclusion policy](https://izzyondroid.org/docs/general/
 
 ---
 
-## 5. macOS Developer ID (Signed and Notarized `.dmg`) — *Wired, waiting on a certificate*
+## 5. macOS Developer ID and notarization
 
-`release.yml` packs `suzaku`, `suzakud` and `suzaku-cli` into `Suzaku.app` (`jp.lipphardt.suzaku`, macOS 13 or newer, Apple Silicon) and a disk image with [`scripts/package_macos.sh`](../../scripts/package_macos.sh).
+Public desktop releases require Developer ID signing and Apple notarization. For a normal Mac installation, open `Suzaku-<version>-macos-arm64.dmg` and drag **Suzaku.app** to Applications. The app contains the server and command-line tool. The separate `suzaku-macos-aarch64.tar.gz` serves portable installations and their automatic updates.
 
-- **No secrets set (today):** the app is ad-hoc signed and ships as `Suzaku-<version>-macos-arm64-unnotarized.dmg`. macOS blocks the first launch until the user allows it under System Settings → Privacy & Security, and the release notes say so.
-- **All five set:** the app is signed with the hardened runtime, notarized and stapled, and so is the image. The file is `Suzaku-<version>-macos-arm64.dmg`. If Apple rejects it, nothing is published.
-- **Some set:** the release fails.
+### Signing and verification
 
-### Setup
+A GitHub-hosted Apple Silicon runner builds the programs without signing credentials. A separate job runs [the packaging script](../../scripts/package_macos.sh). It signs the two helpers, the app and the portable programs with the hardened runtime and a secure timestamp. The portable executable has its own signature because the app's signature depends on its bundle metadata.
 
-This needs a paid Apple Developer Program membership.
+The job submits the app and portable programs together to Apple's notary service. It staples the app's ticket, creates and signs the disk image, then submits the image and staples its ticket. Both submissions must succeed. After keychain cleanup, [the verification script](../../scripts/check_macos_dmg.sh) checks Gatekeeper, the stapled tickets, the signing team, the portable programs' online tickets, the disk layout and the program versions. The job also exercises the generated Homebrew cask. A missing credential or failed check blocks publication.
 
-1. As the Account Holder, create a **Developer ID Application** certificate (Xcode → Settings → Accounts → Manage Certificates, or the developer portal). This is not the Apple Distribution certificate TestFlight uses.
-2. In Keychain Access, export the certificate with its private key as a `.p12` with a password.
-3. In App Store Connect → **Users and Access → Integrations → App Store Connect API**, create a team key with the **Developer** role and download the `.p8`. It can be downloaded only once.
-4. Add five Actions secrets:
+### Credentials
 
-   | Secret | Value |
-   | --- | --- |
-   | `MACOS_DEVELOPER_ID_P12_BASE64` | `base64 -i DeveloperID.p12` |
-   | `MACOS_DEVELOPER_ID_P12_PASSWORD` | The export password |
-   | `APPLE_NOTARY_KEY_P8_BASE64` | `base64 -i AuthKey_XXXXXXXXXX.p8` |
-   | `APPLE_NOTARY_KEY_ID` | The key ID |
-   | `APPLE_NOTARY_ISSUER_ID` | The issuer ID above the key list |
+The `apple-signing` GitHub environment permits the `main` branch and `v*` tags. The Account Holder issues a **Developer ID Application** certificate against the dedicated signing request. Keep the private key separate from the iOS and Safari App Store identities.
 
-`release.yml` passes these secrets to the packaging step only on a pushed `v*` tag. Each job runs on a fresh GitHub-hosted machine. Restrict who can change workflows and push release tags. The packaging job deletes its temporary keychain even if signing fails.
+| Environment secret | Contents |
+| --- | --- |
+| `MACOS_DEVELOPER_ID_KEY_BASE64` | Base64 of the dedicated PEM private key |
+| `MACOS_DEVELOPER_ID_PEM_BASE64` | Base64 of the matching PEM certificate followed by the Apple Developer ID intermediate |
+| `ASC_PRIVATE_KEY_BASE64`, `ASC_KEY_ID`, `ASC_ISSUER_ID` | Existing App Store Connect team API credentials used by `notarytool` |
+
+Only the packaging step needs these values for the desktop build. The runner creates a temporary keychain and removes it even on failure. The existing Apple Distribution and Mac Installer Distribution identities continue to serve App Store builds.
 
 ### What the App Declares
 
@@ -236,6 +231,8 @@ This needs a paid Apple Developer Program membership.
 
 ---
 
-## 7. Trying a Release Without Publishing
+## 6. Trying a release without publishing
 
-**Actions → Release → Run workflow** builds the whole lineup on any branch and stops at workflow artifacts. It never receives a signing secret and never creates a release, even when run on a tag. `targets` picks `all`, `desktop`, `ios` or `android`, and `skip_ci` skips the full CI gate. Pushed tags ignore both. Dry runs use their own build caches (`~/.cache/phoenix-release-dryrun`), so the first one is slow.
+In **Actions → Release → Run workflow**, select `all`, `desktop`, `ios`, `android` or `extensions` for a dry run on any branch. These runs receive no production signing credentials. A desktop dry run uses an ad-hoc signature, marks the DMG filename with `-unnotarized` and signs the Linux repositories with a disposable key.
+
+Choose `verify-macos` on `main` to test the real Developer ID and notarization flow. This sends the Mac build to Apple's notary service and produces workflow artifacts. No manual run publishes a GitHub release or submits a store build. The `skip_ci` option applies only to manual runs. A pushed release tag always runs the full checks.

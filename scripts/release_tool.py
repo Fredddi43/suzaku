@@ -322,7 +322,7 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
             links += [
                 ("Windows installer", WINDOWS_INSTALLER),
                 ("Portable ZIP", WINDOWS_ARCHIVE),
-                ("macOS · Apple Silicon", dmg_name(version, notarized)),
+                ("macOS · Apple Silicon DMG", dmg_name(version, notarized)),
                 ("Linux x64", LINUX_APPIMAGES[0]),
                 ("Linux ARM64", LINUX_APPIMAGES[1]),
             ]
@@ -332,24 +332,26 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
             links.append(("Android · APK", f"Suzaku-{version}.apk"))
         if links:
             lines += [" · ".join(f"**[{label}]({download_url}/{name})**" for label, name in links), ""]
-    if "desktop" in targets and version == "0.1.1":
+    if "desktop" in targets and version in {"0.1.1", "0.1.2"}:
         lines += [
             "**Upgrading from desktop 0.1.0?** Install this update manually once. "
-            "This release fixes automatic installation on quit. If you installed through a package manager, "
+            "Automatic installation on quit works from 0.1.1 onward. If you installed through a package manager, "
             "use its usual upgrade command.",
             "",
         ]
     if "desktop" in targets:
         dmg = dmg_name(version, notarized)
         if notarized:
-            lines.append(f"- **macOS** (Apple Silicon, {MACOS_MIN_VERSION} or newer): `{dmg}`, signed and notarized.")
+            lines.append(f"- **macOS** (Apple Silicon, {MACOS_MIN_VERSION} or newer) · Open `{dmg}` and drag "
+                         "**Suzaku.app** to Applications. Both carry a Developer ID signature and Apple notarization.")
         else:
             lines.append(
                 f"- **macOS** (Apple Silicon, {MACOS_MIN_VERSION} or newer): `{dmg}`. This build is **not notarized "
                 "by Apple**, so macOS blocks the first launch. After trying to open it once, allow it under System "
                 "Settings → Privacy & Security → Open Anyway."
             )
-        lines.append(f"- **macOS command line:** `{MACOS_ARCHIVE}`, the same three programs without an app bundle or signature.")
+        lines.append(f"  The separate `{MACOS_ARCHIVE}` is for portable installations. "
+                     "The app already includes the server and command-line tool.")
         lines.append(
             f"- **Windows installer** (x64) · `{WINDOWS_INSTALLER}`. Choose **Everyone on this PC** "
             "(administrator access required) or **Just me**. Open Suzaku from the Start menu."
@@ -357,8 +359,10 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
         lines.append(f"- **Windows portable** (x64) · Extract `{WINDOWS_ARCHIVE}` and run `suzaku.exe`.")
         lines.append(f"- **Chocolatey** (x64) · Download `suzaku.{version}.nupkg` to an empty folder. "
                      "Open an administrator terminal there and run `choco install suzaku --source .`.")
-        notice = ("Both Windows packages are code-signed." if windows_signed else
-                  "The Windows packages are **not code-signed**. Windows may show an unknown publisher warning.")
+        notice = ("SignPath Foundation signed the MSI and all three executables in the installer and portable ZIP. "
+                  "Chocolatey uses the same signed MSI." if windows_signed else
+                  "The MSI and EXEs, including the Chocolatey payload, are **not code-signed**. "
+                  "Windows may show an unknown publisher warning.")
         lines.append(f"  {notice} [Code signing policy](https://github.com/Fredddi43/suzaku/blob/main/docs/release/code-signing-policy.md)")
         lines.append(
             "- **Linux** (x64 and ARM64) · [Install via Flatpak](https://fredddi43.github.io/suzaku/suzaku.flatpakref) "
@@ -388,6 +392,10 @@ def assemble(args: argparse.Namespace) -> None:
     require(targets and targets <= {"desktop", "ios", "android", "extensions"}, f"unknown targets: {args.targets!r}")
     notarized = args.macos_signing == "notarized"
     android_signed = args.android_signing == "signed"
+    if args.release and "desktop" in targets:
+        require(notarized, "Public desktop releases require a notarized macOS app and disk image")
+    if args.release and "android" in targets:
+        require(android_signed, "Public Android releases require a signed APK")
     source, output = Path(args.input), Path(args.output)
     require(source.is_dir(), f"{source} does not exist")
     require(not output.exists(), f"{output} already exists")
