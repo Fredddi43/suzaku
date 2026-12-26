@@ -666,9 +666,8 @@ fn next_backfill_rows(rows: usize, held: std::time::Duration) -> usize {
     }
 }
 
-/// How long [`LiveLibrary::lock_writer_ready`] waits for SQLite's write lock per probe, how long
-/// it pauses (mutex released) between probes, and how long it is patient in all.
-const WRITER_PROBE_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
+/// The write probe never sleeps under the shared connection mutex. All backoff happens
+/// between probes, after releasing the mutex, until the writer runs out of patience.
 const WRITER_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
 const WRITER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1275,7 +1274,7 @@ impl LiveLibrary {
             let normal: u32 = conn
                 .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
                 .unwrap_or(5_000);
-            let _ = conn.busy_timeout(WRITER_PROBE_WAIT);
+            let _ = conn.busy_timeout(std::time::Duration::ZERO);
             let free = conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok();
             let _ = conn.busy_timeout(std::time::Duration::from_millis(u64::from(normal)));
             let patience =

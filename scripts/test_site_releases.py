@@ -1,0 +1,87 @@
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import site_releases as site
+
+
+def fixture(version="0.1.0"):
+    ipa = f"Suzaku-{version}.ipa"
+    entry = {
+        "version": version, "buildVersion": "1", "date": "2026-12-26T09:00:00Z",
+        "downloadURL": f"{site.RELEASES}/download/v{version}/{ipa}",
+        "size": 4096, "sha256": "a" * 64, "minOSVersion": "16.0",
+        "localizedDescription": "Suzaku " + version,
+    }
+    names = [
+        ipa, "altstore-version.json", f"Suzaku-{version}.apk",
+        f"Suzaku-{version}-macos-arm64-unnotarized.dmg", "suzaku-windows-x86_64.zip",
+        "suzaku-linux-x86_64.tar.gz",
+    ]
+    assets = [
+        {"name": name, "size": 4096, "state": "uploaded", "digest": "sha256:" + "a" * 64, "id": i}
+        for i, name in enumerate(names)
+    ]
+    return {"draft": False, "prerelease": False, "tag_name": "v" + version, "assets": assets}, entry
+
+
+class PublicDownloads(unittest.TestCase):
+    def test_only_stable_uploaded_assets_newest_version_first(self):
+        older, old_entry = fixture("0.9.0")
+        newer, new_entry = fixture("0.10.0")
+        unpublished, _ = fixture("1.0.0")
+        newer["assets"][2]["state"] = "starter"
+        with patch.object(site, "read_metadata", side_effect=[new_entry, old_entry]):
+            versions, links = site.collect([
+                dict(unpublished, draft=True), older, dict(unpublished, prerelease=True),
+                dict(unpublished, tag_name="v1.0.0-beta"), newer,
+            ], "v0.10.0")
+        self.assertEqual(versions, [new_entry, old_entry])
+        self.assertEqual(links["ios"], new_entry["downloadURL"])
+        self.assertTrue(links["android"].endswith("/v0.9.0/Suzaku-0.9.0.apk"))
+        self.assertEqual(set(links), {"windows", "macos", "linux", "ios", "android"})
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            (output / "altstore").mkdir()
+            root = Path(__file__).resolve().parents[1]
+            source = output / "altstore-source.json"
+            source.write_bytes((root / "docs/altstore/altstore-source.json").read_bytes())
+            page = output / "index.html"
+            page.write_bytes((root / "website/index.html").read_bytes())
+            site.render(output, versions, links)
+            self.assertEqual(json.loads(source.read_text())["apps"][0]["versions"], versions)
+            self.assertEqual(source.read_bytes(), (output / "altstore/altstore-source.json").read_bytes())
+            for value in links.values():
+                self.assertIn(f'href="{value}"', page.read_text())
+            self.assertIn("Unnotarized DMG", page.read_text())
+
+    def test_refuses_broken_or_untrusted_source_entries(self):
+        release, entry = fixture()
+        for field, value in [
+            ("sha256", "b" * 64), ("size", 1), ("version", "0.1.1"),
+            ("downloadURL", "https://example.org/fake.ipa"), ("minOSVersion", ""),
+            ("buildVersion", "build"),
+        ]:
+            with self.subTest(field=field), patch.object(site, "read_metadata", return_value={**entry, field: value}):
+                with self.assertRaises(ValueError):
+                    site.collect([release])
+        release["assets"].pop(0)
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            site.collect([release])
+        with self.assertRaisesRegex(ValueError, "Expected a public"):
+            site.collect([], "v0.1.0")
+        self.assertEqual(site.collect([]), ([], {}))
+
+    @patch.object(site.subprocess, "check_output")
+    def test_source_entry_bytes_are_verified_before_parsing(self, run):
+        blob = json.dumps(fixture()[1]).encode()
+        run.return_value = blob
+        asset = {"id": 105, "size": len(blob), "digest": "sha256:" + hashlib.sha256(blob).hexdigest()}
+        self.assertEqual(site.read_metadata(asset), fixture()[1])
+        self.assertEqual(run.call_args.args[0][-1], "repos/Fredddi43/suzaku/releases/assets/105")
+        run.return_value = blob[:-1] + b"!"
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            site.read_metadata(asset)

@@ -1,62 +1,11 @@
 name: CI
 
-# Runs on every pull request, every push to main, and via workflow_call to gate release.yml.
-# Mirrors the local checks in README.md ("Test & lint"): cargo fmt / clippy (Linux + Windows
-# cross-target) / test for the Rust workspace, typecheck + node tests for the mobile app,
-# Kotlin/Robolectric unit tests + Gradle debug APK assembly for Android, Biome lint for the mobile
-# app, Node tests for the website, plugin registry validation/tests, browser extension tests, and
-# actionlint + shellcheck for workflows and shell scripts (pinned PyPI builds run through `uvx`,
-# cached on the runner). Release packaging stays in release.yml / ios-testflight.yml.
-#
-# Two path-filtered jobs run in parallel for same-repo PRs, pushes to `main`, and release gates:
-# `CI` (Linux) on `[self-hosted, linux-ci]` and `Rust macOS` on `[self-hosted, macos-ci]`.
-# Untrusted public fork pull requests NEVER execute on self-hosted runners; they run exclusively
-# on ephemeral GitHub-hosted runners (`ubuntu-latest` and `macos-latest`) in `ci-fork-linux` and
-# `rust-macos-fork`. Rust and Mobile/Android checks run in parallel inside the self-hosted Linux
-# job when both are needed, while `push` to `main` and `workflow_call` always run the full suite.
-# On `pull_request`, `scripts/ci_rust_scope.py` narrows Rust clippy/test to changed crates plus their transitive
-# reverse workspace dependents (falling back safely to `--workspace` on workspace-wide edits).
-# Inside each job every Rust lane (`rust-fmt`, Linux Clippy, `rust-clippy-windows`, tests; macOS
-# Clippy, tests) runs in parallel with its own `CARGO_TARGET_DIR`, so no lane waits on another's
-# cargo lock. Tests run under `cargo nextest` (profile `ci` in .config/nextest.toml), followed by
-# `cargo test --doc`.
-#
-# Trust model & isolation:
-# - Self-hosted jobs (`ci`, `rust-macos`) gate on
-#   `github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository`
-#   so unmodified public fork PRs route to the ephemeral GitHub-hosted jobs (`ci-fork-linux` on
-#   `ubuntu-latest`, `rust-macos-fork` on `macos-latest`) rather than self-hosted runners.
-# - Because GitHub Actions evaluates `.github/workflows/ci.yml` from the PR head on `pull_request`
-#   events (including forks), a fork PR could edit the workflow YAML to remove or bypass an `if:`
-#   guard. That guard prevents accidental execution for unmodified fork PRs; true public-repo
-#   security requires repository-level enforcement (removing self-hosted runners from the public
-#   repository, or requiring maintainer approval for all outside-collaborator PRs and auditing
-#   workflow edits before approving any run).
-# - On Linux, repository checks (Rust scope, cargo, bun, node, Gradle and both uvx linters) run
-#   inside scripts/ci_sandbox.sh (bubblewrap): an empty $HOME with only the toolchains mapped in
-#   (copy-on-write overlays for rustup/cargo-bin/android-sdk; read-only binds for node/npm-global/
-#   bun/nextest tools), the workspace's .git read-only, private /run, /tmp, /var/tmp, /var/crash,
-#   and PID namespace, and no kache or host ~/.cargo/config.toml. Every build, test, and lint step
-#   runs offline (private loopback only). Only fetch steps use --net, which runs inside a pasta
-#   (passt) user-mode network namespace with host loopback, gateway-to-host, Tailscale, link-local,
-#   and RFC1918 ranges blackholed and public DNS only. On PR runs, host-executed Linux bootstrap
-#   scripts (`ci_sandbox.sh`, `ci_ensure_nextest.sh`) are materialized from `origin/main` into
-#   `$RUNNER_TEMP` before any repository code runs. Caches are split by trust from the ref:
-#   refs/heads/main and v* tags on origin/main use ~/.cache/phoenix-ci-linux-trusted (and
-#   ~/.cache/phoenix-ci/tools); everything else uses ~/.cache/phoenix-ci-linux-pr (and
-#   ~/.cache/phoenix-ci-pr/tools; PR caches auto-reset after 7 days or on corruption and are
-#   trimmed to 20 GiB by ci-cache-maintenance.yml).
-# - On macOS (`rust-macos`), there is no Linux bubblewrap sandbox so builds/tests run
-#   directly on the self-hosted macOS runner. To limit PR blast radius, PR runs materialize
-#   `scripts/ci_rust_scope.py` and `scripts/ci_ensure_nextest.sh` from `origin/main` into
-#   `$RUNNER_TEMP`, split PR caches and tools (`~/.cache/phoenix-ci-pr/`) from trusted caches and
-#   tools (`~/.cache/phoenix-ci/`), and verify `cargo-nextest`'s SHA-256 on every invocation.
-
 on:
   pull_request:
   push:
     branches: [main]
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -67,947 +16,154 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: 1
+  CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   CARGO_NET_RETRY: 10
 
 jobs:
-  ci:
-    name: CI
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux-ci]
-    timeout-minutes: 60
-    steps:
-      # A persistent clone in the runner workspace, fetched with plain git instead of
-      # actions/checkout. Fetching the one commit under test takes seconds. `--depth=2`
-      # keeps the merge commit's parents, which the scope step diffs (`HEAD^1 HEAD`).
-      - name: Check out
-        env:
-          FETCH_TOKEN: ${{ github.token }}
-        run: &checkout |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-          [ -d .git ] || git init -q .
-          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          git remote set-url origin "$url" 2>/dev/null || git remote add origin "$url"
-          git config --local --unset-all "http.$GITHUB_SERVER_URL/.extraheader" 2>/dev/null || true
-          basic="$(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::$basic"
-          start="$(date +%s)"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
-            git -c gc.auto=0 -c maintenance.auto=false fetch --quiet --no-tags \
-              --no-recurse-submodules --no-write-fetch-head --depth=2 \
-              origin "+$GITHUB_SHA:refs/remotes/ci/head"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
-            git -c gc.auto=0 -c maintenance.auto=false fetch --quiet --no-tags \
-              --no-recurse-submodules --no-write-fetch-head --depth=1 \
-              origin "+refs/heads/main:refs/remotes/origin/main"
-          git -c advice.detachedHead=false checkout --quiet --force --detach "$GITHUB_SHA"
-          echo "Checked out $(git log -1 --format='%H (parents %P)') in $(( $(date +%s) - start ))s"
-
-      - name: Clean stale untracked files (preserve build caches)
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          # Trust comes from the ref, not the event name: only main, or a v* tag whose commit is
-          # already on main, may read and write the trusted caches.
-          trust="pr"
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            case "$REF" in
-              refs/heads/main)
-                trust="trusted"
-                ;;
-              refs/tags/v*)
-                if git merge-base --is-ancestor "$SHA" refs/remotes/origin/main 2>/dev/null; then
-                  trust="trusted"
-                fi
-                ;;
-            esac
-          fi
-          echo "CI trust: $trust (event=$EVENT_NAME ref=$REF)"
-          echo "CI_TRUST=$trust" >> "$GITHUB_ENV"
-
-          state_dir="$HOME/.cache/phoenix-ci-state"
-          marker="$state_dir/last-trust-$(printf '%s' "$GITHUB_WORKSPACE" | sha256sum | cut -c1-16)"
-          test ! -L "$HOME/.cache"
-          test ! -L "$state_dir"
-          mkdir -p "$state_dir"
-          test ! -L "$marker"
-          if [ "$trust" = "trusted" ] && [ "$(cat "$marker" 2>/dev/null || true)" != "trusted" ]; then
-            echo "Previous run in this workspace was not trusted: wiping all untracked files, including preserved caches."
-            git clean -ffdx
-          fi
-          printf '%s\n' "$trust" > "$marker"
-          git clean -ffdx \
-            -e mobile/node_modules/ \
-            -e 'mobile/Modules/*/node_modules/' \
-            -e mobile/.nitro/ \
-            -e 'mobile/Modules/*/nitrogen/' \
-            -e mobile/android/.gradle/ \
-            -e mobile/android/.kotlin/ \
-            -e mobile/android/app/build/ \
-            -e mobile/android/app/.cxx/
-
-      - name: Prepare sandbox and persistent caches
-        run: |
-          set -euo pipefail
-          case "${CI_TRUST:-}" in
-            trusted) cache_root="$HOME/.cache/phoenix-ci-linux-trusted" ;;
-            pr) cache_root="$HOME/.cache/phoenix-ci-linux-pr" ;;
-            *) echo "::error::CI_TRUST not set"; exit 1 ;;
-          esac
-          # Materialize Linux host-executed bootstrap scripts from trusted origin/main on PR runs so
-          # PR checkout files never run outside bubblewrap on the Linux runner.
-          if [ "${CI_TRUST:-}" = "trusted" ]; then
-            install -m 0755 scripts/ci_sandbox.sh "$RUNNER_TEMP/ci_sandbox.sh"
-            install -m 0755 scripts/ci_ensure_nextest.sh "$RUNNER_TEMP/ci_ensure_nextest.sh"
-          else
-            git show refs/remotes/origin/main:scripts/ci_sandbox.sh > "$RUNNER_TEMP/ci_sandbox.sh"
-            chmod 0755 "$RUNNER_TEMP/ci_sandbox.sh"
-            git show refs/remotes/origin/main:scripts/ci_ensure_nextest.sh > "$RUNNER_TEMP/ci_ensure_nextest.sh"
-            chmod 0755 "$RUNNER_TEMP/ci_ensure_nextest.sh"
-          fi
-          # Fast check: resets corrupted dirs or expired PR cache (>7d).
-          CI_SANDBOX_CACHE="$cache_root" "$RUNNER_TEMP/ci_sandbox.sh" --check-cache
-          # Ensure pinned cargo-nextest is present in read-only host tools dir before sandboxed lanes.
-          nextest_dir="$("$RUNNER_TEMP/ci_ensure_nextest.sh")"
-          {
-            echo "CI_SANDBOX=$RUNNER_TEMP/ci_sandbox.sh"
-            echo "CI_SANDBOX_CACHE=$cache_root"
-            echo "CI_NEXTEST_DIR=$nextest_dir"
-            echo "CARGO_TARGET_DIR=$cache_root/target-clippy"
-            echo "CARGO_TEST_TARGET_DIR=$cache_root/target-test"
-            echo "CARGO_WINDOWS_TARGET_DIR=$cache_root/target-windows"
-          } >> "$GITHUB_ENV"
-
-      - name: Detect changed paths
-        id: changes
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-
-          run_rust=false
-          rust_scope_mode=none
-          rust_packages=""
-          rust_cargo_args=""
-          rust_scope_reason="no Rust workspace paths changed"
-          run_mobile=false
-          run_android=false
-          run_website=false
-          run_registry=false
-          run_browser_ext=false
-          run_lint=false
-          reason=""
-
-          run_all() {
-            run_rust=true
-            rust_scope_mode=workspace
-            rust_packages=""
-            rust_cargo_args="--workspace"
-            rust_scope_reason="$1"
-            run_mobile=true
-            run_android=true
-            run_website=true
-            run_registry=true
-            run_browser_ext=true
-            run_lint=true
-            reason="$1"
-          }
-
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            run_all "event=$EVENT_NAME (full CI)"
-          elif ! git rev-parse --quiet --verify 'HEAD^2' >/dev/null; then
-            run_all "HEAD is not a PR merge commit (safe full fallback)"
-          else
-            if ! changed_files="$(git -c core.quotepath=false diff --no-renames --name-only 'HEAD^1' HEAD 2>/dev/null)"; then
-              run_all "git diff HEAD^1 HEAD failed (safe full fallback)"
-            else
-              reason="pull_request path filter"
-              full_ci_triggered=false
-
-              while IFS= read -r file; do
-                [ -n "$file" ] || continue
-
-                if [[ "$file" == .github/workflows/ci.yml || "$file" == scripts/ci_sandbox.sh ]]; then
-                  run_all "$file changed (full CI)"
-                  full_ci_triggered=true
-                  break
-                fi
-
-                case "$file" in
-                  mobile/*)
-                    run_mobile=true
-                    ;;
-                esac
-
-                case "$file" in
-                  .github/*|.githooks/*|*.sh|scripts/test_ci_sandbox.py|scripts/release_tool.py|scripts/test_release_tool.py|scripts/asc_appstore_prep.py|scripts/test_asc_appstore_prep.py|fastlane/metadata/ios/*|fastlane/metadata/macos-safari/*|mobile/ios/*/PrivacyInfo.xcprivacy|extensions/safari-macos/*/PrivacyInfo.xcprivacy|extensions/safari-macos/SuzakuSafariMac.xcodeproj/project.pbxproj|Cargo.toml|mobile/ios/NitroUI.xcodeproj/project.pbxproj|mobile/android/app/build.gradle.kts|crates/phoenix-desktop/src/tray_app.rs|crates/phoenixd/src/main.rs)
-                    run_lint=true
-                    ;;
-                esac
-
-                case "$file" in
-                  mobile/android/*|mobile/Modules/*|mobile/patches/*|mobile/package.json|mobile/bun.lock|mobile/app.json|mobile/ios/NitroUI/study-*.mp4|scripts/ci_gradle_prefetch.gradle)
-                    run_android=true
-                    ;;
-                esac
-
-                case "$file" in
-                  website/*|scripts/build_plugin_registry.mjs)
-                    run_website=true
-                    ;;
-                esac
-
-                case "$file" in
-                  registry/*|scripts/build_plugin_registry.mjs|scripts/test_plugin_registry.mjs|website/src/plugin-validation.mjs|website/src/plugins-directory.mjs)
-                    run_registry=true
-                    ;;
-                esac
-
-                case "$file" in
-                  extensions/browser/*|extensions/safari-macos/*|mobile/ios/SuzakuSafari/*|scripts/publish_extensions.mjs|scripts/test_publish_extensions.mjs|scripts/sync_safari_extension_resources.mjs|scripts/test_sync_safari_extension_resources.mjs)
-                    run_browser_ext=true
-                    ;;
-                esac
-              done <<< "$changed_files"
-
-              if [ "$full_ci_triggered" = "false" ]; then
-                if scope_out="$(printf '%s\n' "$changed_files" | "$CI_SANDBOX" -- python3 -B scripts/ci_rust_scope.py --repo-root . --format github-output)"; then
-                  while IFS='=' read -r k v; do
-                    case "$k" in
-                      run_rust) run_rust="$v" ;;
-                      rust_scope_mode) rust_scope_mode="$v" ;;
-                      rust_packages) rust_packages="$v" ;;
-                      rust_cargo_args) rust_cargo_args="$v" ;;
-                      rust_scope_reason) rust_scope_reason="$v" ;;
-                    esac
-                  done <<< "$scope_out"
-                else
-                  run_rust=true
-                  rust_scope_mode=workspace
-                  rust_packages=""
-                  rust_cargo_args="--workspace"
-                  rust_scope_reason="ci_rust_scope.py failed (safe full fallback)"
-                fi
-              fi
-            fi
-          fi
-
-          {
-            echo "run_rust=$run_rust"
-            echo "rust_scope_mode=$rust_scope_mode"
-            echo "rust_packages=$rust_packages"
-            echo "rust_cargo_args=$rust_cargo_args"
-            echo "rust_scope_reason=$rust_scope_reason"
-            echo "run_mobile=$run_mobile"
-            echo "run_android=$run_android"
-            echo "run_website=$run_website"
-            echo "run_registry=$run_registry"
-            echo "run_browser_ext=$run_browser_ext"
-            echo "run_lint=$run_lint"
-          } >> "$GITHUB_OUTPUT"
-
-          echo "Path filter ($reason):"
-          echo "  run_rust=$run_rust (mode=$rust_scope_mode, args=${rust_cargo_args:-<none>}, reason=$rust_scope_reason)"
-          echo "  run_mobile=$run_mobile"
-          echo "  run_android=$run_android"
-          echo "  run_website=$run_website"
-          echo "  run_registry=$run_registry"
-          echo "  run_browser_ext=$run_browser_ext"
-          echo "  run_lint=$run_lint"
-
-          {
-            echo "### CI Scope ($reason)"
-            echo "| Check | Run | Scope |"
-            echo "| --- | --- | --- |"
-            echo "| Rust (fmt, Linux + Windows clippy, tests) | \`$run_rust\` | \`${rust_cargo_args:-none}\` ($rust_scope_reason) |"
-            echo "| Mobile (Biome lint + typecheck + node tests) | \`$run_mobile\` | — |"
-            echo "| Android (unit tests + debug APK) | \`$run_android\` | — |"
-            echo "| Website (demo & a11y/perf tests) | \`$run_website\` | — |"
-            echo "| Plugin registry (validation + unit tests) | \`$run_registry\` | — |"
-            echo "| Browser extension (unit tests) | \`$run_browser_ext\` | — |"
-            echo "| Workflow + shell lint (actionlint, shellcheck) | \`$run_lint\` | — |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Run CI checks
-        env:
-          CI_REQUIRE_SANDBOX: "1"
-          RUN_RUST: ${{ steps.changes.outputs.run_rust }}
-          RUST_SCOPE_MODE: ${{ steps.changes.outputs.rust_scope_mode }}
-          RUST_CARGO_ARGS: ${{ steps.changes.outputs.rust_cargo_args }}
-          RUN_MOBILE: ${{ steps.changes.outputs.run_mobile }}
-          RUN_ANDROID: ${{ steps.changes.outputs.run_android }}
-          RUN_WEBSITE: ${{ steps.changes.outputs.run_website }}
-          RUN_REGISTRY: ${{ steps.changes.outputs.run_registry }}
-          RUN_BROWSER_EXT: ${{ steps.changes.outputs.run_browser_ext }}
-          RUN_LINT: ${{ steps.changes.outputs.run_lint }}
-          ACTIONLINT_PY: actionlint-py==1.7.12.25
-          SHELLCHECK_PY: shellcheck-py==0.12.0.1
-        run: |
-          set -euo pipefail
-
-          # Keep the cache leased even between invocations in parallel lanes.
-          exec 7<"$CI_SANDBOX_CACHE"
-          flock -s -w 600 7
-
-          sbx() {
-            "$CI_SANDBOX" -- "$@" 7<&-
-          }
-          sbx_net() {
-            "$CI_SANDBOX" --net -- "$@" 7<&-
-          }
-
-          run_timed() {
-            local label="$1"
-            shift
-            local start end rc=0
-            start="$(date +%s)"
-            echo "==> [$label] $*"
-            if "$@"; then
-              end="$(date +%s)"
-              echo "==> [$label] OK ($((end - start))s)"
-            else
-              rc=$?
-              end="$(date +%s)"
-              echo "==> [$label] FAILED (exit $rc, $((end - start))s)"
-              return "$rc"
-            fi
-          }
-
-          nextest_threads() {
-            local cpus
-            cpus="$(getconf _NPROCESSORS_ONLN)"
-            echo $(( cpus * 2 > 32 ? cpus * 2 : 32 ))
-          }
-
-          run_rust_suite() {
-            local -a cargo_scope_args=()
-            if [ -n "${RUST_CARGO_ARGS:-}" ]; then
-              read -r -a cargo_scope_args <<< "$RUST_CARGO_ARGS"
-            else
-              cargo_scope_args=(--workspace)
-            fi
-
-            echo "==> [rust-scope] mode=${RUST_SCOPE_MODE:-workspace} args=${cargo_scope_args[*]}"
-
-            if [ -f scripts/test_ci_rust_scope.py ]; then
-              run_timed "rust-scope-tests" sbx python3 -B -m unittest scripts/test_ci_rust_scope.py
-            fi
-
-            # Download every crate with isolated pasta network when Cargo.lock changed;
-            # fmt, clippy, and test then run completely offline.
-            local cargo_lock_hash
-            cargo_lock_hash="$(sbx sha256sum Cargo.lock | cut -d' ' -f1)"
-            if sbx sh -c '[ "$(cat "$CARGO_HOME/.ci-fetch-hash" 2>/dev/null)" = "$1" ]' _ "$cargo_lock_hash"; then
-              echo "==> [cargo-fetch] skipped (Cargo.lock matches ${cargo_lock_hash:0:12})"
-            else
-              run_timed "cargo-fetch" sbx_net cargo fetch --locked
-              sbx sh -c 'printf "%s\n" "$1" > "$CARGO_HOME/.ci-fetch-hash"' _ "$cargo_lock_hash"
-            fi
-
-            local rust_log_dir
-            rust_log_dir="$(mktemp -d)"
-            trap 'rm -rf "$rust_log_dir"' RETURN
-
-            # fmt, Windows xwin Clippy, Linux Clippy and Linux tests run in parallel, each with
-            # its own target dir inside $CI_SANDBOX_CACHE, so none waits on another's cargo lock.
-            (
-              run_timed "rust-fmt" sbx cargo fmt --all --check
-            ) >"$rust_log_dir/fmt.log" 2>&1 &
-            local fmt_pid=$!
-
-            (
-              export CARGO_TARGET_DIR="$CARGO_WINDOWS_TARGET_DIR"
-              run_timed "rust-clippy-windows" sbx cargo xwin clippy "${cargo_scope_args[@]}" --all-targets --no-deps --locked \
-                --target x86_64-pc-windows-msvc \
-                -- -D warnings
-            ) >"$rust_log_dir/clippy-windows.log" 2>&1 &
-            local win_pid=$!
-
-            (
-              run_timed "rust-clippy-linux" sbx cargo clippy "${cargo_scope_args[@]}" --all-targets --no-deps --locked -- -D warnings
-            ) >"$rust_log_dir/clippy-linux.log" 2>&1 &
-            local clippy_pid=$!
-
-            (
-              export CARGO_TARGET_DIR="$CARGO_TEST_TARGET_DIR"
-              export TMPDIR="$CI_SANDBOX_CACHE/tmp"
-              sbx sh -c 'rm -rf "$TMPDIR"/* "$TMPDIR"/.[!.]* "$TMPDIR"/..?* 2>/dev/null || true'
-              run_timed "rust-test" sbx cargo nextest run "${cargo_scope_args[@]}" --locked --profile ci \
-                --test-threads "$(nextest_threads)"
-              if [ "$RUST_SCOPE_MODE" = "workspace" ]; then
-                run_timed "rust-doctest" sbx cargo test "${cargo_scope_args[@]}" --locked --doc
-              else
-                doctest_args=()
-                i=0
-                while [ "$i" -lt "${#cargo_scope_args[@]}" ]; do
-                  if [ "${cargo_scope_args[$i]}" = "-p" ] && [ $((i + 1)) -lt "${#cargo_scope_args[@]}" ]; then
-                    pkg="${cargo_scope_args[$((i + 1))]}"
-                    if [ -f "crates/$pkg/src/lib.rs" ]; then
-                      doctest_args+=(-p "$pkg")
-                    fi
-                    i=$((i + 2))
-                  else
-                    i=$((i + 1))
-                  fi
-                done
-                if [ "${#doctest_args[@]}" -gt 0 ]; then
-                  run_timed "rust-doctest" sbx cargo test "${doctest_args[@]}" --locked --doc
-                else
-                  echo "==> [rust-doctest] skipped (no library targets in scope)"
-                fi
-              fi
-            ) >"$rust_log_dir/test.log" 2>&1 &
-            local test_pid=$!
-
-            local fmt_rc=0 win_rc=0 clippy_rc=0 test_rc=0
-            wait "$fmt_pid" || fmt_rc=$?
-            wait "$win_pid" || win_rc=$?
-            wait "$clippy_pid" || clippy_rc=$?
-            wait "$test_pid" || test_rc=$?
-
-            echo "----- [rust-fmt] (exit $fmt_rc) -----"
-            cat "$rust_log_dir/fmt.log"
-            echo "----- [rust-clippy-windows] (exit $win_rc) -----"
-            cat "$rust_log_dir/clippy-windows.log"
-            echo "----- [rust-clippy-linux] (exit $clippy_rc) -----"
-            cat "$rust_log_dir/clippy-linux.log"
-            echo "----- [rust-test + rust-doctest] (exit $test_rc) -----"
-            cat "$rust_log_dir/test.log"
-
-            rm -rf "$rust_log_dir"
-
-            if [ "$fmt_rc" -ne 0 ] || [ "$win_rc" -ne 0 ] || [ "$clippy_rc" -ne 0 ] || [ "$test_rc" -ne 0 ]; then
-              return 1
-            fi
-          }
-
-          ensure_mobile_deps() {
-            (
-              cd mobile
-              local lock_hash
-              lock_hash="$(sbx bash -c '
-                {
-                  printf "%s\n" "$PWD"
-                  sha256sum bun.lock package.json app.json
-                  if [ -f android/nitro-ui.json ]; then
-                    sha256sum android/nitro-ui.json
-                  fi
-                  find patches -type f -name "*.patch" 2>/dev/null | LC_ALL=C sort | xargs -r sha256sum
-                  find Modules \( -name node_modules -o -name nitrogen \) -prune -o \
-                    -type f \( -name package.json -o -name nitro.json -o -name "*.ts" -o -name "*.tsx" \) \
-                    -print | LC_ALL=C sort | xargs -r sha256sum
-                } | sha256sum | cut -d" " -f1
-              ')"
-              [ -n "$lock_hash" ]
-
-              if sbx bash -c '
-                [ -d node_modules ] \
-                  && [ -f .nitro/NitroUI.xcconfig ] \
-                  && [ -f .nitro/android/paths.properties ] \
-                  && [ -d Modules/SuzakuNative/nitrogen/generated ] \
-                  && [ -d Modules/PhoenixLinking/nitrogen/generated ] \
-                  && [ -f .nitro/.ci-lock-hash ] \
-                  && [ "$(cat .nitro/.ci-lock-hash)" = "$1" ]
-              ' _ "$lock_hash"; then
-                echo "==> [mobile-install] skipped (node_modules & .nitro match hash ${lock_hash:0:12})"
-              else
-                sbx rm -rf .nitro/.ci-lock-hash .nitro/android/runtime-build .nitro/android/.ci-runtime-build-dir
-                run_timed "mobile-fetch" sbx_net bun install --frozen-lockfile --ignore-scripts
-                run_timed "mobile-install" sbx bun install --frozen-lockfile
-                sbx bash -c '
-                  set -e
-                  test -f .nitro/NitroUI.xcconfig
-                  test -f .nitro/android/paths.properties
-                  printf "%s\n" "$1" > .nitro/.ci-lock-hash
-                ' _ "$lock_hash"
-              fi
-            )
-          }
-
-          run_mobile_suite() {
-            ensure_mobile_deps
-
-            if [ "$RUN_MOBILE" = "true" ]; then
-              (
-                cd mobile
-                run_timed "mobile-lint" sbx bun run lint
-                run_timed "mobile-typecheck" sbx bun run typecheck
-                run_timed "mobile-test" sbx node --test tests/*.test.mjs
-              )
-            fi
-
-            if [ "$RUN_ANDROID" = "true" ]; then
-              (
-                cd mobile/android
-                export ANDROID_HOME="${ANDROID_HOME:-$HOME/dev/android-sdk}"
-                export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-                sbx bash -c '
-                  for d in ../.nitro/android/cxx app/.cxx; do
-                    if [ -d "$d" ] && grep -rqs --include=CMakeCache.txt "COMPILER_LAUNCHER.*kache" "$d"; then
-                      echo "==> [android-gradle] dropping kache-configured CMake dir mobile/${d#../}"
-                      rm -rf "$d"
-                    fi
-                  done
-                  runtime_dir="$(sed -n '\''s/^runtimeDirectory=//p'\'' ../.nitro/android/paths.properties | head -n 1)"
-                  if [ -n "$runtime_dir" ] && [ "$(cat ../.nitro/android/.ci-runtime-build-dir 2>/dev/null)" != "$runtime_dir" ]; then
-                    if [ -d ../.nitro/android/runtime-build ]; then
-                      echo "==> [android-gradle] dropping stale mobile/.nitro/android/runtime-build (runtimeDirectory changed)"
-                      rm -rf ../.nitro/android/runtime-build
-                    fi
-                    printf "%s\n" "$runtime_dir" > ../.nitro/android/.ci-runtime-build-dir
-                  fi
-                '
-                local gradle_hash
-                gradle_hash="$(sbx bash -c '
-                  {
-                    find . ../Modules -path "*/node_modules" -prune -o -path "*/build" -prune -o \
-                      -type f \( -name "*.gradle" -o -name "*.gradle.kts" -o -name gradle.properties \
-                      -o -name gradle-wrapper.properties -o -name nitro-ui.json \) -print | LC_ALL=C sort | xargs -r sha256sum
-                    sha256sum ../bun.lock ../package.json ../../scripts/ci_gradle_prefetch.gradle
-                  } | sha256sum | cut -d" " -f1
-                ')"
-                [ -n "$gradle_hash" ]
-                local did_prefetch=false
-                if sbx sh -c '[ "$(cat "$GRADLE_USER_HOME/.ci-prefetch-hash" 2>/dev/null)" = "$1" ]' _ "$gradle_hash"; then
-                  echo "==> [android-fetch] skipped (Gradle inputs match ${gradle_hash:0:12})"
-                else
-                  sbx rm -f "$CI_SANDBOX_CACHE/gradle/.ci-prefetch-hash"
-                  run_timed "android-fetch" sbx_net ./gradlew --no-daemon -PnitroUIAbis=arm64-v8a \
-                    --init-script ../../scripts/ci_gradle_prefetch.gradle ciPrefetch
-                  did_prefetch=true
-                fi
-                run_timed "android-gradle" sbx ./gradlew --offline --no-daemon --build-cache -PnitroUIAbis=arm64-v8a testDebugUnitTest :app:assembleDebug
-                sbx test -f app/build/outputs/apk/debug/app-debug.apk
-                # Record .ci-prefetch-hash only after the offline build and unit tests succeed.
-                if [ "$did_prefetch" = "true" ]; then
-                  sbx sh -c 'printf "%s\n" "$1" > "$GRADLE_USER_HOME/.ci-prefetch-hash"' _ "$gradle_hash"
-                fi
-              )
-            fi
-          }
-
-          if [ "$RUN_LINT" = "true" ]; then
-            run_timed "lint-warm" sbx_net uvx --quiet --from "$ACTIONLINT_PY" --with "$SHELLCHECK_PY" actionlint -version
-            sbx_net uvx --quiet --from "$SHELLCHECK_PY" shellcheck --version >/dev/null
-            run_timed "actionlint" sbx uvx --quiet --from "$ACTIONLINT_PY" --with "$SHELLCHECK_PY" actionlint
-            mapfile -d '' -t shell_files < <(git ls-files -z -- '*.sh' .githooks)
-            run_timed "shellcheck" sbx uvx --quiet --from "$SHELLCHECK_PY" shellcheck -x --source-path=SCRIPTDIR -- "${shell_files[@]}"
-            run_timed "release-tool-tests" sbx python3 -B -m unittest scripts/test_release_tool.py
-            run_timed "appstore-prep-tests" sbx python3 -B -m unittest scripts/test_asc_appstore_prep.py
-            # Sandbox isolation tests run inside the sandbox (nested bubblewrap). The pasta
-            # host-namespace network isolation test runs directly on the runner host only on
-            # trusted refs so untrusted PR checkout code never executes outside bubblewrap.
-            run_timed "sandbox-tests" sbx env CI_REQUIRE_SANDBOX=1 python3 -B -m unittest scripts/test_ci_sandbox.py
-            if [ "${CI_TRUST:-}" = "trusted" ]; then
-              run_timed "sandbox-pasta-tests" env CI_REQUIRE_PASTA_TEST=1 python3 -B -m unittest scripts.test_ci_sandbox.SandboxTests.test_net_lanes_block_host_loopback_tailnet_and_rfc1918
-            fi
-          fi
-
-          if [ "$RUN_WEBSITE" = "true" ]; then
-            run_timed "website-test" sbx node --test website/tests/*.test.mjs
-          fi
-
-          if [ "$RUN_REGISTRY" = "true" ]; then
-            run_timed "registry-validate" sbx node scripts/build_plugin_registry.mjs --validate
-            run_timed "registry-test" sbx node --test scripts/test_plugin_registry.mjs
-          fi
-
-          if [ "$RUN_BROWSER_EXT" = "true" ]; then
-            run_timed "browser-ext-test" sbx node --test extensions/browser/tests/*.test.mjs
-            run_timed "extension-publisher-test" sbx node --test scripts/test_publish_extensions.mjs
-            run_timed "safari-resource-sync-test" sbx node --test scripts/test_sync_safari_extension_resources.mjs
-          fi
-
-          need_rust="$RUN_RUST"
-          need_mobile=false
-          if [ "$RUN_MOBILE" = "true" ] || [ "$RUN_ANDROID" = "true" ]; then
-            need_mobile=true
-          fi
-
-          if [ "$need_rust" = "false" ] && [ "$need_mobile" = "false" ]; then
-            echo "No Rust, Mobile, or Android paths changed; nothing more to run."
-            exit 0
-          fi
-
-          if [ "$need_rust" = "true" ] && [ "$need_mobile" = "true" ]; then
-            log_dir="$(mktemp -d)"
-            trap 'rm -rf "$log_dir"' EXIT
-
-            echo "Running Rust and Mobile/Android checks in parallel..."
-            ( run_rust_suite ) >"$log_dir/rust.log" 2>&1 &
-            rust_pid=$!
-            ( run_mobile_suite ) >"$log_dir/mobile.log" 2>&1 &
-            mobile_pid=$!
-
-            rust_rc=0
-            mobile_rc=0
-            wait "$rust_pid" || rust_rc=$?
-            wait "$mobile_pid" || mobile_rc=$?
-
-            if [ "$rust_rc" -eq 0 ]; then
-              echo "::group::Rust checks (passed)"
-              cat "$log_dir/rust.log"
-              echo "::endgroup::"
-            else
-              echo "::error::Rust checks failed (exit $rust_rc)"
-              echo "===== Rust checks log (FAILED, exit $rust_rc) ====="
-              cat "$log_dir/rust.log"
-              echo "==================================================="
-            fi
-
-            if [ "$mobile_rc" -eq 0 ]; then
-              echo "::group::Mobile & Android checks (passed)"
-              cat "$log_dir/mobile.log"
-              echo "::endgroup::"
-            else
-              echo "::error::Mobile & Android checks failed (exit $mobile_rc)"
-              echo "===== Mobile & Android checks log (FAILED, exit $mobile_rc) ====="
-              cat "$log_dir/mobile.log"
-              echo "================================================================="
-            fi
-
-            if [ "$rust_rc" -ne 0 ] || [ "$mobile_rc" -ne 0 ]; then
-              exit 1
-            fi
-          elif [ "$need_rust" = "true" ]; then
-            run_rust_suite
-          else
-            run_mobile_suite
-          fi
-
-  # macOS has 30+ `cfg(target_os = "macos")` sites and macOS-only dependencies (phoenix-db,
-  # phoenix-desktop) that the Linux job never compiles. This job checks them on the self-hosted
-  # `macos-ci` runner for every non-fork PR that touches Rust, every push to `main`, and the
-  # release gate.
-  rust-macos:
-    name: Rust macOS (clippy + test)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macos-ci]
-    timeout-minutes: 30
-    steps:
-      - name: Check out
-        env:
-          FETCH_TOKEN: ${{ github.token }}
-        run: *checkout
-
-      - name: Clean stale untracked files (preserve mobile caches)
-        run: |
-          set -euo pipefail
-          git clean -ffdx \
-            -e mobile/node_modules/ \
-            -e 'mobile/Modules/*/node_modules/' \
-            -e mobile/.nitro/ \
-            -e 'mobile/Modules/*/nitrogen/'
-
-      - name: Detect Rust scope
-        id: scope
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
-
-          run_rust=true
-          rust_cargo_args="--workspace"
-          reason="event=$EVENT_NAME (full)"
-
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            if ! git rev-parse --quiet --verify 'HEAD^2' >/dev/null; then
-              reason="HEAD is not a PR merge commit (safe full fallback)"
-            elif changed_files="$(git -c core.quotepath=false diff --no-renames --name-only 'HEAD^1' HEAD 2>/dev/null)"; then
-              if grep -qx '.github/workflows/ci.yml' <<< "$changed_files"; then
-                reason=".github/workflows/ci.yml changed (full)"
-              else
-                # Materialize scope script from origin/main on PR runs so PR checkout scripts
-                # do not run directly on the macOS host runner during scope detection.
-                git show refs/remotes/origin/main:scripts/ci_rust_scope.py > "$RUNNER_TEMP/ci_rust_scope.py"
-                if scope_out="$(printf '%s\n' "$changed_files" | python3 -B "$RUNNER_TEMP/ci_rust_scope.py" --repo-root . --format github-output)"; then
-                  while IFS='=' read -r k v; do
-                    case "$k" in
-                      run_rust) run_rust="$v" ;;
-                      rust_cargo_args) rust_cargo_args="$v" ;;
-                      rust_scope_reason) reason="$v" ;;
-                    esac
-                  done <<< "$scope_out"
-                else
-                  reason="ci_rust_scope.py failed (safe full fallback)"
-                fi
-              fi
-            else
-              reason="git diff HEAD^1 HEAD failed (safe full fallback)"
-            fi
-          fi
-
-          {
-            echo "run_rust=$run_rust"
-            echo "rust_cargo_args=$rust_cargo_args"
-          } >> "$GITHUB_OUTPUT"
-          echo "run_rust=$run_rust args=${rust_cargo_args:-<none>} ($reason)"
-          echo "### macOS Rust scope: \`$run_rust\` \`${rust_cargo_args:-none}\` ($reason)" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Clippy + test (macOS aarch64)
-        if: steps.scope.outputs.run_rust == 'true'
-        env:
-          RUST_CARGO_ARGS: ${{ steps.scope.outputs.rust_cargo_args }}
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
-          trust="pr"
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            case "$REF" in
-              refs/heads/main)
-                trust="trusted"
-                ;;
-              refs/tags/v*)
-                if git merge-base --is-ancestor "$SHA" refs/remotes/origin/main 2>/dev/null; then
-                  trust="trusted"
-                fi
-                ;;
-            esac
-          fi
-          if [ "$trust" = "trusted" ]; then
-            install -m 0755 scripts/ci_ensure_nextest.sh "$RUNNER_TEMP/ci_ensure_nextest.sh"
-            ci_cache="$HOME/.cache/phoenix-ci/runners/$RUNNER_NAME"
-          else
-            git show refs/remotes/origin/main:scripts/ci_ensure_nextest.sh > "$RUNNER_TEMP/ci_ensure_nextest.sh"
-            chmod 0755 "$RUNNER_TEMP/ci_ensure_nextest.sh"
-            ci_cache="$HOME/.cache/phoenix-ci-pr/runners/$RUNNER_NAME"
-          fi
-          nextest_dir="$(CI_TRUST="$trust" "$RUNNER_TEMP/ci_ensure_nextest.sh")"
-          export PATH="$nextest_dir:$PATH"
-          ulimit -n 10240
-          read -r -a cargo_scope_args <<< "${RUST_CARGO_ARGS:---workspace}"
-          mkdir -p "$ci_cache"
-
-          log_dir="$(mktemp -d)"
-          trap 'rm -rf "$log_dir"' EXIT
-
-          run_timed() {
-            local label="$1" start rc=0
-            shift
-            start="$(date +%s)"
-            "$@" || rc=$?
-            echo "==> [$label] exit $rc ($(( $(date +%s) - start ))s)"
-            return "$rc"
-          }
-
-          cpus="$(sysctl -n hw.ncpu)"
-          threads=$(( cpus * 2 > 32 ? cpus * 2 : 32 ))
-
-          (
-            export CARGO_TARGET_DIR="$ci_cache/target-clippy"
-            run_timed clippy-macos cargo clippy "${cargo_scope_args[@]}" --all-targets --no-deps --locked -- -D warnings
-          ) >"$log_dir/clippy.log" 2>&1 &
-          clippy_pid=$!
-          (
-            export CARGO_TARGET_DIR="$ci_cache/target-test"
-            run_timed test-macos cargo nextest run "${cargo_scope_args[@]}" --locked --profile ci --test-threads "$threads"
-            if [ "${cargo_scope_args[*]}" = "--workspace" ]; then
-              run_timed doctest-macos cargo test "${cargo_scope_args[@]}" --locked --doc
-            else
-              doctest_args=()
-              i=0
-              while [ "$i" -lt "${#cargo_scope_args[@]}" ]; do
-                if [ "${cargo_scope_args[$i]}" = "-p" ] && [ $((i + 1)) -lt "${#cargo_scope_args[@]}" ]; then
-                  pkg="${cargo_scope_args[$((i + 1))]}"
-                  if [ -f "crates/$pkg/src/lib.rs" ]; then
-                    doctest_args+=(-p "$pkg")
-                  fi
-                  i=$((i + 2))
-                else
-                  i=$((i + 1))
-                fi
-              done
-              if [ "${#doctest_args[@]}" -gt 0 ]; then
-                run_timed doctest-macos cargo test "${doctest_args[@]}" --locked --doc
-              else
-                echo "==> [doctest-macos] skipped (no library targets in scope)"
-              fi
-            fi
-          ) >"$log_dir/test.log" 2>&1 &
-          test_pid=$!
-
-          clippy_rc=0 test_rc=0
-          wait "$clippy_pid" || clippy_rc=$?
-          wait "$test_pid" || test_rc=$?
-          echo "----- [clippy-macos] (exit $clippy_rc) -----"
-          cat "$log_dir/clippy.log"
-          echo "----- [test-macos + doctest-macos] (exit $test_rc) -----"
-          cat "$log_dir/test.log"
-          if [ "$clippy_rc" -ne 0 ] || [ "$test_rc" -ne 0 ]; then
-            exit 1
-          fi
-
-  # Public fork pull requests never run on self-hosted runners. They execute on ephemeral
-  # GitHub-hosted runners (`ubuntu-latest` / `macos-latest`) instead.
-  ci-fork-linux:
-    name: CI (Linux, GitHub-hosted)
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+  scope:
+    name: Select checks
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+      cargo_args: ${{ steps.scope.outputs.cargo_args }}
+      mobile: ${{ steps.scope.outputs.mobile }}
+      android: ${{ steps.scope.outputs.android }}
+      web: ${{ steps.scope.outputs.web }}
+      tooling: ${{ steps.scope.outputs.tooling }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
+      - id: scope
+        run: python3 -B scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
 
-      - name: Detect changed paths
-        id: changes
+  rust:
+    name: Rust (${{ matrix.os }})
+    needs: scope
+    if: needs.scope.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_ARGS: ${{ needs.scope.outputs.cargo_args }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
         run: |
-          set -euo pipefail
-          run_rust=false
-          rust_cargo_args=""
-          run_mobile=false
-          run_website=false
-          run_registry=false
-          run_browser_ext=false
-          run_lint=false
-
-          if ! git rev-parse --quiet --verify 'HEAD^2' >/dev/null || \
-             ! changed_files="$(git -c core.quotepath=false diff --no-renames --name-only 'HEAD^1' HEAD 2>/dev/null)"; then
-            run_rust=true
-            rust_cargo_args="--workspace"
-            run_mobile=true
-            run_website=true
-            run_registry=true
-            run_browser_ext=true
-            run_lint=true
-          else
-            full_ci=false
-            while IFS= read -r file; do
-              [ -n "$file" ] || continue
-              if [[ "$file" == .github/workflows/ci.yml || "$file" == scripts/ci_sandbox.sh ]]; then
-                run_rust=true
-                rust_cargo_args="--workspace"
-                run_mobile=true
-                run_website=true
-                run_registry=true
-                run_browser_ext=true
-                run_lint=true
-                full_ci=true
-                break
-              fi
-              case "$file" in
-                mobile/*) run_mobile=true ;;
-              esac
-              case "$file" in
-                website/*|scripts/build_plugin_registry.mjs) run_website=true ;;
-              esac
-              case "$file" in
-                registry/*|scripts/build_plugin_registry.mjs|scripts/test_plugin_registry.mjs|website/src/plugin-validation.mjs|website/src/plugins-directory.mjs) run_registry=true ;;
-              esac
-              case "$file" in
-                extensions/browser/*|extensions/safari-macos/*|mobile/ios/SuzakuSafari/*|scripts/publish_extensions.mjs|scripts/test_publish_extensions.mjs|scripts/sync_safari_extension_resources.mjs|scripts/test_sync_safari_extension_resources.mjs) run_browser_ext=true ;;
-              esac
-              case "$file" in
-                .github/*|.githooks/*|*.sh|scripts/test_ci_sandbox.py|scripts/release_tool.py|scripts/test_release_tool.py|scripts/asc_appstore_prep.py|scripts/test_asc_appstore_prep.py|fastlane/metadata/ios/*|fastlane/metadata/macos-safari/*|mobile/ios/*/PrivacyInfo.xcprivacy|extensions/safari-macos/*/PrivacyInfo.xcprivacy|extensions/safari-macos/SuzakuSafariMac.xcodeproj/project.pbxproj|Cargo.toml|mobile/ios/NitroUI.xcodeproj/project.pbxproj|mobile/android/app/build.gradle.kts|crates/phoenix-desktop/src/tray_app.rs|crates/phoenixd/src/main.rs) run_lint=true ;;
-              esac
-            done <<< "$changed_files"
-
-            if [ "$full_ci" = "false" ]; then
-              if scope_out="$(printf '%s\n' "$changed_files" | python3 -B scripts/ci_rust_scope.py --repo-root . --format github-output)"; then
-                while IFS='=' read -r k v; do
-                  case "$k" in
-                    run_rust) run_rust="$v" ;;
-                    rust_cargo_args) rust_cargo_args="$v" ;;
-                  esac
-                done <<< "$scope_out"
-              else
-                run_rust=true
-                rust_cargo_args="--workspace"
-              fi
-            fi
-          fi
-
-          {
-            echo "run_rust=$run_rust"
-            echo "rust_cargo_args=$rust_cargo_args"
-            echo "run_mobile=$run_mobile"
-            echo "run_website=$run_website"
-            echo "run_registry=$run_registry"
-            echo "run_browser_ext=$run_browser_ext"
-            echo "run_lint=$run_lint"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Install Linux dependencies
-        if: steps.changes.outputs.run_rust == 'true'
-        run: |
-          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libwayland-dev libfontconfig1-dev mesa-vulkan-drivers
-
-      - name: Rust checks (Linux)
-        if: steps.changes.outputs.run_rust == 'true'
-        env:
-          RUST_CARGO_ARGS: ${{ steps.changes.outputs.rust_cargo_args }}
-        run: |
-          set -euo pipefail
-          read -r -a cargo_scope_args <<< "${RUST_CARGO_ARGS:---workspace}"
-          if [ -f scripts/test_ci_rust_scope.py ]; then
-            python3 -B -m unittest scripts/test_ci_rust_scope.py
-          fi
-          cargo fmt --all --check
-          cargo clippy "${cargo_scope_args[@]}" --all-targets --no-deps --locked -- -D warnings
-          cargo test "${cargo_scope_args[@]}" --locked
-
-      - name: Set up Node.js
-        if: steps.changes.outputs.run_mobile == 'true' || steps.changes.outputs.run_website == 'true' || steps.changes.outputs.run_registry == 'true' || steps.changes.outputs.run_browser_ext == 'true'
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+            libxkbcommon-dev libwayland-dev libfontconfig1-dev mesa-vulkan-drivers ffmpeg
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          node-version: "22"
+          shared-key: ci-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: |
+          read -r -a packages <<< "${CARGO_ARGS:---workspace}"
+          cargo clippy "${packages[@]}" --all-targets --no-deps --locked -- -D warnings
+      - name: Unit, integration and documentation tests
+        if: runner.os != 'Windows'
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then ulimit -n 10240; fi
+          read -r -a packages <<< "${CARGO_ARGS:---workspace}"
+          nextest_dir="$(scripts/ci_ensure_nextest.sh)"
+          PATH="$nextest_dir:$PATH" cargo nextest run "${packages[@]}" --locked --profile ci
+          # Scoped changes can include binaries without a library target.
+          if [[ "${packages[0]}" == --workspace ]]; then
+            cargo test --workspace --locked --doc
+          else
+            libs=()
+            for ((i=1; i<${#packages[@]}; i+=2)); do
+              if [[ -f "crates/${packages[i]}/src/lib.rs" ]]; then libs+=(-p "${packages[i]}"); fi
+            done
+            if (( ${#libs[@]} )); then cargo test "${libs[@]}" --locked --doc; fi
+          fi
 
-      - name: Mobile checks
-        if: steps.changes.outputs.run_mobile == 'true'
+  mobile:
+    name: Mobile
+    needs: scope
+    if: needs.scope.outputs.mobile == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/mobile-tools
+      - name: Lint, typecheck and test
         working-directory: mobile
         run: |
-          set -euo pipefail
-          if ! command -v bun >/dev/null 2>&1; then
-            npm install --no-fund --no-audit -g bun@1.3.14
-          fi
           bun install --frozen-lockfile
           bun run lint
           bun run typecheck
           node --test tests/*.test.mjs
 
-      - name: Website tests
-        if: steps.changes.outputs.run_website == 'true'
-        run: node --test website/tests/*.test.mjs
-
-      - name: Plugin registry checks
-        if: steps.changes.outputs.run_registry == 'true'
+  android:
+    name: Android
+    needs: scope
+    if: needs.scope.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/mobile-tools
+      - uses: ./.github/actions/android-sdk
+      - name: Test and assemble the debug APK
+        working-directory: mobile
         run: |
-          set -euo pipefail
+          bun install --frozen-lockfile
+          cd android
+          ./gradlew --no-daemon -PnitroUIAbis=arm64-v8a testDebugUnitTest :app:assembleDebug
+          test -s app/build/outputs/apk/debug/app-debug.apk
+
+  web:
+    name: Website, registry and extensions
+    needs: scope
+    if: needs.scope.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - run: |
           node scripts/build_plugin_registry.mjs --validate
-          node --test scripts/test_plugin_registry.mjs
+          node --test website/tests/*.test.mjs scripts/test_*.mjs extensions/browser/tests/*.test.mjs
 
-      - name: Browser extension tests
-        if: steps.changes.outputs.run_browser_ext == 'true'
-        run: |
-          set -euo pipefail
-          node --test extensions/browser/tests/*.test.mjs
-          node --test scripts/test_publish_extensions.mjs
-          node --test scripts/test_sync_safari_extension_resources.mjs
-
-      - name: Set up uv
-        if: steps.changes.outputs.run_lint == 'true'
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-
-      - name: Workflow and shell lint
-        if: steps.changes.outputs.run_lint == 'true'
+  tooling:
+    name: Workflow, shell and release checks
+    needs: scope
+    if: needs.scope.outputs.tooling == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Lint and test workflows and packaging scripts
         env:
           ACTIONLINT_PY: actionlint-py==1.7.12.25
           SHELLCHECK_PY: shellcheck-py==0.12.0.1
@@ -1016,51 +172,4 @@ jobs:
           uvx --quiet --from "$ACTIONLINT_PY" --with "$SHELLCHECK_PY" actionlint
           mapfile -d '' -t shell_files < <(git ls-files -z -- '*.sh' .githooks)
           uvx --quiet --from "$SHELLCHECK_PY" shellcheck -x --source-path=SCRIPTDIR -- "${shell_files[@]}"
-          python3 -B -m unittest scripts/test_release_tool.py
-          python3 -B -m unittest scripts/test_asc_appstore_prep.py
-          python3 -B -m unittest scripts/test_ci_sandbox.py
-
-  rust-macos-fork:
-    name: Rust macOS (GitHub-hosted)
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: macos-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-
-      - name: Detect Rust scope
-        id: scope
-        run: |
-          set -euo pipefail
-          run_rust=true
-          rust_cargo_args="--workspace"
-          if git rev-parse --quiet --verify 'HEAD^2' >/dev/null && \
-             changed_files="$(git -c core.quotepath=false diff --no-renames --name-only 'HEAD^1' HEAD 2>/dev/null)" && \
-             ! grep -qx '.github/workflows/ci.yml' <<< "$changed_files"; then
-            if scope_out="$(printf '%s\n' "$changed_files" | python3 -B scripts/ci_rust_scope.py --repo-root . --format github-output)"; then
-              while IFS='=' read -r k v; do
-                case "$k" in
-                  run_rust) run_rust="$v" ;;
-                  rust_cargo_args) rust_cargo_args="$v" ;;
-                esac
-              done <<< "$scope_out"
-            fi
-          fi
-          {
-            echo "run_rust=$run_rust"
-            echo "rust_cargo_args=$rust_cargo_args"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Clippy + test (macOS)
-        if: steps.scope.outputs.run_rust == 'true'
-        env:
-          RUST_CARGO_ARGS: ${{ steps.scope.outputs.rust_cargo_args }}
-        run: |
-          set -euo pipefail
-          ulimit -n 10240
-          read -r -a cargo_scope_args <<< "${RUST_CARGO_ARGS:---workspace}"
-          cargo clippy "${cargo_scope_args[@]}" --all-targets --no-deps --locked -- -D warnings
-          cargo test "${cargo_scope_args[@]}" --locked
+          python3 -B -m unittest scripts/test_*.py

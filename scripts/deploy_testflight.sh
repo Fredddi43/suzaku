@@ -3,8 +3,7 @@
 #
 # Builds the NitroUI + React + TypeScript app in mobile/ (see mobile/ios/NitroUI.xcodeproj).
 # Runs on a macOS CI runner (Xcode, bun, asc). Normally invoked by
-# .github/workflows/ios-testflight.yml inside the user's Aqua GUI session so that
-# codesign can reach the login keychain; see that workflow for why.
+# .github/workflows/ios-testflight.yml with an ephemeral signing keychain.
 #
 # Usage:
 #   ./scripts/deploy_testflight.sh [--skip-upload] [--skip-js-checks] [--wait | --no-wait]
@@ -261,6 +260,7 @@ log "Signing identity: $(codesign -dvv "$APP_IN_ARCHIVE" 2>&1 | sed -n 's/^Autho
 # Xcode reads each target's own profile specifier. Never override it globally.
 validate_archive_profile() {
     local bundle="$1" identifier="$2" expected="$3" require_app_group="${4:-1}"
+    if [ "${SUZAKU_CI_PROFILES:-}" = 1 ]; then expected+=" CI"; fi
     [ -f "$bundle/embedded.mobileprovision" ] || die "Missing embedded profile for $identifier"
     python3 - "$bundle" "$identifier" "$expected" "$IOS_DIR/ExportOptions.plist" "$require_app_group" <<'PYTHON' || die "Invalid distribution profile for $identifier"
 import datetime, pathlib, plistlib, subprocess, sys

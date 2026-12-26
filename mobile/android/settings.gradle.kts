@@ -10,7 +10,15 @@ pluginManagement {
 }
 dependencyResolutionManagement {
   repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-  repositories { google(); mavenCentral() }
+  repositories {
+    google()
+    // Hosted runners can hit Maven Central's shared-IP limit on the 150 MB SDK jar.
+    // Limit the official Central mirror to the Robolectric Android images.
+    maven("https://maven-central.storage-download.googleapis.com/maven2") {
+      content { includeModule("org.robolectric", "android-all-instrumented") }
+    }
+    mavenCentral()
+  }
 }
 rootProject.name = "Suzaku"
 

@@ -14,11 +14,19 @@ Created primarily to keep massive media collections (**1M+ files**) instant and 
 [![CI](https://github.com/Fredddi43/suzaku/actions/workflows/ci.yml/badge.svg)](https://github.com/Fredddi43/suzaku/actions/workflows/ci.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/Fredddi43/suzaku?label=release)](https://github.com/Fredddi43/suzaku/releases)
+[![GitHub downloads](https://img.shields.io/github/downloads/Fredddi43/suzaku/total?label=downloads&color=15966e)](https://github.com/Fredddi43/suzaku/releases/latest)
 [![Website](https://img.shields.io/badge/website-suzaku-E04A2A.svg)](https://fredddi43.github.io/suzaku/)
 [![GitHub Stars](https://img.shields.io/github/stars/Fredddi43/suzaku?style=flat)](https://github.com/Fredddi43/suzaku/stargazers)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-DEA584.svg)](Cargo.toml)
 
-[Website](https://fredddi43.github.io/suzaku/) · [Downloads](#downloads) · [Docs & Guides](#documentation) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Plugin Registry](registry/README.md) · [Contributing](CONTRIBUTING.md)
+[Website](https://fredddi43.github.io/suzaku/) · [Downloads](#downloads) · **[Official plugins ↗](https://github.com/Fredddi43/suzaku-plugins)** · [Docs & Guides](#documentation) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Contributing](CONTRIBUTING.md)
+
+<p align="center">
+  <a href="https://fredddi43.github.io/suzaku/#feather"><img src="website/assets/install/feather.svg" alt="Add to Feather" width="164"></a>
+  <a href="https://fredddi43.github.io/suzaku/#sidestore"><img src="website/assets/install/sidestore.svg" alt="Add to SideStore" width="164"></a>
+  <a href="https://fredddi43.github.io/suzaku/#altstore"><img src="website/assets/install/altstore.svg" alt="Add to AltStore" width="164"></a>
+  <a href="https://fredddi43.github.io/suzaku/#obtainium"><img src="website/assets/install/obtainium.svg" alt="Add to Obtainium" width="164"></a>
+</p>
 
 </div>
 
@@ -59,21 +67,23 @@ Suzaku (朱雀, Japanese for phoenix) was built primarily as a **daily media org
 
 ## Downloads
 
-Suzaku is **local-first with zero accounts, zero cloud lock-in, and zero telemetry**.
+**[Download for desktop](https://fredddi43.github.io/suzaku/#desktop-downloads)** · **[Get the iPhone or iPad app](https://fredddi43.github.io/suzaku/#ios-downloads)** · **[Get the Android APK](https://fredddi43.github.io/suzaku/#android-downloads)**
+
+Tap a badge above, then confirm your choice on the [downloads page](https://fredddi43.github.io/suzaku/#installers). On iPhone or iPad, you can also copy the [source URL](https://fredddi43.github.io/suzaku/altstore-source.json) into Feather, SideStore or AltStore Classic. On Android, add this repository to Obtainium or import the [configuration file](https://fredddi43.github.io/suzaku/obtainium-config.json).
 
 | Platform | Package / Distribution | Link |
 | --- | --- | --- |
 | **macOS** (Apple Silicon, 13+) | `.dmg` installer & CLI `.tar.gz` | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest) |
-| **Windows** (x64) | Portable `.zip` (`suzaku.exe`, `suzakud.exe`, `suzaku-cli.exe`) | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest) |
-| **Linux** (x64) | `.tar.gz` archive (`suzaku`, `suzakud`, `suzaku-cli`) | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest) |
-| **iOS** (iPhone & iPad) | App Store (`$3.99` one-time, includes Safari Web Extension — supports open-source dev; no subscription) · Free AltStore / SideStore & source builds | [GitHub Releases (`.ipa`)](https://github.com/Fredddi43/suzaku/releases/latest) · [AltStore Source JSON](https://fredddi43.github.io/suzaku/altstore-source.json) |
-| **Android** (8.0+, arm64) | Free signed `.apk` via GitHub Releases / Obtainium *(IzzyOnDroid planned; no Google Play)* | [GitHub Releases (`.apk`)](https://github.com/Fredddi43/suzaku/releases/latest) · [Obtainium Config](https://fredddi43.github.io/suzaku/obtainium-config.json) |
-| **Safari (macOS 13+)** | Free **Suzaku Clipper for Safari** (Mac App Store Safari Web Extension) | [`extensions/safari-macos/`](extensions/safari-macos/) |
+| **Windows** (x64) | Portable `.zip` (`suzaku.exe`, `suzakud.exe`, `suzaku-cli.exe`) | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) |
+| **Linux** (x64) | `.tar.gz` archive (`suzaku`, `suzakud`, `suzaku-cli`) | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.tar.gz) |
+| **iOS** (iPhone & iPad) | App Store (in review, `$3.99` one-time, includes Safari Web Extension) · Free Feather / SideStore / AltStore Classic & source builds | [GitHub Releases (`.ipa`)](https://github.com/Fredddi43/suzaku/releases/latest) · [AltStore Source JSON](https://fredddi43.github.io/suzaku/altstore-source.json) |
+| **Android** (8.0+, arm64) | Free signed `.apk` via GitHub Releases / Obtainium | [GitHub Releases (`.apk`)](https://github.com/Fredddi43/suzaku/releases/latest) · [Obtainium Config](https://fredddi43.github.io/suzaku/obtainium-config.json) |
+| **Safari (macOS 13+)** | Free **Suzaku Clipper for Safari** (Mac App Store review pending) | [`extensions/safari-macos/`](extensions/safari-macos/) |
 | **Chrome / Brave / Chromium** | Free **Suzaku Clipper** (Manifest V3) | [Chrome Web Store](https://chromewebstore.google.com/detail/fllbbkeecmpkjfdpfjkbaklhfclpebhn) *(in review / sideload via [`extensions/browser/`](extensions/browser/README.md))* |
 | **Microsoft Edge** | Free **Suzaku Clipper** (CRX ID `clmdefoepemipoogookdoacbpbpbcjid`, Store ID `0RDCKBSHDXNV`) | [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid) *(in review / sideload via [`extensions/browser/`](extensions/browser/README.md))* |
 | **Firefox** (128+) | Free **Suzaku Clipper** (AMO) | [Firefox Setup (`extensions/browser/`)](extensions/browser/README.md) *(AMO in review)* |
 
-> **Pricing & open-source note:** Suzaku Desktop (Windows, macOS, Linux), Android, Chrome/Firefox/Edge extensions, **macOS Safari Clipper**, AltStore/SideStore iOS sideloads, and building from source are **100% free**. The iOS App Store build is a **$3.99 USD one-time purchase** (no subscription, no IAP, includes the iOS/iPadOS Safari Web Extension) that directly supports ongoing open-source development.
+> **Pricing & open-source note:** Suzaku Desktop (Windows, macOS, Linux), Android, Chrome/Firefox/Edge extensions, **macOS Safari Clipper**, Feather/SideStore/AltStore Classic sideloads, and building from source are **100% free**. The iOS App Store build is a **$3.99 USD one-time purchase** (no subscription, no IAP, includes the iOS/iPadOS Safari Web Extension) that directly supports ongoing open-source development.
 
 > **Mobile companion note:** Suzaku Mobile pairs with Suzaku Desktop over your local network or private VPN/Tailscale via QR code and also includes a built-in demo library so you can explore the app before pairing.
 
@@ -111,6 +121,12 @@ Suzaku is **local-first with zero accounts, zero cloud lock-in, and zero telemet
 - **Native iOS & Android companion:** NitroUI native views with Liquid Glass styling, QR code LAN/Tailscale pairing, offline folder pinning, iOS Share Extension, iOS/iPadOS Safari Web Extension (`SuzakuSafari`), Android share imports, and offline edit sync.
 
 ---
+
+## Plugins
+
+Browse the **[official Suzaku plugins repository](https://github.com/Fredddi43/suzaku-plugins)** for source code, installation instructions, and examples you can adapt or contribute to. It includes the WD v3 auto-tagger, batch tag cleanup, themes, and more.
+
+To install a plugin, open **Settings → Plugins → Plugin Store** in Suzaku Desktop. You can also [browse the directory online](https://fredddi43.github.io/suzaku/plugins.html) or [submit a community plugin](registry/README.md).
 
 ## Quick Start
 
@@ -166,7 +182,7 @@ node scripts/build_plugin_registry.mjs --validate
 node --test scripts/test_plugin_registry.mjs
 ```
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for mobile, Android, website, and workflow lint commands, and [`docs/ci-self-hosted.md`](docs/ci-self-hosted.md) for CI sandbox architecture.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for mobile, Android, website, and workflow lint commands, and [the CI guide](docs/ci.md) for GitHub-hosted checks and releases.
 
 ---
 
@@ -240,7 +256,7 @@ The Rust crates retain their internal `phoenix-*` package names while shipping u
 - [Plugin runner & WASM host](docs/architecture/plugin-runner.md)
 - [Video player controls](docs/design/video-player.md) & [Funscript playback](docs/design/funscript.md)
 - [Settings file format](docs/architecture/settings-file.md)
-- [Self-hosted CI & runner sandbox](docs/ci-self-hosted.md)
+- [Continuous integration and releases](docs/ci.md)
 - [Code signing policy](docs/release/code-signing-policy.md)
 
 ---

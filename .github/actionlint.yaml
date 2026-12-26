@@ -1,4 +1,9 @@
-self-hosted-runner:
-  labels:
-    - linux-ci
-    - macos-ci
+# GitHub's standard Apple Silicon image with Xcode 27 is newer than actionlint 1.7.12.
+# Keep runner-label checks for every other label, including the desktop builds.
+paths:
+  .github/workflows/ios-testflight.yml:
+    ignore:
+      - '^label "xcode-27" is unknown\.'
+  .github/workflows/release.yml:
+    ignore:
+      - '^label "xcode-27" is unknown\.'

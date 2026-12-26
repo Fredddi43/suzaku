@@ -1,0 +1,17 @@
+name: Android SDK
+description: Install the SDK and NDK selected by the Android project
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        export JAVA_HOME="${JAVA_HOME_17_X64:?JDK 17 is required}"
+        echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+        echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+        gradle=mobile/android/app/build.gradle.kts
+        api="$(sed -n 's/^ *compileSdk = \([0-9]*\)$/\1/p' "$gradle")"
+        ndk="$(sed -n 's/^ *ndkVersion = "\([0-9.]*\)"$/\1/p' "$gradle")"
+        test -n "$api"
+        test -n "$ndk"
+        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-$api" "ndk;$ndk" 'cmake;3.22.1'

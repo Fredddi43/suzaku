@@ -1,20 +1,13 @@
 #!/bin/bash
 # ci_sandbox.sh [--net] [--] <command...>
-# ci_sandbox.sh --check-cache      (start of every Linux job: seconds)
-# ci_sandbox.sh --maintain-cache   (scheduled: .github/workflows/ci-cache-maintenance.yml)
-# ci_sandbox.sh --reset-cache      (manual reset: workflow_dispatch in ci-cache-maintenance.yml)
+# ci_sandbox.sh --check-cache | --maintain-cache | --reset-cache
 #
+# Optional local Linux isolation for a checkout. GitHub Actions uses disposable VMs.
 # Without --net the command gets its own network namespace with only loopback.
 # --net runs inside a pasta (passt) user-mode network namespace with host loopback,
 # gateway-to-host mapping, Tailscale (100.64.0.0/10), RFC1918 (10/8, 172.16/12,
 # 192.168/16), and link-local (169.254/16) blackholed, using public DNS only.
-# Only fetch steps pass --net: `cargo fetch`, `bun install --ignore-scripts`,
-# the Gradle dependency prefetch, and the uvx warm-up. Every build, test, and
-# lint step runs offline without --net.
-#
-# Runs repository code on the self-hosted Linux CI runner without the
-# runner's home directory in view. .github/workflows/ci.yml wraps every step that
-# executes code from the checkout in this wrapper.
+# Reserve --net for dependency downloads. Run builds and tests without it.
 #
 # ── What the command sees ────────────────────────────────────────────────────
 #

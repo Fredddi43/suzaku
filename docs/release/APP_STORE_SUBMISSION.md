@@ -204,6 +204,7 @@ Suzaku Desktop on macOS is distributed free via GitHub Releases (`.dmg`), and th
 | Field | Value | Source |
 | --- | --- | --- |
 | **Host App Target** | `Suzaku Clipper for Safari` | `extensions/safari-macos/SuzakuSafariMac.xcodeproj` |
+| **App ID** | `6852240733` | Mac App Store (`platform = MAC_OS`) |
 | **Host Bundle ID** | `com.lipphardt.suzaku.safari-mac` | Profile: `"Suzaku Safari macOS App Store"` |
 | **Extension Target** | `SuzakuClipperExtension` | `NSExtensionPointIdentifier = com.apple.Safari.web-extension` |
 | **Extension Bundle ID** | `com.lipphardt.suzaku.safari-mac.extension` | Profile: `"Suzaku Safari macOS Extension App Store"` |
@@ -224,7 +225,59 @@ Archive and export on macOS:
 
 ---
 
-## 7. Submission Log
+## 7. Automated Tag-Release 5-Store Pipeline (`.github/workflows/release.yml`)
+
+Every pushed `v*` tag on `main` automatically publishes the GitHub Release (`publish-release`) and then triggers three post-release store-submission jobs (`needs: [gate, publish-release]`), all strictly gated on:
+
+```yaml
+if: ${{ !cancelled() && needs.publish-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+```
+
+Manual `workflow_dispatch` dry runs never run these jobs and never receive store secrets. All three jobs run with read-only `permissions: { contents: read }` and invoke `scripts/release_submit_stores.py`:
+
+| Workflow Job | Runner | Target Flag | Stores / App ID |
+| --- | --- | --- | --- |
+| `submit-browser-extensions` | `ubuntu-latest` | `--target extensions` | Chrome Web Store, Firefox AMO, Microsoft Edge Add-ons |
+| `submit-ios-appstore` | `xcode-27` | `--target ios --version "$VERSION"` | Apple iOS/iPadOS App Store (`6844010636`) |
+| `submit-macos-safari-appstore` | `xcode-27` | `--target macos-safari --version "$VERSION"` | Mac App Store `Suzaku Clipper for Safari` (`6852240733`) |
+
+### GitHub signing setup
+
+The two Apple jobs call [ios-testflight.yml](../../.github/workflows/ios-testflight.yml). Restrict the `apple-signing` environment to the `main` branch and `v*` tags. Store these values as environment secrets. Base64 values use a single line.
+
+| Purpose | Secret names |
+| --- | --- |
+| App Store Connect API | `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_PRIVATE_KEY_BASE64` (P8) |
+| Apple Distribution identity | `APPLE_DISTRIBUTION_P12_BASE64`, `APPLE_DISTRIBUTION_P12_PASSWORD` |
+| iOS, Share and Safari profiles | `IOS_APP_PROFILE_BASE64`, `IOS_SHARE_PROFILE_BASE64`, `IOS_SAFARI_PROFILE_BASE64` |
+| macOS host and Safari extension profiles | `MAC_APP_PROFILE_BASE64`, `MAC_EXTENSION_PROFILE_BASE64` |
+| Mac Installer Distribution key and certificate | `MAC_INSTALLER_KEY_BASE64`, `MAC_INSTALLER_PEM_BASE64` |
+
+Each App Store profile must include the distribution certificate and use its local profile name followed by ` CI`. The [signing helper](../../scripts/ci_apple_signing.py) verifies the target bundle IDs, updates the temporary checkout and installs the identity in an isolated keychain. An unconditional cleanup step removes the profiles, temporary keychain and credential files. The browser submission job uses the `extension-publish` environment.
+
+To verify signing without a store upload, run **iOS TestFlight and Apple signing** on `main`. Choose `ios` and enable `skip_upload` to validate the signed IPA. Choose `macos-safari` to export the signed installer. A manual Safari run never submits to the store.
+
+### Idempotency & Safety Guarantees (`scripts/release_submit_stores.py`)
+- Each browser store receives the version in `extensions/browser/manifest.json`. Bump this version when shipping extension changes. A missing account is reported as skipped. A failed upload to one store still allows the other stores to run.
+- A version already submitted by hand can be recorded in the `extension-publish` environment with `CHROME_SUBMITTED_VERSION`, `FIREFOX_SUBMITTED_VERSION` or `EDGE_SUBMITTED_VERSION`. Only an exact match skips that store’s upload. Clear the matching entry before retrying a rejected manual submission with the same version. Generic conflicts, a pending review or a timeout alone cannot confirm that the intended version reached the store.
+- **iOS & macOS Safari (`--target ios`, `--target macos-safari`):**
+  1. Queries `asc versions list --app <app_id> --platform <platform> --paginate --output json` first. If `--version` already exists in a submitted or live state (`WAITING_FOR_REVIEW`, `IN_REVIEW`, `PENDING_DEVELOPER_RELEASE`, `PENDING_APPLE_RELEASE`, `READY_FOR_SALE`, `READY_FOR_DISTRIBUTION`, `PREORDER_READY_FOR_SALE`, `PROCESSING_FOR_APP_STORE`), exits `0` with an `already_submitted` receipt without disrupting active review.
+  2. Reuses an existing editable version (`PREPARE_FOR_SUBMISSION`, `DEVELOPER_REJECTED`, `REJECTED`, `METADATA_REJECTED`, `INVALID_BINARY`) and sets `releaseType = AFTER_APPROVAL`, or creates the version with `asc versions create ... --release-type AFTER_APPROVAL`.
+  3. Updates `en-US` `whatsNew` (from `--release-notes-file`, e.g. `fastlane/metadata/<platform>/en-US/release_notes.txt`) **only** when a prior live/approved version already exists in ASC, preventing HTTP `409` on initial releases.
+  4. **iOS build:** runs `./scripts/deploy_testflight.sh --skip-js-checks --wait --app-id 6844010636` with the temporary signing keychain and resolves the `VALID` build ID via `asc builds list`.
+  5. **macOS Safari build:** auto-increments `CURRENT_PROJECT_VERSION` above the highest existing ASC build for `6852240733`, runs `xcodebuild archive` with full code signing under `umask 022`, verifies `com.apple.security.app-sandbox = <true/>` on both `.app` and `.appex` via `codesign -d --entitlements :-`, exports a signed `.pkg` under `umask 022` with `installerSigningCertificate = "3rd Party Mac Developer Installer"` using a temporary non-interactive keychain (`umask 077`, populated from `MAC_INSTALLER_KEY_FILE` and `MAC_INSTALLER_PEM_FILE`, with `security set-key-partition-list -S apple-tool:,apple:,codesign:` and guaranteed `finally` cleanup restoring `login.keychain-db`), and uploads via `asc builds upload --pkg ... --wait`.
+  6. Attaches the `VALID` build (`asc versions attach-build --version-id ... --build-id ...`), runs `asc validate` (aborting if any blocking error remains), submits via `asc review submit ... --confirm`, and writes a Markdown receipt to `$GITHUB_STEP_SUMMARY`.
+
+### Local Dry-Run Verification (Zero Store API Calls)
+```bash
+python3 -B scripts/release_submit_stores.py --target extensions --dry-run
+python3 -B scripts/release_submit_stores.py --target ios --version 0.1.0 --dry-run
+python3 -B scripts/release_submit_stores.py --target macos-safari --version 0.1.0 --dry-run
+```
+
+---
+
+## 8. Submission Log
 
 | Date | Version (Build) | Submission ID | Release Type | Status | Notes |
 | --- | --- | --- | --- | --- | --- |

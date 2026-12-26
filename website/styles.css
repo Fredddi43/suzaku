@@ -1497,6 +1497,118 @@ html[data-page-theme="light"] .hero-ambient {
    Downloads Section
    ========================================================================== */
 
+#installers, .dl-card, .install-badge {
+  scroll-margin-top: 120px;
+}
+
+.installers {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 24px 44px;
+}
+
+.install-group h3 {
+  font-size: 0.9rem;
+  margin: 0 0 10px;
+}
+
+.install-group h3 span {
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.install-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.install-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  border-radius: 13px;
+  transition: transform 160ms var(--ease-out);
+}
+
+.install-badge img {
+  width: 100%;
+  max-width: 184px;
+  height: auto;
+}
+
+.install-badge:hover {
+  transform: translateY(-2px);
+}
+
+.install-badge:target, .install-badge:focus-visible {
+  outline: 3px solid var(--ember-ink);
+  outline-offset: 4px;
+}
+
+.install-hint, .downloads-footer {
+  color: var(--ink-2);
+  text-align: center;
+  font-size: 0.88rem;
+  margin: 20px auto 32px;
+}
+
+.downloads-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px 30px;
+}
+
+.downloads-footer a, .dl-source, .mobile-distro-note a {
+  color: var(--ember-ink);
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+}
+
+.dl-source {
+  align-self: flex-start;
+  font-size: 0.88rem;
+  padding: 10px 0;
+}
+
+.source-fallback {
+  width: 100%;
+  min-width: 0;
+  background: var(--bg-elev);
+  color: var(--ink);
+  border: 1px solid var(--border-control);
+  border-radius: 8px;
+  padding: 10px;
+  font-size: 1rem;
+}
+
+@media (max-width: 920px) {
+  .installers {
+    display: grid;
+    justify-items: center;
+    text-align: center;
+  }
+
+  .install-badges {
+    justify-content: center;
+  }
+}
+
+@media (max-width: 640px) {
+  .installers {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .install-badges {
+    display: grid;
+    grid-template-columns: minmax(0, 184px);
+  }
+}
+
 .download-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1598,16 +1710,6 @@ html[data-page-theme="light"] .hero-ambient {
   transform: scale(0.97);
 }
 
-.dl-btn.primary {
-  background: linear-gradient(135deg, var(--ember-btn-start), var(--ember-btn-end));
-  border-color: transparent;
-  color: #ffffff;
-}
-
-.dl-btn.primary small {
-  color: rgba(255, 255, 255, 0.88);
-}
-
 .dl-btn strong {
   display: block;
   font-size: 0.92rem;
@@ -1618,12 +1720,6 @@ html[data-page-theme="light"] .hero-ambient {
   font-size: 0.78rem;
   color: var(--ink-3);
   margin-top: 2px;
-}
-
-.dl-split-row {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
 }
 
 .plugins-callout {
@@ -3252,6 +3348,12 @@ html[data-motion-paused="true"] *::after {
     grid-template-columns: 1fr;
   }
 
+  /* A README badge deep-links to its installer. Keep the matching fallback nearby. */
+  #downloads:has(#feather:target, #sidestore:target, #altstore:target) #ios-downloads,
+  #downloads:has(#obtainium:target) #android-downloads {
+    order: -1;
+  }
+
   .bento-card,
   .bento-card.bento-span-8,
   .bento-card.bento-span-6 {
@@ -3868,10 +3970,6 @@ html[data-motion-paused="true"] *::after {
   .nav-menu-btn {
     width: 42px;
     height: 42px;
-  }
-
-  .dl-split-row {
-    grid-template-columns: 1fr;
   }
 
   .d-lib-brand img {

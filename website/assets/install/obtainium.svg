@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 184 56" width="184" height="56" role="img" aria-label="Add to Obtainium">
+  <title>Add to Obtainium</title>
+  <defs>
+    <linearGradient id="tile" x2="0.7" y2="1">
+      <stop stop-color="#0f885f"/>
+      <stop offset="1" stop-color="#105042"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="183" height="55" rx="13" fill="#16181e" stroke="#585c66"/>
+  <g transform="translate(10 10)">
+    <rect width="36" height="36" rx="10" fill="url(#tile)"/>
+    <path d="M7 12 18 6 29 12v12L18 30 7 24Z" fill="none" stroke="#b7ffe1" stroke-width="2.6" stroke-linejoin="round"/><path d="M18 12v11m-5-5 5 5 5-5" stroke="#fff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </g>
+  <g fill="white" font-family="Arial, Helvetica, sans-serif">
+    <text x="56" y="21" font-weight="bold" letter-spacing="1.1" font-size="10" fill="#c5cbd6">ADD TO</text>
+    <text x="55" y="41" font-weight="bold" font-size="18">Obtainium</text>
+  </g>
+  <path d="M159 17h9v9m-9 0 9-9" fill="none" stroke="#c5cbd6" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

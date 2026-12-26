@@ -48,7 +48,7 @@ if [ ! -f "$out/index.html" ]; then
   <ul>
     <li><a href="https://github.com/Fredddi43/suzaku">GitHub Repository</a></li>
     <li><a href="https://github.com/Fredddi43/suzaku/releases">Releases</a></li>
-    <li><a href="./altstore-source.json">AltStore / SideStore Source JSON</a></li>
+    <li><a href="./altstore-source.json">Feather / SideStore / AltStore Classic source JSON</a></li>
     <li><a href="./obtainium-config.json">Obtainium Config JSON (Android)</a></li>
   </ul>
 </body>

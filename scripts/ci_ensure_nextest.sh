@@ -4,8 +4,8 @@
 #
 # Trusted runs (`CI_TRUST=trusted`) store the binary in ~/.cache/phoenix-ci/tools/nextest-<version>/;
 # PR runs (`CI_TRUST=pr`, or unset under GitHub Actions) use
-# ~/.cache/phoenix-ci-pr/tools/nextest-<version>/ so a PR job running on the macOS host cannot
-# poison the trusted binary. Every invocation verifies the cached binary's SHA-256 (not just `-x`),
+# ~/.cache/phoenix-ci-pr/tools/nextest-<version>/ to isolate them on machines used for local testing.
+# Every invocation verifies the cached binary's SHA-256 (not just `-x`),
 # unpacking into a private temp dir and moving into place with one rename on any miss or mismatch.
 set -euo pipefail
 

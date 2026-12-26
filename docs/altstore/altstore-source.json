@@ -2,7 +2,7 @@
   "name": "Suzaku",
   "identifier": "com.lipphardt.suzaku.source",
   "subtitle": "Local-first media library for iOS, macOS, Windows, and Linux.",
-  "description": "Official AltStore and SideStore source for Suzaku — the open-source (AGPL-3.0-only) mobile companion for Suzaku Desktop. Browse, tag, pin offline, and upload images, videos, and PDFs over your local network or tailnet.",
+  "description": "Official Feather, SideStore and AltStore Classic source for Suzaku — the open-source (AGPL-3.0-only) mobile companion for Suzaku Desktop. Browse, tag, pin offline, and upload images, videos, and PDFs over your local network or tailnet.",
   "iconURL": "https://fredddi43.github.io/suzaku/altstore/icon.png",
   "website": "https://fredddi43.github.io/suzaku/",
   "tintColor": "#E04A2A",
@@ -36,7 +36,7 @@
   ],
   "news": [
     {
-      "title": "Welcome to Suzaku on AltStore & SideStore",
+      "title": "Suzaku for iPhone and iPad",
       "identifier": "suzaku-source-launch",
       "caption": "Sideload official open-source Suzaku iOS releases directly from GitHub Releases.",
       "date": "2026-12-24T00:00:00Z",

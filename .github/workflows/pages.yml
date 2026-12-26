@@ -9,8 +9,14 @@ on:
       - 'docs/release/obtainium-config.json'
       - 'mobile/ios/NitroUI/Assets.xcassets/AppIcon.appiconset/AppIcon.png'
       - 'scripts/build_site.sh'
+      - 'scripts/site_releases.py'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Require this published version before deploying
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -45,6 +51,12 @@ jobs:
 
       - name: Assemble static site and AltStore source
         run: bash scripts/build_site.sh _site
+
+      - name: Verify published releases and build direct downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 -B scripts/site_releases.py _site --require-tag "$RELEASE_TAG"
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1

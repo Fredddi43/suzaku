@@ -247,7 +247,7 @@ class AssembleTests(TempCase):
         self.assertIn("No Android `.apk`", (self.dir / "out/summary.md").read_text())
 
         ipa = files / "Suzaku-0.1.0.ipa"
-        entry = json.loads((self.dir / "out/altstore-version.json").read_text())
+        entry = json.loads((files / "altstore-version.json").read_text())
         self.assertEqual(entry["downloadURL"], "https://github.com/Fredddi43/suzaku/releases/download/v0.1.0/Suzaku-0.1.0.ipa")
         self.assertEqual((entry["version"], entry["buildVersion"], entry["minOSVersion"]), ("0.1.0", "1", "16.0"))
         self.assertEqual((entry["size"], entry["sha256"]), (ipa.stat().st_size, tool.sha256(ipa)))
@@ -255,6 +255,18 @@ class AssembleTests(TempCase):
         for line in notes.splitlines():
             for name in re.findall(r"`(Suzaku-[^`]+|suzaku-[^`]+\.(?:zip|gz))`", line):
                 self.assertTrue((files / name).is_file(), name)
+
+    def test_extension_archives_are_required_and_checksummed(self):
+        source = self.dir / "in"
+        source.mkdir()
+        names = ["suzaku-clipper-chrome.zip", "suzaku-clipper-firefox.zip"]
+        self.assertRegex(self.run_tool(targets="extensions")[1], "missing: suzaku-clipper-chrome")
+        for name in names:
+            (source / name).write_bytes(name.encode())
+        self.assertEqual(self.run_tool(targets="extensions"), (0, ""))
+        sums = (self.dir / "out/files/SHA256SUMS.txt").read_text()
+        for name in names:
+            self.assertIn(f"{hashlib.sha256(name.encode()).hexdigest()}  {name}", sums)
 
     def test_fully_signed(self):
         self.inputs(dmg="Suzaku-0.1.0-macos-arm64.dmg", apk=True, signed=True)
@@ -278,7 +290,7 @@ class AssembleTests(TempCase):
             if path.suffix != ".ipa":
                 path.unlink()
         self.assertEqual(self.run_tool(targets="ios"), (0, ""))
-        self.assertEqual(len((self.dir / "out/files/SHA256SUMS.txt").read_text().splitlines()), 1)
+        self.assertEqual(len((self.dir / "out/files/SHA256SUMS.txt").read_text().splitlines()), 2)
 
 
 class AndroidScriptTests(TempCase):

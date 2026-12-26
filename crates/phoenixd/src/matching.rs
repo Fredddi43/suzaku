@@ -43,10 +43,6 @@ const CHUNK_TARGET: Duration = Duration::from_millis(150);
 const FIRST_CHUNK: usize = 192;
 const MIN_CHUNK: usize = 64;
 const MAX_CHUNK: usize = 4096;
-/// While a step waits for the write lock, SQLite's busy handler sleeps *with the daemon's
-/// connection mutex held*, so a batch step waits only this long per attempt (and then backs
-/// off with the mutex released) instead of the connection's 5 s busy timeout.
-const BUSY_STEP: Duration = Duration::from_millis(100);
 /// A worker (the batch, its undo, a recovery) keeps retrying a step that finds the library
 /// locked, backing off from 50 ms to 2 s, for this long before it gives up. A request thread
 /// (status, history, planning) gives up after [`REQUEST_PATIENCE`].
@@ -227,7 +223,7 @@ impl Drop for WorkerThread {
 }
 
 /// Puts the connection's busy timeout back when dropped, even if the step panicked: a stuck
-/// 100 ms timeout would make every later writer on the shared connection fail spuriously.
+/// zero timeout would make every later writer on the shared connection fail spuriously.
 struct BusyTimeout<'a> {
     conn: &'a rusqlite::Connection,
     prior: Duration,
@@ -254,7 +250,7 @@ impl Drop for BusyTimeout<'_> {
 /// Edits that cannot change the similar-image index report their row changes as benign.
 ///
 /// A busy library (the desktop holds the write lock) is waited out with the mutex *released*:
-/// the step itself waits at most [`BUSY_STEP`], then the thread sleeps with a growing pause and
+/// a busy step returns immediately, then the thread sleeps with a growing pause and
 /// tries again, for [`WORKER_PATIENCE`] on a worker thread. While it waits, the status routes
 /// report `waiting: true`.
 fn locked<T>(
@@ -275,7 +271,9 @@ fn locked<T>(
             let before = db.conn().total_changes();
             let held = Instant::now();
             let result = {
-                let _busy = BusyTimeout::lower(db.conn(), BUSY_STEP);
+                // SQLite sleeps with the mutex held, and a short nominal timeout can
+                // stretch to hundreds of milliseconds on a busy system. Retry outside it.
+                let _busy = BusyTimeout::lower(db.conn(), Duration::ZERO);
                 step(&db)
             };
             if held.elapsed() > Duration::from_millis(500) {

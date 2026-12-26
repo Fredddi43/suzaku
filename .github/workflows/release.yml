@@ -6,14 +6,19 @@ name: Release
 #   suzaku-macos-aarch64.tar.gz        the same three binaries for the command line
 #   suzaku-windows-x86_64.zip          signed by SignPath when configured
 #   suzaku-linux-x86_64.tar.gz
-#   Suzaku-<version>.ipa               no Apple identity, for AltStore / SideStore
+#   Suzaku-<version>.ipa               no Apple identity, for Feather / SideStore / AltStore Classic
 #   Suzaku-<version>.apk               only with a release keystore
+#   suzaku-clipper-{chrome,firefox}.zip  unpacked extension packages (Chrome also covers Edge)
+#   altstore-version.json               verified Pages source entry
 #   SHA256SUMS.txt
 #
-# Pushing a version tag (v*) is the only thing that signs or publishes. A manual run is a dry run
-# on any ref, a tag included: it builds the same files, never receives a signing secret and stops
-# at workflow artifacts. A `release: published` trigger used to start a second full build for the
-# same tag, so publish-release creates the GitHub Release itself.
+# Pushing a version tag (v*) is the only thing that signs, publishes, or submits to stores.
+# After publish-release succeeds on a pushed v* tag, three post-release jobs submit cleanly
+# and idempotently to Chrome Web Store, Firefox AMO, Microsoft Edge Add-ons, Apple iOS/iPadOS
+# App Store, and Mac App Store (Suzaku Clipper for Safari). A manual run is a dry run on any
+# ref, a tag included: it builds the same files, never receives a signing or store secret, and
+# stops at workflow artifacts. A `release: published` trigger used to start a second full build
+# for the same tag, so publish-release creates the GitHub Release itself.
 #
 # Missing accounts never break a release. The sign jobs always run and pass the unsigned file
 # through with a notice, so publish-release has no skipped jobs to reason about. A partly
@@ -27,15 +32,15 @@ on:
       targets:
         description: 'What to build (dry run: nothing is signed or published)'
         type: choice
-        options: [all, desktop, ios, android]
+        options: [all, desktop, ios, android, extensions]
         default: all
       skip_ci:
         description: 'Skip the full CI gate (dry runs only, tag releases always run it)'
         type: boolean
         default: false
 
-# Read-only by default. Only publish-release, which never runs repository code, gets write
-# access; the build jobs execute cargo build scripts on persistent self-hosted runners.
+# Only publish-release writes contents. A separate job can dispatch Pages from main.
+# Neither job checks out repository code. Every job runs on a fresh GitHub-hosted VM.
 permissions:
   contents: read
 
@@ -48,8 +53,6 @@ env:
   CARGO_INCREMENTAL: 0
   # 'true' only for a pushed version tag. Signing secrets are masked with the same expression.
   IS_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
-  # Dry runs can build any branch, so they never share a build cache with releases.
-  RELEASE_CACHE: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) && 'phoenix-release' || 'phoenix-release-dryrun' }}
   # Where opt-in crash reports go (repository variable, docs/release/open-source-services.md).
   # Unset leaves crash reporting out of the build's behaviour and its Settings.
   SUZAKU_SENTRY_DSN: ${{ vars.SUZAKU_SENTRY_DSN }}
@@ -57,7 +60,7 @@ env:
 jobs:
   gate:
     name: Check versions
-    runs-on: [self-hosted, linux-ci]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       version: ${{ steps.versions.outputs.version }}
@@ -77,8 +80,8 @@ jobs:
           set -euo pipefail
           if [ "$IS_RELEASE" = "true" ]; then TARGETS=all; fi
           case "$TARGETS" in
-            all) targets=desktop,ios,android ;;
-            desktop|ios|android) targets="$TARGETS" ;;
+            all) targets=desktop,ios,android,extensions ;;
+            desktop|ios|android|extensions) targets="$TARGETS" ;;
             *) echo "::error::unknown targets: $TARGETS"; exit 1 ;;
           esac
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
@@ -117,19 +120,21 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.gate.result == 'success' && contains(needs.gate.outputs.targets, 'desktop') &&
       (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && github.event_name == 'workflow_dispatch')) }}
-    runs-on: [self-hosted, linux-ci]
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Use persistent release target dir (Linux)
-        run: echo "CARGO_TARGET_DIR=$HOME/.cache/$RELEASE_CACHE/target-linux" >> "$GITHUB_ENV"
+      - name: Install Linux libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libfontconfig1-dev mesa-vulkan-drivers
 
       - name: Build release binaries (Linux x86_64)
         run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
           cargo build --release --locked \
             -p phoenixd \
             -p phoenix-cli \
@@ -140,9 +145,9 @@ jobs:
           set -euo pipefail
           rm -rf dist
           mkdir -p dist/suzaku-linux-x86_64
-          cp "$CARGO_TARGET_DIR/release/suzakud" \
-             "$CARGO_TARGET_DIR/release/suzaku-cli" \
-             "$CARGO_TARGET_DIR/release/suzaku" \
+          cp "target/release/suzakud" \
+             "target/release/suzaku-cli" \
+             "target/release/suzaku" \
              README.md LICENSE \
              dist/suzaku-linux-x86_64/
           tar -C dist -czf dist/suzaku-linux-x86_64.tar.gz suzaku-linux-x86_64
@@ -155,13 +160,13 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Release Windows (x86_64 cross-compiled)
+    name: Release Windows (x86_64 MSVC)
     needs: [gate, ci]
     if: >-
       ${{ !cancelled() && needs.gate.result == 'success' && contains(needs.gate.outputs.targets, 'desktop') &&
       (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && github.event_name == 'workflow_dispatch')) }}
-    runs-on: [self-hosted, linux-ci]
-    timeout-minutes: 60
+    runs-on: windows-latest
+    timeout-minutes: 100
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -169,29 +174,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Use persistent release target dir (Windows)
-        run: echo "CARGO_TARGET_DIR=$HOME/.cache/$RELEASE_CACHE/target-windows" >> "$GITHUB_ENV"
-
-      - name: Cross-compile release binaries (Windows x86_64 MSVC)
-        run: |
-          export PATH="/usr/lib/llvm-21/bin:$HOME/.cargo/bin:$PATH"
-          cargo xwin build --release --locked \
-            --target x86_64-pc-windows-msvc \
-            -p phoenixd \
-            -p phoenix-cli \
-            -p phoenix-desktop
-
-      - name: Package Windows archive
+      - name: Build and package native Windows binaries
+        shell: bash
         run: |
           set -euo pipefail
-          rm -rf dist
+          cargo build --release --locked -p phoenixd -p phoenix-cli -p phoenix-desktop
           mkdir -p dist/suzaku-windows-x86_64
-          cp "$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/suzakud.exe" \
-             "$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/suzaku-cli.exe" \
-             "$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/suzaku.exe" \
-             README.md LICENSE \
-             dist/suzaku-windows-x86_64/
-          (cd dist && zip -r suzaku-windows-x86_64.zip suzaku-windows-x86_64)
+          cp target/release/{suzakud,suzaku-cli,suzaku}.exe README.md LICENSE dist/suzaku-windows-x86_64/
+          cd dist
+          python -m zipfile -c suzaku-windows-x86_64.zip suzaku-windows-x86_64
 
       # SignPath fetches this artifact by id, so it holds the .zip and nothing else.
       - name: Upload unsigned Windows archive
@@ -206,7 +197,7 @@ jobs:
     name: Sign Windows (SignPath)
     needs: [gate, build-windows]
     if: ${{ !cancelled() && needs.build-windows.result == 'success' }}
-    runs-on: [self-hosted, linux-ci]
+    runs-on: ubuntu-latest
     # A SignPath Foundation request waits for the maintainer's approval.
     timeout-minutes: 90
     permissions:
@@ -297,8 +288,8 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.gate.result == 'success' && contains(needs.gate.outputs.targets, 'desktop') &&
       (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && github.event_name == 'workflow_dispatch')) }}
-    runs-on: [self-hosted, macos-ci]
-    timeout-minutes: 60
+    runs-on: macos-latest
+    timeout-minutes: 100
     env:
       # Matches LSMinimumSystemVersion in Suzaku.app (scripts/release_tool.py).
       MACOSX_DEPLOYMENT_TARGET: '13.0'
@@ -307,13 +298,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Use persistent release target dir (macOS)
-        # Cargo doesn't rebuild when the deployment target changes, so it is part of the name.
-        run: echo "CARGO_TARGET_DIR=$HOME/.cache/$RELEASE_CACHE/target-macos-$MACOSX_DEPLOYMENT_TARGET" >> "$GITHUB_ENV"
-
       - name: Build release binaries (macOS aarch64)
         run: |
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          test "$(uname -m)" = arm64
           cargo build --release --locked \
             -p phoenixd \
             -p phoenix-cli \
@@ -324,9 +311,9 @@ jobs:
           set -euo pipefail
           rm -rf dist
           mkdir -p dist/suzaku-macos-aarch64
-          cp "$CARGO_TARGET_DIR/release/suzakud" \
-             "$CARGO_TARGET_DIR/release/suzaku-cli" \
-             "$CARGO_TARGET_DIR/release/suzaku" \
+          cp "target/release/suzakud" \
+             "target/release/suzaku-cli" \
+             "target/release/suzaku" \
              README.md LICENSE \
              dist/suzaku-macos-aarch64/
           tar -C dist -czf dist/suzaku-macos-aarch64.tar.gz suzaku-macos-aarch64
@@ -343,7 +330,7 @@ jobs:
     name: Package Suzaku.app (dmg)
     needs: [gate, build-macos]
     if: ${{ !cancelled() && needs.build-macos.result == 'success' }}
-    runs-on: [self-hosted, macos-ci]
+    runs-on: macos-latest
     # Notarization runs twice (app, then disk image) and can wait on Apple.
     timeout-minutes: 120
     outputs:
@@ -403,26 +390,20 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.gate.result == 'success' && contains(needs.gate.outputs.targets, 'ios') &&
       (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && github.event_name == 'workflow_dispatch')) }}
-    runs-on: [self-hosted, macos-ci]
+    runs-on: xcode-27
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # A login shell, like ios-testflight.yml, so IOS_LANE_LOCK_DIR from the runner's profile
-      # applies here too. No keychain and no GUI session: nothing is signed with an identity.
-      - name: Build the .ipa
+      - uses: ./.github/actions/mobile-tools
+      - name: Build the sideloadable IPA
         env:
           LANG: en_US.UTF-8
           LC_ALL: en_US.UTF-8
-        run: |
-          set -euo pipefail
-          # Like deploy_testflight.sh: the generated project holds absolute paths of this checkout.
-          checkout="$(printf '%s' "$GITHUB_WORKSPACE" | shasum -a 256 | cut -c1-12)"
-          export SUZAKU_IOS_DERIVED_DATA="$HOME/.cache/$RELEASE_CACHE/DerivedData-ios-$checkout"
-          rm -rf dist
-          /bin/zsh -lc 'exec ./scripts/build_ios_sideload.sh --out dist'
+          SUZAKU_IOS_DERIVED_DATA: ${{ runner.temp }}/DerivedData
+        run: ./scripts/build_ios_sideload.sh --out dist
 
       - name: Upload .ipa
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -431,74 +412,24 @@ jobs:
           path: dist/*.ipa
           if-no-files-found: error
 
-      # Other workflows keep mobile/node_modules and .nitro between runs of this workspace.
-      # Leave them nothing that a dry run of a branch installed.
-      - name: Clean the mobile workspace
-        if: always()
-        run: git clean -ffdxq -- mobile
-
   build-android:
     name: Release Android (unsigned APK)
     needs: [gate, ci]
     if: >-
       ${{ !cancelled() && needs.gate.result == 'success' && contains(needs.gate.outputs.targets, 'android') &&
       (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && github.event_name == 'workflow_dispatch')) }}
-    runs-on: [self-hosted, linux-ci]
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      # Full history: the sandbox script of an untrusted ref comes from origin/main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
-
-      # The trust rules of ci.yml: only main, or a v* tag on main, may use the trusted caches.
-      - name: Prepare sandbox and persistent caches
+      - uses: ./.github/actions/mobile-tools
+      - uses: ./.github/actions/android-sdk
+      - name: Build the unsigned APK
         run: |
-          set -euo pipefail
-          trust="pr"
-          case "$GITHUB_REF" in
-            refs/heads/main) trust="trusted" ;;
-            refs/tags/v*)
-              if git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then trust="trusted"; fi
-              ;;
-          esac
-          echo "Release trust: $trust"
-          # ci.yml wipes this workspace before a trusted run unless the last run was trusted too.
-          state_dir="$HOME/.cache/phoenix-ci-state"
-          test ! -L "$HOME/.cache"
-          test ! -L "$state_dir"
-          mkdir -p "$state_dir"
-          marker="$state_dir/last-trust-$(printf '%s' "$GITHUB_WORKSPACE" | sha256sum | cut -c1-16)"
-          test ! -L "$marker"
-          echo release > "$marker"
-          if [ "$trust" = "trusted" ]; then
-            install -m 0755 scripts/ci_sandbox.sh "$RUNNER_TEMP/ci_sandbox.sh"
-          else
-            git show refs/remotes/origin/main:scripts/ci_sandbox.sh > "$RUNNER_TEMP/ci_sandbox.sh"
-            chmod 0755 "$RUNNER_TEMP/ci_sandbox.sh"
-          fi
-          cache_root="$HOME/.cache/phoenix-ci-linux-$trust"
-          CI_SANDBOX_CACHE="$cache_root" "$RUNNER_TEMP/ci_sandbox.sh" --check-cache
-          {
-            echo "CI_SANDBOX=$RUNNER_TEMP/ci_sandbox.sh"
-            echo "CI_SANDBOX_CACHE=$cache_root"
-            echo "ANDROID_HOME=${ANDROID_HOME:-$HOME/dev/android-sdk}"
-            echo "ANDROID_SDK_ROOT=${ANDROID_HOME:-$HOME/dev/android-sdk}"
-          } >> "$GITHUB_ENV"
-
-      # Only the fetch phases have a network, and no install script runs in them.
-      - name: Fetch JavaScript dependencies
-        run: '"$CI_SANDBOX" --net -- bash scripts/build_android_release.sh fetch-js'
-
-      - name: Install JavaScript dependencies
-        run: '"$CI_SANDBOX" -- bash scripts/build_android_release.sh install-js'
-
-      - name: Fetch Gradle dependencies
-        run: '"$CI_SANDBOX" --net -- bash scripts/build_android_release.sh fetch-gradle'
-
-      - name: Build the release APK
-        run: '"$CI_SANDBOX" -- bash scripts/build_android_release.sh build'
+          bash scripts/build_android_release.sh install-js
+          bash scripts/build_android_release.sh build
 
       - name: Check the APK
         env:
@@ -507,7 +438,7 @@ jobs:
         run: |
           set -euo pipefail
           outputs=mobile/android/app/build/outputs
-          # The sandboxed build wrote these. A link could point at any file of this machine.
+          # Only upload regular files from the build directory.
           for file in "$outputs/apk/release/app-release-unsigned.apk" "$outputs/mapping/release/mapping.txt"; do
             if [ "$(realpath -e "$file")" != "$(realpath -e .)/$file" ] || [ ! -f "$file" ]; then
               echo "::error::$file is not a regular file inside the checkout"
@@ -517,8 +448,8 @@ jobs:
           rm -rf dist
           mkdir dist
           cp "$outputs/apk/release/app-release-unsigned.apk" "dist/Suzaku-$VERSION-unsigned.apk"
-          "$CI_SANDBOX" -- bash scripts/check_android_apk.sh "dist/Suzaku-$VERSION-unsigned.apk" "$VERSION" "$VERSION_CODE"
-          # The sandbox can write to the checkout, so look again before the uploads follow a link.
+          bash scripts/check_android_apk.sh "dist/Suzaku-$VERSION-unsigned.apk" "$VERSION" "$VERSION_CODE"
+          # Check the final paths again before uploading.
           for file in "dist/Suzaku-$VERSION-unsigned.apk" "$outputs/mapping/release/mapping.txt"; do
             [ "$(realpath -e "$file")" = "$(realpath -e .)/$file" ] || { echo "::error::$file is a link"; exit 1; }
           done
@@ -538,16 +469,12 @@ jobs:
           path: mobile/android/app/build/outputs/mapping/release/mapping.txt
           if-no-files-found: error
 
-      - name: Clean the mobile workspace
-        if: always()
-        run: git clean -ffdxq -- mobile
-
   # Its own job, so Gradle and npm code never run where the keystore is.
   sign-android:
     name: Sign Android APK
     needs: [gate, build-android]
     if: ${{ !cancelled() && needs.build-android.result == 'success' }}
-    runs-on: [self-hosted, linux-ci]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
       signing: ${{ steps.sign.outputs.signing }}
@@ -604,7 +531,7 @@ jobs:
       needs.sign-windows.result == 'success' && needs.package-macos.result == 'success')) &&
       (!contains(needs.gate.outputs.targets, 'ios') || needs.build-ios.result == 'success') &&
       (!contains(needs.gate.outputs.targets, 'android') || needs.sign-android.result == 'success') }}
-    runs-on: [self-hosted, linux-ci]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -618,6 +545,15 @@ jobs:
           pattern: release-*
           path: built
           merge-multiple: true
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: contains(needs.gate.outputs.targets, 'extensions')
+        with:
+          node-version: '24'
+
+      - name: Package browser extensions
+        if: contains(needs.gate.outputs.targets, 'extensions')
+        run: node scripts/publish_extensions.mjs --package-only --out built
 
       - name: Check, checksum and describe the files
         env:
@@ -653,7 +589,7 @@ jobs:
     name: Publish GitHub Release
     needs: [assemble]
     if: ${{ !cancelled() && needs.assemble.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: [self-hosted, linux-ci]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
@@ -702,3 +638,76 @@ jobs:
           esac
           gh release upload "$GITHUB_REF_NAME" ./*
           gh release edit "$GITHUB_REF_NAME" --draft=false
+
+  refresh-pages:
+    name: Refresh downloads and iOS source
+    needs: publish-release
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      # Events from the release job's GITHUB_TOKEN do not start another workflow automatically.
+      - name: Rebuild the public site from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run pages.yml --ref main -f release_tag="$GITHUB_REF_NAME"
+
+  submit-browser-extensions:
+    name: Submit Browser Extensions (Chrome, Firefox, Edge)
+    environment: extension-publish
+    needs: [gate, publish-release]
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Submit browser extensions to Chrome, Firefox, and Edge stores
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          CHROME_SUBMITTED_VERSION: ${{ vars.CHROME_SUBMITTED_VERSION }}
+          FIREFOX_SUBMITTED_VERSION: ${{ vars.FIREFOX_SUBMITTED_VERSION }}
+          EDGE_SUBMITTED_VERSION: ${{ vars.EDGE_SUBMITTED_VERSION }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_ITEM_ID: ${{ secrets.CWS_ITEM_ID }}
+          CWS_SA_JSON: ${{ secrets.CWS_SA_JSON }}
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          AMO_ADDON_ID: ${{ secrets.AMO_ADDON_ID }}
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release_submit_stores.py --target extensions --version "$VERSION"
+
+  submit-ios-appstore:
+    name: Submit iOS / iPadOS App Store
+    needs: [gate, publish-release]
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    uses: ./.github/workflows/ios-testflight.yml
+    with:
+      version: ${{ needs.gate.outputs.version }}
+      target: ios
+
+  submit-macos-safari-appstore:
+    name: Submit Mac App Store (Suzaku Clipper for Safari)
+    needs: [gate, publish-release]
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    uses: ./.github/workflows/ios-testflight.yml
+    with:
+      version: ${{ needs.gate.outputs.version }}
+      target: macos-safari

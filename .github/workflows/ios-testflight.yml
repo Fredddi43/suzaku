@@ -1,12 +1,21 @@
-name: iOS TestFlight
-
-# On-demand only. Builds the NitroUI + React + TypeScript app in mobile/ on the self-hosted macOS
-# runner, signs it with the Apple Distribution certificate + "Suzaku TestFlight" profile, and
-# uploads it to TestFlight.
+name: iOS TestFlight and Apple signing
 
 on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
+      target:
+        description: 'Sign an iOS build or verify the Safari installer without submitting it'
+        type: choice
+        options: [ios, macos-safari]
+        default: ios
       skip_upload:
         description: 'Archive and export signed IPA without uploading to TestFlight'
         type: boolean
@@ -28,91 +37,87 @@ on:
         type: boolean
         default: false
 
-concurrency:
-  group: phoenix-ios-testflight
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
+concurrency:
+  group: apple-signing-${{ inputs.target }}
+  cancel-in-progress: false
+
 jobs:
-  testflight:
-    runs-on: [self-hosted, macOS, ARM64, macos-ci]
+  sign:
+    name: Sign ${{ inputs.target }}
+    if: >-
+      (inputs.target == 'ios' || inputs.target == 'macos-safari') &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    environment: apple-signing
+    runs-on: xcode-27
     timeout-minutes: 150
+    env:
+      TARGET: ${{ inputs.target }}
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          clean: false
-
-      - name: Clean stale untracked files (preserve Nitro/node caches)
-        run: |
-          set -euo pipefail
-          git clean -ffdx \
-            -e mobile/node_modules/ \
-            -e 'mobile/Modules/*/node_modules/' \
-            -e mobile/.nitro/ \
-            -e 'mobile/Modules/*/nitrogen/'
-
-      # JavaScript checks first: they fail in seconds, long before the native archive would.
-      # Reuse mobile/node_modules, mobile/.nitro, and nitrogen/generated when dependency/module
-      # manifests are unchanged so Xcode's persistent DerivedData keeps warm incremental mtimes.
-      - name: Install, typecheck and test
+      - uses: ./.github/actions/mobile-tools
+      - name: Prepare the iOS project
+        if: inputs.target == 'ios'
         working-directory: mobile
         run: |
           set -euo pipefail
-          export PATH="$HOME/.bun/bin:/opt/homebrew/bin:$PATH"
-
-          lock_hash="$(
-            {
-              printf '%s\n' "$PWD"
-              shasum -a 256 bun.lock package.json app.json
-              if [ -f ios/nitro-ui.json ]; then
-                shasum -a 256 ios/nitro-ui.json
-              fi
-              if [ -d patches ]; then
-                find patches -type f -name '*.patch' | LC_ALL=C sort \
-                  | while IFS= read -r f; do [ -n "$f" ] && shasum -a 256 "$f"; done
-              fi
-              find Modules \( -name node_modules -o -name nitrogen \) -prune -o \
-                -type f \( -name 'package.json' -o -name 'nitro.json' -o -name 'Package.swift' -o -name '*.ts' -o -name '*.tsx' \) \
-                -print | LC_ALL=C sort \
-                | while IFS= read -r f; do [ -n "$f" ] && shasum -a 256 "$f"; done
-            } | shasum -a 256 | awk '{print $1}'
-          )"
-
-          if [ -d node_modules ] \
-            && [ -f .nitro/NitroUI.xcconfig ] \
-            && grep -Fq "NITRO_PROJECT_ROOT = $PWD" .nitro/NitroUI.xcconfig \
-            && [ -f .nitro/app/Package.swift ] \
-            && [ -d .nitro/native ] \
-            && [ -d Modules/SuzakuNative/nitrogen/generated ] \
-            && [ -d Modules/PhoenixLinking/nitrogen/generated ] \
-            && [ -f .nitro/.ci-ios-lock-hash ] \
-            && [ "$(cat .nitro/.ci-ios-lock-hash)" = "$lock_hash" ]; then
-            echo "==> [mobile-install] skipped (node_modules & .nitro match hash ${lock_hash:0:12})"
-          else
-            rm -rf .nitro Modules/*/nitrogen
-            bun install --frozen-lockfile
-            test -f .nitro/NitroUI.xcconfig
-            grep -Fq "NITRO_PROJECT_ROOT = $PWD" .nitro/NitroUI.xcconfig
-            test -f .nitro/app/Package.swift
-            test -d .nitro/native
-            test -d Modules/SuzakuNative/nitrogen/generated
-            test -d Modules/PhoenixLinking/nitrogen/generated
-            printf '%s\n' "$lock_hash" > .nitro/.ci-ios-lock-hash.tmp
-            mv -f .nitro/.ci-ios-lock-hash.tmp .nitro/.ci-ios-lock-hash
+          bun install --frozen-lockfile
+          grep -Fq "NITRO_PROJECT_ROOT = $PWD" .nitro/NitroUI.xcconfig
+          test -f .nitro/app/Package.swift
+          test -d .nitro/native
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            bun run typecheck
+            node --test tests/*.test.mjs
           fi
 
-          bun run typecheck
-          node --test tests/*.test.mjs
+      - name: Install the verified App Store Connect CLI
+        if: github.event_name == 'push' || (inputs.target == 'ios' && !inputs.skip_upload)
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          mkdir "$RUNNER_TEMP/asc-bin"
+          cd "$RUNNER_TEMP/asc-bin"
+          curl --fail --silent --show-error --location --retry 3 -o asc \
+            https://github.com/rorkai/App-Store-Connect-CLI/releases/download/7.1.0/asc_7.1.0_macOS_arm64
+          echo "83c27460e5f7924ebc8fedbb3448582ee698f3ac0f7c04b3836d3b3035f43bba  asc" | shasum -a 256 -c -
+          chmod 700 asc
+          echo "$PWD" >> "$GITHUB_PATH"
 
-      # The runner is a LaunchAgent in a background session, where codesign cannot use the
-      # login keychain's private keys. Re-enter the user's Aqua GUI session with launchctl asuser.
-      # Workflow inputs travel as environment variables, never interpolated into the shell text.
-      - name: Build, sign and upload
+      - name: Install the signing identity and target profiles
         env:
-          PHOENIX_WORKDIR: ${{ github.workspace }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          APPLE_DISTRIBUTION_P12_BASE64: ${{ secrets.APPLE_DISTRIBUTION_P12_BASE64 }}
+          APPLE_DISTRIBUTION_P12_PASSWORD: ${{ secrets.APPLE_DISTRIBUTION_P12_PASSWORD }}
+          IOS_APP_PROFILE_BASE64: ${{ inputs.target == 'ios' && secrets.IOS_APP_PROFILE_BASE64 || '' }}
+          IOS_SHARE_PROFILE_BASE64: ${{ inputs.target == 'ios' && secrets.IOS_SHARE_PROFILE_BASE64 || '' }}
+          IOS_SAFARI_PROFILE_BASE64: ${{ inputs.target == 'ios' && secrets.IOS_SAFARI_PROFILE_BASE64 || '' }}
+          MAC_APP_PROFILE_BASE64: ${{ inputs.target == 'macos-safari' && secrets.MAC_APP_PROFILE_BASE64 || '' }}
+          MAC_EXTENSION_PROFILE_BASE64: ${{ inputs.target == 'macos-safari' && secrets.MAC_EXTENSION_PROFILE_BASE64 || '' }}
+          MAC_INSTALLER_KEY_BASE64: ${{ inputs.target == 'macos-safari' && secrets.MAC_INSTALLER_KEY_BASE64 || '' }}
+          MAC_INSTALLER_PEM_BASE64: ${{ inputs.target == 'macos-safari' && secrets.MAC_INSTALLER_PEM_BASE64 || '' }}
+          ASC_PRIVATE_KEY_BASE64: ${{ (github.event_name == 'push' || (inputs.target == 'ios' && !inputs.skip_upload)) && secrets.ASC_PRIVATE_KEY_BASE64 || '' }}
+        run: python3 -B scripts/ci_apple_signing.py "$TARGET"
+
+      - name: Submit a published release to App Store Connect
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ inputs.version }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: python3 -B scripts/release_submit_stores.py --target "$TARGET" --version "$VERSION"
+
+      - name: Build an iOS archive and optionally upload to TestFlight
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'ios'
+        env:
+          ASC_KEY_ID: ${{ !inputs.skip_upload && secrets.ASC_KEY_ID || '' }}
+          ASC_ISSUER_ID: ${{ !inputs.skip_upload && secrets.ASC_ISSUER_ID || '' }}
           PHOENIX_SKIP_UPLOAD: ${{ inputs.skip_upload }}
           PHOENIX_WAIT_FOR_PROCESSING: ${{ inputs.wait_for_processing }}
           PHOENIX_WHAT_TO_TEST: ${{ inputs.what_to_test }}
@@ -120,22 +125,29 @@ jobs:
           PHOENIX_BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
           set -euo pipefail
-          sudo launchctl asuser "$(id -u)" sudo -u "$(whoami)" \
-            env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 \
-              GITHUB_RUN_NUMBER="$GITHUB_RUN_NUMBER" \
-              PHOENIX_WORKDIR="$PHOENIX_WORKDIR" \
-              PHOENIX_SKIP_UPLOAD="$PHOENIX_SKIP_UPLOAD" \
-              PHOENIX_WAIT_FOR_PROCESSING="$PHOENIX_WAIT_FOR_PROCESSING" \
-              PHOENIX_WHAT_TO_TEST="$PHOENIX_WHAT_TO_TEST" \
-              PHOENIX_TESTER_EMAIL="$PHOENIX_TESTER_EMAIL" \
-              PHOENIX_BUILD_NUMBER="$PHOENIX_BUILD_NUMBER" \
-            /bin/zsh -lc '
-              cd "$PHOENIX_WORKDIR"
-              args=(--skip-js-checks)
-              if [ -n "$PHOENIX_WHAT_TO_TEST" ]; then args+=(--what-to-test "$PHOENIX_WHAT_TO_TEST"); fi
-              if [ -n "$PHOENIX_TESTER_EMAIL" ]; then args+=(--tester-email "$PHOENIX_TESTER_EMAIL"); fi
-              if [ -n "$PHOENIX_BUILD_NUMBER" ]; then args+=(--build-number "$PHOENIX_BUILD_NUMBER"); fi
-              if [ "$PHOENIX_SKIP_UPLOAD" = "true" ]; then args+=(--skip-upload); fi
-              if [ "$PHOENIX_WAIT_FOR_PROCESSING" = "true" ]; then args+=(--wait); fi
-              ./scripts/deploy_testflight.sh "${args[@]}"
-            '
+          args=(--skip-js-checks)
+          if [ -n "$PHOENIX_WHAT_TO_TEST" ]; then args+=(--what-to-test "$PHOENIX_WHAT_TO_TEST"); fi
+          if [ -n "$PHOENIX_TESTER_EMAIL" ]; then args+=(--tester-email "$PHOENIX_TESTER_EMAIL"); fi
+          if [ -n "$PHOENIX_BUILD_NUMBER" ]; then args+=(--build-number "$PHOENIX_BUILD_NUMBER"); fi
+          if [ "$PHOENIX_SKIP_UPLOAD" = "true" ]; then args+=(--skip-upload); fi
+          if [ "$PHOENIX_WAIT_FOR_PROCESSING" = "true" ]; then args+=(--wait); fi
+          ./scripts/deploy_testflight.sh "${args[@]}"
+
+      - name: Verify a signed Safari installer without uploading
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'macos-safari'
+        run: |
+          python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          from scripts import release_tool, release_submit_stores
+          root = Path.cwd()
+          release_submit_stores.build_and_export_macos_safari_pkg(
+              repo_root=root, version=release_tool.check_versions(root)["version"],
+              build_number=int(os.environ["GITHUB_RUN_NUMBER"]), env=dict(os.environ),
+          )
+          PY
+      - name: Remove signing material
+        if: always()
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 -B scripts/ci_apple_signing.py cleanup

@@ -26,75 +26,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Same-repo PRs, scheduled daily refreshes, and manual dispatches run on the self-hosted Linux
-  # runner in an isolated $RUNNER_TEMP checkout inside scripts/ci_sandbox.sh so validation works
-  # on private repos and on schedule events without touching ci.yml's shared $GITHUB_WORKSPACE or
-  # consuming GitHub-hosted minutes.
   validate:
     name: Validate plugin registry
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux-ci]
-    timeout-minutes: 10
-    steps:
-      - name: Check out into isolated RUNNER_TEMP directory
-        env:
-          FETCH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/plugin-registry-validate"
-          rm -rf "$work"
-          mkdir -p "$work"
-          cd "$work"
-          git init -q .
-          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          basic="$(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::$basic"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
-            git -c gc.auto=0 -c maintenance.auto=false fetch --quiet --no-tags \
-              --no-recurse-submodules --no-write-fetch-head --depth=2 \
-              origin "+$GITHUB_SHA:refs/remotes/ci/head"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
-            git -c gc.auto=0 -c maintenance.auto=false fetch --quiet --no-tags \
-              --no-recurse-submodules --no-write-fetch-head --depth=1 \
-              origin "+refs/heads/main:refs/remotes/origin/main"
-          git -c advice.detachedHead=false checkout --quiet --force --detach "$GITHUB_SHA"
-
-      - name: Validate registry, run tests, and smoke-test offline build
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/plugin-registry-validate"
-          cd "$work"
-          if [ "$EVENT_NAME" != "pull_request" ] && [ "$REF" = "refs/heads/main" ]; then
-            cache_root="$HOME/.cache/phoenix-ci-linux-trusted"
-            install -m 0755 scripts/ci_sandbox.sh "$RUNNER_TEMP/ci_sandbox.sh"
-          else
-            cache_root="$HOME/.cache/phoenix-ci-linux-pr"
-            git show refs/remotes/origin/main:scripts/ci_sandbox.sh > "$RUNNER_TEMP/ci_sandbox.sh"
-            chmod 0755 "$RUNNER_TEMP/ci_sandbox.sh"
-          fi
-          export GITHUB_WORKSPACE="$work"
-          export CI_SANDBOX_CACHE="$cache_root"
-          "$RUNNER_TEMP/ci_sandbox.sh" --check-cache
-          "$RUNNER_TEMP/ci_sandbox.sh" -- node scripts/build_plugin_registry.mjs --validate
-          "$RUNNER_TEMP/ci_sandbox.sh" -- node --test scripts/test_plugin_registry.mjs
-          "$RUNNER_TEMP/ci_sandbox.sh" -- node scripts/build_plugin_registry.mjs --build --offline --out /tmp/plugins-source.json
-
-      - name: Clean up isolated checkout
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/plugin-registry-validate" "$RUNNER_TEMP/ci_sandbox.sh"
-
-  # Public fork pull requests never run on self-hosted runners; they execute on ephemeral
-  # GitHub-hosted runners instead.
-  validate-fork:
-    name: Validate plugin registry (GitHub-hosted)
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -106,7 +39,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Validate registry submissions offline
         run: node scripts/build_plugin_registry.mjs --validate
@@ -121,40 +54,26 @@ jobs:
     name: Refresh plugins-source.json from GitHub
     if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     needs: [validate]
-    runs-on: [self-hosted, linux-ci]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: Check out main into isolated RUNNER_TEMP directory
-        env:
-          FETCH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/plugin-registry-refresh"
-          rm -rf "$work"
-          mkdir -p "$work"
-          cd "$work"
-          git init -q .
-          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          basic="$(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::$basic"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
-            git -c gc.auto=0 -c maintenance.auto=false fetch --quiet --no-tags \
-              --no-recurse-submodules --no-write-fetch-head --depth=1 \
-              origin "+$GITHUB_SHA:refs/remotes/ci/head"
-          git -c advice.detachedHead=false checkout --quiet --force --detach "$GITHUB_SHA"
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
 
       - name: Auto-populate website/plugins-source.json from GitHub
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/plugin-registry-refresh"
-          cd "$work"
-          export PATH="$HOME/dev/node/bin:$PATH"
           cp website/plugins-source.json "$RUNNER_TEMP/plugins-source.before.json" 2>/dev/null || true
           node scripts/build_plugin_registry.mjs --build --fetch-github --out website/plugins-source.json --sync-html website/plugins.html
 
@@ -168,9 +87,6 @@ jobs:
           AFTER_PATH: website/plugins-source.json
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/plugin-registry-refresh"
-          cd "$work"
-          export PATH="$HOME/dev/node/bin:$PATH"
           changed="$(node -e '
             const fs = require("node:fs");
             const readNorm = (p) => {
@@ -198,7 +114,3 @@ jobs:
             GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
             git push origin HEAD:main
-
-      - name: Clean up isolated checkout
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/plugin-registry-refresh" "$RUNNER_TEMP/plugins-source.before.json"
