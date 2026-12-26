@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from release_tool import LINUX_ARCHIVE, MACOS_ARCHIVE, WINDOWS_ARCHIVE, WINDOWS_INSTALLER, dmg_name, sha256
+from release_tool import LINUX_ARCHIVE, LINUX_ARM_ARCHIVE, MACOS_ARCHIVE, WINDOWS_ARCHIVE, WINDOWS_INSTALLER, dmg_name, sha256
 
 PUBLIC_KEY = Path(__file__).with_name("desktop-update-public.key")
 ASSET = "suzaku-update.json"
@@ -25,7 +25,7 @@ def manifest(files: Path, version: str) -> bytes:
     if len(images) != 1:
         raise ValueError("Expected exactly one macOS disk image")
     packages = {}
-    for name in [WINDOWS_INSTALLER, WINDOWS_ARCHIVE, LINUX_ARCHIVE, MACOS_ARCHIVE, *images]:
+    for name in [WINDOWS_INSTALLER, WINDOWS_ARCHIVE, LINUX_ARCHIVE, LINUX_ARM_ARCHIVE, MACOS_ARCHIVE, *images]:
         path = files / name
         if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 512 * 1024 * 1024:
             raise ValueError(f"Invalid desktop package {name}")

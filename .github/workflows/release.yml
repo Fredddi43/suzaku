@@ -6,7 +6,7 @@ name: Release
 #   suzaku-macos-aarch64.tar.gz        the same three binaries for the command line
 #   suzaku-windows-x86_64.msi          all users or current user, signed with SignPath when configured
 #   suzaku-windows-x86_64.zip          portable build of the same three Windows executables
-#   suzaku-linux-x86_64.tar.gz
+#   suzaku-linux-{x86_64,aarch64}.tar.gz
 #   Suzaku-<version>.ipa               no Apple identity, for Feather / SideStore / AltStore Classic
 #   Suzaku-<version>.apk               only with a release keystore
 #   suzaku-clipper-{chrome,firefox}.zip  unpacked extension packages (Chrome also covers Edge)
@@ -118,48 +118,55 @@ jobs:
       contents: read
 
   build-linux:
-    name: Release Linux (x86_64)
+    name: Release Linux (${{ matrix.arch }})
     needs: [gate, ci]
     if: >-
       ${{ !cancelled() && needs.gate.result == 'success' && contains(needs.gate.outputs.targets, 'desktop') &&
       (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && github.event_name == 'workflow_dispatch')) }}
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Linux libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libwayland-dev libfontconfig1-dev mesa-vulkan-drivers
-
-      - name: Build release binaries (Linux x86_64)
-        run: |
-          cargo build --release --locked \
-            -p phoenixd \
-            -p phoenix-cli \
-            -p phoenix-desktop
-
-      - name: Package Linux archive
+      - name: Build native binaries against glibc 2.35
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          rm -rf dist
-          mkdir -p dist/suzaku-linux-x86_64
-          cp "target/release/suzakud" \
-             "target/release/suzaku-cli" \
-             "target/release/suzaku" \
-             README.md LICENSE \
-             dist/suzaku-linux-x86_64/
-          tar -C dist -czf dist/suzaku-linux-x86_64.tar.gz suzaku-linux-x86_64
+          test "$(uname -m)" = "$ARCH"
+          # Keep the deployment target independent of hosted image upgrades.
+          cargo --version
+          toolchain="$(dirname "$(dirname "$(rustup which cargo)")")"
+          mkdir -p target
+          docker run --rm --volume "$toolchain:/opt/rust:ro" \
+            --volume "$PWD:/src:ro" --volume "$PWD/target:/src/target" --workdir /src \
+            --env SUZAKU_OFFICIAL_DESKTOP_BUILD --env SUZAKU_SENTRY_DSN --env CARGO_INCREMENTAL \
+            ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f \
+            bash scripts/linux/build.sh
+
+      - name: Package Linux archive
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          folder="suzaku-linux-$ARCH"
+          mkdir -p "dist/$folder"
+          cp target/release/{suzakud,suzaku-cli,suzaku} README.md LICENSE "dist/$folder/"
+          tar -C dist -czf "dist/$folder.tar.gz" "$folder"
 
       - name: Upload Linux release file
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-linux
-          path: dist/suzaku-linux-x86_64.tar.gz
+          name: release-linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   build-windows:

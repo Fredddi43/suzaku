@@ -82,7 +82,9 @@ impl Target {
             }
             #[cfg(target_os = "macos")]
             Self::Portable(_) => "suzaku-macos-aarch64.tar.gz".into(),
-            #[cfg(not(any(windows, target_os = "macos")))]
+            #[cfg(all(not(any(windows, target_os = "macos")), target_arch = "aarch64"))]
+            Self::Portable(_) => "suzaku-linux-aarch64.tar.gz".into(),
+            #[cfg(not(any(windows, target_os = "macos", target_arch = "aarch64")))]
             Self::Portable(_) => "suzaku-linux-x86_64.tar.gz".into(),
         }
     }
@@ -263,6 +265,7 @@ fn cleanup_downloads(root: &Path, scope: Option<&str>, current: &str, max_age: D
                     | "suzaku-windows-x86_64.zip"
                     | "suzaku-macos-aarch64.tar.gz"
                     | "suzaku-linux-x86_64.tar.gz"
+                    | "suzaku-linux-aarch64.tar.gz"
             ) || dmg.is_some_and(|v| version(v).is_ok())
             {
                 let _ = fs::remove_file(entry.path());
@@ -457,7 +460,7 @@ mod tests {
     fn signed_release_updates_a_disposable_portable_installation() {
         let files = PathBuf::from(std::env::var_os("SUZAKU_RELEASE_FIXTURE").unwrap());
         let release = super::super::feed::release_fixture(&files);
-        assert_eq!(release.packages.len(), 5);
+        assert_eq!(release.packages.len(), 6);
         for (name, package) in &release.packages {
             assert_eq!(Path::new(name).file_name().unwrap(), name.as_str());
             package.verify_file(&files.join(name)).unwrap();

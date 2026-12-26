@@ -19,11 +19,11 @@ class DesktopUpdateTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.names = [signer.WINDOWS_INSTALLER, signer.WINDOWS_ARCHIVE, signer.LINUX_ARCHIVE,
-                      signer.MACOS_ARCHIVE, signer.dmg_name("0.1.0", False)]
+                      signer.LINUX_ARM_ARCHIVE, signer.MACOS_ARCHIVE, signer.dmg_name("0.1.0", False)]
         for name in self.names:
             (self.root / name).write_bytes(name.encode())
 
-    def test_signs_the_exact_version_and_five_release_packages(self):
+    def test_signs_the_exact_version_and_all_supported_desktop_packages(self):
         payload = signer.manifest(self.root, "0.1.0")
         private = subprocess.check_output(["openssl", "genpkey", "-algorithm", "Ed25519"])
         public = subprocess.check_output(["openssl", "pkey", "-pubout", "-outform", "DER"], input=private)

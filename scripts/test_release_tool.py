@@ -234,7 +234,7 @@ class AssembleTests(TempCase):
     def inputs(self, dmg="Suzaku-0.1.0-macos-arm64-unnotarized.dmg", apk=False, signed=False):
         source = self.dir / "in"
         source.mkdir()
-        for name in (dmg, tool.MACOS_ARCHIVE, tool.LINUX_ARCHIVE):
+        for name in (dmg, tool.MACOS_ARCHIVE, tool.LINUX_ARCHIVE, tool.LINUX_ARM_ARCHIVE):
             (source / name).write_bytes(name.encode())
         write_windows_zip(source / tool.WINDOWS_ARCHIVE, signed)
         (source / tool.WINDOWS_INSTALLER).write_bytes(bytes.fromhex("d0cf11e0a1b11ae1"))

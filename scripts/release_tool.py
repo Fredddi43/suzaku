@@ -44,6 +44,7 @@ MACOS_MIN_VERSION = "13.0"
 MACOS_URL_SCHEME = "suzaku"
 
 LINUX_ARCHIVE = "suzaku-linux-x86_64.tar.gz"
+LINUX_ARM_ARCHIVE = "suzaku-linux-aarch64.tar.gz"
 WINDOWS_ARCHIVE = "suzaku-windows-x86_64.zip"
 WINDOWS_INSTALLER = "suzaku-windows-x86_64.msi"
 MACOS_ARCHIVE = "suzaku-macos-aarch64.tar.gz"
@@ -293,7 +294,8 @@ def dmg_name(version: str, notarized: bool) -> str:
 def expected_files(version: str, targets: set[str], notarized: bool, android_signed: bool) -> list[str]:
     files: list[str] = []
     if "desktop" in targets:
-        files += [dmg_name(version, notarized), MACOS_ARCHIVE, WINDOWS_INSTALLER, WINDOWS_ARCHIVE, LINUX_ARCHIVE]
+        files += [dmg_name(version, notarized), MACOS_ARCHIVE, WINDOWS_INSTALLER, WINDOWS_ARCHIVE,
+                  LINUX_ARCHIVE, LINUX_ARM_ARCHIVE]
     if "ios" in targets:
         files.append(f"Suzaku-{version}.ipa")
     if "android" in targets and android_signed:
@@ -324,7 +326,7 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
         notice = ("Both Windows packages are code-signed." if windows_signed else
                   "The Windows packages are **not code-signed**. Windows may show an unknown publisher warning.")
         lines.append(f"  {notice} [Code signing policy](https://github.com/Fredddi43/suzaku/blob/main/docs/release/code-signing-policy.md)")
-        lines.append(f"- **Linux** (x64): `{LINUX_ARCHIVE}`.")
+        lines.append(f"- **Linux** (glibc 2.35 or newer) · `{LINUX_ARCHIVE}` for x64 or `{LINUX_ARM_ARCHIVE}` for ARM64.")
     if "ios" in targets:
         lines.append(
             f"- **iPhone and iPad:** `Suzaku-{version}.ipa`, for Feather, SideStore or AltStore Classic. Sign it in your installer. "
