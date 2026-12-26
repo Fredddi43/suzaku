@@ -423,7 +423,7 @@ fn load_command_approvals() -> CommandApprovalStore {
         if let Some(dir) = TEST_COMMAND_APPROVAL_DIR.with(|slot| slot.borrow().clone()) {
             return load_command_approvals_from_dir(&dir);
         }
-        return TEST_COMMAND_APPROVALS.with(|slot| slot.borrow().clone());
+        TEST_COMMAND_APPROVALS.with(|slot| slot.borrow().clone())
     }
     #[cfg(not(test))]
     {
@@ -455,7 +455,7 @@ fn save_command_approvals(store: &CommandApprovalStore) -> Result<(), String> {
             return save_command_approvals_to_dir(&dir, store);
         }
         TEST_COMMAND_APPROVALS.with(|slot| *slot.borrow_mut() = store.clone());
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(test))]
     {
