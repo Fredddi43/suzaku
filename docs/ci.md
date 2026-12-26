@@ -26,7 +26,9 @@ Linux release builds use standard x64 and ARM64 runners with a pinned Ubuntu 22.
 
 The Windows job installs and uninstalls the Chocolatey package and compares its embedded MSI with the verified installer. Release assembly uses `msiinfo` from `msitools` to read the final MSI product code and generates `suzaku-winget.zip` and `suzaku.json`. The manifests pin versioned URLs and SHA-256 digests for the MSI and portable ZIP.
 
-After publication, a clean Windows runner tests WinGet for both installation scopes and verifies Scoop's Start menu shortcut, command shims and uninstall. A separate job updates only `bucket/suzaku.json` on `main` after checking the published digest and version. The manual `verify-managers` target tests the latest public installers without updating the bucket. The WinGet ZIP contains the three YAML files for a separate community catalog submission.
+After publication, a clean Windows runner tests WinGet for both installation scopes and verifies Scoop's Start menu shortcut, command shims and uninstall. When the checkout contains an older bucket entry, the runner also installs that version and upgrades it with `scoop update suzaku`. A separate job updates only `bucket/suzaku.json` on `main` after checking the published digest and version.
+
+The manual `verify-managers` target tests the public Scoop bucket and direct manifest URL against the latest release. It checks that Scoop saves the URL for updates and leaves the public bucket untouched. The WinGet ZIP contains the three YAML files for a separate community catalog submission.
 
 On macOS, the workflow generates a Homebrew cask from the disk image checksum and tests a local tap. After publication, a separate job verifies the public asset digest and writes only `Casks/suzaku.rb` to `main`. The tap uses the same repository as the source.
 

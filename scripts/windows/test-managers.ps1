@@ -9,13 +9,13 @@ $packages = (Resolve-Path $Directory).Path
 $version = (Get-Content -Raw "$packages/suzaku.json" | ConvertFrom-Json).version
 $work = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/suzaku-managers").FullName
 
-function Test-Programs([string]$Folder) {
+function Test-Programs([string]$Folder, [string]$Expected = $version) {
     foreach ($file in 'suzaku.exe', 'suzaku-cli.exe', 'suzakud.exe') {
-        if ((Get-Item -LiteralPath "$Folder/$file").VersionInfo.ProductVersion -ne "$version.0") {
+        if ((Get-Item -LiteralPath "$Folder/$file").VersionInfo.ProductVersion -ne "$Expected.0") {
             throw "Wrong version of $Folder/$file"
         }
     }
-    if ((& "$Folder/suzaku-cli.exe" --version) -ne "suzaku-cli $version") {
+    if ((& "$Folder/suzaku-cli.exe" --version) -ne "suzaku-cli $Expected") {
         throw "CLI did not start in $Folder"
     }
 }
@@ -55,6 +55,30 @@ if ($LASTEXITCODE -or (Test-Path $current) -or (Test-Path $shortcut) -or (Test-P
 }
 Write-Host "Verified Scoop $version install, shortcut, shims, update receipts and uninstall."
 
+& pwsh -NoProfile -NonInteractive -File $scoop config last_update ([DateTime]::Now.ToString('o'))
+if ($LASTEXITCODE) { throw 'Cannot configure isolated Scoop instance' }
+
+# The release tag still carries the preceding verified bucket entry. Simulate
+# advancing that entry in the disposable bucket before publishing it on main.
+$prior = "$PSScriptRoot/../../bucket/suzaku.json"
+$previous = (Get-Content -Raw $prior | ConvertFrom-Json).version
+if ([version]$previous -lt [version]$version) {
+    Copy-Item -LiteralPath $prior -Destination "$bucket/suzaku.json" -Force
+    & pwsh -NoProfile -NonInteractive -File $scoop install --no-update-scoop suzaku/suzaku
+    if ($LASTEXITCODE) { throw "Cannot install Scoop $previous for the upgrade test" }
+    Test-Programs $current $previous
+    Copy-Item -LiteralPath "$packages/suzaku.json" -Destination "$bucket/suzaku.json" -Force
+    & pwsh -NoProfile -NonInteractive -File $scoop update suzaku
+    if ($LASTEXITCODE) { throw "Scoop upgrade from $previous failed" }
+    Test-Programs $current
+    if (!(Test-Path $shortcut) -or (& "$env:SCOOP/shims/suzaku-cli.exe" --version) -ne "suzaku-cli $version") {
+        throw 'Scoop upgrade did not update the shortcut and command shims'
+    }
+    & pwsh -NoProfile -NonInteractive -File $scoop uninstall suzaku
+    if ($LASTEXITCODE -or (Test-Path $current) -or (Test-Path $shortcut)) { throw 'Scoop upgrade uninstall failed' }
+    Write-Host "Verified Scoop upgrade from $previous to $version and uninstall."
+}
+
 if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
     # A direct manifest install saves the public URL for updates without a repository clone.
     & pwsh -NoProfile -NonInteractive -File $scoop bucket rm suzaku
@@ -66,8 +90,6 @@ if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
     if ((Get-Content -Raw "$current/scoop-install.json" | ConvertFrom-Json).url -cne $url) {
         throw 'Scoop did not record the update URL'
     }
-    & pwsh -NoProfile -NonInteractive -File $scoop config last_update ([DateTime]::Now.ToString('o'))
-    if ($LASTEXITCODE) { throw 'Cannot configure isolated Scoop instance' }
     & pwsh -NoProfile -NonInteractive -File $scoop update suzaku
     if ($LASTEXITCODE) { throw 'Public Scoop manifest update check failed' }
     Test-Programs $current
