@@ -554,6 +554,8 @@ enum CacheKey {
     /// Grid / inspector tile of an edited item. Never shares the plain `Tile` key or the on-disk
     /// QOI tile cache (those hold the unedited picture).
     EditedTile(PathBuf, ItemEdit),
+    /// Moodboard tile with Rec.709 luminance grayscale applied off the UI thread.
+    GrayscaleTile(PathBuf, ItemEdit),
 }
 
 /// Split RAM budgets for decoded RGBA buffers so viewing a single 8K full-resolution photo
@@ -871,13 +873,15 @@ pub fn init_disk_tile_cache(dir: PathBuf) {
 
 fn cache_for(key: &CacheKey) -> &'static Mutex<PixelLru> {
     match key {
-        CacheKey::Tile(_) | CacheKey::Variant(_, _) | CacheKey::EditedTile(_, _) => TILE_CACHE
-            .get_or_init(|| {
-                Mutex::new(PixelLru::new(
-                    PIXEL_CACHE_MAX_BYTES,
-                    PIXEL_CACHE_MAX_ENTRIES,
-                ))
-            }),
+        CacheKey::Tile(_)
+        | CacheKey::Variant(_, _)
+        | CacheKey::EditedTile(_, _)
+        | CacheKey::GrayscaleTile(_, _) => TILE_CACHE.get_or_init(|| {
+            Mutex::new(PixelLru::new(
+                PIXEL_CACHE_MAX_BYTES,
+                PIXEL_CACHE_MAX_ENTRIES,
+            ))
+        }),
         CacheKey::File(_) | CacheKey::Edited(_, _) | CacheKey::Compare(..) => FULL_CACHE
             .get_or_init(|| {
                 Mutex::new(PixelLru::new(PIXEL_CACHE_MAX_BYTES, FULL_CACHE_MAX_ENTRIES))
@@ -952,6 +956,7 @@ pub fn invalidate_cached_path(path: &Path) {
                 | CacheKey::Variant(p, _)
                 | CacheKey::Edited(p, _)
                 | CacheKey::EditedTile(p, _)
+                | CacheKey::GrayscaleTile(p, _)
                 | CacheKey::Compare(p, _) => p.as_path() == path,
             })
             .cloned()
@@ -973,6 +978,7 @@ pub fn invalidate_cached_path(path: &Path) {
             | CacheKey::Variant(p, _)
             | CacheKey::Edited(p, _)
             | CacheKey::EditedTile(p, _)
+            | CacheKey::GrayscaleTile(p, _)
             | CacheKey::Compare(p, _) => p.as_path() != path,
         });
     }
@@ -1375,7 +1381,10 @@ fn decode_worker(queue: &DecodeQueue) {
         ACTIVE_DECODE_JOBS.fetch_add(1, Ordering::AcqRel);
         note_decode_activity();
         let _active_guard = ActiveDecodeGuard;
-        let decoded = if let Some(edit) = job.transform {
+        let decoded = if matches!(job.key, CacheKey::GrayscaleTile(..)) {
+            let edit = job.transform.unwrap_or_default();
+            decode_grayscale_tile_to_pixels(&job.path, edit)
+        } else if let Some(edit) = job.transform {
             let _permit = acquire_full_decode_permit();
             if job.tile {
                 decode_edited_tile_to_pixels(&job.path, edit)
@@ -1616,6 +1625,66 @@ pub fn load_edited_tile_async(
     }
 }
 
+/// Non-blocking moodboard tile lookup with optional flip/edit and off-UI-thread Rec.709
+/// grayscale conversion. Grayscale tiles are cached under [`CacheKey::GrayscaleTile`] and
+/// converted on background decode workers so the UI thread never blocks on per-pixel conversion.
+pub fn load_board_tile_async(
+    path: &Path,
+    edit: ItemEdit,
+    grayscale: bool,
+    waker: Option<rune::Waker>,
+) -> Option<Pixels> {
+    if !grayscale {
+        return load_edited_tile_async(path, edit, waker);
+    }
+    let edit = edit.normalized();
+    let key = CacheKey::GrayscaleTile(path.to_path_buf(), edit);
+    match waker {
+        Some(waker) => request_async(key, path, true, Some(edit), waker),
+        None => load_grayscale_tile(path, edit),
+    }
+}
+
+/// Synchronous grayscale tile decode (headless snapshots and tests).
+pub fn load_grayscale_tile(path: &Path, edit: ItemEdit) -> Option<Pixels> {
+    let edit = edit.normalized();
+    let key = CacheKey::GrayscaleTile(path.to_path_buf(), edit);
+    if let Some(pixels) = cache_get(&key) {
+        return Some(pixels);
+    }
+    if backing_off(&key) {
+        return None;
+    }
+    store_decoded(key, decode_grayscale_tile_to_pixels(path, edit))
+}
+
+/// Cache-only lookup of a grayscale tile (never touches disk or queues a decode).
+#[cfg(test)]
+pub fn load_grayscale_tile_cached(path: &Path, edit: ItemEdit) -> Option<Pixels> {
+    cache_get(&CacheKey::GrayscaleTile(
+        path.to_path_buf(),
+        edit.normalized(),
+    ))
+}
+
+/// Whether a background decode job for `path` is currently queued or in flight.
+#[cfg(test)]
+pub fn has_pending_decode_for_path(path: &Path) -> bool {
+    let Some(queue) = DECODE_QUEUE.get() else {
+        return false;
+    };
+    let state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.pending.iter().any(|k| match k {
+        CacheKey::File(p)
+        | CacheKey::Tile(p)
+        | CacheKey::Variant(p, _)
+        | CacheKey::Edited(p, _)
+        | CacheKey::EditedTile(p, _)
+        | CacheKey::GrayscaleTile(p, _)
+        | CacheKey::Compare(p, _) => p.as_path() == path,
+    })
+}
+
 /// Lookup of a matching thumbnail without starting a second decode of the original.
 pub fn load_edited_tile_cached(path: &Path, edit: ItemEdit) -> Option<Pixels> {
     let edit = edit.normalized();
@@ -1761,6 +1830,34 @@ fn decode_edited_tile_to_pixels(path: &Path, edit: ItemEdit) -> (Option<Pixels>,
     let raw = rgba.into_raw();
     let bytes = raw.len();
     (Some(Pixels::from_rgba(w, h, raw)), bytes)
+}
+
+fn rgba_to_grayscale_rec709(pixels: &Pixels) -> (Option<Pixels>, usize) {
+    match crate::viewer::edit::convert_pixels_rec709(pixels, usize::MAX, || false) {
+        Some((gray, bytes)) => (Some(gray), bytes),
+        None => (None, 0),
+    }
+}
+
+fn decode_grayscale_tile_to_pixels(path: &Path, edit: ItemEdit) -> (Option<Pixels>, usize) {
+    let color_key = if edit.is_identity() {
+        CacheKey::Tile(path.to_path_buf())
+    } else {
+        CacheKey::EditedTile(path.to_path_buf(), edit)
+    };
+    if let Some(cached) = cache_peek(&color_key) {
+        return rgba_to_grayscale_rec709(&cached);
+    }
+    let (decoded, _) = if edit.is_identity() {
+        decode_tile_to_pixels(path)
+    } else {
+        let _permit = acquire_full_decode_permit();
+        decode_edited_tile_to_pixels(path, edit)
+    };
+    match decoded {
+        Some(pixels) => rgba_to_grayscale_rec709(&pixels),
+        None => (None, 0),
+    }
 }
 
 /// Non-blocking cache-only lookup for a precomputed histogram (never touches disk on UI thread).

@@ -1045,6 +1045,9 @@ impl DesktopState {
                     | crate::dialogs::Dialog::AddTag
                     | crate::dialogs::Dialog::Export
                     | crate::dialogs::Dialog::Originals
+                    | crate::dialogs::Dialog::CreateBoard
+                    | crate::dialogs::Dialog::RenameBoard
+                    | crate::dialogs::Dialog::DeleteBoard
             )
         ) {
             self.close_dialog();

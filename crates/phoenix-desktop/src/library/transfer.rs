@@ -261,6 +261,13 @@ struct PreparedImport {
     copy: Option<ImportCopy>,
 }
 
+struct PreparedEaglepackItem<'a> {
+    pack_item: &'a phoenix_eagle::eaglepack::ExtractedPackItem,
+    hash: [u8; 32],
+    mapped_folders: Vec<FolderId>,
+    staged_copy: Option<ImportCopy>,
+}
+
 fn verify_watched_batch(
     job: &WatchBatch,
     root: &Path,
@@ -872,54 +879,10 @@ impl LiveLibrary {
         // Batch-query existing tag IDs (ASCII NOCASE matching `find_or_insert_tag_preserving_group`)
         // in one read-only query per batch. Missing tags are inserted lazily inside each item's
         // savepoint so duplicate-only batches and rolled-back savepoints never leak orphan tags.
-        let mut batch_tag_ids: std::collections::HashMap<String, phoenix_core::TagId> =
-            std::collections::HashMap::with_capacity(needed_tags.len());
-        if !needed_tags.is_empty() {
-            let tags_json = serde_json::to_string(&needed_tags).map_err(storage_err)?;
-            let mut stmt = tx
-                .prepare_cached(
-                    "SELECT id, name FROM tags
-                     WHERE name COLLATE NOCASE IN (SELECT value FROM json_each(?1))
-                     ORDER BY id ASC",
-                )
-                .map_err(storage_err)?;
-            let rows = stmt
-                .query_map([tags_json], |row| {
-                    Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(storage_err)?;
-            for row in rows {
-                let (id, name) = row.map_err(storage_err)?;
-                batch_tag_ids
-                    .entry(name.to_ascii_lowercase())
-                    .or_insert(phoenix_core::TagId(id));
-            }
-        }
+        let mut batch_tag_ids = Self::preload_batch_tag_ids(&tx, &needed_tags)?;
 
         // Batch-query folder existence and next item position in one query per batch.
-        let mut folder_next_pos: std::collections::HashMap<FolderId, i64> =
-            std::collections::HashMap::with_capacity(needed_folder_ids.len());
-        if !needed_folder_ids.is_empty() {
-            let folders_json = serde_json::to_string(&needed_folder_ids).map_err(storage_err)?;
-            let mut stmt = tx
-                .prepare_cached(
-                    "SELECT f.id, COALESCE(MAX(if_.position), -1) + 1
-                     FROM folders f
-                     LEFT JOIN item_folders if_ ON if_.folder_id = f.id
-                     WHERE f.id IN (SELECT value FROM json_each(?1))
-                     GROUP BY f.id",
-                )
-                .map_err(storage_err)?;
-            let rows = stmt
-                .query_map([folders_json], |row| {
-                    Ok((FolderId(row.get::<_, u32>(0)?), row.get::<_, i64>(1)?))
-                })
-                .map_err(storage_err)?;
-            for row in rows {
-                let (fid, next_pos) = row.map_err(storage_err)?;
-                folder_next_pos.insert(fid, next_pos);
-            }
-        }
+        let mut folder_next_pos = Self::preload_folder_next_positions(&tx, &needed_folder_ids)?;
 
         let stamp = phoenix_db::items::next_item_stamp(&tx, now_ms())?;
         let mut results = Vec::with_capacity(batch.len());
@@ -1027,6 +990,68 @@ impl LiveLibrary {
             }
         }
         Ok(results)
+    }
+
+    fn preload_batch_tag_ids(
+        tx: &rusqlite::Connection,
+        needed_tags: &[String],
+    ) -> phoenix_core::Result<std::collections::HashMap<String, phoenix_core::TagId>> {
+        let mut batch_tag_ids: std::collections::HashMap<String, phoenix_core::TagId> =
+            std::collections::HashMap::with_capacity(needed_tags.len());
+        if needed_tags.is_empty() {
+            return Ok(batch_tag_ids);
+        }
+        let tags_json = serde_json::to_string(needed_tags).map_err(storage_err)?;
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT id, name FROM tags
+                 WHERE name COLLATE NOCASE IN (SELECT value FROM json_each(?1))
+                 ORDER BY id ASC",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([tags_json], |row| {
+                Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(storage_err)?;
+        for row in rows {
+            let (id, name) = row.map_err(storage_err)?;
+            batch_tag_ids
+                .entry(name.to_ascii_lowercase())
+                .or_insert(phoenix_core::TagId(id));
+        }
+        Ok(batch_tag_ids)
+    }
+
+    fn preload_folder_next_positions(
+        tx: &rusqlite::Connection,
+        needed_folder_ids: &[u32],
+    ) -> phoenix_core::Result<std::collections::HashMap<FolderId, i64>> {
+        let mut folder_next_pos: std::collections::HashMap<FolderId, i64> =
+            std::collections::HashMap::with_capacity(needed_folder_ids.len());
+        if needed_folder_ids.is_empty() {
+            return Ok(folder_next_pos);
+        }
+        let folders_json = serde_json::to_string(needed_folder_ids).map_err(storage_err)?;
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT f.id, COALESCE(MAX(if_.position), -1) + 1
+                 FROM folders f
+                 LEFT JOIN item_folders if_ ON if_.folder_id = f.id
+                 WHERE f.id IN (SELECT value FROM json_each(?1))
+                 GROUP BY f.id",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([folders_json], |row| {
+                Ok((FolderId(row.get::<_, u32>(0)?), row.get::<_, i64>(1)?))
+            })
+            .map_err(storage_err)?;
+        for row in rows {
+            let (fid, next_pos) = row.map_err(storage_err)?;
+            folder_next_pos.insert(fid, next_pos);
+        }
+        Ok(folder_next_pos)
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -2228,36 +2253,184 @@ impl LiveLibrary {
         let extracted = phoenix_eagle::eaglepack::extract_eaglepack(archive_path)?;
         let mut report = ImportReport::default();
 
-        // 1. Reconstruct the preserved folder hierarchy under `target_folder` (or root).
+        // 1. Reconstruct the preserved folder hierarchy (including descriptions) and any tag
+        // groups in a single batched write transaction instead of per-folder commits.
         let mut folder_map: std::collections::HashMap<String, FolderId> =
             std::collections::HashMap::new();
-        let mut reported_folders: std::collections::HashSet<FolderId> =
-            std::collections::HashSet::new();
-        self.restore_eaglepack_folders(
+        let mut tag_to_group_id: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
+        self.restore_eaglepack_folders_and_tag_groups(
             &extracted.folders,
+            &extracted.tags_groups,
             target_folder,
             &mut folder_map,
-            &mut reported_folders,
+            &mut tag_to_group_id,
             &mut report,
         )?;
 
-        // 2. Ensure any tag groups carried by the archive exist (without clobbering existing ones).
-        let mut tag_to_group_id: std::collections::HashMap<String, u32> =
-            std::collections::HashMap::new();
-        if !extracted.tags_groups.is_empty() {
-            let mut db = self.lock_writer_ready()?;
-            let (tx, _pre_dv) = self.begin_write(db.conn_mut())?;
-            for group in &extracted.tags_groups {
+        // 2. Stage and commit extracted items in amortized SQLite batches (up to `IMPORT_BATCH`
+        // items / `IMPORT_BATCH_BYTES` staged payload per transaction), matching regular imports.
+        let total = extracted.items.len();
+        let mut done = 0usize;
+        let mut items = extracted.items.iter().peekable();
+        let mut cover_folders_dirty: Vec<FolderId> = Vec::new();
+
+        while items.peek().is_some() {
+            let mut batch: Vec<(
+                &phoenix_eagle::eaglepack::ExtractedPackItem,
+                Result<PreparedEaglepackItem<'_>, String>,
+            )> = Vec::with_capacity(IMPORT_BATCH);
+            let mut staged_hashes: std::collections::HashSet<[u8; 32]> =
+                std::collections::HashSet::new();
+            let mut staged_bytes = 0u64;
+
+            while batch.len() < IMPORT_BATCH {
+                let Some(&pack_item) = items.peek() else {
+                    break;
+                };
+                let src_path = &pack_item.original_path;
+                if staged_bytes != 0
+                    && std::fs::symlink_metadata(src_path)
+                        .is_ok_and(|m| m.len() > IMPORT_BATCH_BYTES.saturating_sub(staged_bytes))
+                {
+                    break;
+                }
+
+                let prepared = self.prepare_eaglepack_item(
+                    pack_item,
+                    &folder_map,
+                    target_folder,
+                    &staged_hashes,
+                );
+                // Flush the batch before a second copy of a pending hash so duplicate detection
+                // runs against committed rows (and if the first item fails, the second can import).
+                if matches!(&prepared, Ok(item) if staged_hashes.contains(&item.hash)) {
+                    break;
+                }
+                if let Ok(item) = &prepared
+                    && let Some(copy) = &item.staged_copy
+                {
+                    staged_hashes.insert(item.hash);
+                    staged_bytes = staged_bytes.saturating_add(copy.size);
+                }
+                let pack_item = items.next().expect("peeked pack item");
+                batch.push((pack_item, prepared));
+                if staged_bytes >= IMPORT_BATCH_BYTES {
+                    break;
+                }
+            }
+
+            let results = self
+                .commit_eaglepack_batch(&batch, &tag_to_group_id)
+                .unwrap_or_else(|err| {
+                    batch
+                        .iter()
+                        .map(|(_, prepared)| match prepared {
+                            Err(reason) => Err(reason.clone()),
+                            Ok(_) => Err(err.to_string()),
+                        })
+                        .collect()
+                });
+
+            for ((pack_item, prepared), commit_res) in batch.into_iter().zip(results) {
+                let (staged_copy, mapped_folders) = match prepared {
+                    Ok(item) => (item.staged_copy, item.mapped_folders),
+                    Err(_) => (None, Vec::new()),
+                };
+                match commit_res {
+                    Ok((ImportOutcome::New(id), had_tags)) => {
+                        report.imported.push(id);
+                        report.new_files.push((archive_path.to_path_buf(), id));
+                        if had_tags {
+                            report.auto_filed_tags = true;
+                        }
+                        for &fid in &mapped_folders {
+                            if !report.auto_filed_folders.contains(&fid) {
+                                report.auto_filed_folders.push(fid);
+                            }
+                            if !cover_folders_dirty.contains(&fid) {
+                                cover_folders_dirty.push(fid);
+                            }
+                        }
+                    }
+                    Ok((ImportOutcome::Duplicate(id), _)) => {
+                        if let Some(copy) = staged_copy {
+                            let _ = std::fs::remove_dir_all(copy.info_dir);
+                        }
+                        report.duplicates.push(id);
+                        report
+                            .duplicate_files
+                            .push((archive_path.to_path_buf(), id));
+                        for &fid in &mapped_folders {
+                            if !cover_folders_dirty.contains(&fid) {
+                                cover_folders_dirty.push(fid);
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        if let Some(copy) = staged_copy {
+                            let _ = std::fs::remove_dir_all(copy.info_dir);
+                        }
+                        report
+                            .failed
+                            .push((pack_item.original_path.clone(), reason));
+                    }
+                }
+            }
+
+            while done < total - items.len() {
+                done += 1;
+                progress(done, total);
+            }
+        }
+
+        if !cover_folders_dirty.is_empty() {
+            self.invalidate_folder_covers(&cover_folders_dirty);
+        }
+        Ok(report)
+    }
+
+    fn restore_eaglepack_folders_and_tag_groups(
+        &self,
+        nodes: &[phoenix_eagle::root_meta::EagleFolderNode],
+        tags_groups: &[phoenix_eagle::root_meta::EagleTagGroupNode],
+        target_folder: Option<FolderId>,
+        folder_map: &mut std::collections::HashMap<String, FolderId>,
+        tag_to_group_id: &mut std::collections::HashMap<String, u32>,
+        report: &mut ImportReport,
+    ) -> phoenix_core::Result<()> {
+        if nodes.is_empty() && tags_groups.is_empty() {
+            return Ok(());
+        }
+        let mut reported: std::collections::HashSet<FolderId> = std::collections::HashSet::new();
+        let mut created_folders: Vec<phoenix_core::Folder> = Vec::new();
+        let mut db = self.lock_writer_ready()?;
+        let (tx, _pre_dv) = self.begin_write(db.conn_mut())?;
+        Self::restore_eaglepack_folders_in_tx(
+            &tx,
+            nodes,
+            target_folder,
+            folder_map,
+            &mut reported,
+            &mut created_folders,
+            report,
+        )?;
+        if !tags_groups.is_empty() {
+            let mut lookup_group = tx
+                .prepare_cached("SELECT id FROM tag_groups WHERE name = ?1 COLLATE NOCASE")
+                .map_err(storage_err)?;
+            let mut insert_group = tx
+                .prepare_cached(
+                    "INSERT INTO tag_groups (name, color_hex, collapsed_by_default) VALUES (?1, ?2, 0)",
+                )
+                .map_err(storage_err)?;
+            for group in tags_groups {
                 let gname = group.name.trim();
                 if gname.is_empty() {
                     continue;
                 }
-                let gid: i64 = match tx
-                    .query_row(
-                        "SELECT id FROM tag_groups WHERE name = ?1 COLLATE NOCASE",
-                        [gname],
-                        |r| r.get(0),
-                    )
+                let gid: i64 = match lookup_group
+                    .query_row([gname], |r| r.get(0))
                     .optional()
                     .map_err(storage_err)?
                 {
@@ -2270,11 +2443,9 @@ impl LiveLibrary {
                             .unwrap_or_else(|| {
                                 phoenix_db::manage::DEFAULT_TAG_GROUP_COLOR.to_string()
                             });
-                        tx.execute(
-                            "INSERT INTO tag_groups (name, color_hex, collapsed_by_default) VALUES (?1, ?2, 0)",
-                            params![gname, color],
-                        )
-                        .map_err(storage_err)?;
+                        insert_group
+                            .execute(params![gname, color])
+                            .map_err(storage_err)?;
                         tx.last_insert_rowid()
                     }
                 };
@@ -2284,140 +2455,25 @@ impl LiveLibrary {
                     }
                 }
             }
-            tx.commit().map_err(storage_err)?;
+            drop(lookup_group);
+            drop(insert_group);
             report.auto_filed_tags = true;
         }
-
-        // 3. Import each extracted item with full metadata, tags, comments, and folders.
-        let total = extracted.items.len();
-        for (idx, pack_item) in extracted.items.iter().enumerate() {
-            let src_path = &pack_item.original_path;
-            let meta = match std::fs::symlink_metadata(src_path) {
-                Ok(m) if m.is_file() && m.len() > 0 => m,
-                Ok(_) => {
-                    report
-                        .failed
-                        .push((src_path.clone(), "archive item payload is empty".into()));
-                    progress(idx + 1, total);
-                    continue;
-                }
-                Err(e) => {
-                    report
-                        .failed
-                        .push((src_path.clone(), format!("cannot read payload: {e}")));
-                    progress(idx + 1, total);
-                    continue;
-                }
-            };
-            let hash = match phoenix_media::hash::blake3_file(src_path) {
-                Ok(h) => h,
-                Err(e) => {
-                    report
-                        .failed
-                        .push((src_path.clone(), format!("cannot hash payload: {e}")));
-                    progress(idx + 1, total);
-                    continue;
-                }
-            };
-
-            let mapped_folders: Vec<FolderId> = {
-                let mut fids: Vec<FolderId> = pack_item
-                    .metadata
-                    .folders
-                    .iter()
-                    .filter_map(|eid| folder_map.get(eid).copied())
-                    .collect();
-                fids.sort_by_key(|f| f.0);
-                fids.dedup();
-                if fids.is_empty()
-                    && let Some(tf) = target_folder
-                {
-                    fids.push(tf);
-                }
-                fids
-            };
-
-            let staged_copy = match Self::find_by_hash(self.aux().conn(), &hash) {
-                Ok(Some(_)) => None,
-                Ok(None) => match self.stage_import(src_path, meta.len(), hash) {
-                    Ok(copy) => {
-                        // Preserve archived thumbnail sidecar when staging didn't generate one.
-                        if let Some(thumb_src) = &pack_item.thumbnail_path
-                            && let Some(thumb_ext) = archive_thumbnail_ext(thumb_src)
-                        {
-                            let dest_thumb = copy
-                                .info_dir
-                                .join(format!("{}_thumbnail.{thumb_ext}", copy.stem));
-                            if !dest_thumb.exists() {
-                                let _ = std::fs::copy(thumb_src, &dest_thumb);
-                            }
-                        }
-                        Some(copy)
-                    }
-                    Err(e) => {
-                        report.failed.push((src_path.clone(), e));
-                        progress(idx + 1, total);
-                        continue;
-                    }
-                },
-                Err(e) => {
-                    report.failed.push((src_path.clone(), e));
-                    progress(idx + 1, total);
-                    continue;
-                }
-            };
-
-            let commit_res = self.commit_eaglepack_item(
-                pack_item,
-                staged_copy.as_ref(),
-                &hash,
-                &mapped_folders,
-                &tag_to_group_id,
-            );
-            match commit_res {
-                Ok((ImportOutcome::New(id), had_tags)) => {
-                    report.imported.push(id);
-                    report.new_files.push((archive_path.to_path_buf(), id));
-                    if had_tags {
-                        report.auto_filed_tags = true;
-                    }
-                    for &fid in &mapped_folders {
-                        if !report.auto_filed_folders.contains(&fid) {
-                            report.auto_filed_folders.push(fid);
-                        }
-                    }
-                }
-                Ok((ImportOutcome::Duplicate(id), _)) => {
-                    if let Some(copy) = staged_copy {
-                        let _ = std::fs::remove_dir_all(copy.info_dir);
-                    }
-                    report.duplicates.push(id);
-                    report
-                        .duplicate_files
-                        .push((archive_path.to_path_buf(), id));
-                }
-                Err(e) => {
-                    if let Some(copy) = staged_copy {
-                        let _ = std::fs::remove_dir_all(copy.info_dir);
-                    }
-                    report.failed.push((src_path.clone(), e.to_string()));
-                }
-            }
-            progress(idx + 1, total);
+        tx.commit().map_err(storage_err)?;
+        drop(db);
+        for folder in &created_folders {
+            self.remember_folder(folder);
         }
-
-        if !report.auto_filed_folders.is_empty() {
-            self.invalidate_folder_covers(&report.auto_filed_folders);
-        }
-        Ok(report)
+        Ok(())
     }
 
-    fn restore_eaglepack_folders(
-        &self,
+    fn restore_eaglepack_folders_in_tx(
+        tx: &rusqlite::Connection,
         nodes: &[phoenix_eagle::root_meta::EagleFolderNode],
         parent: Option<FolderId>,
         folder_map: &mut std::collections::HashMap<String, FolderId>,
         reported: &mut std::collections::HashSet<FolderId>,
+        created_folders: &mut Vec<phoenix_core::Folder>,
         report: &mut ImportReport,
     ) -> phoenix_core::Result<()> {
         for node in nodes {
@@ -2425,7 +2481,15 @@ impl LiveLibrary {
             if name.is_empty() {
                 continue;
             }
-            let (fid, created) = self.find_or_create_folder(name, parent)?;
+            let (fid, created) =
+                if let Some(existing_id) = Self::existing_sibling(tx, name, parent)? {
+                    (FolderId(existing_id), false)
+                } else {
+                    let folder = Self::insert_folder(tx, name, parent)?;
+                    let id = folder.id;
+                    created_folders.push(folder);
+                    (id, true)
+                };
             if !node.id.is_empty() {
                 folder_map.insert(node.id.clone(), fid);
             }
@@ -2437,20 +2501,21 @@ impl LiveLibrary {
                 }
             }
             if !node.description.trim().is_empty() {
-                let mut db = self.lock_writer_ready()?;
-                let (tx, _pre_dv) = self.begin_write(db.conn_mut())?;
-                let _ = tx.execute(
-                    "UPDATE folders SET description = COALESCE(description, ?1) WHERE id = ?2",
-                    params![node.description.trim(), fid.0],
-                );
-                tx.commit().map_err(storage_err)?;
+                let mut desc_stmt = tx
+                    .prepare_cached(
+                        "UPDATE folders SET description = COALESCE(description, ?1) WHERE id = ?2",
+                    )
+                    .map_err(storage_err)?;
+                let _ = desc_stmt.execute(params![node.description.trim(), fid.0]);
             }
             if !node.children.is_empty() {
-                self.restore_eaglepack_folders(
+                Self::restore_eaglepack_folders_in_tx(
+                    tx,
                     &node.children,
                     Some(fid),
                     folder_map,
                     reported,
+                    created_folders,
                     report,
                 )?;
             }
@@ -2458,58 +2523,248 @@ impl LiveLibrary {
         Ok(())
     }
 
-    fn commit_eaglepack_item(
+    fn prepare_eaglepack_item<'a>(
         &self,
-        pack_item: &phoenix_eagle::eaglepack::ExtractedPackItem,
-        staged_copy: Option<&ImportCopy>,
-        hash: &[u8; 32],
-        mapped_folders: &[FolderId],
+        pack_item: &'a phoenix_eagle::eaglepack::ExtractedPackItem,
+        folder_map: &std::collections::HashMap<String, FolderId>,
+        target_folder: Option<FolderId>,
+        staged_hashes: &std::collections::HashSet<[u8; 32]>,
+    ) -> Result<PreparedEaglepackItem<'a>, String> {
+        let src_path = &pack_item.original_path;
+        let meta = match std::fs::symlink_metadata(src_path) {
+            Ok(m) if m.is_file() && m.len() > 0 => m,
+            Ok(_) => return Err("archive item payload is empty".into()),
+            Err(e) => return Err(format!("cannot read payload: {e}")),
+        };
+        let hash = phoenix_media::hash::blake3_file(src_path)
+            .map_err(|e| format!("cannot hash payload: {e}"))?;
+
+        let mut mapped_folders: Vec<FolderId> = pack_item
+            .metadata
+            .folders
+            .iter()
+            .filter_map(|eid| folder_map.get(eid).copied())
+            .collect();
+        mapped_folders.sort_by_key(|f| f.0);
+        mapped_folders.dedup();
+        if mapped_folders.is_empty()
+            && let Some(tf) = target_folder
+        {
+            mapped_folders.push(tf);
+        }
+
+        let staged_copy = if staged_hashes.contains(&hash)
+            || Self::find_by_hash(self.aux().conn(), &hash)?.is_some()
+        {
+            None
+        } else {
+            let copy = self.stage_import(src_path, meta.len(), hash)?;
+            // Preserve archived thumbnail sidecar when staging didn't generate one.
+            if let Some(thumb_src) = &pack_item.thumbnail_path
+                && let Some(thumb_ext) = archive_thumbnail_ext(thumb_src)
+            {
+                let dest_thumb = copy
+                    .info_dir
+                    .join(format!("{}_thumbnail.{thumb_ext}", copy.stem));
+                if !dest_thumb.exists() {
+                    let _ = std::fs::copy(thumb_src, &dest_thumb);
+                }
+            }
+            Some(copy)
+        };
+
+        Ok(PreparedEaglepackItem {
+            pack_item,
+            hash,
+            mapped_folders,
+            staged_copy,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn commit_eaglepack_batch(
+        &self,
+        batch: &[(
+            &phoenix_eagle::eaglepack::ExtractedPackItem,
+            Result<PreparedEaglepackItem<'_>, String>,
+        )],
         tag_to_group_id: &std::collections::HashMap<String, u32>,
-    ) -> phoenix_core::Result<(ImportOutcome, bool)> {
+    ) -> phoenix_core::Result<Vec<Result<(ImportOutcome, bool), String>>> {
+        if !batch.iter().any(|(_, item)| item.is_ok()) {
+            return Ok(batch
+                .iter()
+                .map(|(_, item)| Err(item.as_ref().err().cloned().unwrap_or_default()))
+                .collect());
+        }
+
+        let mut needed_tags: Vec<String> = Vec::new();
+        let mut needed_tags_seen: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut needed_folder_ids: Vec<u32> = Vec::new();
+        let mut needed_folders_seen: std::collections::HashSet<u32> =
+            std::collections::HashSet::new();
+
+        for (_, prepared) in batch {
+            let Ok(item) = prepared else { continue };
+            for &fid in &item.mapped_folders {
+                if needed_folders_seen.insert(fid.0) {
+                    needed_folder_ids.push(fid.0);
+                }
+            }
+            for raw_tag in &item.pack_item.metadata.tags {
+                let tname = raw_tag.trim();
+                if tname.is_empty() {
+                    continue;
+                }
+                let key = tname.to_ascii_lowercase();
+                if needed_tags_seen.insert(key) {
+                    needed_tags.push(tname.to_string());
+                }
+            }
+        }
+
         let mut db = self.lock_writer_ready()?;
-        let (tx, pre_dv) = self.begin_write(db.conn_mut())?;
+        let (mut tx, pre_dv) = self.begin_write(db.conn_mut())?;
+        let mut batch_tag_ids = Self::preload_batch_tag_ids(&tx, &needed_tags)?;
+        let mut folder_next_pos = Self::preload_folder_next_positions(&tx, &needed_folder_ids)?;
+        let mut tag_group_applied: std::collections::HashSet<phoenix_core::TagId> =
+            std::collections::HashSet::new();
         let stamp = phoenix_db::items::next_item_stamp(&tx, now_ms())?;
 
-        if let Some(existing) = Self::find_by_hash(&tx, hash).map_err(storage_err)? {
-            for &folder in mapped_folders {
-                let pos: i64 = tx
+        let mut results = Vec::with_capacity(batch.len());
+        let mut filed: Vec<(ItemId, FolderId)> = Vec::new();
+        let mut inserted = false;
+
+        for (_, prepared) in batch {
+            let item = match prepared {
+                Ok(item) => item,
+                Err(reason) => {
+                    results.push(Err(reason.clone()));
+                    continue;
+                }
+            };
+            let sp = tx.savepoint().map_err(storage_err)?;
+            let mut pos_delta: Vec<(FolderId, i64)> = Vec::new();
+            let mut tag_delta: Vec<String> = Vec::new();
+            let mut group_delta: Vec<phoenix_core::TagId> = Vec::new();
+            match Self::write_eaglepack_item(
+                &sp,
+                item,
+                stamp,
+                tag_to_group_id,
+                &mut batch_tag_ids,
+                &mut tag_delta,
+                &mut tag_group_applied,
+                &mut group_delta,
+                &mut folder_next_pos,
+                &mut pos_delta,
+            ) {
+                Ok((outcome, had_tags)) => {
+                    sp.commit().map_err(storage_err)?;
+                    let id = match outcome {
+                        ImportOutcome::New(id) => {
+                            inserted = true;
+                            id
+                        }
+                        ImportOutcome::Duplicate(id) => id,
+                    };
+                    for &fid in &item.mapped_folders {
+                        filed.push((id, fid));
+                    }
+                    results.push(Ok((outcome, had_tags)));
+                }
+                Err(err) => {
+                    sp.finish().map_err(storage_err)?;
+                    for (fid, prev) in pos_delta.into_iter().rev() {
+                        folder_next_pos.insert(fid, prev);
+                    }
+                    for tag_key in tag_delta {
+                        batch_tag_ids.remove(&tag_key);
+                    }
+                    for tid in group_delta {
+                        tag_group_applied.remove(&tid);
+                    }
+                    results.push(Err(err.to_string()));
+                }
+            }
+        }
+
+        tx.commit().map_err(storage_err)?;
+        drop(db);
+        if !filed.is_empty() && !inserted {
+            self.with_catalog_mut(pre_dv, |cat| {
+                for &(id, folder) in &filed {
+                    cat.add_to_folder(&[id], folder);
+                }
+                cat.touch_modified(&filed.iter().map(|&(id, _)| id).collect::<Vec<_>>(), stamp);
+            });
+        }
+        Ok(results)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_eaglepack_item(
+        tx: &rusqlite::Connection,
+        item: &PreparedEaglepackItem<'_>,
+        stamp: i64,
+        tag_to_group_id: &std::collections::HashMap<String, u32>,
+        batch_tag_ids: &mut std::collections::HashMap<String, phoenix_core::TagId>,
+        tag_delta: &mut Vec<String>,
+        tag_group_applied: &mut std::collections::HashSet<phoenix_core::TagId>,
+        group_delta: &mut Vec<phoenix_core::TagId>,
+        folder_next_pos: &mut std::collections::HashMap<FolderId, i64>,
+        pos_delta: &mut Vec<(FolderId, i64)>,
+    ) -> phoenix_core::Result<(ImportOutcome, bool)> {
+        let mut insert_item_folder = |item_id: u32, folder: FolderId| -> phoenix_core::Result<()> {
+            let pos = if let Some(&next) = folder_next_pos.get(&folder) {
+                next
+            } else {
+                let next: i64 = tx
                     .query_row(
                         "SELECT COALESCE(MAX(position), -1) + 1 FROM item_folders WHERE folder_id = ?1",
                         [folder.0],
                         |r| r.get(0),
                     )
                     .map_err(storage_err)?;
-                tx.execute(
+                folder_next_pos.insert(folder, next);
+                next
+            };
+            let mut stmt = tx
+                .prepare_cached(
                     "INSERT INTO item_folders (item_id, folder_id, position) VALUES (?1, ?2, ?3)
                      ON CONFLICT(item_id, folder_id) DO NOTHING",
-                    params![existing.0, folder.0, pos],
                 )
                 .map_err(storage_err)?;
-            }
-            if !mapped_folders.is_empty() {
-                tx.execute(
-                    "UPDATE items SET modified_at_ms = ?1 WHERE id = ?2",
-                    params![stamp, existing.0],
-                )
+            let changed = stmt
+                .execute(params![item_id, folder.0, pos])
                 .map_err(storage_err)?;
+            if changed > 0 {
+                pos_delta.push((folder, pos));
+                folder_next_pos.insert(folder, pos + 1);
             }
-            tx.commit().map_err(storage_err)?;
-            drop(db);
-            if !mapped_folders.is_empty() {
-                self.with_catalog_mut(pre_dv, |cat| {
-                    for &folder in mapped_folders {
-                        cat.add_to_folder(&[existing], folder);
-                    }
-                    cat.touch_modified(&[existing], stamp);
-                });
+            Ok(())
+        };
+
+        if let Some(existing) = Self::find_by_hash(tx, &item.hash).map_err(storage_err)? {
+            for &folder in &item.mapped_folders {
+                insert_item_folder(existing.0, folder)?;
+            }
+            if !item.mapped_folders.is_empty() {
+                let mut stmt = tx
+                    .prepare_cached("UPDATE items SET modified_at_ms = ?1 WHERE id = ?2")
+                    .map_err(storage_err)?;
+                stmt.execute(params![stamp, existing.0])
+                    .map_err(storage_err)?;
             }
             return Ok((ImportOutcome::Duplicate(existing), false));
         }
 
-        let copy =
-            staged_copy.ok_or_else(|| storage_err("duplicate disappeared; retry the import"))?;
-        let meta = &pack_item.metadata;
-        let id = phoenix_db::items::next_free_item_id_in_tx(&tx)?;
+        let copy = item
+            .staged_copy
+            .as_ref()
+            .ok_or_else(|| storage_err("duplicate disappeared; retry the import"))?;
+        let meta = &item.pack_item.metadata;
+        let id = phoenix_db::items::next_free_item_id_in_tx(tx)?;
 
         let display_name = if meta.name.trim().is_empty() {
             copy.stem.as_str()
@@ -2552,12 +2807,16 @@ impl LiveLibrary {
             None => (None, Vec::new()),
         };
 
-        tx.execute(
-            "INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, width, height,
-                                created_at_ms, modified_at_ms, rating, url, annotation,
-                                blake3_hash, duration_ms, phash, eagle_extra_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-            params![
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, width, height,
+                                        created_at_ms, modified_at_ms, rating, url, annotation,
+                                        blake3_hash, duration_ms, phash, eagle_extra_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                )
+                .map_err(storage_err)?;
+            stmt.execute(params![
                 id,
                 &copy.eagle_id,
                 display_name,
@@ -2571,13 +2830,13 @@ impl LiveLibrary {
                 rating,
                 url,
                 annotation,
-                hash.as_slice(),
+                item.hash.as_slice(),
                 duration_ms,
                 phash,
                 clean_extra_json,
-            ],
-        )
-        .map_err(storage_err)?;
+            ])
+            .map_err(storage_err)?;
+        }
 
         // Palettes: prefer probed swatches; fall back to archived metadata palettes.
         let probed_palettes: &[ColorSwatch] =
@@ -2610,73 +2869,84 @@ impl LiveLibrary {
         } else {
             probed_palettes
         };
-        for (rank, swatch) in palettes.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO item_palettes (item_id, rank, r, g, b, ratio, oklab_bin)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    id,
-                    rank as i64,
-                    swatch.r,
-                    swatch.g,
-                    swatch.b,
-                    f64::from(swatch.ratio),
-                    swatch.oklab_bin
-                ],
-            )
-            .map_err(storage_err)?;
+        if !palettes.is_empty() {
+            let mut pal_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO item_palettes (item_id, rank, r, g, b, ratio, oklab_bin)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(storage_err)?;
+            for (rank, swatch) in palettes.iter().enumerate() {
+                pal_stmt
+                    .execute(params![
+                        id,
+                        rank as i64,
+                        swatch.r,
+                        swatch.g,
+                        swatch.b,
+                        f64::from(swatch.ratio),
+                        swatch.oklab_bin
+                    ])
+                    .map_err(storage_err)?;
+            }
         }
 
         // Folders
-        for &folder in mapped_folders {
-            let pos: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(MAX(position), -1) + 1 FROM item_folders WHERE folder_id = ?1",
-                    [folder.0],
-                    |r| r.get(0),
-                )
-                .map_err(storage_err)?;
-            tx.execute(
-                "INSERT INTO item_folders (item_id, folder_id, position) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(item_id, folder_id) DO NOTHING",
-                params![id, folder.0, pos],
-            )
-            .map_err(storage_err)?;
+        for &folder in &item.mapped_folders {
+            insert_item_folder(id, folder)?;
         }
 
         // Tags
         let mut had_tags = false;
-        for raw_tag in &meta.tags {
-            let tname = raw_tag.trim();
-            if tname.is_empty() {
-                continue;
+        if !meta.tags.is_empty() {
+            let mut item_tag_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms)
+                     VALUES (?1, ?2, 0, 'eaglepack-import', ?3)
+                     ON CONFLICT(item_id, tag_id) DO NOTHING",
+                )
+                .map_err(storage_err)?;
+            let mut group_stmt = tx
+                .prepare_cached("UPDATE tags SET group_id = COALESCE(group_id, ?1) WHERE id = ?2")
+                .map_err(storage_err)?;
+            for raw_tag in &meta.tags {
+                let tname = raw_tag.trim();
+                if tname.is_empty() {
+                    continue;
+                }
+                let key = tname.to_ascii_lowercase();
+                let tag_id = match batch_tag_ids.get(&key) {
+                    Some(&tid) => tid,
+                    None => {
+                        let tid = super::find_or_insert_tag_preserving_group(tx, tname)?;
+                        batch_tag_ids.insert(key.clone(), tid);
+                        tag_delta.push(key);
+                        tid
+                    }
+                };
+                if let Some(&gid) = tag_to_group_id.get(&tag_group_key(tname))
+                    && tag_group_applied.insert(tag_id)
+                {
+                    let _ = group_stmt.execute(params![gid, tag_id.0]);
+                    group_delta.push(tag_id);
+                }
+                item_tag_stmt
+                    .execute(params![id, tag_id.0, stamp])
+                    .map_err(storage_err)?;
+                had_tags = true;
             }
-            let tag_id = super::find_or_insert_tag_preserving_group(&tx, tname)?;
-            if let Some(&gid) = tag_to_group_id.get(&tag_group_key(tname)) {
-                let _ = tx.execute(
-                    "UPDATE tags SET group_id = COALESCE(group_id, ?1) WHERE id = ?2",
-                    params![gid, tag_id.0],
-                );
-            }
-            tx.execute(
-                "INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms)
-                 VALUES (?1, ?2, 0, 'eaglepack-import', ?3)
-                 ON CONFLICT(item_id, tag_id) DO NOTHING",
-                params![id, tag_id.0, stamp],
-            )
-            .map_err(storage_err)?;
-            had_tags = true;
+            drop(item_tag_stmt);
+            drop(group_stmt);
         }
         if had_tags {
-            phoenix_db::tags::rebuild_tags_text(&tx, ItemId(id))?;
+            phoenix_db::tags::rebuild_tags_text(tx, ItemId(id))?;
         }
 
         // Comments
         if !comments.is_empty() {
-            phoenix_db::comments::replace_from_eagle(&tx, ItemId(id), &comments)?;
+            phoenix_db::comments::replace_from_eagle(tx, ItemId(id), &comments)?;
         }
 
-        tx.commit().map_err(storage_err)?;
         Ok((ImportOutcome::New(ItemId(id)), had_tags))
     }
 
@@ -5468,6 +5738,219 @@ mod tests {
                 .unwrap();
             assert_eq!(created_count, 2);
         }
+        drop(lib);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn eaglepack_import_batches_folders_and_items_preserving_hierarchy_tags_metadata_and_order() {
+        let (lib, dir) = seeded_library("eaglepack-batched");
+        let pack = dir.join("multi.eaglepack");
+
+        // Build an archive with nested folders (with descriptions), a tag group, 20 distinct items,
+        // and 1 duplicate item (same payload as item 0, filed into a second folder).
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&pack).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+
+        let pack_json = r##"{
+            "folders": [
+                {
+                    "id": "F_ROOT",
+                    "name": "Worldbuilding",
+                    "description": "Top-level concept pack",
+                    "children": [
+                        {
+                            "id": "F_CHILD_A",
+                            "name": "Environments",
+                            "description": "Exterior matte studies",
+                            "children": []
+                        },
+                        {
+                            "id": "F_CHILD_B",
+                            "name": "Props",
+                            "description": "Hero prop sheets",
+                            "children": []
+                        }
+                    ]
+                }
+            ],
+            "tagsGroups": [
+                {
+                    "id": "TG1",
+                    "name": "Atmosphere",
+                    "color": "#3E63DD",
+                    "tags": ["fog", "golden-hour"]
+                }
+            ]
+        }"##;
+        zip.start_file("pack.json", opts).unwrap();
+        zip.write_all(pack_json.as_bytes()).unwrap();
+
+        let mut png_bytes_0 = Vec::new();
+        for i in 0..20usize {
+            let png_path = dir.join(format!("item_{i:02}.png"));
+            write_png(
+                &png_path,
+                8 + (i % 4) as u32,
+                6 + (i % 3) as u32,
+                (i as u8).wrapping_mul(11).wrapping_add(5),
+            );
+            let bytes = std::fs::read(&png_path).unwrap();
+            if i == 0 {
+                png_bytes_0 = bytes.clone();
+            }
+            let folder_ref = if i % 2 == 0 { "F_CHILD_A" } else { "F_CHILD_B" };
+            let eid = format!("EP{i:03}");
+            let meta_json = format!(
+                r#"{{
+                    "id": "{eid}",
+                    "name": "Study {i:02}",
+                    "ext": "png",
+                    "width": 8,
+                    "height": 6,
+                    "btime": 1700000000000,
+                    "star": {star},
+                    "url": "https://example.com/study/{i}",
+                    "annotation": "Note for study {i}",
+                    "folders": ["{folder_ref}"],
+                    "tags": ["fog", "shared-tag", "item-{i:02}"]
+                }}"#,
+                star = (i % 5) + 1
+            );
+            zip.start_file(format!("images/{eid}.info/metadata.json"), opts)
+                .unwrap();
+            zip.write_all(meta_json.as_bytes()).unwrap();
+            zip.start_file(format!("images/{eid}.info/study_{i:02}.png"), opts)
+                .unwrap();
+            zip.write_all(&bytes).unwrap();
+        }
+        // Item 20 duplicates item 0's payload and files it into F_CHILD_B as well.
+        zip.start_file("images/EPDUP.info/metadata.json", opts)
+            .unwrap();
+        zip.write_all(
+            br#"{
+                "id": "EPDUP",
+                "name": "Duplicate of 00",
+                "ext": "png",
+                "folders": ["F_CHILD_B"],
+                "tags": ["golden-hour"]
+            }"#,
+        )
+        .unwrap();
+        zip.start_file("images/EPDUP.info/dup.png", opts).unwrap();
+        zip.write_all(&png_bytes_0).unwrap();
+        zip.finish().unwrap();
+
+        let before_commits = lib.writer_commits.load(Ordering::SeqCst);
+        let mut progress_steps = Vec::new();
+        let report = lib
+            .import_eaglepack(&pack, None, |done, total| {
+                assert!(
+                    lib.db.try_lock().unwrap().conn().is_autocommit(),
+                    "progress callback must run outside SQLite write lock"
+                );
+                assert_eq!(total, 21);
+                progress_steps.push(done);
+            })
+            .expect("batched eaglepack import");
+        let commits = lib.writer_commits.load(Ordering::SeqCst) - before_commits;
+
+        // 1 commit for folders + descriptions + tag groups, plus 1-2 batched commits for the 21
+        // items (the duplicate flushes its own batch after the matching hash). Previously this
+        // required 3 (folders) + 3 (descriptions) + 1 (tag group) + 21 (items) = 28 commits!
+        assert!(
+            commits <= 4,
+            "expected batched SQLite commits (<= 4), got {commits}"
+        );
+        assert_eq!(progress_steps, (1..=21).collect::<Vec<_>>());
+        assert_eq!(report.imported.len(), 20, "{report:?}");
+        assert_eq!(report.duplicates.len(), 1, "{report:?}");
+        assert_eq!(report.duplicates[0], report.imported[0]);
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(report.folders_created.len(), 3, "{report:?}");
+        assert!(report.auto_filed_tags);
+
+        // Verify folder hierarchy, descriptions, item ordering, tags, tag group, and metadata.
+        let aux = lib.aux();
+        let conn = aux.conn();
+        let (root_id, root_desc): (u32, Option<String>) = conn
+            .query_row(
+                "SELECT id, description FROM folders WHERE name = 'Worldbuilding' AND parent_id IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("root folder");
+        assert_eq!(root_desc.as_deref(), Some("Top-level concept pack"));
+
+        let (child_a, desc_a): (u32, Option<String>) = conn
+            .query_row(
+                "SELECT id, description FROM folders WHERE name = 'Environments' AND parent_id = ?1",
+                [root_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("child A");
+        assert_eq!(desc_a.as_deref(), Some("Exterior matte studies"));
+
+        let (child_b, desc_b): (u32, Option<String>) = conn
+            .query_row(
+                "SELECT id, description FROM folders WHERE name = 'Props' AND parent_id = ?1",
+                [root_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("child B");
+        assert_eq!(desc_b.as_deref(), Some("Hero prop sheets"));
+
+        // Verify sequential folder positions in both child folders (10 in A, 10 + 1 dup = 11 in B).
+        let pos_a: Vec<i64> = conn
+            .prepare("SELECT position FROM item_folders WHERE folder_id = ?1 ORDER BY position ASC")
+            .unwrap()
+            .query_map([child_a], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(pos_a, (0..10).collect::<Vec<i64>>());
+
+        let pos_b: Vec<i64> = conn
+            .prepare("SELECT position FROM item_folders WHERE folder_id = ?1 ORDER BY position ASC")
+            .unwrap()
+            .query_map([child_b], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(pos_b, (0..11).collect::<Vec<i64>>());
+
+        // Verify metadata and tag group linkage on imported items.
+        let (name, rating, url, annotation): (String, u8, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT name, rating, url, annotation FROM items WHERE id = ?1",
+                [report.imported[3].0],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "Study 03");
+        assert_eq!(rating, 4);
+        assert_eq!(url.as_deref(), Some("https://example.com/study/3"));
+        assert_eq!(annotation.as_deref(), Some("Note for study 3"));
+
+        let fog_group: Option<String> = conn
+            .query_row(
+                "SELECT tg.name FROM tags t LEFT JOIN tag_groups tg ON tg.id = t.group_id WHERE t.name = 'fog'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fog_group.as_deref(), Some("Atmosphere"));
+
+        let shared_tag_links: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM item_tags it JOIN tags t ON t.id = it.tag_id WHERE t.name = 'shared-tag'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(shared_tag_links, 20);
+
+        drop(aux);
         drop(lib);
         let _ = std::fs::remove_dir_all(dir);
     }

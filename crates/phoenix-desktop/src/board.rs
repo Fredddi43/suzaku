@@ -27,7 +27,6 @@ use crate::theme::{
     PhoenixTheme, TYPE_BODY_MEDIUM, TYPE_CONTROL_MEDIUM, TYPE_META, TYPE_MICRO, TYPE_MICRO_TABULAR,
     rgba,
 };
-use crate::viewer::edit::to_grayscale_pixels;
 
 /// Debounce window (seconds) before flushing continuous pan/drag/resize mutations to disk.
 const AUTOSAVE_DEBOUNCE_S: f64 = 0.35;
@@ -37,6 +36,9 @@ const DEFAULT_ITEM_HEIGHT: f32 = 280.0;
 const DEFAULT_GRID_GAP: f32 = 28.0;
 /// Viewport fit padding in screen points.
 const FIT_PADDING_PT: f32 = 56.0;
+/// Screen-point prefetch margin around the visible board canvas for viewport culling.
+/// Keeps cards just outside the viewport warm while panning without decoding distant cards.
+const VIEWPORT_CULL_MARGIN_PT: f32 = 160.0;
 /// Corner resize handle hit size in screen points.
 const HANDLE_SIZE: f32 = 12.0;
 
@@ -113,6 +115,10 @@ pub struct BoardUiState {
     pub space_panning: bool,
     /// Sidebar Boards section collapse toggle.
     pub sidebar_collapsed: bool,
+    /// Target moodboard ID for open Rename/Delete moodboard dialogs.
+    pub dialog_board_id: Option<String>,
+    /// Selection items queued for an open New Moodboard naming dialog.
+    pub dialog_board_seed_items: Vec<ItemId>,
     /// Active drag operation on the canvas.
     drag: Option<BoardDrag>,
     /// Monotonic timestamp when a board was last dirtied (flushed after [`AUTOSAVE_DEBOUNCE_S`]).
@@ -147,6 +153,85 @@ pub struct BoardUiState {
 }
 
 // ── Pure Canvas Geometry ───────────────────────────────────────────────────────────────────
+
+/// Axis-aligned rectangle in board world coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorldRect {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+}
+
+impl WorldRect {
+    /// Returns `true` when two axis-aligned world rectangles intersect (inclusive of edges).
+    #[inline]
+    pub fn intersects(self, other: Self) -> bool {
+        self.max_x >= other.min_x
+            && self.min_x <= other.max_x
+            && self.max_y >= other.min_y
+            && self.min_y <= other.max_y
+    }
+}
+
+/// Computes the visible world-space viewport rect expanded by `margin_pt` screen points on each
+/// side so items just outside the visible canvas stay warm during panning while offscreen cards
+/// are culled.
+pub fn visible_world_viewport(
+    vx: f32,
+    vy: f32,
+    zoom: f32,
+    canvas_w: f32,
+    canvas_h: f32,
+    margin_pt: f32,
+) -> WorldRect {
+    let z = if zoom.is_finite() {
+        zoom.clamp(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM)
+    } else {
+        1.0
+    };
+    let margin = margin_pt.max(0.0) / z;
+    let w = canvas_w.max(1.0) / z;
+    let h = canvas_h.max(1.0) / z;
+    WorldRect {
+        min_x: vx - margin,
+        min_y: vy - margin,
+        max_x: vx + w + margin,
+        max_y: vy + h + margin,
+    }
+}
+
+/// Computes the axis-aligned world-space bounding box of `item`, accounting for its center-pivot
+/// rotation so rotated cards never pop out early at viewport edges.
+pub fn board_item_world_bounds(item: &BoardItem) -> WorldRect {
+    if item.rotation_deg.abs() < 1e-4 {
+        return WorldRect {
+            min_x: item.x,
+            min_y: item.y,
+            max_x: item.x + item.width,
+            max_y: item.y + item.height,
+        };
+    }
+    let hw = item.width * 0.5;
+    let hh = item.height * 0.5;
+    let cx = item.x + hw;
+    let cy = item.y + hh;
+    let (sin, cos) = item.rotation_deg.to_radians().sin_cos();
+    let ex = hw * cos.abs() + hh * sin.abs();
+    let ey = hw * sin.abs() + hh * cos.abs();
+    WorldRect {
+        min_x: cx - ex,
+        min_y: cy - ey,
+        max_x: cx + ex,
+        max_y: cy + ey,
+    }
+}
+
+/// Returns `true` when `item` (respecting rotation) overlaps the visible world `viewport`.
+#[inline]
+pub fn board_item_intersects_viewport(item: &BoardItem, viewport: WorldRect) -> bool {
+    board_item_world_bounds(item).intersects(viewport)
+}
 
 /// Converts world `(wx, wy)` to screen-local `(sx, sy)` inside the canvas viewport.
 #[inline]
@@ -865,6 +950,73 @@ impl DesktopState {
         added
     }
 
+    /// Renames a moodboard by id and persists via per-board cross-process locked upsert.
+    /// Returns `false` (keeping the dialog open) when the name is blank, read-only mode is on,
+    /// or saving fails.
+    pub fn rename_board(&mut self, board_id: &str, new_name: &str) -> bool {
+        if self.reject_if_read_only("rename moodboards") {
+            return false;
+        }
+        if self.board.load_failed {
+            self.status_toast =
+                Some("Cannot rename moodboards while boards.json could not be read".to_string());
+            return false;
+        }
+        let sanitized: String = new_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(phoenix_core::board::MAX_BOARD_NAME_CHARS)
+            .collect();
+        if sanitized.is_empty() {
+            self.status_toast = Some("A moodboard needs a name".to_string());
+            return false;
+        }
+        let Some(idx) = self.board.boards.iter().position(|b| b.id == board_id) else {
+            return true;
+        };
+        if self.board.boards[idx].name == sanitized {
+            return true;
+        }
+        let mut updated_board = self.board.boards[idx].clone();
+        let old_name = updated_board.name.clone();
+        updated_board.name = sanitized.clone();
+        updated_board.updated_at_ms = now_epoch_ms();
+
+        if let Some(dir) = self.boards_data_dir() {
+            match upsert_board(&dir, updated_board) {
+                Ok(merged) => self.board.boards = merged,
+                Err(err) => {
+                    self.status_toast = Some(format!("Could not rename moodboard: {err}"));
+                    return false;
+                }
+            }
+        } else {
+            self.board.boards[idx] = updated_board;
+        }
+        self.board.dirty_board_ids.remove(board_id);
+        self.status_toast = Some(format!("Renamed moodboard “{old_name}” to “{sanitized}”"));
+        true
+    }
+
+    /// Returns an error toast and `false` if creating a new moodboard is currently blocked
+    /// (read-only mode, unreadable `boards.json`, or board limit reached).
+    pub(crate) fn can_create_board(&mut self) -> bool {
+        if self.reject_if_read_only("create moodboards") {
+            return false;
+        }
+        if self.board.load_failed {
+            self.status_toast =
+                Some("Cannot save moodboards while boards.json could not be read".to_string());
+            return false;
+        }
+        if self.board.boards.len() >= MAX_BOARDS {
+            self.status_toast = Some(format!("Moodboard limit ({MAX_BOARDS}) reached"));
+            return false;
+        }
+        true
+    }
+
     /// Deletes a moodboard by id (never deletes library items) using cross-process locked delete.
     pub fn delete_board(&mut self, board_id: &str) -> bool {
         if self.reject_if_read_only("delete moodboards") {
@@ -1448,12 +1600,26 @@ pub fn board_canvas_view(
             true
         });
 
+    let (canvas_w, canvas_h) = state.board_viewport_size();
+    let viewport =
+        visible_world_viewport(vx, vy, zoom, canvas_w, canvas_h, VIEWPORT_CULL_MARGIN_PT);
+    let dragged_item_id = match &state.board.drag {
+        Some(BoardDrag::MoveItem { item_id, .. } | BoardDrag::ResizeItem { item_id, .. }) => {
+            Some(item_id.as_str())
+        }
+        _ => None,
+    };
+
     if ordered_indices.is_empty() {
         canvas = canvas.child(empty_board_hint(board, theme));
     } else {
         for idx in ordered_indices {
             let item = &board.items[idx];
             let selected = state.board.selected_item_id.as_deref() == Some(item.id.as_str());
+            let dragged = dragged_item_id == Some(item.id.as_str());
+            if !selected && !dragged && !board_item_intersects_viewport(item, viewport) {
+                continue;
+            }
             canvas = canvas.child(render_board_item(
                 state, item, vx, vy, zoom, selected, theme,
             ));
@@ -1539,19 +1705,14 @@ fn render_board_item(
     let sh = (item.height * zoom).max(8.0);
 
     let meta = state.board.item_meta_cache.get(&item.item_id);
-    // Decode capped tile-sized bitmaps off the UI thread so multi-megapixel board items never
-    // thrash RAM or `GRAYSCALE_CACHE` during smooth 60fps pan/zoom/drag.
+    // Decode capped tile-sized bitmaps (and optional Rec.709 grayscale conversion) off the UI
+    // thread so multi-megapixel board items never stall pan/zoom/drag frames.
     let pixels = meta.and_then(|m| m.media_path.as_ref()).and_then(|path| {
         let edit = ItemEdit {
             flip_h: item.flip_h,
             ..ItemEdit::default()
         };
-        let raw = assets::load_edited_tile_async(path, edit, state.waker.clone())?;
-        if item.grayscale {
-            Some(to_grayscale_pixels(&raw))
-        } else {
-            Some(raw)
-        }
+        assets::load_board_tile_async(path, edit, item.grayscale, state.waker.clone())
     });
 
     let item_id_for_drag = item.id.clone();
@@ -2206,7 +2367,7 @@ fn empty_no_board_view(theme: &PhoenixTheme) -> El {
                 .fill(theme.accent)
                 .on_press(|s: &mut DesktopState| {
                     let ids = s.selection_ids();
-                    s.create_board(None, &ids);
+                    s.open_create_board(ids);
                 })
                 .child(
                     text("New Moodboard")
@@ -2582,6 +2743,8 @@ mod tests {
 
         assert!(rt.state.try_unlock_folder(FolderId(2), "vault-hash"));
         assert_eq!(rt.state.visible_board_item_count(), 2);
+        // Fit all so the unlocked item at (9999, 8888) enters the culled canvas viewport.
+        rt.state.fit_active_board();
         rt.invalidate();
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
@@ -2934,5 +3097,323 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn viewport_culling_handles_visible_offscreen_margin_zoom_pan_and_rotation() {
+        // Canvas 1000x600 at vx=100, vy=50, zoom=2.0 -> visible world is [100..600, 50..350].
+        // Margin 160pt at zoom=2.0 -> 80 world units -> [20..680, -30..430].
+        let vp = visible_world_viewport(100.0, 50.0, 2.0, 1000.0, 600.0, 160.0);
+        assert!((vp.min_x - 20.0).abs() < 1e-3);
+        assert!((vp.min_y - (-30.0)).abs() < 1e-3);
+        assert!((vp.max_x - 680.0).abs() < 1e-3);
+        assert!((vp.max_y - 430.0).abs() < 1e-3);
+
+        // Inside visible rect.
+        let inside = item("in", 200.0, 120.0, 100.0, 100.0, 1);
+        assert!(board_item_intersects_viewport(&inside, vp));
+
+        // Outside strict viewport (600) but within prefetch margin (680).
+        let in_margin = item("margin", 640.0, 120.0, 80.0, 80.0, 2);
+        assert!(board_item_intersects_viewport(&in_margin, vp));
+
+        // Strictly outside margin.
+        let outside = item("out", 700.0, 120.0, 80.0, 80.0, 3);
+        assert!(!board_item_intersects_viewport(&outside, vp));
+
+        // Tall narrow card rotated 90° reaches horizontally into the viewport margin.
+        let mut rotated = item("rot", 695.0, 100.0, 20.0, 120.0, 4);
+        assert!(!board_item_intersects_viewport(&rotated, vp));
+        rotated.rotation_deg = 90.0;
+        // Center is (705, 160); rotated 90°, half-width becomes 60 -> min_x = 645 <= 680.
+        assert!(board_item_intersects_viewport(&rotated, vp));
+
+        // Zooming out to 0.5 expands world viewport to [-220..2420, -270..1570], pulling `outside` in.
+        let zoomed_out = visible_world_viewport(100.0, 50.0, 0.5, 1000.0, 600.0, 160.0);
+        assert!(board_item_intersects_viewport(&outside, zoomed_out));
+
+        // Panning right to vx=650 shifts viewport to [570..1230], dropping `inside` (max_x=300) and
+        // bringing `outside` (700..780) into view.
+        let panned = visible_world_viewport(650.0, 50.0, 2.0, 1000.0, 600.0, 160.0);
+        assert!(!board_item_intersects_viewport(&inside, panned));
+        assert!(board_item_intersects_viewport(&outside, panned));
+    }
+
+    #[test]
+    fn board_canvas_culls_offscreen_cards_and_skips_offscreen_tile_decodes_while_keeping_selected()
+    {
+        use rune::{Env, Runtime};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vis_path = dir.path().join("visible_card.png");
+        let off_path = dir.path().join("offscreen_card.png");
+        let sel_off_path = dir.path().join("selected_offscreen_card.png");
+        for (p, color) in [
+            (&vis_path, [220u8, 40, 40, 255]),
+            (&off_path, [40, 220, 40, 255]),
+            (&sel_off_path, [40, 40, 220, 255]),
+        ] {
+            image::RgbaImage::from_pixel(16, 16, image::Rgba(color))
+                .save(p)
+                .unwrap();
+        }
+        assets::invalidate_cached_path(&vis_path);
+        assets::invalidate_cached_path(&off_path);
+        assets::invalidate_cached_path(&sel_off_path);
+
+        let mut state = DesktopState::default();
+        let mut board = Moodboard::new("b-cull", "Cull Test", 1);
+        board.viewport_x = 0.0;
+        board.viewport_y = 0.0;
+        board.viewport_zoom = 1.0;
+        board.items = vec![
+            BoardItem {
+                id: "bi-vis".into(),
+                item_id: "1".into(),
+                x: 100.0,
+                y: 100.0,
+                width: 200.0,
+                height: 200.0,
+                z_index: 1,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                note: None,
+            },
+            BoardItem {
+                id: "bi-off".into(),
+                item_id: "2".into(),
+                x: 5000.0,
+                y: 5000.0,
+                width: 200.0,
+                height: 200.0,
+                z_index: 2,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                note: None,
+            },
+            BoardItem {
+                id: "bi-sel-off".into(),
+                item_id: "3".into(),
+                x: 8000.0,
+                y: 8000.0,
+                width: 200.0,
+                height: 200.0,
+                z_index: 3,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                note: None,
+            },
+        ];
+        state.board.boards = vec![board];
+        state.board.active_board_id = Some("b-cull".into());
+        state.active_view = ActiveView::Board;
+        state.board.selected_item_id = Some("bi-sel-off".into());
+        state.board.canvas_rect = [0.0, 0.0, 800.0, 600.0];
+        for (item_id, name, path) in [
+            ("1", "Visible", vis_path.clone()),
+            ("2", "Offscreen", off_path.clone()),
+            ("3", "SelectedOff", sel_off_path.clone()),
+        ] {
+            state.board.item_meta_cache.insert(
+                item_id.into(),
+                ResolvedBoardItem {
+                    local_id: None,
+                    name: name.into(),
+                    ext: "png".into(),
+                    natural_w: 16,
+                    natural_h: 16,
+                    folders: Vec::new(),
+                    media_path: Some(path),
+                    swatch: None,
+                },
+            );
+        }
+
+        let mut rt = Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                let theme = PhoenixTheme::from_state(s);
+                board_canvas_view(s, &theme, cx)
+            },
+            (800.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.presented("board-item-bi-vis").is_some());
+        assert!(
+            rt.presented("board-item-bi-off").is_none(),
+            "offscreen unselected card must be culled before building UI subtree"
+        );
+        assert!(
+            rt.presented("board-item-bi-sel-off").is_some(),
+            "selected card stays mounted even when panned offscreen"
+        );
+        // Visible card decoded; offscreen culled card was NEVER decoded or queued!
+        assert!(assets::load_tile_cached(&vis_path).is_some());
+        assert!(
+            assets::load_tile_cached(&off_path).is_none()
+                && !assets::has_pending_decode_for_path(&off_path),
+            "culled offscreen card must never trigger tile decode"
+        );
+        // Panning to an empty region of a non-empty board must NOT show the empty-board hint.
+        rt.state.active_board_mut().unwrap().viewport_x = -20_000.0;
+        rt.state.board.selected_item_id = None;
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.presented("board-empty-hint").is_none());
+    }
+
+    #[test]
+    fn board_grayscale_tiles_convert_off_ui_thread_and_cache_rec709_pixels() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering as AtomicOrdering},
+        };
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("colorful_board_card.png");
+        // Distinct non-gray RGB so grayscale conversion is verifiable.
+        image::RgbaImage::from_pixel(32, 24, image::Rgba([240, 40, 20, 200]))
+            .save(&path)
+            .unwrap();
+        assets::invalidate_cached_path(&path);
+
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_flag = Arc::clone(&woken);
+        let waker: rune::Waker = Arc::new(move || {
+            woken_flag.store(true, AtomicOrdering::Release);
+        });
+
+        let edit = ItemEdit::default();
+        // First call with an interactive waker MUST return None immediately (zero synchronous
+        // pixel conversion on the UI thread) and schedule background decode + grayscale.
+        assert!(
+            assets::load_board_tile_async(&path, edit, true, Some(Arc::clone(&waker))).is_none(),
+            "cache miss with waker must offload grayscale conversion off the UI thread"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !woken.load(AtomicOrdering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "background grayscale tile worker did not wake UI"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Subsequent UI-thread lookup hits TILE_CACHE immediately with Rec.709 grayscale RGBA.
+        let gray = assets::load_board_tile_async(&path, edit, true, Some(waker))
+            .expect("cached grayscale tile ready after background wake");
+        assert!(assets::load_grayscale_tile_cached(&path, edit).is_some());
+        let expected_lum = ((240u32 * 54 + 40u32 * 183 + 20u32 * 19 + 128) >> 8) as u8;
+        let checked = gray.with_rgba(|w, h, data| {
+            assert_eq!((w, h), (32, 24));
+            assert_eq!(
+                &data[0..4],
+                &[expected_lum, expected_lum, expected_lum, 200]
+            );
+            true
+        });
+        assert_eq!(checked, Some(true));
+    }
+
+    #[test]
+    fn desktop_board_rename_create_modal_and_delete_confirmation_gating() {
+        use crate::dialogs::Dialog;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = DesktopState::default();
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+
+        // 1. Creation modal opens prefilled with "Board 1" and creates with user-chosen name.
+        state.open_create_board(vec![ItemId(1), ItemId(2)]);
+        assert_eq!(state.dialog, Some(Dialog::CreateBoard));
+        assert_eq!(state.dialog_text, "Board 1");
+        state.dialog_text = "   ".to_string();
+        assert!(
+            !state.dialog_confirm(),
+            "blank board name must keep create dialog open"
+        );
+        assert_eq!(state.dialog, Some(Dialog::CreateBoard));
+        assert!(state.board.boards.is_empty());
+
+        state.dialog_text = "Lighting Studies".to_string();
+        assert!(state.dialog_confirm());
+        assert_eq!(state.dialog, None);
+        assert_eq!(state.board.boards.len(), 1);
+        let board_id = state.board.boards[0].id.clone();
+        assert_eq!(state.board.boards[0].name, "Lighting Studies");
+        assert_eq!(state.board.boards[0].items.len(), 2);
+
+        // 2. Rename dialog opens prefilled with current name, rejects blank, persists on confirm.
+        state.open_rename_board(&board_id);
+        assert_eq!(state.dialog, Some(Dialog::RenameBoard));
+        assert_eq!(state.dialog_text, "Lighting Studies");
+        assert_eq!(
+            state.board.dialog_board_id.as_deref(),
+            Some(board_id.as_str())
+        );
+
+        state.dialog_text = "   ".to_string();
+        assert!(
+            !state.dialog_confirm(),
+            "blank rename must keep dialog open"
+        );
+        assert_eq!(state.dialog, Some(Dialog::RenameBoard));
+        assert_eq!(state.board.boards[0].name, "Lighting Studies");
+
+        state.dialog_text = "Character Turnarounds".to_string();
+        assert!(state.dialog_confirm());
+        assert_eq!(state.dialog, None);
+        assert_eq!(state.board.dialog_board_id, None);
+        assert_eq!(state.board.boards[0].name, "Character Turnarounds");
+
+        let on_disk = load_boards(dir.path()).expect("load boards");
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(on_disk[0].name, "Character Turnarounds");
+
+        // 3. Delete confirmation gates deletion: opening does NOT delete; cancel keeps board;
+        // confirm deletes board cleanly from memory and disk.
+        state.open_delete_board(&board_id);
+        assert_eq!(state.dialog, Some(Dialog::DeleteBoard));
+        assert_eq!(
+            state.board.dialog_board_id.as_deref(),
+            Some(board_id.as_str())
+        );
+        assert_eq!(
+            state.board.boards.len(),
+            1,
+            "opening delete confirmation must not delete immediately"
+        );
+
+        state.close_dialog();
+        assert_eq!(state.dialog, None);
+        assert_eq!(state.board.dialog_board_id, None);
+        assert_eq!(state.board.boards.len(), 1, "cancelling keeps the board");
+
+        // Read-only mode blocks rename and delete dialogs.
+        state.prefs.read_only_mode = true;
+        state.open_rename_board(&board_id);
+        assert_eq!(state.dialog, None);
+        state.open_delete_board(&board_id);
+        assert_eq!(state.dialog, None);
+        state.prefs.read_only_mode = false;
+
+        // Confirming DeleteBoard actually deletes the board.
+        state.open_delete_board(&board_id);
+        assert_eq!(state.dialog, Some(Dialog::DeleteBoard));
+        assert!(state.dialog_confirm());
+        assert_eq!(state.dialog, None);
+        assert!(state.board.boards.is_empty());
+        assert!(load_boards(dir.path()).expect("load boards").is_empty());
     }
 }

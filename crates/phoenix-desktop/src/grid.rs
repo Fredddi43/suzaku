@@ -5103,7 +5103,7 @@ fn run_item_menu_action(
         }
         "add-folder" => state.open_quick_move(),
         "board-new" => {
-            state.create_board(None, ids);
+            state.open_create_board(ids.to_vec());
         }
         board_pick if board_pick.starts_with("board-add-") => {
             if let Ok(index) = board_pick["board-add-".len()..].parse::<usize>()

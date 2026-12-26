@@ -8,11 +8,14 @@
 //! The pairing modal shares the Suzaku Mobile pairing link and the Smart Folder editor names the
 //! active filter set and saves it.
 
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(test)]
 use phoenix_core::MediaKind;
 use phoenix_core::{Folder, FolderId, ItemId, TagId, TagPredicate};
+#[cfg(test)]
 use phoenix_protocol::ItemSummary;
 use rune::{
     Align, Color, Cx, El, ImageFilter, Key, KeyEvent, Pixels, ScrollSpec, SurfaceFit, TextEdit, Tx,
@@ -187,6 +190,7 @@ pub struct PaletteEntry {
     pub score: i32,
 }
 
+#[cfg(test)]
 impl PaletteEntry {
     fn id_order(&self) -> u32 {
         match self.action {
@@ -529,6 +533,330 @@ const QUICK_ACTIONS: &[ActionSpec] = &[
 
 // ── Ranking ────────────────────────────────────────────────────────────────────────────────
 
+struct FoldedQuickAction {
+    index: usize,
+    title_folded: String,
+    keywords_folded: String,
+}
+
+fn folded_quick_actions() -> &'static [FoldedQuickAction] {
+    static ACTIONS: OnceLock<Vec<FoldedQuickAction>> = OnceLock::new();
+    ACTIONS.get_or_init(|| {
+        QUICK_ACTIONS
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| FoldedQuickAction {
+                index,
+                title_folded: fold_unicode(spec.title),
+                keywords_folded: fold_unicode(spec.keywords),
+            })
+            .collect()
+    })
+}
+
+/// Rank-ordered candidate used inside a bounded max-heap of size [`MAX_RESULTS`].
+/// Smaller in `Ord` means HIGHER priority (better match), so `BinaryHeap::peek()` always holds
+/// the current worst candidate in the top-K set and `BinaryHeap::into_sorted_vec()` yields
+/// best-first order without sorting all matches.
+#[derive(Eq, PartialEq)]
+struct RankedCandidate<'a, S> {
+    score: i32,
+    kind_rank: u8,
+    folded_title: &'a str,
+    id_order: u32,
+    source: S,
+}
+
+impl<S: Eq> Ord for RankedCandidate<'_, S> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        Reverse(self.score)
+            .cmp(&Reverse(other.score))
+            .then_with(|| self.kind_rank.cmp(&other.kind_rank))
+            .then_with(|| self.folded_title.cmp(other.folded_title))
+            .then_with(|| self.id_order.cmp(&other.id_order))
+    }
+}
+
+impl<S: Eq> PartialOrd for RankedCandidate<'_, S> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Inserts `candidate` into `heap`, keeping at most `limit` best candidates.
+#[inline]
+fn push_bounded_candidate<'a, S: Eq>(
+    heap: &mut BinaryHeap<RankedCandidate<'a, S>>,
+    candidate: RankedCandidate<'a, S>,
+    limit: usize,
+) {
+    if heap.len() < limit {
+        heap.push(candidate);
+    } else if let Some(mut worst) = heap.peek_mut()
+        && candidate < *worst
+    {
+        *worst = candidate;
+    }
+}
+
+/// Floor score required to even tie the current worst entry when the heap is full.
+#[inline]
+fn min_heap_score<S: Eq>(heap: &BinaryHeap<RankedCandidate<'_, S>>, limit: usize) -> Option<i32> {
+    (heap.len() >= limit).then(|| heap.peek().map_or(i32::MIN, |w| w.score))
+}
+
+#[derive(Eq, PartialEq)]
+struct EmptyFolderCandidate<'a> {
+    unpinned: bool,
+    folded_name: &'a str,
+    id: u32,
+    index: usize,
+}
+
+impl Ord for EmptyFolderCandidate<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.unpinned
+            .cmp(&other.unpinned)
+            .then_with(|| self.folded_name.cmp(other.folded_name))
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for EmptyFolderCandidate<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(test)]
+#[derive(Eq, PartialEq)]
+struct OwnedEmptyFolderCandidate {
+    unpinned: bool,
+    folded_name: String,
+    id: u32,
+    index: usize,
+}
+
+#[cfg(test)]
+impl Ord for OwnedEmptyFolderCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.unpinned
+            .cmp(&other.unpinned)
+            .then_with(|| self.folded_name.cmp(&other.folded_name))
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+#[cfg(test)]
+impl PartialOrd for OwnedEmptyFolderCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct FolderIndexKey {
+    folder_rev: u64,
+    folders_ptr: usize,
+    folders_len: usize,
+}
+
+struct IndexedFolder {
+    id: FolderId,
+    pinned: bool,
+    folded_name: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct TagIndexKey {
+    tags_rev: u64,
+    tags_len: usize,
+}
+
+struct IndexedTag {
+    id: TagId,
+    folded_name: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct ItemIndexKey {
+    store_epoch: u64,
+    store_len: usize,
+    resident_count: usize,
+}
+
+struct IndexedItem {
+    id: ItemId,
+    name: String,
+    ext_upper: String,
+    folded_name: String,
+}
+
+struct IndexedSmartFolder {
+    index: usize,
+    name: String,
+    folded_name: String,
+}
+
+/// Per-thread pre-folded search index invalidated independently per data source when folders,
+/// tags, resident items, or Smart Folders change — never invalidated by typing a query.
+#[derive(Default)]
+struct PaletteSearchIndex {
+    folders_key: Option<FolderIndexKey>,
+    folders: Vec<IndexedFolder>,
+    top_empty_folders: Vec<usize>,
+    tags_key: Option<TagIndexKey>,
+    tags: Vec<IndexedTag>,
+    items_key: Option<ItemIndexKey>,
+    items: Vec<IndexedItem>,
+    smart_names: Vec<String>,
+    smart_folders: Vec<IndexedSmartFolder>,
+    #[cfg(test)]
+    folder_rebuilds: u64,
+    #[cfg(test)]
+    tag_rebuilds: u64,
+}
+
+impl PaletteSearchIndex {
+    fn sync_folders(&mut self, state: &DesktopState) {
+        let key = FolderIndexKey {
+            folder_rev: state.folder_data_revision,
+            folders_ptr: state.folders.as_ptr() as usize,
+            folders_len: state.folders.len(),
+        };
+        if self.folders_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.folders.clear();
+        self.folders.reserve(state.folders.len());
+        for f in &state.folders {
+            self.folders.push(IndexedFolder {
+                id: f.id,
+                pinned: f.pinned,
+                folded_name: fold_unicode(&f.name),
+            });
+        }
+        // Precompute top EMPTY_QUERY_FOLDERS using a bounded heap (O(N) without sorting all folders).
+        let mut top: BinaryHeap<EmptyFolderCandidate<'_>> =
+            BinaryHeap::with_capacity(EMPTY_QUERY_FOLDERS);
+        for (index, f) in self.folders.iter().enumerate() {
+            let cand = EmptyFolderCandidate {
+                unpinned: !f.pinned,
+                folded_name: f.folded_name.as_str(),
+                id: f.id.0,
+                index,
+            };
+            if top.len() < EMPTY_QUERY_FOLDERS {
+                top.push(cand);
+            } else if let Some(mut worst) = top.peek_mut()
+                && cand < *worst
+            {
+                *worst = cand;
+            }
+        }
+        self.top_empty_folders = top.into_sorted_vec().into_iter().map(|c| c.index).collect();
+        self.folders_key = Some(key);
+        #[cfg(test)]
+        {
+            self.folder_rebuilds += 1;
+        }
+    }
+
+    fn sync_tags(&mut self, state: &DesktopState) {
+        let key = TagIndexKey {
+            tags_rev: state.tags_browser_rev,
+            tags_len: state.tag_catalog.len(),
+        };
+        if self.tags_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.tags.clear();
+        self.tags.reserve(state.tag_catalog.len());
+        for (id, info) in &state.tag_catalog {
+            self.tags.push(IndexedTag {
+                id: *id,
+                folded_name: fold_unicode(&info.name),
+            });
+        }
+        self.tags_key = Some(key);
+        #[cfg(test)]
+        {
+            self.tag_rebuilds += 1;
+        }
+    }
+
+    fn sync_items(&mut self, state: &DesktopState, key: ItemIndexKey) {
+        if self.items_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.items.clear();
+        self.items.reserve(key.resident_count);
+        for item in state.store.resident() {
+            self.items.push(IndexedItem {
+                id: item.id,
+                name: item.name.clone(),
+                ext_upper: item.ext.to_uppercase(),
+                folded_name: fold_unicode(&item.name),
+            });
+        }
+        self.items_key = Some(key);
+    }
+
+    fn sync_smart_folders(&mut self, state: &DesktopState) {
+        let same = self.smart_names.len() == state.smart_folders.len()
+            && self
+                .smart_names
+                .iter()
+                .zip(state.smart_folders.iter())
+                .all(|(a, b)| a == &b.name);
+        if same {
+            return;
+        }
+        self.smart_names.clear();
+        self.smart_folders.clear();
+        self.smart_names.reserve(state.smart_folders.len());
+        self.smart_folders.reserve(state.smart_folders.len());
+        for (index, preset) in state.smart_folders.iter().enumerate() {
+            self.smart_names.push(preset.name.clone());
+            self.smart_folders.push(IndexedSmartFolder {
+                index,
+                name: preset.name.clone(),
+                folded_name: fold_unicode(&preset.name),
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum IndexedSource {
+    Folder(usize),
+    SmartFolder(usize),
+    Item(usize),
+    Tag(usize),
+    Action(usize),
+}
+
+thread_local! {
+    static SEARCH_INDEX: std::cell::RefCell<PaletteSearchIndex> =
+        std::cell::RefCell::new(PaletteSearchIndex::default());
+}
+
+#[cfg(test)]
+fn reset_palette_index_counters() {
+    SEARCH_INDEX.with(|cell| {
+        let mut idx = cell.borrow_mut();
+        *idx = PaletteSearchIndex::default();
+    });
+}
+
+#[cfg(test)]
+fn palette_index_rebuild_counts() -> (u64, u64) {
+    SEARCH_INDEX.with(|cell| {
+        let idx = cell.borrow();
+        (idx.folder_rebuilds, idx.tag_rebuilds)
+    })
+}
+
 /// Ranks matching folders, items and built-in commands for `query`. See
 /// [`rank_palette_entries`] for the full ranking including tags and Smart Folders.
 #[cfg(test)]
@@ -542,8 +870,13 @@ pub fn rank_palette_matches(
 }
 
 /// Ranks every searchable thing in `state` for its current palette query: folders, window items,
-/// tags, Smart Folders and commands. Cached per `(query, folder_data_revision, snapshot_epoch)`
-/// so rendering frames while the palette is open never re-sorts 54k folders per frame.
+/// tags, Smart Folders and commands.
+///
+/// Uses a two-tier cache:
+/// 1. Result cache keyed by `(query, revisions)` so frame repaints at the same query are O(1).
+/// 2. Pre-folded candidate index (`SEARCH_INDEX`) invalidated only when folders/tags/items/Smart
+///    Folders change, so each keystroke scans pre-folded strings with bounded top-K selection and
+///    zero Unicode re-folding.
 pub fn rank_palette_entries(state: &DesktopState) -> Vec<PaletteEntry> {
     #[derive(PartialEq, Eq)]
     struct PaletteCacheKey {
@@ -563,6 +896,10 @@ pub fn rank_palette_entries(state: &DesktopState) -> Vec<PaletteEntry> {
         static CACHE: std::cell::RefCell<Option<(PaletteCacheKey, Vec<PaletteEntry>)>> =
             const { std::cell::RefCell::new(None) };
     }
+    let resident_count = state.store.resident().count();
+    let store_epoch = state.store.snapshot().epoch;
+    let store_len = state.store.len();
+    let has_eagle = state.has_adopted_eagle_library();
     let key = PaletteCacheKey {
         query: state.command_palette_query.clone(),
         folder_rev: state.folder_data_revision,
@@ -571,10 +908,10 @@ pub fn rank_palette_entries(state: &DesktopState) -> Vec<PaletteEntry> {
         tags_rev: state.tags_browser_rev,
         tags_len: state.tag_catalog.len(),
         smart_names: state.smart_folders.iter().map(|s| s.name.clone()).collect(),
-        store_epoch: state.store.snapshot().epoch,
-        store_len: state.store.len(),
-        resident_count: state.store.resident().count(),
-        has_eagle: state.has_adopted_eagle_library(),
+        store_epoch,
+        store_len,
+        resident_count,
+        has_eagle,
     };
     if let Some(hit) = CACHE.with(|cell| {
         let borrow = cell.borrow();
@@ -586,26 +923,245 @@ pub fn rank_palette_entries(state: &DesktopState) -> Vec<PaletteEntry> {
         return hit;
     }
 
-    let mut tags: Vec<(TagId, String)> = state
-        .tag_catalog
-        .iter()
-        .map(|(id, info)| (*id, info.name.clone()))
-        .collect();
-    tags.sort_by_key(|(id, _)| id.0);
-    let smart: Vec<(usize, String)> = state
-        .smart_folders
-        .iter()
-        .enumerate()
-        .map(|(index, preset)| (index, preset.name.clone()))
-        .collect();
-    let entries = rank_with_extras(
-        &state.command_palette_query,
-        &state.folders,
-        &state.store.resident().collect::<Vec<_>>(),
-        &tags,
-        &smart,
-        key.has_eagle,
-    );
+    let entries = SEARCH_INDEX.with(|cell| {
+        let mut index = cell.borrow_mut();
+        index.sync_folders(state);
+        index.sync_smart_folders(state);
+
+        let needle = fold_unicode(state.command_palette_query.trim());
+        let actions = folded_quick_actions();
+
+        if needle.is_empty() {
+            let mut out =
+                Vec::with_capacity(actions.len() + index.smart_folders.len() + EMPTY_QUERY_FOLDERS);
+            let mut action_rank = 0i32;
+            for spec in QUICK_ACTIONS {
+                if !has_eagle
+                    && matches!(
+                        spec.action,
+                        PaletteAction::SyncFromApp | PaletteAction::SyncToEagle
+                    )
+                {
+                    continue;
+                }
+                out.push(PaletteEntry {
+                    title: spec.title.to_string(),
+                    subtitle: spec.subtitle.to_string(),
+                    kind: PaletteEntryKind::Action,
+                    action: spec.action,
+                    score: 10_000 - action_rank,
+                });
+                action_rank += 1;
+            }
+            for (i, smart) in index.smart_folders.iter().enumerate() {
+                out.push(smart_folder_entry(
+                    smart.index,
+                    &smart.name,
+                    9_500 - i as i32,
+                ));
+            }
+            for (i, &folder_idx) in index.top_empty_folders.iter().enumerate() {
+                if let Some(folder) = state.folders.get(folder_idx) {
+                    out.push(folder_entry(folder, 9_000 - i as i32));
+                }
+            }
+            return out;
+        }
+
+        index.sync_tags(state);
+        index.sync_items(
+            state,
+            ItemIndexKey {
+                store_epoch,
+                store_len,
+                resident_count,
+            },
+        );
+
+        let needle_chars = needle.chars().count() as i32;
+        let mut heap: BinaryHeap<RankedCandidate<'_, IndexedSource>> =
+            BinaryHeap::with_capacity(MAX_RESULTS);
+
+        // 1. Folders (highest kind bonus — scan first so the top-K floor climbs quickly).
+        for (i, folder) in index.folders.iter().enumerate() {
+            let bonus = KIND_BONUS_FOLDER + if folder.pinned { 20 } else { 0 };
+            let allow_fuzzy =
+                min_heap_score(&heap, MAX_RESULTS).is_none_or(|floor| 500 + bonus >= floor);
+            if let Some(score) =
+                match_score_fast(&folder.folded_name, &needle, needle_chars, allow_fuzzy)
+            {
+                push_bounded_candidate(
+                    &mut heap,
+                    RankedCandidate {
+                        score: score + bonus,
+                        kind_rank: PaletteEntryKind::Folder.rank(),
+                        folded_title: folder.folded_name.as_str(),
+                        id_order: folder.id.0,
+                        source: IndexedSource::Folder(i),
+                    },
+                    MAX_RESULTS,
+                );
+            }
+        }
+
+        // 2. Smart Folders.
+        if min_heap_score(&heap, MAX_RESULTS).is_none_or(|floor| 1_000 + KIND_BONUS_SMART >= floor)
+        {
+            let allow_fuzzy = min_heap_score(&heap, MAX_RESULTS)
+                .is_none_or(|floor| 500 + KIND_BONUS_SMART >= floor);
+            for (i, smart) in index.smart_folders.iter().enumerate() {
+                if let Some(score) =
+                    match_score_fast(&smart.folded_name, &needle, needle_chars, allow_fuzzy)
+                {
+                    push_bounded_candidate(
+                        &mut heap,
+                        RankedCandidate {
+                            score: score + KIND_BONUS_SMART,
+                            kind_rank: PaletteEntryKind::SmartFolder.rank(),
+                            folded_title: smart.folded_name.as_str(),
+                            id_order: smart.index as u32,
+                            source: IndexedSource::SmartFolder(i),
+                        },
+                        MAX_RESULTS,
+                    );
+                }
+            }
+        }
+
+        // 3. Built-in commands (substrings only).
+        if min_heap_score(&heap, MAX_RESULTS).is_none_or(|floor| 1_000 + KIND_BONUS_ACTION >= floor)
+        {
+            for folded_act in actions {
+                let spec = &QUICK_ACTIONS[folded_act.index];
+                if !has_eagle
+                    && matches!(
+                        spec.action,
+                        PaletteAction::SyncFromApp | PaletteAction::SyncToEagle
+                    )
+                {
+                    continue;
+                }
+                let title_score =
+                    substring_score_with_len(&folded_act.title_folded, &needle, needle_chars);
+                let keyword_score = if title_score.is_none() {
+                    folded_act
+                        .keywords_folded
+                        .find(&needle)
+                        .map(|pos| 460 - (pos as i32).min(60))
+                } else {
+                    None
+                };
+                if let Some(score) = title_score.or(keyword_score) {
+                    push_bounded_candidate(
+                        &mut heap,
+                        RankedCandidate {
+                            score: score + KIND_BONUS_ACTION,
+                            kind_rank: PaletteEntryKind::Action.rank(),
+                            folded_title: folded_act.title_folded.as_str(),
+                            id_order: 0,
+                            source: IndexedSource::Action(folded_act.index),
+                        },
+                        MAX_RESULTS,
+                    );
+                }
+            }
+        }
+
+        // 4. Tags.
+        if min_heap_score(&heap, MAX_RESULTS).is_none_or(|floor| 1_000 + KIND_BONUS_TAG >= floor) {
+            for (i, tag) in index.tags.iter().enumerate() {
+                let allow_fuzzy = min_heap_score(&heap, MAX_RESULTS)
+                    .is_none_or(|floor| 500 + KIND_BONUS_TAG >= floor);
+                if let Some(score) =
+                    match_score_fast(&tag.folded_name, &needle, needle_chars, allow_fuzzy)
+                {
+                    push_bounded_candidate(
+                        &mut heap,
+                        RankedCandidate {
+                            score: score + KIND_BONUS_TAG,
+                            kind_rank: PaletteEntryKind::Tag.rank(),
+                            folded_title: tag.folded_name.as_str(),
+                            id_order: tag.id.0,
+                            source: IndexedSource::Tag(i),
+                        },
+                        MAX_RESULTS,
+                    );
+                }
+            }
+        }
+
+        // 5. Resident window items.
+        if min_heap_score(&heap, MAX_RESULTS).is_none_or(|floor| 1_000 + KIND_BONUS_ITEM >= floor) {
+            for (i, item) in index.items.iter().enumerate() {
+                let allow_fuzzy = min_heap_score(&heap, MAX_RESULTS)
+                    .is_none_or(|floor| 500 + KIND_BONUS_ITEM >= floor);
+                if let Some(score) =
+                    match_score_fast(&item.folded_name, &needle, needle_chars, allow_fuzzy)
+                {
+                    push_bounded_candidate(
+                        &mut heap,
+                        RankedCandidate {
+                            score: score + KIND_BONUS_ITEM,
+                            kind_rank: PaletteEntryKind::Item.rank(),
+                            folded_title: item.folded_name.as_str(),
+                            id_order: item.id.0,
+                            source: IndexedSource::Item(i),
+                        },
+                        MAX_RESULTS,
+                    );
+                }
+            }
+        }
+
+        heap.into_sorted_vec()
+            .into_iter()
+            .filter_map(|cand| match cand.source {
+                IndexedSource::Folder(i) => {
+                    state.folders.get(i).map(|f| folder_entry(f, cand.score))
+                }
+                IndexedSource::SmartFolder(i) => {
+                    let s = &index.smart_folders[i];
+                    Some(smart_folder_entry(s.index, &s.name, cand.score))
+                }
+                IndexedSource::Item(i) => {
+                    let it = &index.items[i];
+                    Some(PaletteEntry {
+                        title: it.name.clone(),
+                        subtitle: it.ext_upper.clone(),
+                        kind: PaletteEntryKind::Item,
+                        action: PaletteAction::Item(it.id),
+                        score: cand.score,
+                    })
+                }
+                IndexedSource::Tag(i) => {
+                    let tag = &index.tags[i];
+                    let name = state
+                        .tag_catalog
+                        .get(&tag.id)
+                        .map(|info| info.name.clone())
+                        .unwrap_or_else(|| format!("#{}", tag.id.0));
+                    Some(PaletteEntry {
+                        title: name,
+                        subtitle: "Tag".to_string(),
+                        kind: PaletteEntryKind::Tag,
+                        action: PaletteAction::Tag(tag.id),
+                        score: cand.score,
+                    })
+                }
+                IndexedSource::Action(i) => {
+                    let spec = &QUICK_ACTIONS[i];
+                    Some(PaletteEntry {
+                        title: spec.title.to_string(),
+                        subtitle: spec.subtitle.to_string(),
+                        kind: PaletteEntryKind::Action,
+                        action: spec.action,
+                        score: cand.score,
+                    })
+                }
+            })
+            .collect()
+    });
+
     CACHE.with(|cell| {
         *cell.borrow_mut() = Some((key, entries.clone()));
     });
@@ -621,6 +1177,7 @@ pub fn rank_palette_entries(state: &DesktopState) -> Vec<PaletteEntry> {
 ///
 /// An empty query returns the commands in their stable order, then the Smart Folders, then the
 /// top folders (pinned first, then by name).
+#[cfg(test)]
 fn rank_with_extras(
     query: &str,
     folders: &[Folder],
@@ -630,102 +1187,249 @@ fn rank_with_extras(
     has_eagle: bool,
 ) -> Vec<PaletteEntry> {
     let needle = fold_unicode(query.trim());
-    // `Sync from Another App` only makes sense with a library imported from another app open.
-    let quick_actions = QUICK_ACTIONS.iter().filter(|spec| {
-        has_eagle
-            || !matches!(
-                spec.action,
-                PaletteAction::SyncFromApp | PaletteAction::SyncToEagle
-            )
-    });
+    let actions = folded_quick_actions();
 
     if needle.is_empty() {
-        let mut out = Vec::with_capacity(QUICK_ACTIONS.len() + EMPTY_QUERY_FOLDERS);
-        for (i, spec) in quick_actions.enumerate() {
+        let mut out = Vec::with_capacity(actions.len() + smart_folders.len() + EMPTY_QUERY_FOLDERS);
+        let mut action_rank = 0i32;
+        for spec in QUICK_ACTIONS {
+            if !has_eagle
+                && matches!(
+                    spec.action,
+                    PaletteAction::SyncFromApp | PaletteAction::SyncToEagle
+                )
+            {
+                continue;
+            }
             out.push(PaletteEntry {
                 title: spec.title.to_string(),
                 subtitle: spec.subtitle.to_string(),
                 kind: PaletteEntryKind::Action,
                 action: spec.action,
-                score: 10_000 - i as i32,
+                score: 10_000 - action_rank,
             });
+            action_rank += 1;
         }
         for (i, (index, name)) in smart_folders.iter().enumerate() {
             out.push(smart_folder_entry(*index, name, 9_500 - i as i32));
         }
-        let mut ordered: Vec<&Folder> = folders.iter().collect();
-        ordered.sort_by_cached_key(|f| (!f.pinned, fold_unicode(&f.name), f.id.0));
-        for (i, folder) in ordered.iter().take(EMPTY_QUERY_FOLDERS).enumerate() {
-            out.push(folder_entry(folder, 9_000 - i as i32));
+        // Bounded top-K selection keeping only the best EMPTY_QUERY_FOLDERS without sorting all
+        // folders or folding unpinned folders once EMPTY_QUERY_FOLDERS pinned folders exist.
+        let mut top: BinaryHeap<OwnedEmptyFolderCandidate> =
+            BinaryHeap::with_capacity(EMPTY_QUERY_FOLDERS);
+        for (index, folder) in folders.iter().enumerate() {
+            let unpinned = !folder.pinned;
+            if top.len() == EMPTY_QUERY_FOLDERS
+                && unpinned
+                && top.peek().is_some_and(|w| !w.unpinned)
+            {
+                continue;
+            }
+            let cand = OwnedEmptyFolderCandidate {
+                unpinned,
+                folded_name: fold_unicode(&folder.name),
+                id: folder.id.0,
+                index,
+            };
+            if top.len() < EMPTY_QUERY_FOLDERS {
+                top.push(cand);
+            } else if let Some(mut worst) = top.peek_mut()
+                && cand < *worst
+            {
+                *worst = cand;
+            }
+        }
+        for (i, cand) in top.into_sorted_vec().into_iter().enumerate() {
+            out.push(folder_entry(&folders[cand.index], 9_000 - i as i32));
         }
         return out;
     }
 
-    let mut out = Vec::new();
-    for folder in folders {
-        if let Some(score) = match_score(&fold_unicode(&folder.name), &needle) {
-            let pinned = if folder.pinned { 20 } else { 0 };
-            out.push(folder_entry(folder, score + KIND_BONUS_FOLDER + pinned));
+    #[derive(Eq, PartialEq)]
+    struct OwnedCandidate {
+        score: i32,
+        kind_rank: u8,
+        folded_title: String,
+        id_order: u32,
+        source: IndexedSource,
+    }
+    impl Ord for OwnedCandidate {
+        fn cmp(&self, other: &Self) -> Ordering {
+            Reverse(self.score)
+                .cmp(&Reverse(other.score))
+                .then_with(|| self.kind_rank.cmp(&other.kind_rank))
+                .then_with(|| self.folded_title.cmp(&other.folded_title))
+                .then_with(|| self.id_order.cmp(&other.id_order))
         }
     }
-    for (index, name) in smart_folders {
-        if let Some(score) = match_score(&fold_unicode(name), &needle) {
-            out.push(smart_folder_entry(*index, name, score + KIND_BONUS_SMART));
+    impl PartialOrd for OwnedCandidate {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
         }
     }
-    for item in items {
-        if let Some(score) = match_score(&fold_unicode(&item.name), &needle) {
-            out.push(PaletteEntry {
-                title: item.name.clone(),
-                subtitle: item.ext.to_uppercase(),
-                kind: PaletteEntryKind::Item,
-                action: PaletteAction::Item(item.id),
-                score: score + KIND_BONUS_ITEM,
-            });
+    let push_owned = |heap: &mut BinaryHeap<OwnedCandidate>, cand: OwnedCandidate| {
+        if heap.len() < MAX_RESULTS {
+            heap.push(cand);
+        } else if let Some(mut worst) = heap.peek_mut()
+            && cand < *worst
+        {
+            *worst = cand;
+        }
+    };
+    let floor_of = |heap: &BinaryHeap<OwnedCandidate>| -> Option<i32> {
+        (heap.len() >= MAX_RESULTS).then(|| heap.peek().map_or(i32::MIN, |w| w.score))
+    };
+
+    let needle_chars = needle.chars().count() as i32;
+    let mut heap: BinaryHeap<OwnedCandidate> = BinaryHeap::with_capacity(MAX_RESULTS);
+
+    for (i, folder) in folders.iter().enumerate() {
+        let bonus = KIND_BONUS_FOLDER + if folder.pinned { 20 } else { 0 };
+        let allow_fuzzy = floor_of(&heap).is_none_or(|f| 500 + bonus >= f);
+        let folded = fold_unicode(&folder.name);
+        if let Some(score) = match_score_fast(&folded, &needle, needle_chars, allow_fuzzy) {
+            push_owned(
+                &mut heap,
+                OwnedCandidate {
+                    score: score + bonus,
+                    kind_rank: PaletteEntryKind::Folder.rank(),
+                    folded_title: folded,
+                    id_order: folder.id.0,
+                    source: IndexedSource::Folder(i),
+                },
+            );
         }
     }
-    for (tag_id, name) in tags {
-        if let Some(score) = match_score(&fold_unicode(name), &needle) {
-            out.push(PaletteEntry {
-                title: name.clone(),
-                subtitle: "Tag".to_string(),
-                kind: PaletteEntryKind::Tag,
-                action: PaletteAction::Tag(*tag_id),
-                score: score + KIND_BONUS_TAG,
-            });
+    if floor_of(&heap).is_none_or(|f| 1_000 + KIND_BONUS_SMART >= f) {
+        let allow_fuzzy = floor_of(&heap).is_none_or(|f| 500 + KIND_BONUS_SMART >= f);
+        for (i, (index, name)) in smart_folders.iter().enumerate() {
+            let folded = fold_unicode(name);
+            if let Some(score) = match_score_fast(&folded, &needle, needle_chars, allow_fuzzy) {
+                push_owned(
+                    &mut heap,
+                    OwnedCandidate {
+                        score: score + KIND_BONUS_SMART,
+                        kind_rank: PaletteEntryKind::SmartFolder.rank(),
+                        folded_title: folded,
+                        id_order: *index as u32,
+                        source: IndexedSource::SmartFolder(i),
+                    },
+                );
+            }
         }
     }
-    for spec in quick_actions {
-        let title_score = substring_score(&fold_unicode(spec.title), &needle);
-        let keyword_score = if title_score.is_none() {
-            // Keywords match as substrings only, never fuzzy: an abbreviation like "sun"
-            // should not pull in "Show Unseen" and outrank real folder names.
-            fold_unicode(spec.keywords)
-                .find(&needle)
-                .map(|pos| 460 - (pos as i32).min(60))
-        } else {
-            None
-        };
-        if let Some(score) = title_score.or(keyword_score) {
-            out.push(PaletteEntry {
-                title: spec.title.to_string(),
-                subtitle: spec.subtitle.to_string(),
-                kind: PaletteEntryKind::Action,
-                action: spec.action,
-                score: score + KIND_BONUS_ACTION,
-            });
+    if floor_of(&heap).is_none_or(|f| 1_000 + KIND_BONUS_ACTION >= f) {
+        for folded_act in actions {
+            let spec = &QUICK_ACTIONS[folded_act.index];
+            if !has_eagle
+                && matches!(
+                    spec.action,
+                    PaletteAction::SyncFromApp | PaletteAction::SyncToEagle
+                )
+            {
+                continue;
+            }
+            let title_score =
+                substring_score_with_len(&folded_act.title_folded, &needle, needle_chars);
+            let keyword_score = if title_score.is_none() {
+                folded_act
+                    .keywords_folded
+                    .find(&needle)
+                    .map(|pos| 460 - (pos as i32).min(60))
+            } else {
+                None
+            };
+            if let Some(score) = title_score.or(keyword_score) {
+                push_owned(
+                    &mut heap,
+                    OwnedCandidate {
+                        score: score + KIND_BONUS_ACTION,
+                        kind_rank: PaletteEntryKind::Action.rank(),
+                        folded_title: folded_act.title_folded.clone(),
+                        id_order: 0,
+                        source: IndexedSource::Action(folded_act.index),
+                    },
+                );
+            }
+        }
+    }
+    if floor_of(&heap).is_none_or(|f| 1_000 + KIND_BONUS_TAG >= f) {
+        for (i, (tag_id, name)) in tags.iter().enumerate() {
+            let allow_fuzzy = floor_of(&heap).is_none_or(|f| 500 + KIND_BONUS_TAG >= f);
+            let folded = fold_unicode(name);
+            if let Some(score) = match_score_fast(&folded, &needle, needle_chars, allow_fuzzy) {
+                push_owned(
+                    &mut heap,
+                    OwnedCandidate {
+                        score: score + KIND_BONUS_TAG,
+                        kind_rank: PaletteEntryKind::Tag.rank(),
+                        folded_title: folded,
+                        id_order: tag_id.0,
+                        source: IndexedSource::Tag(i),
+                    },
+                );
+            }
+        }
+    }
+    if floor_of(&heap).is_none_or(|f| 1_000 + KIND_BONUS_ITEM >= f) {
+        for (i, item) in items.iter().enumerate() {
+            let allow_fuzzy = floor_of(&heap).is_none_or(|f| 500 + KIND_BONUS_ITEM >= f);
+            let folded = fold_unicode(&item.name);
+            if let Some(score) = match_score_fast(&folded, &needle, needle_chars, allow_fuzzy) {
+                push_owned(
+                    &mut heap,
+                    OwnedCandidate {
+                        score: score + KIND_BONUS_ITEM,
+                        kind_rank: PaletteEntryKind::Item.rank(),
+                        folded_title: folded,
+                        id_order: item.id.0,
+                        source: IndexedSource::Item(i),
+                    },
+                );
+            }
         }
     }
 
-    out.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then(a.kind.rank().cmp(&b.kind.rank()))
-            .then_with(|| fold_unicode(&a.title).cmp(&fold_unicode(&b.title)))
-            .then(a.id_order().cmp(&b.id_order()))
-    });
-    out.truncate(MAX_RESULTS);
-    out
+    heap.into_sorted_vec()
+        .into_iter()
+        .map(|cand| match cand.source {
+            IndexedSource::Folder(i) => folder_entry(&folders[i], cand.score),
+            IndexedSource::SmartFolder(i) => {
+                let (index, name) = &smart_folders[i];
+                smart_folder_entry(*index, name, cand.score)
+            }
+            IndexedSource::Item(i) => {
+                let item = items[i];
+                PaletteEntry {
+                    title: item.name.clone(),
+                    subtitle: item.ext.to_uppercase(),
+                    kind: PaletteEntryKind::Item,
+                    action: PaletteAction::Item(item.id),
+                    score: cand.score,
+                }
+            }
+            IndexedSource::Tag(i) => {
+                let (tag_id, name) = &tags[i];
+                PaletteEntry {
+                    title: name.clone(),
+                    subtitle: "Tag".to_string(),
+                    kind: PaletteEntryKind::Tag,
+                    action: PaletteAction::Tag(*tag_id),
+                    score: cand.score,
+                }
+            }
+            IndexedSource::Action(i) => {
+                let spec = &QUICK_ACTIONS[i];
+                PaletteEntry {
+                    title: spec.title.to_string(),
+                    subtitle: spec.subtitle.to_string(),
+                    kind: PaletteEntryKind::Action,
+                    action: spec.action,
+                    score: cand.score,
+                }
+            }
+        })
+        .collect()
 }
 
 fn smart_folder_entry(index: usize, name: &str, score: i32) -> PaletteEntry {
@@ -753,23 +1457,33 @@ fn folder_entry(folder: &Folder, score: i32) -> PaletteEntry {
         score,
     }
 }
+
 /// Scores one folded haystack against a folded, non-empty needle: exact, prefix and infix
 /// matches only, or `None`.
-fn substring_score(haystack: &str, needle: &str) -> Option<i32> {
-    if haystack.is_empty() {
+fn substring_score_with_len(haystack: &str, needle: &str, needle_chars: i32) -> Option<i32> {
+    if haystack.is_empty() || haystack.len() < needle.len() {
         return None;
     }
     if haystack == needle {
         return Some(1_000);
     }
     let pos = haystack.find(needle)?;
-    let needle_chars = needle.chars().count() as i32;
     if pos == 0 {
-        let extra = haystack.chars().count() as i32 - needle_chars;
+        let hay_chars = if haystack.is_ascii() {
+            haystack.len() as i32
+        } else {
+            haystack.chars().count() as i32
+        };
+        let extra = hay_chars - needle_chars;
         return Some(900 - extra.min(80));
     }
-    let pos_chars = haystack[..pos].chars().count() as i32;
-    let boundary = haystack[..pos]
+    let prefix = &haystack[..pos];
+    let pos_chars = if haystack.is_ascii() {
+        pos as i32
+    } else {
+        prefix.chars().count() as i32
+    };
+    let boundary = prefix
         .chars()
         .next_back()
         .is_some_and(|c| c.is_whitespace() || matches!(c, '-' | '_' | '/' | '·' | '・'));
@@ -778,23 +1492,42 @@ fn substring_score(haystack: &str, needle: &str) -> Option<i32> {
     Some(760 - pos_chars.min(120) + bonus)
 }
 
-/// [`substring_score`], falling back to a fuzzy subsequence match.
-pub(crate) fn match_score(haystack: &str, needle: &str) -> Option<i32> {
-    substring_score(haystack, needle).or_else(|| fuzzy_score(haystack, needle).map(|s| s.max(300)))
+#[inline]
+fn match_score_fast(
+    haystack: &str,
+    needle: &str,
+    needle_chars: i32,
+    allow_fuzzy: bool,
+) -> Option<i32> {
+    substring_score_with_len(haystack, needle, needle_chars).or_else(|| {
+        if allow_fuzzy {
+            fuzzy_score(haystack, needle).map(|s| s.max(300))
+        } else {
+            None
+        }
+    })
 }
 
-/// Scores a subsequence match, rewarding compact runs.
+/// [`substring_score_with_len`], falling back to a fuzzy subsequence match.
+pub(crate) fn match_score(haystack: &str, needle: &str) -> Option<i32> {
+    let needle_chars = needle.chars().count() as i32;
+    match_score_fast(haystack, needle, needle_chars, true)
+}
+
+/// Scores a subsequence match directly over `&str` char iterators (zero heap allocations),
+/// rewarding compact runs.
 fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
-    let hay: Vec<char> = haystack.chars().collect();
-    let mut cursor = 0usize;
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    let mut hay_chars = haystack.chars().enumerate();
     let mut first = None;
     let mut last = 0usize;
     let mut matched = 0usize;
     for needle_char in needle.chars() {
-        let pos = hay[cursor..].iter().position(|c| *c == needle_char)? + cursor;
+        let (pos, _) = hay_chars.find(|&(_, c)| c == needle_char)?;
         first.get_or_insert(pos);
         last = pos;
-        cursor = pos + 1;
         matched += 1;
     }
     if matched == 0 {
@@ -809,6 +1542,9 @@ fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
 /// hiragana. Leaves kanji, Latin diacritics and kana within their own classes intact, so
 /// byte offsets are only ever used through `str` APIs.
 pub(crate) fn fold_unicode(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         let mapped = match ch {
@@ -858,7 +1594,7 @@ pub fn apply_palette_action(state: &mut DesktopState, action: PaletteAction) {
         PaletteAction::OpenDuplicates => state.open_duplicates_view(),
         PaletteAction::NewBoardFromSelection => {
             let ids = state.selection_ids();
-            state.create_board(None, &ids);
+            state.open_create_board(ids);
         }
         PaletteAction::AuditOriginals => state.find_missing_originals(),
         PaletteAction::PairMobile => state.open_pairing_modal(),
@@ -3991,5 +4727,306 @@ mod tests {
             Some(Dialog::SyncSources),
             "opens the source list"
         );
+    }
+
+    #[test]
+    fn palette_ranking_matches_reference_oracle_across_empty_unicode_fuzzy_and_ties() {
+        let mut state = DesktopState {
+            folders: vec![
+                folder(10, "Zebra", true, 1),
+                folder(11, "Alpha", false, 2),
+                folder(12, "トウキョウ", false, 5),
+                folder(13, "tokyo-street", false, 3),
+                folder(14, "alpha", false, 4),
+                folder(15, "Beta-Sunset", false, 1),
+                folder(16, "Gamma", true, 9),
+                folder(17, "Delta", false, 0),
+                folder(18, "Epsilon", false, 1),
+                folder(19, "Ａｒｔｗｏｒｋ", false, 2),
+                folder(20, "Tokyo Subsequence Map", false, 6),
+            ],
+            folder_data_revision: 1,
+            ..DesktopState::default()
+        };
+
+        for (id, name) in [
+            (1, "alpha"),
+            (2, "sunset"),
+            (3, "とうきょう"),
+            (4, "artwork"),
+            (5, "tsm-tag"),
+            (6, "theme"),
+        ] {
+            state.tag_catalog.insert(
+                TagId(id),
+                crate::state::TagDisplayInfo {
+                    name: name.to_string(),
+                    group: String::new(),
+                },
+            );
+        }
+        state.tags_browser_rev = 1;
+        state.set_window_items(vec![
+            item(100, "Alpha_Cover", "png"),
+            item(101, "tokyo_night", "jpg"),
+            item(102, "tsm_shot", "webp"),
+        ]);
+
+        let smart: Vec<(usize, String)> = state
+            .smart_folders
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p.name.clone()))
+            .collect();
+        let mut tags: Vec<(TagId, String)> = state
+            .tag_catalog
+            .iter()
+            .map(|(id, info)| (*id, info.name.clone()))
+            .collect();
+        tags.sort_by_key(|(id, _)| id.0);
+        let resident: Vec<&ItemSummary> = state.store.resident().collect();
+
+        // Reference brute-force oracle matching the exact original ranking semantics.
+        let reference = |query: &str| -> Vec<PaletteEntry> {
+            let needle = fold_unicode(query.trim());
+            let quick_actions = QUICK_ACTIONS.iter().filter(|spec| {
+                !matches!(
+                    spec.action,
+                    PaletteAction::SyncFromApp | PaletteAction::SyncToEagle
+                )
+            });
+            if needle.is_empty() {
+                let mut out = Vec::new();
+                for (i, spec) in quick_actions.enumerate() {
+                    out.push(PaletteEntry {
+                        title: spec.title.to_string(),
+                        subtitle: spec.subtitle.to_string(),
+                        kind: PaletteEntryKind::Action,
+                        action: spec.action,
+                        score: 10_000 - i as i32,
+                    });
+                }
+                for (i, (index, name)) in smart.iter().enumerate() {
+                    out.push(smart_folder_entry(*index, name, 9_500 - i as i32));
+                }
+                let mut ordered: Vec<&Folder> = state.folders.iter().collect();
+                ordered.sort_by_cached_key(|f| (!f.pinned, fold_unicode(&f.name), f.id.0));
+                for (i, f) in ordered.iter().take(EMPTY_QUERY_FOLDERS).enumerate() {
+                    out.push(folder_entry(f, 9_000 - i as i32));
+                }
+                return out;
+            }
+            let mut out = Vec::new();
+            for f in &state.folders {
+                if let Some(s) = match_score(&fold_unicode(&f.name), &needle) {
+                    out.push(folder_entry(
+                        f,
+                        s + KIND_BONUS_FOLDER + if f.pinned { 20 } else { 0 },
+                    ));
+                }
+            }
+            for (idx, name) in &smart {
+                if let Some(s) = match_score(&fold_unicode(name), &needle) {
+                    out.push(smart_folder_entry(*idx, name, s + KIND_BONUS_SMART));
+                }
+            }
+            for it in &resident {
+                if let Some(s) = match_score(&fold_unicode(&it.name), &needle) {
+                    out.push(PaletteEntry {
+                        title: it.name.clone(),
+                        subtitle: it.ext.to_uppercase(),
+                        kind: PaletteEntryKind::Item,
+                        action: PaletteAction::Item(it.id),
+                        score: s + KIND_BONUS_ITEM,
+                    });
+                }
+            }
+            for (tid, name) in &tags {
+                if let Some(s) = match_score(&fold_unicode(name), &needle) {
+                    out.push(PaletteEntry {
+                        title: name.clone(),
+                        subtitle: "Tag".to_string(),
+                        kind: PaletteEntryKind::Tag,
+                        action: PaletteAction::Tag(*tid),
+                        score: s + KIND_BONUS_TAG,
+                    });
+                }
+            }
+            for spec in quick_actions {
+                let ts = substring_score_with_len(
+                    &fold_unicode(spec.title),
+                    &needle,
+                    needle.chars().count() as i32,
+                );
+                let ks = if ts.is_none() {
+                    fold_unicode(spec.keywords)
+                        .find(&needle)
+                        .map(|pos| 460 - (pos as i32).min(60))
+                } else {
+                    None
+                };
+                if let Some(s) = ts.or(ks) {
+                    out.push(PaletteEntry {
+                        title: spec.title.to_string(),
+                        subtitle: spec.subtitle.to_string(),
+                        kind: PaletteEntryKind::Action,
+                        action: spec.action,
+                        score: s + KIND_BONUS_ACTION,
+                    });
+                }
+            }
+            out.sort_by(|a, b| {
+                b.score
+                    .cmp(&a.score)
+                    .then(a.kind.rank().cmp(&b.kind.rank()))
+                    .then_with(|| fold_unicode(&a.title).cmp(&fold_unicode(&b.title)))
+                    .then(a.id_order().cmp(&b.id_order()))
+            });
+            out.truncate(MAX_RESULTS);
+            out
+        };
+
+        for q in [
+            "",
+            "   ",
+            "alpha",
+            "sunset",
+            "とうきょう",
+            "artwork",
+            "tsm",
+            "theme",
+            "a",
+            "zzzzzz",
+        ] {
+            state.command_palette_query = q.to_string();
+            let expected = reference(q);
+            assert_eq!(
+                rank_palette_entries(&state),
+                expected,
+                "indexed rank_palette_entries diverged for query {q:?}"
+            );
+            assert_eq!(
+                rank_with_extras(q, &state.folders, &resident, &tags, &smart, false),
+                expected,
+                "rank_with_extras diverged for query {q:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn palette_pre_folded_index_reuses_across_keystrokes_on_50k_candidates_and_invalidates_cleanly()
+    {
+        reset_palette_index_counters();
+
+        const N_FOLDERS: u32 = 30_000;
+        const N_TAGS: u32 = 25_000;
+        let mut state = DesktopState {
+            folders: (0..N_FOLDERS)
+                .map(|i| {
+                    folder(
+                        i + 1,
+                        &if i == 12_345 {
+                            "Keystone-Storyboard".to_string()
+                        } else if i % 500 == 0 {
+                            format!("Archive-{i:05}-Concept")
+                        } else {
+                            format!("Project-Folder-{i:05}")
+                        },
+                        i == 29_999,
+                        i % 7,
+                    )
+                })
+                .collect(),
+            folder_data_revision: 1,
+            ..DesktopState::default()
+        };
+
+        for i in 0..N_TAGS {
+            state.tag_catalog.insert(
+                TagId(i + 1),
+                crate::state::TagDisplayInfo {
+                    name: if i == 19_876 {
+                        "keystone-palette-tag".to_string()
+                    } else {
+                        format!("tag-category-{i:05}")
+                    },
+                    group: String::new(),
+                },
+            );
+        }
+        state.tags_browser_rev = 1;
+
+        // 1. Empty query selects top 6 (pinned folder first) without sorting all 30k folders.
+        state.command_palette_query.clear();
+        let empty = rank_palette_entries(&state);
+        let first_folder = empty
+            .iter()
+            .find(|e| e.kind == PaletteEntryKind::Folder)
+            .expect("top folder present");
+        assert_eq!(first_folder.action, PaletteAction::Folder(FolderId(30_000)));
+        assert_eq!(
+            empty
+                .iter()
+                .filter(|e| e.kind == PaletteEntryKind::Folder)
+                .count(),
+            EMPTY_QUERY_FOLDERS
+        );
+        // Empty query didn't even need to build the tag index yet.
+        assert_eq!(palette_index_rebuild_counts(), (1, 0));
+
+        // 2. Typing a multi-keystroke sequence builds the tag index ONCE and never re-folds
+        // the 55k folder+tag candidates on subsequent keystrokes.
+        let started = std::time::Instant::now();
+        for q in ["k", "ke", "key", "keys", "keyst", "keystone", "zz_no_match"] {
+            state.command_palette_query = q.to_string();
+            let hits = rank_palette_entries(&state);
+            if q == "keystone" {
+                assert!(hits.len() <= MAX_RESULTS);
+                assert_eq!(
+                    hits[0].action,
+                    PaletteAction::Folder(FolderId(12_346)),
+                    "exact prefix folder ranks first"
+                );
+                assert!(
+                    hits.iter()
+                        .any(|e| e.action == PaletteAction::Tag(TagId(19_877))),
+                    "matching tag surfaces in top results"
+                );
+            } else if q == "zz_no_match" {
+                assert!(hits.is_empty());
+            }
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(
+            palette_index_rebuild_counts(),
+            (1, 1),
+            "keystrokes must reuse the pre-folded folder and tag caches without re-folding"
+        );
+        // Generous ceiling even in unoptimized debug builds (was multi-second before caching).
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "7 keystrokes over 55k candidates took {elapsed:?}"
+        );
+
+        // 3. Mutating folders or tags bumps revision and cleanly invalidates only the changed cache.
+        state.folders[0].name = "Keystone-Brand-New".to_string();
+        state.folder_data_revision += 1;
+        state.command_palette_query = "keystone-brand".to_string();
+        let updated = rank_palette_entries(&state);
+        assert_eq!(updated[0].action, PaletteAction::Folder(FolderId(1)));
+        assert_eq!(palette_index_rebuild_counts(), (2, 1));
+
+        state.tag_catalog.insert(
+            TagId(99_999),
+            crate::state::TagDisplayInfo {
+                name: "keystone-fresh-tag".to_string(),
+                group: String::new(),
+            },
+        );
+        state.tags_browser_rev += 1;
+        state.command_palette_query = "keystone-fresh".to_string();
+        let updated_tag = rank_palette_entries(&state);
+        assert_eq!(updated_tag[0].action, PaletteAction::Tag(TagId(99_999)));
+        assert_eq!(palette_index_rebuild_counts(), (2, 2));
     }
 }

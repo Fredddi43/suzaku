@@ -1648,11 +1648,13 @@ fn board_row(
         .on_press(move |s: &mut DesktopState| s.open_board(&board_id));
     let r = row_active_state(r, active, theme).on_secondary_press(
         move |s: &mut DesktopState, press: PointerPress, tx: &mut Tx| {
+            let writable = !s.is_read_only();
             let menu = PopupMenu::new()
                 .item(PopupItem::new("open", "Open Board"))
-                .item(PopupItem::new("arrange", "Auto-Arrange Grid"))
+                .item(PopupItem::new("arrange", "Auto-Arrange Grid").enabled(writable))
                 .separator()
-                .item(PopupItem::new("delete", "Delete Board"));
+                .item(PopupItem::new("rename", "Rename Board…").enabled(writable))
+                .item(PopupItem::new("delete", "Delete Board…").enabled(writable));
             let target = menu_board_id.clone();
             crate::popup::file_menu(s, tx, menu, press, move |s, picked, _| match picked {
                 Some("open") => s.open_board(&target),
@@ -1660,8 +1662,11 @@ fn board_row(
                     s.open_board(&target);
                     s.auto_arrange_active_board();
                 }
+                Some("rename") => {
+                    s.open_rename_board(&target);
+                }
                 Some("delete") => {
-                    s.delete_board(&target);
+                    s.open_delete_board(&target);
                 }
                 _ => {}
             });
@@ -3007,7 +3012,7 @@ fn toggle_boards_section(state: &mut DesktopState) {
 
 pub(crate) fn add_board(state: &mut DesktopState) {
     let ids = state.selection_ids();
-    state.create_board(None, &ids);
+    state.open_create_board(ids);
 }
 
 fn toggle_tag_groups_section(state: &mut DesktopState) {
@@ -6625,5 +6630,68 @@ mod tests {
         assert!(menu.find("filter").is_some());
         assert!(menu.find("rename").is_some());
         assert!(menu.find("delete").is_some());
+    }
+
+    #[test]
+    fn sidebar_board_context_menu_opens_rename_and_delete_confirmation_dialogs() {
+        let mut state = DesktopState::default();
+        state.board.boards = vec![phoenix_core::board::Moodboard::new(
+            "b-ctx",
+            "Board 1",
+            1_700_000_000_000,
+        )];
+
+        let mut rt = Runtime::new(
+            state,
+            sidebar_test_view,
+            (SIDEBAR_WIDTH, 900.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        // Clicking "+" in the Boards header opens the naming modal rather than silently creating.
+        click(&mut rt, "sidebar-board-add");
+        assert_eq!(rt.state.dialog, Some(Dialog::CreateBoard));
+        assert_eq!(rt.state.dialog_text, "Board 2");
+        rt.state.close_dialog();
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+
+        // Right-clicking the board row offers Rename Board… and Delete Board….
+        let (x, y) = rt.find("board-row-b-ctx").expect("board row");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(2.0 / 60.0);
+        let menu = rt.popup_menu().expect("board context menu");
+        assert!(menu.find("rename").is_some());
+        assert!(menu.find("delete").is_some());
+
+        // Choosing Rename opens Dialog::RenameBoard prefilled with the board's current name.
+        rt.resolve_popup(Some("rename")).expect("pick rename");
+        rt.frame(3.0 / 60.0);
+        assert_eq!(rt.state.dialog, Some(Dialog::RenameBoard));
+        assert_eq!(rt.state.dialog_text, "Board 1");
+        rt.state.dialog_text = "Concept Refs".to_string();
+        assert!(rt.state.dialog_confirm());
+        assert_eq!(rt.state.board.boards[0].name, "Concept Refs");
+        rt.invalidate();
+        rt.frame(4.0 / 60.0);
+
+        // Choosing Delete opens Dialog::DeleteBoard without deleting the board yet.
+        let (x, y) = rt.find("board-row-b-ctx").expect("board row after rename");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(5.0 / 60.0);
+        rt.resolve_popup(Some("delete")).expect("pick delete");
+        rt.frame(6.0 / 60.0);
+        assert_eq!(rt.state.dialog, Some(Dialog::DeleteBoard));
+        assert_eq!(
+            rt.state.board.boards.len(),
+            1,
+            "sidebar delete must gate on confirmation dialog"
+        );
+        // Confirming deletes the board.
+        assert!(rt.state.dialog_confirm());
+        assert!(rt.state.board.boards.is_empty());
     }
 }

@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use phoenix_core::{FolderId, TagGroupId, TagId};
+use phoenix_core::{FolderId, ItemId, TagGroupId, TagId};
 use rune::{
     Align, Color, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text, text_input,
 };
@@ -52,6 +52,12 @@ pub enum Dialog {
     RenameSmartFolder,
     /// Confirm deleting the Smart Folder whose id is in `DesktopState::dialog_smart_folder`.
     DeleteSmartFolder,
+    /// Create a new moodboard with a user-chosen name (seed selection in `board.dialog_board_seed_items`).
+    CreateBoard,
+    /// Rename the moodboard whose id is in `DesktopState::board.dialog_board_id`.
+    RenameBoard,
+    /// Confirm deleting the moodboard whose id is in `DesktopState::board.dialog_board_id`.
+    DeleteBoard,
     DeleteFolder(FolderId),
     /// Pick the new parent of this folder.
     MoveFolder(FolderId),
@@ -151,6 +157,14 @@ impl DesktopState {
                 .and_then(|id| self.smart_folders.iter().find(|p| p.id == id))
                 .map(|p| p.name.clone())
                 .unwrap_or_default(),
+            Dialog::CreateBoard => format!("Board {}", self.board.boards.len() + 1),
+            Dialog::RenameBoard => self
+                .board
+                .dialog_board_id
+                .as_deref()
+                .and_then(|id| self.board.boards.iter().find(|b| b.id == id))
+                .map(|b| b.name.clone())
+                .unwrap_or_default(),
             Dialog::RenameTag(id) => self
                 .tag_catalog
                 .get(&id)
@@ -204,6 +218,8 @@ impl DesktopState {
         }
         self.dialog = None;
         self.dialog_smart_folder = None;
+        self.board.dialog_board_id = None;
+        self.board.dialog_board_seed_items.clear();
     }
 
     /// `M`: the Quick Move picker for the selected items.
@@ -466,6 +482,26 @@ impl DesktopState {
                     None => true,
                 }
             }
+            Dialog::CreateBoard => {
+                if text.is_empty() {
+                    self.status_toast = Some("A moodboard needs a name".to_string());
+                    false
+                } else {
+                    let seed = self.board.dialog_board_seed_items.clone();
+                    self.create_board(Some(text), &seed).is_some()
+                }
+            }
+            Dialog::RenameBoard => match self.board.dialog_board_id.clone() {
+                Some(id) => self.rename_board(&id, &text),
+                None => true,
+            },
+            Dialog::DeleteBoard => {
+                self.dialog = None;
+                match self.board.dialog_board_id.take() {
+                    Some(id) => self.delete_board(&id),
+                    None => true,
+                }
+            }
             Dialog::DeleteFolder(id) => {
                 self.dialog = None;
                 self.delete_folder_now(id, FolderDeleteMode::Reparent)
@@ -585,8 +621,44 @@ impl DesktopState {
         if done {
             self.dialog = None;
             self.dialog_smart_folder = None;
+            self.board.dialog_board_id = None;
+            self.board.dialog_board_seed_items.clear();
         }
         done
+    }
+
+    /// Opens the New Moodboard naming modal (prefilled with the next default numbered name) and
+    /// remembers `item_ids` to seed the board upon confirmation.
+    pub fn open_create_board(&mut self, item_ids: Vec<ItemId>) {
+        if !self.can_create_board() {
+            return;
+        }
+        self.board.dialog_board_id = None;
+        self.board.dialog_board_seed_items = item_ids;
+        self.open_dialog(Dialog::CreateBoard);
+    }
+
+    /// Opens the Rename Moodboard dialog for `board_id`.
+    pub fn open_rename_board(&mut self, board_id: &str) {
+        if self.reject_if_read_only("rename moodboards")
+            || !self.board.boards.iter().any(|b| b.id == board_id)
+        {
+            return;
+        }
+        self.board.dialog_board_id = Some(board_id.to_string());
+        self.open_dialog(Dialog::RenameBoard);
+    }
+
+    /// Opens the Delete Moodboard confirmation dialog for `board_id`; nothing is deleted until
+    /// confirmed.
+    pub fn open_delete_board(&mut self, board_id: &str) {
+        if self.reject_if_read_only("delete moodboards")
+            || !self.board.boards.iter().any(|b| b.id == board_id)
+        {
+            return;
+        }
+        self.board.dialog_board_id = Some(board_id.to_string());
+        self.open_dialog(Dialog::DeleteBoard);
     }
 
     /// Opens the Rename Smart Folder dialog for `preset_id`.
@@ -749,6 +821,9 @@ fn dialog_title(dialog: Dialog) -> (&'static rune::Icon, &'static str) {
         Dialog::RenameFolder(_) => (&assets::FOLDER_SIMPLE, "Rename Folder"),
         Dialog::RenameSmartFolder => (&assets::SMART_FOLDER, "Rename Smart Folder"),
         Dialog::DeleteSmartFolder => (&assets::TRASH, "Delete Smart Folder"),
+        Dialog::CreateBoard => (&assets::SQUARES_FOUR, "New Moodboard"),
+        Dialog::RenameBoard => (&assets::SQUARES_FOUR, "Rename Moodboard"),
+        Dialog::DeleteBoard => (&assets::TRASH, "Delete Moodboard"),
         Dialog::DeleteFolder(_) => (&assets::TRASH, "Delete Folder"),
         Dialog::MoveFolder(_) => (&assets::FOLDER_OPEN, "Move Folder"),
         Dialog::QuickMove => (&assets::FOLDER_OPEN, "Add to Folder"),
@@ -791,6 +866,22 @@ fn dialog_body(state: &DesktopState, theme: &PhoenixTheme, dialog: Dialog) -> El
             theme,
             "Smart Folder name",
             "Smart Folder name",
+            "Rename",
+            "dialog-primary",
+        ),
+        Dialog::CreateBoard => text_dialog(
+            state,
+            theme,
+            "Moodboard name",
+            "Moodboard name",
+            "Create",
+            "dialog-primary",
+        ),
+        Dialog::RenameBoard => text_dialog(
+            state,
+            theme,
+            "Moodboard name",
+            "Moodboard name",
             "Rename",
             "dialog-primary",
         ),
@@ -908,6 +999,26 @@ fn dialog_body(state: &DesktopState, theme: &PhoenixTheme, dialog: Dialog) -> El
                     "Delete the Smart Folder “{name}”? Only the saved filter is removed; no items change. Undo brings it back."
                 ),
                 "Delete Smart Folder",
+                |s: &mut DesktopState, _tx: &mut Tx| {
+                    s.dialog_confirm();
+                },
+                None,
+            )
+        }
+        Dialog::DeleteBoard => {
+            let name = state
+                .board
+                .dialog_board_id
+                .as_deref()
+                .and_then(|id| state.board.boards.iter().find(|b| b.id == id))
+                .map(|b| b.name.clone())
+                .unwrap_or_default();
+            confirm_dialog(
+                theme,
+                &format!(
+                    "Delete the moodboard “{name}”? Only this board layout is removed; your library items stay untouched."
+                ),
+                "Delete Board",
                 |s: &mut DesktopState, _tx: &mut Tx| {
                     s.dialog_confirm();
                 },
