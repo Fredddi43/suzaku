@@ -7,8 +7,7 @@ import { SuzakuApiError, type ChangeSetStatus } from "./protocol.ts";
 
 export const isBatchId = (id: string) => id.startsWith("batch-");
 
-/** An edit is settled once it is no longer applying; an undo once it is no longer restoring. */
-export const editSettled = (status: ChangeSetStatus) => status.status !== "running";
+/** An undo is settled once it is no longer restoring or applying. */
 export const undoSettled = (status: ChangeSetStatus) => status.status !== "undoing" && status.status !== "running";
 
 export interface PollOptions {

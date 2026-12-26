@@ -29,15 +29,6 @@ import { desktopSyncLabel } from "../chrome/sections.ts";
 import { ScreenHeader } from "./WallChrome.tsx";
 import { usePhoenix } from "../store.tsx";
 
-/** `LAN Direct`, `Tailscale` or `Remote`, guessed from the host in the server URL. */
-export function routeLabel(url: string): string {
-  const host = /^[a-z][a-z0-9+.-]*:\/\/(?:\[([^\]]+)\]|([^/:?#]+))/i.exec(url);
-  const name = (host?.[1] ?? host?.[2] ?? url).toLowerCase();
-  if (name.endsWith(".ts.net") || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(name)) return tr("syncui.route_tailnet");
-  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(name) || name.endsWith(".local") || name === "localhost") return tr("syncui.route_lan");
-  return name === "" ? tr("syncui.route_not_paired") : tr("syncui.route_remote");
-}
-
 function describe(entry: QueueEntry, name: string, t: TranslateFn): { title: string; detail: string } {
   if (entry.type === "upload") return { title: entry.filename, detail: entry.sizeBytes ? formatBytes(entry.sizeBytes) : t("syncui.upload") };
   const change = entry.update;

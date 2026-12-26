@@ -3,6 +3,7 @@
 
 import type { AssistantMessage, AssistantThread } from "./store.tsx";
 import type { KeyValueStore } from "./storage.ts";
+import type { PhoenixItem } from "./protocol.ts";
 import { tr, type TranslationKey } from "../i18n/core.ts";
 
 /** Stored title of an unnamed chat, compared by the store. {@link threadTitle} shows it translated. */
@@ -29,6 +30,36 @@ export function previewTarget(ids: readonly string[], tapped: string, available:
   const visible = ids.filter(available);
   const index = visible.indexOf(tapped);
   return index < 0 ? null : { ids: visible, index };
+}
+
+/**
+ * Fetches missing assistant preview items (up to `limit`) in a single batched lookup,
+ * deduplicating IDs and discarding trashed or unrequested entries.
+ */
+export async function fetchMissingPreviewItems(
+  ids: readonly string[],
+  limit: number,
+  hasLocal: (id: string) => boolean,
+  client: { itemInfos(ids: readonly string[], signal?: AbortSignal): Promise<readonly PhoenixItem[]> },
+  signal?: AbortSignal,
+): Promise<Map<string, PhoenixItem>> {
+  const missing: string[] = [];
+  const wanted = new Set<string>();
+  const capped = Math.max(0, Math.trunc(limit));
+  for (const id of ids.slice(0, capped)) {
+    if (!id || wanted.has(id) || hasLocal(id)) continue;
+    wanted.add(id);
+    missing.push(id);
+  }
+  const rows = new Map<string, PhoenixItem>();
+  if (missing.length === 0) return rows;
+  const fetched = await client.itemInfos(missing, signal).catch(() => [] as readonly PhoenixItem[]);
+  for (const item of fetched) {
+    if (wanted.has(item.id) && !item.trashed) {
+      rows.set(item.id, item);
+    }
+  }
+  return rows;
 }
 
 const LEGACY_THREADS = "assistant/threads/v1";

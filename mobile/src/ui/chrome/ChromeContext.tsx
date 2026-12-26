@@ -691,7 +691,3 @@ export function FrameOverlayPortal({ active, children }: { readonly active: bool
 export function useWorkspaceDispatch() {
   return useChromePrefs().dispatch;
 }
-
-export function usePaneMetrics(): PaneMetrics {
-  return useFrameInfo().metrics;
-}

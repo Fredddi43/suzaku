@@ -124,7 +124,6 @@ export const MAX_UPLOAD_ATTEMPTS = 3;
  * phoenixd's 64 MiB request body limit.
  */
 export const MAX_IMPORT_BYTES = 32 * 1024 * 1024;
-export const MAX_UPLOAD_RAW_BYTES = MAX_IMPORT_BYTES;
 export const MAX_UPLOAD_ENCODED_CHARS = Math.ceil(MAX_IMPORT_BYTES / 3) * 4;
 /** Cap for scanning one folder's whole subtree in the offline index (browse results stay at MAX_RESULT_ITEMS). */
 export const MAX_FOLDER_SCAN = 1_000_000;

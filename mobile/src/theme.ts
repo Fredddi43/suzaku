@@ -103,10 +103,6 @@ export function contrastRatio(fg: RGBA, bg: RGBA): number {
 
 /** WCAG 2.1 AA minimum contrast for normal text. */
 export const WCAG_AA_NORMAL_TEXT = 4.5;
-/** WCAG 2.1 AA minimum contrast for large text (>= 18pt regular / 14pt bold). */
-export const WCAG_AA_LARGE_TEXT = 3;
-/** WCAG 2.1 AAA minimum contrast for normal text. */
-export const WCAG_AAA_NORMAL_TEXT = 7;
 
 /**
  * Asserts an opaque foreground reaches `min` contrast on an opaque background. Throws with
@@ -155,20 +151,6 @@ export const MOBILE_TYPE_SCALE = {
   /** Top-level screen titles. */
   hero: { sizePx: 32, lineHeight: 1.15, weight: 700, letterSpacingEm: -0.02 },
 } as const satisfies Record<TypeRole, TypeToken>;
-
-/** Media weights used by the scale. */
-export const MOBILE_FONT_WEIGHTS = {
-  regular: 400,
-  medium: 500,
-  semibold: 600,
-} as const;
-
-/** Icon sizes: 16px in tight rows, 20px default, 22px for hero affordances. */
-export const MOBILE_ICON_SIZES_PX = { small: 16, regular: 20, large: 22 } as const;
-
-/** Pure Geist with platform fallbacks; no other family ships in the mobile app. */
-export const MOBILE_FONT_FAMILY =
-  '"Geist", -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
 
 /* ---------------------------------------------------------------------------------------
  * Accessibility + Liquid Glass layout constants

@@ -19,7 +19,7 @@ import type { RootRoutes } from "../routes.ts";
 import { usePhoenix, usePhoenixAssistant, usePhoenixCore, useMediaClient } from "../store.tsx";
 import { PhoenixClient } from "../api.ts";
 import { useRouteFocused } from "./useRouteFocused.ts";
-import { changeHistory, previewItems, previewTarget, threadTitle } from "../threads.ts";
+import { changeHistory, fetchMissingPreviewItems, previewItems, previewTarget, threadTitle } from "../threads.ts";
 import { THREAD_COLUMN_MIN_WIDTH, THREAD_COLUMN_WIDTH, ThreadList, ThreadSheet, threadSheetContentHeight } from "./ThreadList.tsx";
 import { Menu } from "./ToolSheet.tsx";
 import { useT, type TranslationKey } from "../../i18n/index.ts";
@@ -199,17 +199,21 @@ function usePreviewItems(ids:readonly string[],limit:number) {
   useEffect(()=>{
     if (!focused || !(client instanceof PhoenixClient) || store.connectionStatus !== "connected") return;
     const generation = ++live.current;
+    const controller = new AbortController();
     const missing = ids.slice(0,limit).filter(id=>!store.getItem(id));
-    if (missing.length) void (async()=>{
-      const rows = new Map<string,PhoenixItem>();
-      for (const id of missing) {
-        const item = await client.item(id).catch(()=>null);
-        if (generation !== live.current) return;
-        if (item?.id === id && !item.trashed) rows.set(id,item);
-      }
+    if (missing.length) void fetchMissingPreviewItems(
+      ids,
+      limit,
+      id => Boolean(store.getItem(id)),
+      client,
+      controller.signal,
+    ).then((rows)=>{
       if (generation === live.current) setExtra({client,rows});
-    })();
-    return ()=>{++live.current;};
+    });
+    return ()=>{
+      ++live.current;
+      controller.abort();
+    };
   },[client,ids,limit,focused,store.connectionStatus]);
   const found = previewItems(ids,limit,id=>{
     const item = store.getItem(id) ?? (extra && extra.client === client ? extra.rows.get(id) : undefined);
