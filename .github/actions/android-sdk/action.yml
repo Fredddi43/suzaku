@@ -12,5 +12,6 @@ runs:
         gradle=mobile/android/app/build.gradle.kts
         api="$(sed -n 's/^ *compileSdk = \([0-9]*\)$/\1/p' "$gradle")"
         ndk="$(sed -n 's/^ *ndkVersion = "\([0-9.]*\)"$/\1/p' "$gradle")"
-        test -n "$api" && test -n "$ndk"
-        sdkmanager --install "platforms;android-$api" "ndk;$ndk" 'cmake;3.22.1'
+        test -n "$api"
+        test -n "$ndk"
+        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-$api" "ndk;$ndk" 'cmake;3.22.1'
