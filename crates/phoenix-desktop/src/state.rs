@@ -6468,6 +6468,9 @@ impl DesktopState {
         self.actions.owner = old.actions.owner;
         self.actions.library_epoch = old.actions.library_epoch + 1;
         self.apply_loaded_prefs(old.prefs.clone());
+        // The first asynchronous library open and subsequent switches both replace this
+        // state. Keep the process-wide update schedule, download and cancellation control.
+        self.updates = old.updates;
         if let Some(waker) = old.waker.clone() {
             self.scrub.set_waker(waker.clone());
             self.waker = Some(waker);

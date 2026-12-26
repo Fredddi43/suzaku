@@ -334,6 +334,38 @@ mod tests {
         assert!(remaining(100, 86500).is_zero());
     }
 
+    #[test]
+    fn first_library_open_and_later_switches_preserve_the_schedule_and_inflight_check() {
+        let mut state = DesktopState::default();
+        let due = Instant::now() + DAY;
+        state.updates.active = true;
+        state.updates.due = Some(due);
+        let (first, first_dir) = crate::library::tests::seeded_library("updates-first");
+        let boot = first.bootstrap().unwrap();
+        state.install_library(Arc::new(first), boot);
+        assert!(state.updates.active);
+        assert_eq!(state.updates.due, Some(due));
+
+        let (cancel, _receiver) = watch::channel(false);
+        let result = Arc::new(Mutex::new(None));
+        state.updates.status = Status::Checking;
+        state.updates.job = Some(Job {
+            result: result.clone(),
+            cancel,
+        });
+        let (next, next_dir) = crate::library::tests::seeded_library("updates-next");
+        let boot = next.bootstrap().unwrap();
+        state.install_library(Arc::new(next), boot);
+        assert_eq!(state.updates.status, Status::Checking);
+        *result.lock().unwrap() = Some(Ok(Outcome::Current));
+        assert!(poll(&mut state, &mut Tx::default()));
+        assert_eq!(state.updates.status, Status::Current);
+        assert_eq!(state.updates.due, Some(due));
+        drop(state);
+        let _ = std::fs::remove_dir_all(first_dir);
+        let _ = std::fs::remove_dir_all(next_dir);
+    }
+
     #[tokio::test]
     async fn updates_default_on_and_disabling_cancels_pending_work() {
         let mut state = DesktopState::default();
