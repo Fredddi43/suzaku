@@ -8174,14 +8174,14 @@ async fn batch_update_scalar_only_runs_constant_sql_without_savepoints_or_join_r
     let touched_item_folders = Arc::new(AtomicUsize::new(0));
     let non_item_row_writes = Arc::new(AtomicUsize::new(0));
     {
-        let db = state.lock_db().unwrap();
+        let mut db = state.lock_db().unwrap();
         let ps = Arc::clone(&prepared_selects);
         let pu = Arc::clone(&prepared_updates);
         let sp = Arc::clone(&savepoints);
         let tp = Arc::clone(&touched_palettes);
         let tt = Arc::clone(&touched_item_tags);
         let tf = Arc::clone(&touched_item_folders);
-        db.conn()
+        db.conn_mut()
             .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
                 match ctx.action {
                     rusqlite::hooks::AuthAction::Select => {
@@ -8214,15 +8214,18 @@ async fn batch_update_scalar_only_runs_constant_sql_without_savepoints_or_join_r
                     _ => {}
                 }
                 rusqlite::hooks::Authorization::Allow
-            }));
+            }))
+            .unwrap();
         let nrw = Arc::clone(&non_item_row_writes);
-        db.conn().update_hook(Some(
-            move |_action: rusqlite::hooks::Action, _db: &str, table: &str, _rowid: i64| {
-                if table != "items" && table != "eagle_dirty" {
-                    nrw.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        ));
+        db.conn_mut()
+            .update_hook(Some(
+                move |_action: rusqlite::hooks::Action, _db: &str, table: &str, _rowid: i64| {
+                    if table != "items" && table != "eagle_dirty" {
+                        nrw.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            ))
+            .unwrap();
     }
 
     let ids: Vec<String> = (1..=N).map(|id| format!("EAGLE{id:07}")).collect();
@@ -8239,12 +8242,15 @@ async fn batch_update_scalar_only_runs_constant_sql_without_savepoints_or_join_r
 
     // Clear hooks before reading back.
     {
-        let db = state.lock_db().unwrap();
-        db.conn().authorizer(
-            None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
-        );
-        db.conn()
-            .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
+        let mut db = state.lock_db().unwrap();
+        db.conn_mut()
+            .authorizer(
+                None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+            )
+            .unwrap();
+        db.conn_mut()
+            .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>)
+            .unwrap();
     }
 
     assert_eq!(

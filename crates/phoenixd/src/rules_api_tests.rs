@@ -969,11 +969,13 @@ async fn preview_skips_unreferenced_join_tables_and_bulk_tags_commit_in_one_tx()
     let commits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     {
         let commits_hook = std::sync::Arc::clone(&commits);
-        let db = state.db.lock().expect("db");
-        db.conn().commit_hook(Some(move || {
-            commits_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            false
-        }));
+        let mut db = state.db.lock().expect("db");
+        db.conn_mut()
+            .commit_hook(Some(move || {
+                commits_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            }))
+            .unwrap();
     }
     let (status, applied) = post_as(
         addr,
