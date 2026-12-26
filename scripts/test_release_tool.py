@@ -238,6 +238,9 @@ class AssembleTests(TempCase):
             (source / name).write_bytes(name.encode())
         write_windows_zip(source / tool.WINDOWS_ARCHIVE, signed)
         (source / tool.WINDOWS_INSTALLER).write_bytes(bytes.fromhex("d0cf11e0a1b11ae1"))
+        with zipfile.ZipFile(source / "suzaku.0.1.0.nupkg", "w") as package:
+            package.write(source / tool.WINDOWS_INSTALLER, "tools/" + tool.WINDOWS_INSTALLER)
+            package.writestr("tools/chocolateyinstall.ps1", tool.sha256(source / tool.WINDOWS_INSTALLER).upper())
         write_ipa(source / "Suzaku-0.1.0.ipa")
         if apk:
             (source / "Suzaku-0.1.0.apk").write_bytes(b"apk")
@@ -330,6 +333,15 @@ class AssembleTests(TempCase):
         self.assertIn("missing: " + tool.WINDOWS_INSTALLER, self.run_tool()[1])
         installer.write_bytes(b"invalid installer")
         self.assertIn("Invalid MSI file header", self.run_tool()[1])
+
+    def test_chocolatey_must_bundle_the_exact_verified_msi(self):
+        source = self.inputs()
+        (source / "suzaku.0.1.0.nupkg").write_bytes(b"not a package")
+        self.assertIn("Invalid Chocolatey package", self.run_tool()[1])
+        (self.dir / "out").rename(self.dir / "invalid-output")
+        with zipfile.ZipFile(source / "suzaku.0.1.0.nupkg", "w") as package:
+            package.writestr("tools/" + tool.WINDOWS_INSTALLER, b"another installer")
+        self.assertIn("Chocolatey must contain the verified MSI", self.run_tool()[1])
 
     def test_only_ios(self):
         source = self.inputs()

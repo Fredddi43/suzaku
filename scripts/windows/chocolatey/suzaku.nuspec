@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>suzaku</id>
+    <version>0.0.0</version>
+    <title>Suzaku</title>
+    <authors>Friedemann Lipphardt</authors>
+    <owners>Fredddi43</owners>
+    <licenseUrl>https://github.com/Fredddi43/suzaku/blob/main/LICENSE</licenseUrl>
+    <projectUrl>https://fredddi43.github.io/suzaku/</projectUrl>
+    <packageSourceUrl>https://github.com/Fredddi43/suzaku/tree/main/scripts/windows/chocolatey</packageSourceUrl>
+    <projectSourceUrl>https://github.com/Fredddi43/suzaku</projectSourceUrl>
+    <iconUrl>https://fredddi43.github.io/suzaku/assets/favicon-192.png</iconUrl>
+    <bugTrackerUrl>https://github.com/Fredddi43/suzaku/issues</bugTrackerUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <summary>Local media organizer and viewer for large libraries</summary>
+    <description>Suzaku organizes photos, illustrations and video with a native viewer, local search, optional AI tagging and Eagle library support. Installs the x64 desktop app, server and CLI for everyone on this PC. Use the standalone MSI for a per-user installation.</description>
+    <releaseNotes>https://github.com/Fredddi43/suzaku/releases</releaseNotes>
+    <tags>suzaku media organizer viewer photography video eagle admin</tags>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

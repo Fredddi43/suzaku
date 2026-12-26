@@ -6,6 +6,7 @@ name: Release
 #   suzaku-macos-aarch64.tar.gz        the same three binaries for the command line
 #   suzaku-windows-x86_64.msi          all users or current user, signed with SignPath when configured
 #   suzaku-windows-x86_64.zip          portable build of the same three Windows executables
+#   suzaku.<version>.nupkg            Chocolatey package with the verified release MSI
 #   suzaku-linux-{x86_64,aarch64}.{tar.gz,AppImage,flatpak}
 #   suzaku-linux-{amd64,arm64}.deb and suzaku-cli-linux-{x86_64,aarch64}.tar.gz
 #   suzaku-linux-repositories.tar.gz     signed APT and Flatpak feeds for Pages
@@ -42,8 +43,8 @@ on:
         type: boolean
         default: false
 
-# Only publish-release writes contents. A separate job can dispatch Pages from main.
-# Neither job checks out repository code. Every job runs on a fresh GitHub-hosted VM.
+# Only publish-release and the single-file cask update write contents. A separate job
+# dispatches Pages from main. None of these jobs check out repository code.
 permissions:
   contents: read
 
@@ -359,6 +360,17 @@ jobs:
         run: |
           ./scripts/windows/test-installer.ps1 -Version $env:VERSION -Directory packages -Signed:($env:SIGNING -eq 'signed')
 
+      - name: Build, install and uninstall the Chocolatey package
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: ./scripts/windows/build-chocolatey.ps1 -Version $env:VERSION -Directory packages -Output chocolatey
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-chocolatey
+          path: chocolatey/*.nupkg
+          if-no-files-found: error
+
   build-macos:
     name: Release macOS (aarch64)
     needs: [gate, ci]
@@ -452,6 +464,16 @@ jobs:
           path: dist/*.dmg
           if-no-files-found: error
 
+      - name: Pin the Homebrew cask to this disk image
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: python3 -B scripts/homebrew_cask.py dist/*.dmg "$VERSION" homebrew/suzaku.rb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew-cask
+          path: homebrew/suzaku.rb
+          if-no-files-found: error
+
       # After the keychain is gone and without any secret: this runs the built programs. The
       # image is uploaded first, so they cannot change it.
       - name: Check that the packaged programs start
@@ -460,6 +482,7 @@ jobs:
         run: |
           set -euo pipefail
           for image in dist/*.dmg; do ./scripts/check_macos_dmg.sh "$image" "$VERSION"; done
+          bash scripts/test_homebrew.sh dist/*.dmg "$VERSION"
 
   build-ios:
     name: Release iOS (sideload .ipa)
@@ -754,6 +777,39 @@ jobs:
           esac
           gh release upload "$GITHUB_REF_NAME" ./*
           gh release edit "$GITHUB_REF_NAME" --draft=false
+
+  update-homebrew:
+    name: Update Homebrew cask on main
+    needs: publish-release
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: homebrew-cask
+          path: cask
+      - name: Check the published DMG and commit just Casks/suzaku.rb
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          release="$(gh api "repos/$GH_REPO/releases/latest")"
+          test "$(jq -r .tag_name <<< "$release")" = "$GITHUB_REF_NAME"
+          digest=$(jq -er '[.assets[] | select(.name | endswith(".dmg"))] | select(length==1) | .[0].digest' <<< "$release")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          grep -Fx "  sha256 \"${digest#sha256:}\"" cask/suzaku.rb
+          grep -Fx "  version \"${GITHUB_REF_NAME#v}\"" cask/suzaku.rb
+          previous=$(gh api "repos/$GH_REPO/git/trees/main?recursive=1" --jq '.tree[] | select(.path=="Casks/suzaku.rb") | .sha')
+          if [[ "$previous" = "$(git hash-object cask/suzaku.rb)" ]]; then exit 0; fi
+          args=()
+          if [[ -n "$previous" ]]; then args+=(-f "sha=$previous"); fi
+          gh api --method PUT "repos/$GH_REPO/contents/Casks/suzaku.rb" -f branch=main \
+            -f "message=chore(homebrew): update Suzaku to $GITHUB_REF_NAME" \
+            -f "content=$(base64 -w0 cask/suzaku.rb)" "${args[@]}" --jq .commit.html_url
 
   refresh-pages:
     name: Refresh downloads and iOS source

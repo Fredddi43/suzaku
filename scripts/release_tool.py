@@ -302,7 +302,7 @@ def dmg_name(version: str, notarized: bool) -> str:
 def expected_files(version: str, targets: set[str], notarized: bool, android_signed: bool) -> list[str]:
     files: list[str] = []
     if "desktop" in targets:
-        files += [dmg_name(version, notarized), MACOS_ARCHIVE, WINDOWS_INSTALLER, WINDOWS_ARCHIVE,
+        files += [dmg_name(version, notarized), MACOS_ARCHIVE, WINDOWS_INSTALLER, WINDOWS_ARCHIVE, f"suzaku.{version}.nupkg",
                   *LINUX_PACKAGES]
     if "ios" in targets:
         files.append(f"Suzaku-{version}.ipa")
@@ -331,6 +331,8 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
             "(administrator access required) or **Just me**. Open Suzaku from the Start menu."
         )
         lines.append(f"- **Windows portable** (x64) · Extract `{WINDOWS_ARCHIVE}` and run `suzaku.exe`.")
+        lines.append(f"- **Chocolatey** (x64) · Download `suzaku.{version}.nupkg` to an empty folder. "
+                     "Open an administrator terminal there and run `choco install suzaku --source .`.")
         notice = ("Both Windows packages are code-signed." if windows_signed else
                   "The Windows packages are **not code-signed**. Windows may show an unknown publisher warning.")
         lines.append(f"  {notice} [Code signing policy](https://github.com/Fredddi43/suzaku/blob/main/docs/release/code-signing-policy.md)")
@@ -395,6 +397,15 @@ def assemble(args: argparse.Namespace) -> None:
         check_pe(files / WINDOWS_ARCHIVE, signed=args.windows_signing == "signed")
         with (files / WINDOWS_INSTALLER).open("rb") as installer:
             require(installer.read(8) == bytes.fromhex("d0cf11e0a1b11ae1"), "Invalid MSI file header")
+        package = files / f"suzaku.{args.version}.nupkg"
+        require(zipfile.is_zipfile(package), "Invalid Chocolatey package")
+        with zipfile.ZipFile(package) as archive:
+            msi = f"tools/{WINDOWS_INSTALLER}"
+            require(msi in archive.namelist() and archive.read(msi) == (files / WINDOWS_INSTALLER).read_bytes(),
+                    "Chocolatey must contain the verified MSI")
+            require("tools/chocolateyinstall.ps1" in archive.namelist() and
+                    sha256(files / WINDOWS_INSTALLER).upper().encode() in archive.read("tools/chocolateyinstall.ps1"),
+                    "Chocolatey must check the MSI checksum")
     notes = release_notes(args.version, targets, notarized, args.windows_signing == "signed", android_signed)
     (output / "notes.md").write_text(notes, encoding="utf-8")
 
