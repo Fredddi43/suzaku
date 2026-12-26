@@ -18,7 +18,7 @@ Created primarily to keep massive media collections (**1M+ files**) instant and 
 [![GitHub Stars](https://img.shields.io/github/stars/Fredddi43/suzaku?style=flat)](https://github.com/Fredddi43/suzaku/stargazers)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-DEA584.svg)](Cargo.toml)
 
-[Website](https://fredddi43.github.io/suzaku/) · [Downloads](#downloads) · [Docs & Guides](#documentation) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Plugin Registry](registry/README.md) · [Contributing](CONTRIBUTING.md)
+[Website](https://fredddi43.github.io/suzaku/) · [Downloads](#downloads) · **[Official plugins ↗](https://github.com/Fredddi43/suzaku-plugins)** · [Docs & Guides](#documentation) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -111,6 +111,12 @@ Suzaku is **local-first with zero accounts, zero cloud lock-in, and zero telemet
 - **Native iOS & Android companion:** NitroUI native views with Liquid Glass styling, QR code LAN/Tailscale pairing, offline folder pinning, iOS Share Extension, iOS/iPadOS Safari Web Extension (`SuzakuSafari`), Android share imports, and offline edit sync.
 
 ---
+
+## Plugins
+
+Browse the **[official Suzaku plugins repository](https://github.com/Fredddi43/suzaku-plugins)** for source code, installation instructions, and examples you can adapt or contribute to. It includes the WD v3 auto-tagger, batch tag cleanup, themes, and more.
+
+To install a plugin, open **Settings → Plugins → Plugin Store** in Suzaku Desktop. You can also [browse the directory online](https://fredddi43.github.io/suzaku/plugins.html) or [submit a community plugin](registry/README.md).
 
 ## Quick Start
 
