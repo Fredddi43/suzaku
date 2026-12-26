@@ -10,9 +10,17 @@ Suzaku Mobile connects directly to your own Suzaku Desktop library over your loc
 - **Share & Clip from Mobile:** Share images, videos, or PDFs directly from Photos/Files via the **Suzaku Share Extension** (iOS) or Android Share sheet, and clip pages from Safari on iOS/iPadOS via the bundled **Suzaku Clipper** Safari Web Extension.
 - **Password-Locked Folders:** Argon2id-locked folders stay hidden until explicitly unlocked per session.
 
-### Distribution
-- **iOS / iPadOS:** App Store (`$3.99` one-time purchase supporting open-source development; includes the iOS/iPadOS Safari Web Extension) or free signed/unsigned `.ipa` via [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest) and AltStore/SideStore (`https://fredddi43.github.io/suzaku/altstore-source.json`).
-- **Android (8.0+, arm64):** Free signed `.apk` via [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest) or Obtainium (`https://fredddi43.github.io/suzaku/obtainium-config.json`).
+### Install on iPhone or iPad
+
+1. Open the [install options](https://fredddi43.github.io/suzaku/#installers) on the device with your preferred installer.
+2. Choose [Feather](https://fredddi43.github.io/suzaku/#feather), [SideStore](https://fredddi43.github.io/suzaku/#sidestore) or [AltStore Classic](https://fredddi43.github.io/suzaku/#altstore). Confirm the new source in that app, then install Suzaku. You need a working signing setup in your installer.
+3. If the app doesn’t open, paste `https://fredddi43.github.io/suzaku/altstore-source.json` into its source list. You can also [download the IPA](https://fredddi43.github.io/suzaku/#ios-downloads) to sign it yourself.
+
+The free sideloaded build may lose access to shared storage when an installer renames the app group. See the [app group limitation](../release/open-source-services.md#release-ipa) if importing through the Share extension fails. The $3.99 one-time App Store edition includes the Safari extension and is awaiting review.
+
+### Install on Android
+
+For Android 8.0 or later on ARM64 devices, [download the signed APK](https://fredddi43.github.io/suzaku/#android-downloads). To follow updates, open [Add to Obtainium](https://fredddi43.github.io/suzaku/#obtainium) on your device and confirm the repository. Alternatively, import the [Obtainium configuration](https://fredddi43.github.io/suzaku/obtainium-config.json) or add `https://github.com/Fredddi43/suzaku` manually.
 
 ## Suzaku Clipper (Browser Extension)
 

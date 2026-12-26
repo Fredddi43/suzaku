@@ -325,7 +325,7 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
         lines.append(f"- **Linux** (x64): `{LINUX_ARCHIVE}`.")
     if "ios" in targets:
         lines.append(
-            f"- **iPhone and iPad:** `Suzaku-{version}.ipa`, for AltStore or SideStore, which sign it with your own Apple ID. "
+            f"- **iPhone and iPad:** `Suzaku-{version}.ipa`, for Feather, SideStore or AltStore Classic. Sign it in your installer. "
             "Sharing files into Suzaku from other apps may not work in a sideloaded copy."
         )
     if "android" in targets and android_signed:
@@ -361,6 +361,14 @@ def assemble(args: argparse.Namespace) -> None:
         require((source / name).stat().st_size > 0, f"{name} is empty")
         shutil.copyfile(source / name, files / name)
         sums.append(f"{sha256(files / name)}  {name}\n")
+    if "ios" in targets:
+        date = args.date or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry = altstore_entry(files / f"Suzaku-{args.version}.ipa", args.repository, args.tag, args.version, date)
+        text = json.dumps(entry, indent=2, ensure_ascii=False)
+        metadata = files / "altstore-version.json"
+        metadata.write_text(text + "\n", encoding="utf-8")
+        sums.append(f"{sha256(metadata)}  {metadata.name}\n")
+        sums.sort(key=lambda line: line[66:])
     (files / "SHA256SUMS.txt").write_text("".join(sums), encoding="utf-8")
 
     if "desktop" in targets:
@@ -379,18 +387,12 @@ def assemble(args: argparse.Namespace) -> None:
     if "android" in targets and not android_signed:
         summary += ["", "No Android `.apk` is attached: there is no release keystore, and an unsigned APK cannot be installed."]
     if "ios" in targets:
-        date = args.date or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        entry = altstore_entry(files / f"Suzaku-{args.version}.ipa", args.repository, args.tag, args.version, date)
-        text = json.dumps(entry, indent=2, ensure_ascii=False)
-        (output / "altstore-version.json").write_text(text + "\n", encoding="utf-8")
         summary += [
             "",
-            "### AltStore / SideStore entry",
+            "### Feather, SideStore and AltStore Classic",
             "",
-            "Once the release is published, edit the description and add this as the first item of "
-            "`apps[0].versions` in `docs/altstore/altstore-source.json`:"
-            if args.release
-            else "Example only: this file is not published, so do not add this entry to the AltStore source.",
+            "GitHub Pages verifies the version entry against the published IPA before updating the source."
+            if args.release else "Preview only. A dry run leaves the public source unchanged.",
             "",
             "```json",
             text,

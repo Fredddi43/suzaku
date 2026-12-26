@@ -791,8 +791,8 @@
             </div>
 
             <div class="mobile-distro-note">
-              <strong>Transparent distribution:</strong> iOS via App Store ($3.99 one-time purchase supporting open-source development, includes Safari Clipper), TestFlight, or free 1-click AltStore / SideStore &amp; source builds.
-              Android via GitHub Releases APK, Obtainium, and IzzyOnDroid (no Google Play required or planned).
+              <strong>Choose how to install.</strong> Add Suzaku to Feather, SideStore or AltStore Classic on iOS.
+              On Android, use Obtainium for updates or download the signed APK. <a href="#installers">See install options</a>
             </div>
           </div>
         </div>
@@ -804,93 +804,110 @@
       <div class="container">
         <div class="section-head-center" data-reveal>
           <span class="section-kicker">Download Suzaku</span>
-          <h2 id="downloads-heading" class="section-title">Free &amp; Open Source across <em>every screen.</em></h2>
+          <h2 id="downloads-heading" class="section-title">One library, <em>every screen.</em></h2>
           <p class="section-sub">
-            Licensed under AGPL-3.0-only. Download native desktop builds, install the standalone Browser Clipper,
-            or pair iOS &amp; Android directly from GitHub Releases.
+            Start on your computer, then pair a phone or tablet. The mobile apps also include a demo library you can try right away.
           </p>
         </div>
 
-        <div class="download-grid" data-reveal>
-          <!-- Desktop -->
-          <article class="dl-card">
+        <div id="installers" class="installers">
+          <div class="install-group" role="group" aria-labelledby="ios-installers">
+            <h3 id="ios-installers">iPhone &amp; iPad <span>· Add the source</span></h3>
+            <div class="install-badges">
+              <a id="feather" class="install-badge" href="feather://source/https://fredddi43.github.io/suzaku/altstore-source.json">
+                <img src="./assets/install/feather.svg" width="184" height="56" alt="Add to Feather">
+              </a>
+              <a id="sidestore" class="install-badge" href="sidestore://source?url=https%3A%2F%2Ffredddi43.github.io%2Fsuzaku%2Faltstore-source.json">
+                <img src="./assets/install/sidestore.svg" width="184" height="56" alt="Add to SideStore">
+              </a>
+              <a id="altstore" class="install-badge" href="altstore://source?url=https%3A%2F%2Ffredddi43.github.io%2Fsuzaku%2Faltstore-source.json">
+                <img src="./assets/install/altstore.svg" width="184" height="56" alt="Add to AltStore Classic">
+              </a>
+            </div>
+          </div>
+          <div class="install-group" role="group" aria-labelledby="android-installers">
+            <h3 id="android-installers">Android <span>· Track releases</span></h3>
+            <div class="install-badges">
+              <a id="obtainium" class="install-badge" href="obtainium://add/https%3A%2F%2Fgithub.com%2FFredddi43%2Fsuzaku">
+                <img src="./assets/install/obtainium.svg" width="184" height="56" alt="Add to Obtainium">
+              </a>
+            </div>
+          </div>
+        </div>
+        <p class="install-hint">Choose an app you already have on this device. If it doesn’t open, use the source or configuration below.</p>
+
+        <div class="download-grid">
+          <article id="desktop-downloads" class="dl-card">
             <div class="dl-card-inner">
               <div class="dl-header">
                 <span class="dl-badge">Desktop</span>
                 <h3>Windows, macOS &amp; Linux</h3>
-                <p>Native Rust desktop studio bundled with <code>suzakud</code> and <code>suzaku-cli</code>.</p>
+                <p>Organize your library, view media and pair your devices. Includes the local server and command-line tools.</p>
               </div>
               <div class="dl-buttons">
-                <a class="dl-btn" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
-                  <span><strong>Windows</strong><small>x64 portable &amp; installer (.zip / .exe)</small></span>
+                <a class="dl-btn" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases">
+                  <span><strong>Windows</strong><small>64-bit portable ZIP</small></span>
                   <span aria-hidden="true">↓</span>
                 </a>
-                <a class="dl-btn" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
-                  <span><strong>macOS</strong><small>Apple Silicon arm64 (.dmg)</small></span>
+                <a class="dl-btn" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases">
+                  <span><strong>macOS</strong><small>Apple Silicon · DMG</small></span>
                   <span aria-hidden="true">↓</span>
                 </a>
-                <a class="dl-btn" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
-                  <span><strong>Linux</strong><small>x64 (.tar.gz / AppImage)</small></span>
+                <a class="dl-btn" data-release="linux" href="https://github.com/Fredddi43/suzaku/releases">
+                  <span><strong>Linux</strong><small>x86-64 · tar.gz</small></span>
                   <span aria-hidden="true">↓</span>
                 </a>
               </div>
             </div>
           </article>
 
-          <!-- iOS -->
-          <article class="dl-card dl-card-featured">
+          <article id="ios-downloads" class="dl-card dl-card-featured">
             <div class="dl-card-inner">
               <div class="dl-header">
-                <span class="dl-badge sky">iOS · Liquid Glass</span>
-                <h3>iPhone &amp; iPad Companion</h3>
-                <p>$3.99 one-time on the App Store (includes Safari Clipper; supports open-source dev), or free via AltStore &amp; source builds.</p>
+                <span class="dl-badge sky">iOS &amp; iPadOS</span>
+                <h3>iPhone &amp; iPad</h3>
+                <p>Install free with your own signing setup. The App Store edition with Safari Clipper is in review ($3.99 one-time purchase in the US).</p>
               </div>
               <div class="dl-buttons">
-                <a class="dl-btn primary" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
-                  <span><strong>App Store ($3.99 one-time)</strong><small>Coming soon (pending review) · includes Safari Clipper</small></span>
-                  <span aria-hidden="true">↗</span>
+                <a class="dl-btn" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases">
+                  <span><strong>Download IPA</strong><small>Sign with your preferred installer</small></span>
+                  <span aria-hidden="true">↓</span>
                 </a>
-                <a class="dl-btn" href="altstore://source?url=https://fredddi43.github.io/suzaku/altstore-source.json">
-                  <span><strong>1-Click AltStore / SideStore</strong><small>Free automated sideload source</small></span>
-                  <span aria-hidden="true">+</span>
-                </a>
-                <div class="dl-split-row">
-                  <a class="dl-btn" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
-                    <span><strong>Free .ipa</strong><small>GitHub Releases</small></span>
-                  </a>
-                  <button type="button" class="dl-btn" data-action="copy-altstore">
-                    <span><strong>Copy URL</strong><small>AltStore JSON</small></span>
-                  </button>
-                </div>
+                <button type="button" class="dl-btn" data-action="copy-altstore">
+                  <span><strong>Copy source URL</strong><small>Feather, SideStore or AltStore Classic</small></span>
+                  <span aria-hidden="true">⧉</span>
+                </button>
+                <a class="dl-source" href="https://fredddi43.github.io/suzaku/altstore-source.json">View source JSON ↗</a>
+                <input class="source-fallback" aria-label="iOS source URL" readonly hidden>
               </div>
             </div>
           </article>
 
-          <!-- Android (Dedicated, No Google Play) -->
-          <article class="dl-card">
+          <article id="android-downloads" class="dl-card">
             <div class="dl-card-inner">
               <div class="dl-header">
                 <span class="dl-badge jade">Android</span>
-                <h3>Android Companion</h3>
-                <p>Direct signed APKs for 64-bit Android devices with automatic updates via Obtainium or IzzyOnDroid. No Google Play.</p>
+                <h3>Android phones &amp; tablets</h3>
+                <p>Install the signed APK directly, or follow GitHub releases with Obtainium for updates. No Google Play account required.</p>
               </div>
               <div class="dl-buttons">
-                <a class="dl-btn" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
-                  <span><strong>GitHub Releases APK</strong><small>Direct arm64-v8a signed APK</small></span>
+                <a class="dl-btn" data-release="android" href="https://github.com/Fredddi43/suzaku/releases">
+                  <span><strong>Download APK</strong><small>Android 8.0+ · ARM64</small></span>
                   <span aria-hidden="true">↓</span>
                 </a>
-                <a class="dl-btn" href="https://fredddi43.github.io/suzaku/obtainium-config.json" target="_blank" rel="noopener noreferrer">
-                  <span><strong>Obtainium Config JSON</strong><small>Auto-update directly from GitHub</small></span>
-                  <span aria-hidden="true">↗</span>
+                <a class="dl-btn" href="https://fredddi43.github.io/suzaku/obtainium-config.json" download="suzaku-obtainium.json">
+                  <span><strong>Obtainium configuration</strong><small>Import this JSON file in Obtainium</small></span>
+                  <span aria-hidden="true">↓</span>
                 </a>
-                <a class="dl-btn" href="https://github.com/Fredddi43/suzaku/releases" target="_blank" rel="noopener noreferrer">
-                  <span><strong>IzzyOnDroid Repo</strong><small>Planned F-Droid compatible channel</small></span>
-                  <span aria-hidden="true">→</span>
-                </a>
+                <a class="dl-source" href="https://github.com/Fredddi43/suzaku">View repository ↗</a>
               </div>
             </div>
           </article>
         </div>
+        <p class="downloads-footer">
+          <a href="https://github.com/Fredddi43/suzaku/releases">All releases &amp; checksums ↗</a>
+          <a href="https://github.com/Fredddi43/suzaku/blob/main/docs/guides/mobile-and-extensions.md">Installation guide ↗</a>
+        </p>
 
         <div class="plugins-callout" data-reveal>
           <div>

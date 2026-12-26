@@ -127,9 +127,9 @@ The same rules apply: strictly opt-in, off by default, no library contents.
 
 ## 4. Mobile Sideloading Distribution
 
-### 4.1 GitHub Pages & AltStore / SideStore (iOS)
+### 4.1 GitHub Pages, Feather, SideStore and AltStore Classic (iOS)
 
-The AltStore / SideStore v2 source manifest lives at [`docs/altstore/altstore-source.json`](../altstore/altstore-source.json) and is published by [`.github/workflows/pages.yml`](../../.github/workflows/pages.yml).
+The source template lives at [`docs/altstore/altstore-source.json`](../altstore/altstore-source.json) and is published by [`.github/workflows/pages.yml`](../../.github/workflows/pages.yml).
 
 #### One-Time Setup
 
@@ -142,14 +142,7 @@ The AltStore / SideStore v2 source manifest lives at [`docs/altstore/altstore-so
 
 #### One-Click Add-Source Links
 
-- **AltStore:**
-  ```text
-  altstore://source?url=https://fredddi43.github.io/suzaku/altstore-source.json
-  ```
-- **SideStore:**
-  ```text
-  sidestore://source?url=https://fredddi43.github.io/suzaku/altstore-source.json
-  ```
+The [download badges](https://fredddi43.github.io/suzaku/#installers) use each app’s registered scheme. Feather expects a literal HTTPS URL after `feather://source/`. SideStore and AltStore Classic expect an encoded `url` query parameter on `sidestore://source` and `altstore://source`. All three use the same source file.
 
 #### Release `.ipa`
 
@@ -161,8 +154,8 @@ The `build-ios` job in `release.yml` builds `Suzaku-<version>.ipa` with [`script
 
 1. Before tagging, set the new version in `Cargo.toml` (`[workspace.package]`), every `MARKETING_VERSION` in `mobile/ios/NitroUI.xcodeproj/project.pbxproj` and `versionName` in `mobile/android/app/build.gradle.kts`. The release fails right away unless all three equal the tag. Raise `versionCode` too (see 4.2). `CURRENT_PROJECT_VERSION` becomes the `.ipa`'s build number. Raise it when you like: TestFlight picks its own number, and AltStore goes by the version.
 2. Push the tag `v<version>` on a commit that is on `main`. The workflow attaches the `.ipa` and its checksum to the GitHub Release. Do not create the release on GitHub yourself: the workflow refuses to replace files of a public release.
-3. Copy the ready-made entry from the **Assemble release files** job summary to the front of `apps[0].versions` in [`docs/altstore/altstore-source.json`](../altstore/altstore-source.json), and write a real `localizedDescription`. The entry has the exact download URL, size, SHA-256, build number and minimum iOS version. `versions` stays empty until the first release.
-4. Push to `main`. `.github/workflows/pages.yml` validates the JSON and deploys the source (automatic once the repository is public). The release workflow never commits this itself.
+3. The release includes `altstore-version.json` and its checksum. Publishing a version tag dispatches the Pages workflow on main. Every Pages build reconstructs the version history from stable GitHub releases, checks each IPA’s URL, size and SHA-256 against GitHub, and updates the direct download links. Drafts and prereleases stay out of the source.
+4. Check the [live source](https://fredddi43.github.io/suzaku/altstore-source.json). If Pages failed, correct the reported mismatch and rerun the Pages workflow for that tag. No manual version edit is needed.
 
 ### 4.2 Obtainium (Android)
 

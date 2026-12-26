@@ -247,7 +247,7 @@ class AssembleTests(TempCase):
         self.assertIn("No Android `.apk`", (self.dir / "out/summary.md").read_text())
 
         ipa = files / "Suzaku-0.1.0.ipa"
-        entry = json.loads((self.dir / "out/altstore-version.json").read_text())
+        entry = json.loads((files / "altstore-version.json").read_text())
         self.assertEqual(entry["downloadURL"], "https://github.com/Fredddi43/suzaku/releases/download/v0.1.0/Suzaku-0.1.0.ipa")
         self.assertEqual((entry["version"], entry["buildVersion"], entry["minOSVersion"]), ("0.1.0", "1", "16.0"))
         self.assertEqual((entry["size"], entry["sha256"]), (ipa.stat().st_size, tool.sha256(ipa)))
@@ -290,7 +290,7 @@ class AssembleTests(TempCase):
             if path.suffix != ".ipa":
                 path.unlink()
         self.assertEqual(self.run_tool(targets="ios"), (0, ""))
-        self.assertEqual(len((self.dir / "out/files/SHA256SUMS.txt").read_text().splitlines()), 1)
+        self.assertEqual(len((self.dir / "out/files/SHA256SUMS.txt").read_text().splitlines()), 2)
 
 
 class AndroidScriptTests(TempCase):

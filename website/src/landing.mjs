@@ -404,9 +404,16 @@ function bootstrap() {
     btn.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(ALTSTORE_SOURCE_URL);
-        showToast('Copied AltStore / SideStore source URL to clipboard.');
+        showToast('Copied the iOS source URL. Paste it into your installer.');
       } catch {
-        showToast(`AltStore source: ${ALTSTORE_SOURCE_URL}`);
+        const fallback = document.querySelector('.source-fallback');
+        if (fallback) {
+          fallback.value = ALTSTORE_SOURCE_URL;
+          fallback.hidden = false;
+          fallback.focus();
+          fallback.select();
+        }
+        showToast('Select and copy the source URL below the button.');
       }
     });
   });

@@ -1,0 +1,53 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import test from 'node:test';
+
+const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
+const html = read('../index.html');
+const readme = read('../../README.md');
+const site = 'https://fredddi43.github.io/suzaku/';
+const source = site + 'altstore-source.json';
+const repo = 'https://github.com/Fredddi43/suzaku';
+
+test('README badges reach the same named installer and local badge on Pages', () => {
+  for (const name of ['feather', 'sidestore', 'altstore', 'obtainium']) {
+    const svg = read('../assets/install/' + name + '.svg');
+    assert.match(svg, /<title>Add to /);
+    assert.doesNotMatch(svg, /<script|<image|<foreignObject|href=/i);
+    assert.ok(readme.includes('href="' + site + '#' + name + '"><img src="website/assets/install/' + name + '.svg"'));
+    const tags = html.match(new RegExp('<a id="' + name + '"[^>]*>\\s*<img[^>]+>', 'g'));
+    assert.equal(tags?.length, 1);
+    assert.ok(tags[0].includes('./assets/install/' + name + '.svg'));
+    assert.match(tags[0], /alt="Add to [^"]+"/);
+    const url = new URL(tags[0].match(/href="([^"]+)"/)[1]);
+    assert.equal(url.protocol, name + ':');
+    if (name === 'obtainium') {
+      assert.equal(url.host, 'add');
+      assert.equal(decodeURIComponent(url.pathname.slice(1)), repo);
+    } else {
+      assert.equal(url.host, 'source');
+      // Feather reads the literal HTTPS string. SideStore and AltStore parse a query item.
+      assert.equal(name === 'feather' ? url.pathname.slice(1) : url.searchParams.get('url'), source);
+    }
+  }
+  assert.ok(readme.indexOf('https://github.com/Fredddi43/suzaku-plugins') < readme.indexOf('## Why Suzaku'));
+  assert.ok(readme.includes('https://github.com/Fredddi43/suzaku-plugins'));
+});
+
+test('manual mobile installation uses the same public source, bundle ID and signed APK', () => {
+  const app = JSON.parse(read('../../docs/release/obtainium-config.json')).apps[0];
+  const ios = JSON.parse(read('../../docs/altstore/altstore-source.json')).apps[0];
+  assert.equal(app.id, ios.bundleIdentifier);
+  assert.equal(app.id, 'com.lipphardt.suzaku');
+  assert.equal(app.url, repo);
+  const settings = JSON.parse(app.additionalSettings);
+  assert.equal(settings.includePrereleases, false);
+  const filter = new RegExp(settings.apkFilterRegEx);
+  assert.ok(filter.test('Suzaku-0.1.0.apk'));
+  assert.equal(filter.test('Suzaku-0.1.0.ipa'), false);
+  assert.ok(html.includes('href="' + source + '"'));
+  assert.ok(html.includes(site + 'obtainium-config.json'));
+  for (const platform of ['windows', 'macos', 'linux', 'ios', 'android']) {
+    assert.ok(html.includes('data-release="' + platform + '" href="' + repo + '/releases"'));
+  }
+});
