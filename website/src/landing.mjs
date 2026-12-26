@@ -400,6 +400,34 @@ function bootstrap() {
     });
   });
 
+  // Keep the floating control clear of installer links on short screens.
+  const downloads = document.getElementById('downloads');
+  const motionButton = document.getElementById('hero-motion-toggle');
+  if (downloads && motionButton && 'IntersectionObserver' in window) {
+    new IntersectionObserver(([entry]) => {
+      motionButton.hidden = entry.isIntersecting;
+    }).observe(downloads);
+  }
+
+  document.querySelectorAll('[data-action="copy-package"]').forEach((btn) => {
+    const code = btn.closest('.package-command')?.querySelector('code');
+    if (!code) return;
+    btn.hidden = false;
+    btn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(code.textContent);
+        showToast('Copied the install commands.');
+      } catch {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        showToast('Copy the selected commands to your terminal.');
+      }
+    });
+  });
+
   document.querySelectorAll('[data-action="copy-altstore"]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {

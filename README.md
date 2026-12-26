@@ -67,15 +67,23 @@ Suzaku (朱雀, Japanese for phoenix) was built primarily as a **daily media org
 
 ## Downloads
 
+<p align="center">
+  <a href="https://fredddi43.github.io/suzaku/#linux"><img src="website/assets/install/linux.svg" width="158" alt="Linux downloads"></a>
+  <a href="https://fredddi43.github.io/suzaku/#flatpak"><img src="website/assets/install/flatpak.svg" width="158" alt="Install with Flatpak"></a>
+  <a href="https://fredddi43.github.io/suzaku/#apt"><img src="website/assets/install/apt.svg" width="158" alt="Install with APT"></a>
+  <a href="https://fredddi43.github.io/suzaku/#homebrew"><img src="website/assets/install/homebrew.svg" width="158" alt="Install with Homebrew"></a>
+  <a href="https://fredddi43.github.io/suzaku/#chocolatey"><img src="website/assets/install/chocolatey.svg" width="158" alt="Install with Chocolatey"></a>
+</p>
+
 **[Download for desktop](https://fredddi43.github.io/suzaku/#desktop-downloads)** · **[Get the iPhone or iPad app](https://fredddi43.github.io/suzaku/#ios-downloads)** · **[Get the Android APK](https://fredddi43.github.io/suzaku/#android-downloads)**
 
-Tap a badge above, then confirm your choice on the [downloads page](https://fredddi43.github.io/suzaku/#installers). On iPhone or iPad, you can also copy the [source URL](https://fredddi43.github.io/suzaku/altstore-source.json) into Feather, SideStore or AltStore Classic. On Android, add this repository to Obtainium or import the [configuration file](https://fredddi43.github.io/suzaku/obtainium-config.json).
+Choose a badge to see downloads and installation commands. On iPhone or iPad, you can also copy the [source URL](https://fredddi43.github.io/suzaku/altstore-source.json) into Feather, SideStore or AltStore Classic. On Android, add this repository to Obtainium or import the [configuration file](https://fredddi43.github.io/suzaku/obtainium-config.json).
 
 | Platform | Package / Distribution | Link |
 | --- | --- | --- |
 | **macOS** (Apple Silicon, 13+) | `.dmg` installer & CLI `.tar.gz` | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest) |
 | **Windows** (x64) | Install for everyone (administrator) or just for yourself. The portable ZIP needs no setup. | [Windows installer](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi) · [Portable ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) |
-| **Linux** (x64) | `.tar.gz` archive (`suzaku`, `suzakud`, `suzaku-cli`) | [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.tar.gz) |
+| **Linux** (x64 and ARM64) | AppImage, Flatpak, Debian, desktop archives and CLI-only archives | [All Linux builds](https://fredddi43.github.io/suzaku/#linux) · [Flatpak installer](https://fredddi43.github.io/suzaku/suzaku.flatpakref) · [APT setup](docs/guides/getting-started.md#linux) |
 | **iOS** (iPhone & iPad) | App Store (in review, `$3.99` one-time, includes Safari Web Extension) · Free Feather / SideStore / AltStore Classic & source builds | [GitHub Releases (`.ipa`)](https://github.com/Fredddi43/suzaku/releases/latest) · [AltStore Source JSON](https://fredddi43.github.io/suzaku/altstore-source.json) |
 | **Android** (8.0+, arm64) | Free signed `.apk` via GitHub Releases / Obtainium | [GitHub Releases (`.apk`)](https://github.com/Fredddi43/suzaku/releases/latest) · [Obtainium Config](https://fredddi43.github.io/suzaku/obtainium-config.json) |
 | **Safari (macOS 13+)** | Free **Suzaku Clipper for Safari** (Mac App Store review pending) | [`extensions/safari-macos/`](extensions/safari-macos/) |
@@ -85,7 +93,7 @@ Tap a badge above, then confirm your choice on the [downloads page](https://fred
 
 > **Pricing & open-source note:** Suzaku Desktop (Windows, macOS, Linux), Android, Chrome/Firefox/Edge extensions, **macOS Safari Clipper**, Feather/SideStore/AltStore Classic sideloads, and building from source are **100% free**. The iOS App Store build is a **$3.99 USD one-time purchase** (no subscription, no IAP, includes the iOS/iPadOS Safari Web Extension) that directly supports ongoing open-source development.
 
-**Desktop updates** are on by default in official downloads. Suzaku checks GitHub daily, verifies the signed release information and package checksum, and installs the update when you quit. Use **Settings → General → Software updates** to turn this off or check manually. [How updates work](docs/guides/getting-started.md#desktop-updates)
+**Desktop updates** are on by default for the MSI, macOS app, AppImages and portable downloads. APT and Flatpak manage their own updates. Suzaku checks GitHub daily, verifies the signed release information and package checksum, and installs the update when you quit. Use **Settings → General → Software updates** to turn this off or check manually. [How updates work](docs/guides/getting-started.md#desktop-updates)
 
 > **Mobile companion note:** Suzaku Mobile pairs with Suzaku Desktop over your local network or private VPN/Tailscale via QR code and also includes a built-in demo library so you can explore the app before pairing.
 

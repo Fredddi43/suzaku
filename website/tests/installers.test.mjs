@@ -71,3 +71,22 @@ test('Windows visitors can choose an MSI or the portable ZIP', () => {
   assert.match(html, /data-release="windows"[^>]*>\s*<span><strong>Windows installer/);
   assert.match(html, /data-release="windows-portable"[^>]*>Windows portable ZIP/);
 });
+
+test('desktop badges link to unique installer panels and show the public installation commands', () => {
+  for (const id of ['linux', 'homebrew', 'flatpak', 'chocolatey', 'apt']) {
+    const svg = read('../assets/install/' + id + '.svg');
+    assert.doesNotMatch(svg, /<script|<image|<foreignObject|href=/i);
+    assert.ok(readme.includes('href="' + site + '#' + id + '"><img src="website/assets/install/' + id + '.svg"'));
+    assert.ok(html.includes('href="#' + id + '"><img src="./assets/install/' + id + '.svg"'));
+    assert.equal(html.split('id="' + id + '" class="package-panel"').length, 2);
+  }
+  for (const command of [
+    'brew tap fredddi43/suzaku ' + repo + '.git', 'brew install --cask fredddi43/suzaku/suzaku',
+    'choco install suzaku --source .', 'flatpak install --user ' + site + 'suzaku.flatpakref',
+    'sudo apt install suzaku', 'curl -fsSLO ' + site + 'suzaku.sources',
+  ]) {
+    assert.ok(html.includes(command), command);
+    assert.ok(read('../../docs/guides/getting-started.md').includes(command), command);
+  }
+  assert.equal(html.match(/data-action="copy-package"/g)?.length, 4);
+});

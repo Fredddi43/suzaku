@@ -58,6 +58,29 @@ class PublicDownloads(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Missing or invalid"):
                 site.repositories(output, [fixture()[0]])
 
+    def test_release_links_keep_linux_formats_and_architectures_distinct(self):
+        release, entry = fixture()
+        extra = {
+            "linux-arm": "suzaku-linux-aarch64.tar.gz",
+            "linux-appimage": "suzaku-linux-x86_64.AppImage",
+            "linux-arm-appimage": "suzaku-linux-aarch64.AppImage",
+            "linux-deb": "suzaku-linux-amd64.deb",
+            "linux-arm-deb": "suzaku-linux-arm64.deb",
+            "linux-flatpak": "suzaku-linux-x86_64.flatpak",
+            "linux-arm-flatpak": "suzaku-linux-aarch64.flatpak",
+            "linux-cli": "suzaku-cli-linux-x86_64.tar.gz",
+            "linux-arm-cli": "suzaku-cli-linux-aarch64.tar.gz",
+            "chocolatey": "suzaku.0.1.0.nupkg",
+        }
+        for name in extra.values():
+            release["assets"].append({"name": name, "state": "uploaded", "size": 1024})
+        with patch.object(site, "read_metadata", return_value=entry):
+            _, links = site.collect([release])
+        html = (Path(__file__).resolve().parents[1] / "website/index.html").read_text()
+        for platform, name in extra.items():
+            self.assertEqual(links[platform], f"{site.RELEASES}/download/v0.1.0/{name}")
+            self.assertEqual(html.count(f'data-release="{platform}" href="{site.RELEASES}"'), 1)
+
     def test_only_stable_uploaded_assets_newest_version_first(self):
         older, old_entry = fixture("0.9.0")
         newer, new_entry = fixture("0.10.0")

@@ -1722,6 +1722,185 @@ html[data-page-theme="light"] .hero-ambient {
   margin-top: 2px;
 }
 
+/* Deep links from the README select the same panel without requiring JavaScript. */
+.package-options {
+  padding: clamp(16px, 3.2vw, 36px) 0 8px;
+}
+
+.package-options h3 {
+  margin: 0 0 20px;
+  text-align: center;
+  font-size: 1.45rem;
+  letter-spacing: -0.035em;
+}
+
+.package-nav {
+  display: flex;
+  gap: 12px;
+  justify-content: center;
+  flex-wrap: wrap;
+  margin: 0 auto 22px;
+}
+
+.package-nav a {
+  width: min(184px, calc(20% - 10px));
+}
+
+.package-nav img {
+  aspect-ratio: 184 / 56;
+}
+
+.package-options:not(:has(.package-panel:target)) a[href="#linux"],
+.package-options:has(#linux:target) .package-nav a[href="#linux"],
+.package-options:has(#flatpak:target) .package-nav a[href="#flatpak"],
+.package-options:has(#apt:target) .package-nav a[href="#apt"],
+.package-options:has(#homebrew:target) .package-nav a[href="#homebrew"],
+.package-options:has(#chocolatey:target) .package-nav a[href="#chocolatey"] {
+  outline: 2px solid var(--ember-ink);
+  outline-offset: 3px;
+}
+
+.package-panels {
+  max-width: 968px;
+  margin: auto;
+}
+
+.package-panel {
+  scroll-margin-top: 150px;
+  padding: clamp(20px, 3.2vw, 34px);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+}
+
+@supports selector(:has(*)) {
+  .package-panel:not(:target):not(#linux),
+  .package-panels:has(.package-panel:target) #linux:not(:target) {
+    display: none;
+  }
+}
+
+.package-panel h4 {
+  font-size: 1.16rem;
+  margin: 0 0 8px;
+  letter-spacing: -0.015em;
+}
+
+.package-panel p {
+  font-size: 0.94rem;
+  color: var(--ink-2);
+  margin: 0;
+  max-width: 76ch;
+  line-height: 1.65;
+}
+
+.package-panel .package-note {
+  font-size: 0.84rem;
+  margin: 16px 0 0;
+}
+
+.package-panel a, .dl-header p a {
+  color: var(--ember-ink);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.package-panel .package-download {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  margin: 12px 0 0;
+  font-weight: 650;
+}
+
+.linux-row, .linux-row div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.linux-row {
+  margin-top: 16px;
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 16px;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.linux-row strong {
+  font-size: 1rem;
+}
+
+.linux-row small {
+  color: var(--ink-2);
+  margin-left: 4px;
+  font-weight: 500;
+}
+
+.linux-row a, .package-command button {
+  color: var(--ink);
+  background: var(--bg-elev);
+  padding: 10px 14px;
+  min-height: 44px;
+  border: 1px solid var(--border-control);
+  border-radius: 12px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.linux-row a span {
+  color: var(--ember-ink);
+}
+
+.linux-row a:hover, .package-command button:hover {
+  border-color: var(--ember-ink);
+  background: var(--ember-soft);
+}
+
+.package-command {
+  margin-top: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-page);
+  display: flex;
+  gap: 14px;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.package-command pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  font-size: 0.85rem;
+  line-height: 1.7;
+  user-select: all;
+}
+
+.package-panel code {
+  font-family: var(--font-mono);
+}
+
+@media (max-width: 820px) {
+  .package-nav a { width: min(184px, calc(33.333% - 9px)); }
+  .package-panel { scroll-margin-top: 218px; }
+  .linux-row { align-items: start; flex-direction: column; }
+}
+
+@media (max-width: 560px) {
+  .package-nav a { width: min(184px, calc(50% - 7px)); }
+  .package-panel { scroll-margin-top: 250px; }
+  .package-command { flex-direction: column; align-items: stretch; }
+  .package-command pre { font-size: 0.8rem; line-height: 1.8; }
+  .linux-row div { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
+  .linux-row a { display: flex; align-items: center; justify-content: space-between; padding: 9px 10px; }
+}
+
 .plugins-callout {
   padding: 26px 28px;
   border-radius: 22px;
@@ -1885,6 +2064,8 @@ html[data-page-theme="light"] .hero-ambient {
   -webkit-backdrop-filter: blur(18px) saturate(1.5);
   transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out), transform 150ms var(--ease-press);
 }
+
+.motion-toggle-fab[hidden] { display: none; }
 
 .motion-toggle-fab:hover {
   background: var(--bg-surface);

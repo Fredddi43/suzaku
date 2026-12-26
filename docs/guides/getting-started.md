@@ -13,6 +13,27 @@ Download the latest build for your platform from [GitHub Releases](https://githu
   - For a portable copy, extract `suzaku-windows-x86_64.zip` and run `suzaku.exe`. Keep `suzakud.exe` and `suzaku-cli.exe` alongside it. To remove the portable version, close both programs and delete the extracted program folder. Keep your library in a separate folder.
 - On Linux, choose a package below. For video thumbnails and metadata, install `ffmpeg` and `ffprobe` if your distribution does not include them.
 
+### Homebrew
+
+For macOS 13 or newer on Apple Silicon, add the main GitHub repository as a tap once. Homebrew verifies the release DMG checksum and links `suzaku-cli` and `suzakud` into your path.
+
+```sh
+brew tap fredddi43/suzaku https://github.com/Fredddi43/suzaku.git
+brew install --cask fredddi43/suzaku/suzaku
+```
+
+The cask declares built-in updates. For a manual Homebrew upgrade, run `brew upgrade --cask --greedy fredddi43/suzaku/suzaku`. Remove it with `brew uninstall --cask fredddi43/suzaku/suzaku`. If macOS blocks the unnotarized download, review it in **System Settings → Privacy & Security**.
+
+### Chocolatey
+
+Download the [Chocolatey package](https://fredddi43.github.io/suzaku/#chocolatey) to an empty folder. Open an administrator terminal in that folder. The package contains the same x64 MSI as the direct download and installs for everyone.
+
+```powershell
+choco install suzaku --source .
+```
+
+Use `choco upgrade suzaku --source .` from the folder containing a newer package. Remove it with `choco uninstall suzaku`. The package comes directly from GitHub Releases. The [signing policy](../release/code-signing-policy.md) applies to the embedded MSI too.
+
 ### Linux
 
 Choose **x86_64 / amd64** for Intel or AMD PCs and **aarch64 / arm64** for 64-bit ARM devices. Run `uname -m` if you’re unsure. Native downloads require glibc 2.35 or newer. Flatpak uses its own runtime.

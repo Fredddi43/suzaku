@@ -845,7 +845,7 @@
               <div class="dl-header">
                 <span class="dl-badge">Desktop</span>
                 <h3>Windows, macOS &amp; Linux</h3>
-                <p>Includes the local server and command-line tools. Daily GitHub updates are on by default. Turn them off in Settings → General → Software updates.</p>
+                <p>Includes the server and CLI. Daily updates are on by default for direct downloads. Turn them off in Settings → General → Software updates.</p>
               </div>
               <div class="dl-buttons">
                 <a class="dl-btn" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases">
@@ -856,11 +856,12 @@
                   <span><strong>macOS</strong><small>Apple Silicon · DMG</small></span>
                   <span aria-hidden="true">↓</span>
                 </a>
-                <a class="dl-btn" data-release="linux" href="https://github.com/Fredddi43/suzaku/releases">
-                  <span><strong>Linux</strong><small>x86-64 · tar.gz</small></span>
-                  <span aria-hidden="true">↓</span>
+                <a class="dl-btn" href="#linux">
+                  <span><strong>Linux</strong><small>AppImage, Debian, Flatpak &amp; more</small></span>
+                  <span aria-hidden="true">→</span>
                 </a>
                 <a class="dl-source" data-release="windows-portable" href="https://github.com/Fredddi43/suzaku/releases">Windows portable ZIP · No setup ↓</a>
+                <a class="dl-source" href="#package-title">Homebrew, Chocolatey, APT &amp; Flatpak →</a>
               </div>
             </div>
           </article>
@@ -908,6 +909,84 @@
             </div>
           </article>
         </div>
+        <section class="package-options" aria-labelledby="package-title">
+          <h3 id="package-title">More ways to install</h3>
+          <nav class="package-nav" aria-label="Desktop installation methods">
+            <a class="install-badge" href="#linux"><img src="./assets/install/linux.svg" width="184" alt="Linux downloads"></a>
+            <a class="install-badge" href="#flatpak"><img src="./assets/install/flatpak.svg" width="184" alt="Install with Flatpak"></a>
+            <a class="install-badge" href="#apt"><img src="./assets/install/apt.svg" width="184" alt="Install with APT"></a>
+            <a class="install-badge" href="#homebrew"><img src="./assets/install/homebrew.svg" width="184" alt="Install with Homebrew"></a>
+            <a class="install-badge" href="#chocolatey"><img src="./assets/install/chocolatey.svg" width="184" alt="Install with Chocolatey"></a>
+          </nav>
+          <div class="package-panels">
+            <article id="linux" class="package-panel" tabindex="-1">
+              <h4>Choose your Linux build</h4>
+              <p>For a portable app, download the AppImage and make it executable. Use <a href="#flatpak">Flatpak</a> or <a href="#apt">APT</a> for updates through your package manager.</p>
+              <div class="linux-row" role="group" aria-label="x64 downloads">
+                <strong>x64 <small>Intel &amp; AMD</small></strong>
+                <div>
+                  <a aria-label="Download x64 AppImage" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases">AppImage <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download x64 Debian" data-release="linux-deb" href="https://github.com/Fredddi43/suzaku/releases">Debian <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download x64 Flatpak" data-release="linux-flatpak" href="https://github.com/Fredddi43/suzaku/releases">Flatpak <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download x64 Archive" data-release="linux" href="https://github.com/Fredddi43/suzaku/releases">Archive <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download x64 CLI only" data-release="linux-cli" href="https://github.com/Fredddi43/suzaku/releases">CLI only <span aria-hidden="true">↓</span></a>
+                </div>
+              </div>
+              <div class="linux-row" role="group" aria-label="ARM64 downloads">
+                <strong>ARM64 <small>64-bit ARM</small></strong>
+                <div>
+                  <a aria-label="Download ARM64 AppImage" data-release="linux-arm-appimage" href="https://github.com/Fredddi43/suzaku/releases">AppImage <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download ARM64 Debian" data-release="linux-arm-deb" href="https://github.com/Fredddi43/suzaku/releases">Debian <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download ARM64 Flatpak" data-release="linux-arm-flatpak" href="https://github.com/Fredddi43/suzaku/releases">Flatpak <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download ARM64 Archive" data-release="linux-arm" href="https://github.com/Fredddi43/suzaku/releases">Archive <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download ARM64 CLI only" data-release="linux-arm-cli" href="https://github.com/Fredddi43/suzaku/releases">CLI only <span aria-hidden="true">↓</span></a>
+                </div>
+              </div>
+              <p class="package-note">Unsure which one to pick? Run <code>uname -m</code>. Choose x64 for <code>x86_64</code> and ARM64 for <code>aarch64</code>. Native builds require glibc 2.35 or newer.</p>
+            </article>
+            <article id="flatpak" class="package-panel" tabindex="-1">
+              <h4>Flatpak for Linux</h4>
+              <p>Install from Suzaku’s signed repository. Flatpak uses the Freedesktop runtime from Flathub and handles future updates.</p>
+              <a class="package-download" href="https://fredddi43.github.io/suzaku/suzaku.flatpakref" download>Download the Flatpak installer ↓</a>
+              <div class="package-command">
+                <pre><code>flatpak install --user https://fredddi43.github.io/suzaku/suzaku.flatpakref
+flatpak run jp.lipphardt.suzaku</code></pre>
+                <button type="button" data-action="copy-package" aria-label="Copy Flatpak commands" hidden>Copy</button>
+              </div>
+            </article>
+            <article id="apt" class="package-panel" tabindex="-1">
+              <h4>APT for Debian and Ubuntu</h4>
+              <p>Add the <a href="https://fredddi43.github.io/suzaku/suzaku.sources">signed source</a> once to get Suzaku through your usual system updates. Requires APT 2.4 or newer. <a href="https://github.com/Fredddi43/suzaku/blob/main/scripts/linux/repository-key.asc">View signing key ↗</a></p>
+              <div class="package-command">
+                <pre><code>curl -fsSLO https://fredddi43.github.io/suzaku/suzaku.sources
+sudo install -m 644 suzaku.sources /etc/apt/sources.list.d/suzaku.sources
+sudo apt update
+sudo apt install suzaku</code></pre>
+                <button type="button" data-action="copy-package" aria-label="Copy APT commands" hidden>Copy</button>
+              </div>
+            </article>
+            <article id="homebrew" class="package-panel" tabindex="-1">
+              <h4>Homebrew for macOS</h4>
+              <p>On Apple Silicon, add the Suzaku repository once, then install the app and command-line tools. Requires macOS 13 or newer.</p>
+              <div class="package-command">
+                <pre><code>brew tap fredddi43/suzaku https://github.com/Fredddi43/suzaku.git
+brew install --cask fredddi43/suzaku/suzaku</code></pre>
+                <button type="button" data-action="copy-package" aria-label="Copy Homebrew commands" hidden>Copy</button>
+              </div>
+              <p class="package-note">If macOS blocks the first launch, review the app in System Settings → Privacy &amp; Security.</p>
+            </article>
+            <article id="chocolatey" class="package-panel" tabindex="-1">
+              <h4>Chocolatey for Windows</h4>
+              <p>Save the package to an empty folder. Open an administrator terminal in that folder and run the command below to install for everyone.</p>
+              <a class="package-download" data-release="chocolatey" href="https://github.com/Fredddi43/suzaku/releases">Download the Chocolatey package ↓</a>
+              <div class="package-command">
+                <pre><code>choco install suzaku --source .</code></pre>
+                <button type="button" data-action="copy-package" aria-label="Copy Chocolatey commands" hidden>Copy</button>
+              </div>
+              <p class="package-note">This package contains the same MSI as the Windows download. The <a href="#desktop-downloads">standalone installer</a> also offers a per-user setup.</p>
+            </article>
+          </div>
+        </section>
         <p class="downloads-footer">
           <a href="https://github.com/Fredddi43/suzaku/releases">All releases &amp; checksums ↗</a>
           <a href="https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md">Desktop guide ↗</a>
