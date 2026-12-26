@@ -752,7 +752,7 @@ html[data-motion-paused="true"] [data-reveal] {
 
 .hero {
   position: relative;
-  padding-block: clamp(48px, 6vw, 88px) clamp(56px, 6vw, 96px);
+  padding-block: clamp(40px, 4.6vw, 72px) clamp(28px, 4vw, 60px);
   overflow: clip;
 }
 
@@ -779,8 +779,8 @@ html[data-page-theme="light"] .hero-ambient {
 }
 
 .hero-headline {
-  margin: 0 0 20px;
-  max-width: 18ch;
+  margin: 0 0 18px;
+  max-width: 21ch;
   font-size: clamp(2.65rem, 6.2vw, 4.75rem);
   font-weight: 700;
   line-height: 1.04;
@@ -789,8 +789,8 @@ html[data-page-theme="light"] .hero-ambient {
 }
 
 .hero-lead {
-  margin: 0 0 32px;
-  max-width: 60ch;
+  margin: 0 0 26px;
+  max-width: 56ch;
   font-size: clamp(1.02rem, 1.45vw, 1.18rem);
   line-height: 1.62;
   color: var(--ink-2);
@@ -802,7 +802,80 @@ html[data-page-theme="light"] .hero-ambient {
   flex-wrap: wrap;
   justify-content: center;
   gap: 12px;
-  margin-bottom: 44px;
+  align-items: center;
+}
+
+.hero-release:hover {
+  border-color: var(--ember-ring);
+}
+
+.hero-release [data-release-version] {
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid var(--border-control);
+  color: var(--ember-ink);
+  font: 600 0.78rem var(--font-mono);
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+#hero-download {
+  height: 60px;
+  padding-inline: 28px 10px;
+  gap: 20px;
+  font-size: 1.1rem;
+  font-weight: 700;
+}
+
+#hero-download .btn-orb {
+  width: 40px;
+  height: 40px;
+}
+
+#hero-download:hover .btn-orb {
+  transform: translateY(2px);
+}
+
+#download-detail {
+  margin: 14px 0 0;
+  font-size: 0.87rem;
+  color: var(--ink-2);
+  text-wrap: balance;
+}
+
+.hero-platforms {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  margin: 4px 0 clamp(24px, 3vw, 44px);
+  column-gap: 6px;
+}
+
+.hero-platforms a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding-inline: 10px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--ember-ink);
+  text-decoration: underline;
+  text-decoration-color: var(--ember-ring);
+  text-underline-offset: 0.25em;
+}
+
+.hero-platforms a:hover {
+  text-decoration-color: currentColor;
+}
+
+.hero-platforms span + span {
+  display: none;
+}
+
+.dl-btn:target {
+  outline: 2px solid var(--ember-ink);
+  outline-offset: 3px;
+  scroll-margin-top: 64px;
 }
 
 /* Hero Real Screenshot Stage */
@@ -1501,6 +1574,10 @@ html[data-page-theme="light"] .hero-ambient {
   scroll-margin-top: 120px;
 }
 
+#downloads {
+  padding-top: clamp(28px, 4vw, 60px);
+}
+
 .installers {
   display: flex;
   justify-content: center;
@@ -1561,7 +1638,8 @@ html[data-page-theme="light"] .hero-ambient {
   gap: 12px 30px;
 }
 
-.downloads-footer a, .dl-source, .mobile-distro-note a {
+.downloads-footer a, .dl-source, .mobile-distro-note a,
+#downloads .section-sub a, .install-hint a {
   color: var(--ember-ink);
   text-decoration: underline;
   text-underline-offset: 0.22em;
@@ -1635,7 +1713,7 @@ html[data-page-theme="light"] .hero-ambient {
   gap: 18px;
 }
 
-.dl-card-featured .dl-card-inner {
+.dl-card:target .dl-card-inner, .dl-card:has(.dl-btn:target) .dl-card-inner {
   border-color: var(--ember-ring);
 }
 
@@ -1683,7 +1761,6 @@ html[data-page-theme="light"] .hero-ambient {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  margin-top: auto;
 }
 
 .dl-btn {
@@ -2065,6 +2142,13 @@ html[data-page-theme="light"] .hero-ambient {
   transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out), transform 150ms var(--ease-press);
 }
 
+/* Keep the control off the platform links when the hero fills the viewport. */
+@media (max-width: 640px), (max-height: 680px) {
+  .hero-stage-img-wrap .motion-toggle-fab {
+    position: absolute;
+  }
+}
+
 .motion-toggle-fab[hidden] { display: none; }
 
 .motion-toggle-fab:hover {
@@ -2117,7 +2201,25 @@ html[data-page-theme="light"] .hero-ambient {
    ========================================================================== */
 
 .demo-section {
-  padding-block: clamp(64px, 7vw, 112px);
+  padding-bottom: 48px;
+}
+
+.demo-section summary {
+  cursor: pointer;
+  text-align: center;
+  color: var(--ink-2);
+  font-weight: 600;
+  padding-block: 16px;
+}
+
+.demo-section summary:hover, .demo-header-row a {
+  color: var(--ember-ink);
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+}
+
+.demo-section[open] summary {
+  margin-bottom: 20px;
 }
 
 .demo-header-row {
@@ -3530,12 +3632,6 @@ html[data-motion-paused="true"] *::after {
     grid-template-columns: 1fr;
   }
 
-  /* A README badge deep-links to its installer. Keep the matching fallback nearby. */
-  #downloads:has(#feather:target, #sidestore:target, #altstore:target) #ios-downloads,
-  #downloads:has(#obtainium:target) #android-downloads {
-    order: -1;
-  }
-
   .bento-card,
   .bento-card.bento-span-8,
   .bento-card.bento-span-6 {
@@ -3816,6 +3912,15 @@ html[data-motion-paused="true"] *::after {
 }
 
 @media (max-width: 640px) {
+  .nav-pill-tag,
+  .nav-actions .gh-star-btn {
+    display: none;
+  }
+
+  .nav-actions .nav-download {
+    height: 44px;
+  }
+
   .section {
     padding-block: 52px;
   }
@@ -4107,8 +4212,7 @@ html[data-motion-paused="true"] *::after {
     flex-direction: column;
     width: 100%;
     max-width: 360px;
-    gap: 10px;
-    margin-bottom: 28px;
+    gap: 4px;
   }
 
   .hero-ctas .btn {
@@ -4117,6 +4221,47 @@ html[data-motion-paused="true"] *::after {
     height: 48px;
     justify-content: center;
     padding-inline: 18px;
+  }
+
+  #hero-download {
+    padding-inline: 18px 8px;
+    justify-content: space-between;
+    gap: 6px;
+    height: 56px;
+    font-size: clamp(0.92rem, 4vw, 1.04rem);
+    white-space: normal;
+  }
+
+  #hero-download [data-download-label] {
+    flex: 1;
+  }
+
+  #hero-download .btn-orb {
+    flex: none;
+  }
+
+  .hero-ctas [data-all-downloads] {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    min-height: 44px;
+    height: auto;
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+
+  #download-detail {
+    margin-top: 8px;
+    font-size: 0.8rem;
+  }
+
+  .hero-platforms {
+    column-gap: 2px;
+  }
+
+  .hero-platforms a {
+    padding-inline: 6px;
+    font-size: 0.82rem;
   }
 
   .metric-card {
@@ -4144,9 +4289,7 @@ html[data-motion-paused="true"] *::after {
     padding: 6px 8px 6px 12px;
   }
 
-  .nav-pill-tag,
-  .nav-actions .btn-primary,
-  .nav-actions .gh-star-btn {
+  .nav-actions .btn-primary:not(.nav-download) {
     display: none;
   }
 
@@ -4154,6 +4297,14 @@ html[data-motion-paused="true"] *::after {
   .nav-menu-btn {
     width: 42px;
     height: 42px;
+  }
+
+  .nav-actions .nav-download {
+    padding-inline: 12px;
+  }
+
+  .nav-actions .nav-download .btn-orb {
+    display: none;
   }
 
   .d-lib-brand img {
@@ -4185,5 +4336,29 @@ html[data-motion-paused="true"] *::after {
     height: 26px;
     padding: 0 6px;
     font-size: 0.7rem;
+  }
+}
+
+@media (max-width: 374px) {
+  .site-nav, .nav-brand, .nav-actions {
+    gap: 4px;
+  }
+
+  .nav-actions .nav-download {
+    padding-inline: 9px;
+  }
+
+  .hero-platforms a {
+    padding-inline: 4px;
+    min-width: 44px;
+    justify-content: center;
+  }
+
+  .hero-platforms span:first-child {
+    display: none;
+  }
+
+  .hero-platforms span + span {
+    display: inline;
   }
 }

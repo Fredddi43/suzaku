@@ -1091,7 +1091,7 @@ test('PR #242 Round-1 review regressions: [hidden] overrides, responsive inspect
   assert.ok(demoUi.includes('id="sz-video-timecode"'), 'demo-ui.mjs must update visible video timecode');
 });
 
-test('hero/header copy explains Suzaku name without A-B repeat mention, and pricing/Safari copy is accurate', () => {
+test('the hero describes the app, Why Suzaku explains the name, and pricing and Safari copy are accurate', () => {
   const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
 
   const metaDesc = indexHtml.match(/<meta\s+name="description"\s+content="([^"]+)"/)?.[1] ?? '';
@@ -1102,9 +1102,8 @@ test('hero/header copy explains Suzaku name without A-B repeat mention, and pric
   assert.equal(/A[–-]B\s+repeat/i.test(metaDesc), false, 'meta description must not mention A–B repeat');
   assert.equal(/A[–-]B\s+repeat/i.test(heroSection), false, 'hero section must not mention A–B repeat');
 
-  // Hero lead explains Suzaku (朱雀, Vermilion Bird / Phoenix)
-  assert.ok(heroLead.includes('朱雀'), 'hero lead should explain Suzaku (朱雀)');
-  assert.ok(/Vermilion Bird/i.test(heroLead) && /Phoenix/i.test(heroLead), 'hero lead should explain Vermilion Bird / Phoenix');
+  const why = indexHtml.match(/<section id="why-suzaku"[\s\S]*?<\/section>/)?.[0] ?? '';
+  assert.match(why, /Suzaku \(朱雀\)[^.]*Vermilion Bird[^.]*Phoenix/i);
 
   // Accurate iOS App Store $3.99 one-time pricing & free macOS Safari Clipper copy
   assert.ok(indexHtml.includes('$3.99 one-time'), 'index.html should note $3.99 one-time iOS App Store pricing');

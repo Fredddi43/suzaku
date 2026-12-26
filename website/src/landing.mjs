@@ -2,7 +2,7 @@
  * Suzaku Flagship Landing Page bootstrapper:
  * - Theme-aware Light/Dark subtle ambient canvas with bottom-right Pause/Resume control
  * - Hero real-screenshot switcher & Real Screenshots Showcase (Desktop + iOS)
- * - Lazily loads interactive Suzaku Desktop Studio via IntersectionObserver or user action
+ * - Offers the matching release and loads the sample library only on request
  * - Live GitHub stars, mobile nav drawer, and AltStore copy toast
  */
 
@@ -18,6 +18,56 @@ import {
 export { createHeroMotionController, wireMobileNavDrawer };
 
 const ALTSTORE_SOURCE_URL = `${SITE_CANONICAL_ORIGIN}/altstore-source.json`;
+
+// Suggest a file locally. A browser can obscure its architecture, so keep the
+// requirements visible and leave every platform accessible without JavaScript.
+export function suggestedDownload({ platform = '', userAgent = '', maxTouchPoints = 0 }) {
+  const device = `${platform} ${userAgent}`;
+  if (/CrOS|Windows Phone/i.test(device)) return null;
+  if (/iPhone|iPad|iPod/i.test(device) || (/Mac/i.test(platform) && maxTouchPoints > 1)) {
+    return ['ios', 'iPhone & iPad', 'iOS 16+ · IPA for sideloading'];
+  }
+  if (/Android/i.test(device)) {
+    return ['android', 'Android', 'Android 8.0+ · ARM64 APK'];
+  }
+  if (/Windows|Win32|Win64/i.test(device)) {
+    return ['windows', 'Windows', 'x64 MSI · Install for everyone or just you'];
+  }
+  if (/Macintosh|MacIntel|Mac OS X/i.test(device)) {
+    return ['macos', 'macOS', 'Apple Silicon · macOS 13+ · DMG'];
+  }
+  if (/Linux/i.test(device)) {
+    if (/aarch64|arm64/i.test(device)) return ['linux-arm-appimage', 'Linux', 'ARM64 AppImage · glibc 2.35+'];
+    if (/x86_64|amd64/i.test(device)) return ['linux-appimage', 'Linux', 'x64 AppImage · glibc 2.35+'];
+  }
+  return null;
+}
+
+export function initDownload(doc, device) {
+  const choice = suggestedDownload(device);
+  const button = doc.getElementById('hero-download');
+  if (!button || !choice) return;
+  const [key, name, requirements] = choice;
+  if (key === 'ios' || key === 'android') {
+    // Keep keyboard navigation in the same order as the mobile download cards.
+    const card = doc.getElementById(`${key}-downloads`);
+    card.parentElement.prepend(card);
+  }
+  // Reuse the exact link checked by the Pages build. Until it resolves to a
+  // published package, the primary action stays on the platform chooser.
+  const url = doc.querySelector(`[data-release="${key}"]`)?.getAttribute('href');
+  const release = url?.match(/^https:\/\/github\.com\/Fredddi43\/suzaku\/releases\/download\/(v\d+\.\d+\.\d+)\/[\w.-]+$/);
+  if (!release) return;
+  const version = doc.querySelector('[data-release-version]');
+  version.textContent = release[1];
+  version.hidden = false;
+  version.parentElement.href = `https://github.com/Fredddi43/suzaku/releases/tag/${release[1]}`;
+  button.href = url;
+  button.querySelector('[data-download-label]').textContent = `Download for ${name}`;
+  doc.getElementById('download-detail').textContent = url.endsWith('-unnotarized.dmg')
+    ? requirements.replace('DMG', 'Unnotarized DMG') : requirements;
+  doc.querySelector('[data-all-downloads]').hidden = false;
+}
 
 const SHOWCASE_ITEMS = {
   'desktop-dark': {
@@ -314,6 +364,7 @@ export function createLazyDemoLoader({
 }
 
 function bootstrap() {
+  initDownload(document, navigator);
   const showToast = initToast();
   initThemeToggle();
   wireMobileNavDrawer();
@@ -324,6 +375,7 @@ function bootstrap() {
   initScreenshotShowcase();
 
   const mountEl = document.getElementById('suzaku-demo-shell');
+  const preview = document.getElementById('demo');
   function reportDemoLoadError() {
     showToast('Could not load Suzaku Interactive Studio. Please reload and try again.');
     if (mountEl) {
@@ -337,6 +389,8 @@ function bootstrap() {
   const demoLoader = mountEl
     ? createLazyDemoLoader({
         mountEl,
+        // Scrolling past a closed preview shouldn't fetch the demo or its media.
+        IntersectionObserverImpl: null,
         onToast: showToast,
         onError: reportDemoLoadError,
       })
@@ -352,8 +406,15 @@ function bootstrap() {
     }
   }
 
-  if (demoLoader && window.location.hash === '#demo') {
-    void loadDemoSafely();
+  if (preview && demoLoader) {
+    const openLinkedPreview = () => {
+      if (window.location.hash === '#demo') preview.open = true;
+    };
+    preview.addEventListener('toggle', () => {
+      if (preview.open) void loadDemoSafely();
+    });
+    window.addEventListener('hashchange', openLinkedPreview);
+    openLinkedPreview();
   }
 
   if (mountEl && demoLoader) {
@@ -377,7 +438,7 @@ function bootstrap() {
 
   document.querySelectorAll('[data-action="jump-demo"]').forEach((link) => {
     link.addEventListener('click', () => {
-      void loadDemoSafely();
+      if (preview) preview.open = true;
     });
   });
 

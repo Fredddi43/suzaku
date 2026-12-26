@@ -51,11 +51,9 @@
       <div class="nav-links">
         <a href="#why-suzaku">Why Suzaku</a>
         <a href="#showcase">Screenshots</a>
-        <a href="#demo">Live Demo</a>
         <a href="#features">Features</a>
         <a href="#clipper">Clipper</a>
         <a href="#mobile">Mobile</a>
-        <a href="#downloads">Downloads</a>
         <a href="./plugins.html">Plugins</a>
       </div>
 
@@ -91,10 +89,10 @@
           <span class="gh-star-count" data-gh-stars hidden></span>
         </a>
 
-        <a class="btn btn-primary btn-sm" href="#downloads">
+        <a class="btn btn-primary btn-sm nav-download" href="#downloads">
           <span>Download</span>
           <span class="btn-orb" aria-hidden="true">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M9 7h8v8"/></svg>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
           </span>
         </a>
 
@@ -115,13 +113,12 @@
     </nav>
 
     <nav id="mobile-nav-drawer" class="mobile-nav-drawer" aria-label="Mobile navigation" hidden>
+      <a href="#downloads">Downloads</a>
       <a href="#why-suzaku">Why Suzaku</a>
       <a href="#showcase">Screenshots</a>
-      <a href="#demo" data-action="jump-demo">Live Demo</a>
       <a href="#features">Features</a>
       <a href="#clipper">Browser Clipper</a>
       <a href="#mobile">Mobile Companion</a>
-      <a href="#downloads">Downloads</a>
       <a href="#contribute">Contribute / Issues</a>
       <a href="./plugins.html">Plugins</a>
       <a href="./privacy.html">Privacy Policy</a>
@@ -144,38 +141,38 @@
       <canvas id="hero-ambient-canvas" class="hero-ambient" aria-hidden="true"></canvas>
 
       <div class="container hero-inner">
-        <div class="section-kicker">
+        <a class="section-kicker hero-release" href="https://github.com/Fredddi43/suzaku/releases">
           <span class="kicker-dot" aria-hidden="true"></span>
-          <span>Local-First Media Organizer &amp; Viewer · Rust + Local AI</span>
-        </div>
+          <span>Free &amp; open source</span>
+          <span data-release-version hidden></span>
+        </a>
 
         <h1 id="hero-heading" class="hero-headline">
-          Media organizer &amp; visual library,<br>
-          <em>effortless</em> at 1M+ files.
+          Your media library,<br>
+          <em>at full speed.</em>
         </h1>
 
         <p class="hero-lead">
-          Named after <strong>Suzaku</strong> (<em>朱雀</em>, Japanese for the Vermilion Bird / Phoenix),
-          Suzaku is a fast, free, open-source <strong>media organizer, viewer, and visual library</strong> built in Rust
-          primarily for <strong>large libraries (1M+ files)</strong> and <strong>better local-first AI capabilities</strong>.
-          Open your existing Eagle <code>.library</code> in place, run local WD3 ONNX tagging &amp; AI library tools offline,
-          arrange PureRef-style moodboards, and carry your archive on native iOS &amp; Android.
+          Suzaku is a free media organizer and viewer built for 1M+ files. Search your visual library with local-first AI or open an Eagle library in place.
         </p>
 
         <div class="hero-ctas">
-          <a class="btn btn-primary btn-lg" href="#demo" data-action="jump-demo">
-            <span>Try Interactive Studio</span>
+          <a id="hero-download" class="btn btn-primary btn-lg" href="#downloads" aria-describedby="download-detail">
+            <span data-download-label>Download Suzaku</span>
             <span class="btn-orb" aria-hidden="true">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
             </span>
           </a>
-          <a class="btn btn-glass btn-lg btn-no-orb" href="#downloads">
-            <span>Download Free (AGPL-3.0)</span>
-          </a>
-          <a class="btn btn-outline btn-lg btn-no-orb" href="#why-suzaku">
-            <span>Compare vs. Eagle</span>
-          </a>
+          <a class="btn btn-glass btn-lg btn-no-orb" href="#downloads" data-all-downloads hidden>All downloads</a>
         </div>
+        <p id="download-detail">Choose a desktop or mobile version below.</p>
+        <nav class="hero-platforms" aria-label="Download by platform">
+          <a href="#windows-download">Windows</a>
+          <a href="#macos-download">macOS</a>
+          <a href="#linux">Linux</a>
+          <a href="#ios-downloads"><span>iPhone &amp; iPad</span><span>iOS</span></a>
+          <a href="#android-downloads">Android</a>
+        </nav>
 
         <!-- Hero Real Desktop Screenshot Stage (Double-Bezel) -->
         <div class="hero-stage bezel-shell">
@@ -218,6 +215,15 @@
                 loading="lazy"
                 hidden
               >
+              <button
+                type="button"
+                id="hero-motion-toggle"
+                class="motion-toggle-fab"
+                aria-pressed="false"
+              >
+                <span class="motion-fab-dot" aria-hidden="true"></span>
+                <span data-motion-label>Pause animation</span>
+              </button>
             </div>
           </div>
         </div>
@@ -243,6 +249,220 @@
       </div>
     </section>
 
+    <!-- Downloads Section -->
+    <section id="downloads" class="section" aria-labelledby="downloads-heading">
+      <div class="container">
+        <div class="section-head-center">
+          <h2 id="downloads-heading" class="section-title">Download <em>Suzaku</em></h2>
+          <p class="section-sub">
+            Install the desktop app or pair a mobile companion. <a href="#installers">Mobile installers</a> and <a href="#package-title">package managers</a> are also available.
+          </p>
+        </div>
+
+        <div class="download-grid">
+          <article id="desktop-downloads" class="dl-card">
+            <div class="dl-card-inner">
+              <div class="dl-header">
+                <span class="dl-badge">Desktop</span>
+                <h3>Windows, macOS &amp; Linux</h3>
+                <p>Includes the local server and command-line tools. Direct downloads update automatically unless you turn them off in Settings.</p>
+              </div>
+              <div class="dl-buttons">
+                <a id="windows-download" class="dl-btn" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases">
+                  <span><strong>Windows installer</strong><small>64-bit MSI · Everyone or just you</small></span>
+                  <span aria-hidden="true">↓</span>
+                </a>
+                <a id="macos-download" class="dl-btn" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases">
+                  <span><strong>macOS</strong><small>Apple Silicon · DMG</small></span>
+                  <span aria-hidden="true">↓</span>
+                </a>
+                <a class="dl-btn" href="#linux">
+                  <span><strong>Linux</strong><small>AppImage, Debian, Flatpak &amp; more</small></span>
+                  <span aria-hidden="true">→</span>
+                </a>
+                <a class="dl-source" data-release="windows-portable" href="https://github.com/Fredddi43/suzaku/releases">Windows portable ZIP · No setup ↓</a>
+                <a class="dl-source" href="#package-title">Homebrew, Chocolatey, APT &amp; Flatpak →</a>
+              </div>
+            </div>
+          </article>
+
+          <article id="ios-downloads" class="dl-card">
+            <div class="dl-card-inner">
+              <div class="dl-header">
+                <span class="dl-badge sky">iOS &amp; iPadOS</span>
+                <h3>iPhone &amp; iPad</h3>
+                <p>Install free with your own signing setup. The App Store edition with Safari Clipper is in review ($3.99 one-time purchase in the US).</p>
+              </div>
+              <div class="dl-buttons">
+                <a class="dl-btn" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases">
+                  <span><strong>Download IPA</strong><small>Sign with your preferred installer</small></span>
+                  <span aria-hidden="true">↓</span>
+                </a>
+                <button type="button" class="dl-btn" data-action="copy-altstore">
+                  <span><strong>Copy source URL</strong><small>Feather, SideStore or AltStore Classic</small></span>
+                  <span aria-hidden="true">⧉</span>
+                </button>
+                <a class="dl-source" href="https://fredddi43.github.io/suzaku/altstore-source.json">View source JSON ↗</a>
+                <input class="source-fallback" aria-label="iOS source URL" readonly hidden>
+              </div>
+            </div>
+          </article>
+
+          <article id="android-downloads" class="dl-card">
+            <div class="dl-card-inner">
+              <div class="dl-header">
+                <span class="dl-badge jade">Android</span>
+                <h3>Android phones &amp; tablets</h3>
+                <p>Install the signed APK directly, or follow GitHub releases with Obtainium for updates. No Google Play account required.</p>
+              </div>
+              <div class="dl-buttons">
+                <a class="dl-btn" data-release="android" href="https://github.com/Fredddi43/suzaku/releases">
+                  <span><strong>Download APK</strong><small>Android 8.0+ · ARM64</small></span>
+                  <span aria-hidden="true">↓</span>
+                </a>
+                <a class="dl-btn" href="https://fredddi43.github.io/suzaku/obtainium-config.json" download="suzaku-obtainium.json">
+                  <span><strong>Obtainium configuration</strong><small>Import this JSON file in Obtainium</small></span>
+                  <span aria-hidden="true">↓</span>
+                </a>
+                <a class="dl-source" href="https://github.com/Fredddi43/suzaku">View repository ↗</a>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <div id="installers" class="installers">
+          <div class="install-group" role="group" aria-labelledby="ios-installers">
+            <h3 id="ios-installers">iPhone &amp; iPad <span>· Add the source</span></h3>
+            <div class="install-badges">
+              <a id="feather" class="install-badge" href="feather://source/https://fredddi43.github.io/suzaku/altstore-source.json">
+                <img src="./assets/install/feather.svg" width="184" height="56" alt="Add to Feather">
+              </a>
+              <a id="sidestore" class="install-badge" href="sidestore://source?url=https%3A%2F%2Ffredddi43.github.io%2Fsuzaku%2Faltstore-source.json">
+                <img src="./assets/install/sidestore.svg" width="184" height="56" alt="Add to SideStore">
+              </a>
+              <a id="altstore" class="install-badge" href="altstore://source?url=https%3A%2F%2Ffredddi43.github.io%2Fsuzaku%2Faltstore-source.json">
+                <img src="./assets/install/altstore.svg" width="184" height="56" alt="Add to AltStore Classic">
+              </a>
+            </div>
+          </div>
+          <div class="install-group" role="group" aria-labelledby="android-installers">
+            <h3 id="android-installers">Android <span>· Track releases</span></h3>
+            <div class="install-badges">
+              <a id="obtainium" class="install-badge" href="obtainium://add/https%3A%2F%2Fgithub.com%2FFredddi43%2Fsuzaku">
+                <img src="./assets/install/obtainium.svg" width="184" height="56" alt="Add to Obtainium">
+              </a>
+            </div>
+          </div>
+        </div>
+        <p class="install-hint">Already have one of these installers? Choose its badge or use the <a href="#ios-downloads">iOS source</a> or <a href="#android-downloads">Android configuration</a>.</p>
+
+        <section class="package-options" aria-labelledby="package-title">
+          <h3 id="package-title">More ways to install</h3>
+          <nav class="package-nav" aria-label="Desktop installation methods">
+            <a class="install-badge" href="#linux"><img src="./assets/install/linux.svg" width="184" alt="Linux downloads"></a>
+            <a class="install-badge" href="#flatpak"><img src="./assets/install/flatpak.svg" width="184" alt="Install with Flatpak"></a>
+            <a class="install-badge" href="#apt"><img src="./assets/install/apt.svg" width="184" alt="Install with APT"></a>
+            <a class="install-badge" href="#homebrew"><img src="./assets/install/homebrew.svg" width="184" alt="Install with Homebrew"></a>
+            <a class="install-badge" href="#chocolatey"><img src="./assets/install/chocolatey.svg" width="184" alt="Install with Chocolatey"></a>
+          </nav>
+          <div class="package-panels">
+            <article id="linux" class="package-panel" tabindex="-1">
+              <h4>Choose your Linux build</h4>
+              <p>For a portable app, download the AppImage and make it executable. Use <a href="#flatpak">Flatpak</a> or <a href="#apt">APT</a> for updates through your package manager.</p>
+              <div class="linux-row" role="group" aria-label="x64 downloads">
+                <strong>x64 <small>Intel &amp; AMD</small></strong>
+                <div>
+                  <a aria-label="Download x64 AppImage" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases">AppImage <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download x64 Debian" data-release="linux-deb" href="https://github.com/Fredddi43/suzaku/releases">Debian <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download x64 Flatpak" data-release="linux-flatpak" href="https://github.com/Fredddi43/suzaku/releases">Flatpak <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download x64 Archive" data-release="linux" href="https://github.com/Fredddi43/suzaku/releases">Archive <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download x64 CLI only" data-release="linux-cli" href="https://github.com/Fredddi43/suzaku/releases">CLI only <span aria-hidden="true">↓</span></a>
+                </div>
+              </div>
+              <div class="linux-row" role="group" aria-label="ARM64 downloads">
+                <strong>ARM64 <small>64-bit ARM</small></strong>
+                <div>
+                  <a aria-label="Download ARM64 AppImage" data-release="linux-arm-appimage" href="https://github.com/Fredddi43/suzaku/releases">AppImage <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download ARM64 Debian" data-release="linux-arm-deb" href="https://github.com/Fredddi43/suzaku/releases">Debian <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download ARM64 Flatpak" data-release="linux-arm-flatpak" href="https://github.com/Fredddi43/suzaku/releases">Flatpak <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download ARM64 Archive" data-release="linux-arm" href="https://github.com/Fredddi43/suzaku/releases">Archive <span aria-hidden="true">↓</span></a>
+                  <a aria-label="Download ARM64 CLI only" data-release="linux-arm-cli" href="https://github.com/Fredddi43/suzaku/releases">CLI only <span aria-hidden="true">↓</span></a>
+                </div>
+              </div>
+              <p class="package-note">Unsure which one to pick? Run <code>uname -m</code>. Choose x64 for <code>x86_64</code> and ARM64 for <code>aarch64</code>. Native builds require glibc 2.35 or newer.</p>
+            </article>
+            <article id="flatpak" class="package-panel" tabindex="-1">
+              <h4>Flatpak for Linux</h4>
+              <p>Install from Suzaku’s signed repository. Flatpak uses the Freedesktop runtime from Flathub and handles future updates.</p>
+              <a class="package-download" href="https://fredddi43.github.io/suzaku/suzaku.flatpakref" download>Download the Flatpak installer ↓</a>
+              <div class="package-command">
+                <pre><code>flatpak install --user https://fredddi43.github.io/suzaku/suzaku.flatpakref
+flatpak run jp.lipphardt.suzaku</code></pre>
+                <button type="button" data-action="copy-package" aria-label="Copy Flatpak commands" hidden>Copy</button>
+              </div>
+            </article>
+            <article id="apt" class="package-panel" tabindex="-1">
+              <h4>APT for Debian and Ubuntu</h4>
+              <p>Add the <a href="https://fredddi43.github.io/suzaku/suzaku.sources">signed source</a> once to get Suzaku through your usual system updates. Requires APT 2.4 or newer. <a href="https://github.com/Fredddi43/suzaku/blob/main/scripts/linux/repository-key.asc">View signing key ↗</a></p>
+              <div class="package-command">
+                <pre><code>curl -fsSLO https://fredddi43.github.io/suzaku/suzaku.sources
+sudo install -m 644 suzaku.sources /etc/apt/sources.list.d/suzaku.sources
+sudo apt update
+sudo apt install suzaku</code></pre>
+                <button type="button" data-action="copy-package" aria-label="Copy APT commands" hidden>Copy</button>
+              </div>
+            </article>
+            <article id="homebrew" class="package-panel" tabindex="-1">
+              <h4>Homebrew for macOS</h4>
+              <p>On Apple Silicon, add the Suzaku repository once, then install the app and command-line tools. Requires macOS 13 or newer.</p>
+              <div class="package-command">
+                <pre><code>brew tap fredddi43/suzaku https://github.com/Fredddi43/suzaku.git
+brew install --cask fredddi43/suzaku/suzaku</code></pre>
+                <button type="button" data-action="copy-package" aria-label="Copy Homebrew commands" hidden>Copy</button>
+              </div>
+              <p class="package-note">If macOS blocks the first launch, review the app in System Settings → Privacy &amp; Security.</p>
+            </article>
+            <article id="chocolatey" class="package-panel" tabindex="-1">
+              <h4>Chocolatey for Windows</h4>
+              <p>Save the package to an empty folder. Open an administrator terminal in that folder and run the command below to install for everyone.</p>
+              <a class="package-download" data-release="chocolatey" href="https://github.com/Fredddi43/suzaku/releases">Download the Chocolatey package ↓</a>
+              <div class="package-command">
+                <pre><code>choco install suzaku --source .</code></pre>
+                <button type="button" data-action="copy-package" aria-label="Copy Chocolatey commands" hidden>Copy</button>
+              </div>
+              <p class="package-note">This package contains the same MSI as the Windows download. The <a href="#desktop-downloads">standalone installer</a> also offers a per-user setup.</p>
+            </article>
+          </div>
+        </section>
+        <p class="downloads-footer">
+          <a href="https://github.com/Fredddi43/suzaku/releases">All releases &amp; checksums ↗</a>
+          <a href="https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md">Desktop guide ↗</a>
+          <a href="https://github.com/Fredddi43/suzaku/blob/main/docs/guides/mobile-and-extensions.md">Mobile guide ↗</a>
+          <a href="https://github.com/Fredddi43/suzaku/blob/main/docs/release/code-signing-policy.md">Code signing policy ↗</a>
+        </p>
+
+        <div class="plugins-callout" data-reveal>
+          <div>
+            <span class="dl-badge violet">Community Plugins &amp; Clipper</span>
+            <h3>Extend Suzaku with Sandboxed WASM Plugins &amp; Free Browser Clipper</h3>
+            <p>
+              Explore PR-audited themes, exporters, and inspector panels in the Community Plugin Directory, or grab the free standalone Suzaku Clipper for Chrome, Firefox, Edge, and macOS Safari.
+            </p>
+          </div>
+          <div class="plugins-callout-actions">
+            <a class="btn btn-primary btn-md" href="./plugins.html">
+              <span>Browse Plugin Directory</span>
+              <span class="btn-orb" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+              </span>
+            </a>
+            <a class="btn btn-outline btn-md" href="./plugins.html#submit">Submit a Plugin</a>
+            <a class="btn btn-outline btn-md" href="#clipper">Browser Clipper</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- Narrative: Why Suzaku & Honest Comparison vs Eagle / PureRef / Traditional DAMs -->
     <section id="why-suzaku" class="section" aria-labelledby="why-heading">
       <div class="container">
@@ -253,9 +473,8 @@
               Built for massive media libraries and <em>local-first AI—without lock-in.</em>
             </h2>
             <p class="section-sub">
-              Most media organizers and visual libraries hit Electron memory walls once collections pass tens of thousands of files,
-              while locking AI tagging behind cloud subscriptions. We engineered Suzaku from scratch in Rust as a daily media organizer,
-              high-speed viewer, and visual library so 1M+ file archives stay fluid at 120 fps with better local-first AI on your own hardware.
+              Suzaku (朱雀) takes its name from the Vermilion Bird, sometimes called the Japanese Phoenix.
+              We built it in Rust to make browsing large collections faster and to run AI tools on your own hardware.
             </p>
           </div>
 
@@ -431,55 +650,6 @@
                 <div id="showcase-meta-desc" class="showcase-meta-desc">Justified gallery canvas with OKLab palette extraction, folder tree, filter strip, and docked Info Inspector.</div>
               </div>
               <span id="showcase-meta-tag" class="showcase-meta-tag">macOS / Windows / Linux · Native GPU</span>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Flagship Live Interactive Demo Section -->
-    <section id="demo" class="demo-section" aria-labelledby="demo-heading">
-      <div class="container">
-        <div class="demo-header-row" data-reveal>
-          <div>
-            <span class="section-kicker">Interactive Live Sandbox</span>
-            <h2 id="demo-heading" class="section-title">Test Suzaku Desktop right in your browser.</h2>
-            <p class="section-sub">
-              Modeled directly after Suzaku Desktop’s real 3-pane studio workspace. Filter all 12 curated studio references
-              by OKLab palette, query DSL, Smart Folders, or rating; expand into the Lightbox Viewer with bottom filmstrip;
-              open the PureRef Moodboard canvas; or unlock the Client Vault (PIN <code>1234</code>).
-            </p>
-          </div>
-          <div>
-            <button type="button" class="btn btn-primary btn-md" data-action="launch-fullscreen-demo">
-              <span>Fullscreen App Mode</span>
-              <span class="btn-orb" aria-hidden="true">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6"/></svg>
-              </span>
-            </button>
-          </div>
-        </div>
-
-        <div class="demo-guided-bar" role="group" aria-label="Quick demo actions">
-          <span class="guided-label">Jump straight to:</span>
-          <button type="button" class="guided-chip" data-quick-demo="color-vermilion">OKLab Terracotta Match</button>
-          <button type="button" class="guided-chip" data-quick-demo="query-dsl">Query: <code>star&gt;=5 tag:kyoto</code></button>
-          <button type="button" class="guided-chip" data-quick-demo="viewer">Lightbox Viewer + Filmstrip</button>
-          <button type="button" class="guided-chip" data-quick-demo="moodboard">PureRef Moodboard</button>
-          <button type="button" class="guided-chip" data-quick-demo="compare">2-Up Compare</button>
-          <button type="button" class="guided-chip" data-quick-demo="video-ab">Video Study (A–B Repeat)</button>
-          <button type="button" class="guided-chip" data-quick-demo="vault">Unlock Client Vault (1234)</button>
-          <button type="button" class="guided-chip" data-quick-demo="mobile">iOS Preview</button>
-        </div>
-      </div>
-
-      <div class="demo-frame-outer">
-        <div class="bezel-shell">
-          <div id="suzaku-demo-shell" class="demo-shell" data-theme="dark">
-            <div class="demo-loading-fallback" role="region" aria-label="Interactive Studio launcher">
-              <strong>Suzaku Interactive Studio</strong>
-              <p>Loads on demand as you scroll here, or launch immediately to explore Studio.library, Lightbox filmstrip, OKLab color search, and PureRef Moodboards.</p>
-              <button type="button" class="btn btn-primary btn-md" data-action="load-demo-now">Launch Interactive Studio</button>
             </div>
           </div>
         </div>
@@ -802,220 +972,6 @@
       </div>
     </section>
 
-    <!-- Downloads Section -->
-    <section id="downloads" class="section" aria-labelledby="downloads-heading">
-      <div class="container">
-        <div class="section-head-center" data-reveal>
-          <span class="section-kicker">Download Suzaku</span>
-          <h2 id="downloads-heading" class="section-title">One library, <em>every screen.</em></h2>
-          <p class="section-sub">
-            Start on your computer, then pair a phone or tablet. The mobile apps also include a demo library you can try right away.
-          </p>
-        </div>
-
-        <div id="installers" class="installers">
-          <div class="install-group" role="group" aria-labelledby="ios-installers">
-            <h3 id="ios-installers">iPhone &amp; iPad <span>· Add the source</span></h3>
-            <div class="install-badges">
-              <a id="feather" class="install-badge" href="feather://source/https://fredddi43.github.io/suzaku/altstore-source.json">
-                <img src="./assets/install/feather.svg" width="184" height="56" alt="Add to Feather">
-              </a>
-              <a id="sidestore" class="install-badge" href="sidestore://source?url=https%3A%2F%2Ffredddi43.github.io%2Fsuzaku%2Faltstore-source.json">
-                <img src="./assets/install/sidestore.svg" width="184" height="56" alt="Add to SideStore">
-              </a>
-              <a id="altstore" class="install-badge" href="altstore://source?url=https%3A%2F%2Ffredddi43.github.io%2Fsuzaku%2Faltstore-source.json">
-                <img src="./assets/install/altstore.svg" width="184" height="56" alt="Add to AltStore Classic">
-              </a>
-            </div>
-          </div>
-          <div class="install-group" role="group" aria-labelledby="android-installers">
-            <h3 id="android-installers">Android <span>· Track releases</span></h3>
-            <div class="install-badges">
-              <a id="obtainium" class="install-badge" href="obtainium://add/https%3A%2F%2Fgithub.com%2FFredddi43%2Fsuzaku">
-                <img src="./assets/install/obtainium.svg" width="184" height="56" alt="Add to Obtainium">
-              </a>
-            </div>
-          </div>
-        </div>
-        <p class="install-hint">Choose an app you already have on this device. If it doesn’t open, use the source or configuration below.</p>
-
-        <div class="download-grid">
-          <article id="desktop-downloads" class="dl-card">
-            <div class="dl-card-inner">
-              <div class="dl-header">
-                <span class="dl-badge">Desktop</span>
-                <h3>Windows, macOS &amp; Linux</h3>
-                <p>Includes the server and CLI. Daily updates are on by default for direct downloads. Turn them off in Settings → General → Software updates.</p>
-              </div>
-              <div class="dl-buttons">
-                <a class="dl-btn" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases">
-                  <span><strong>Windows installer</strong><small>64-bit MSI · Everyone or just you</small></span>
-                  <span aria-hidden="true">↓</span>
-                </a>
-                <a class="dl-btn" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases">
-                  <span><strong>macOS</strong><small>Apple Silicon · DMG</small></span>
-                  <span aria-hidden="true">↓</span>
-                </a>
-                <a class="dl-btn" href="#linux">
-                  <span><strong>Linux</strong><small>AppImage, Debian, Flatpak &amp; more</small></span>
-                  <span aria-hidden="true">→</span>
-                </a>
-                <a class="dl-source" data-release="windows-portable" href="https://github.com/Fredddi43/suzaku/releases">Windows portable ZIP · No setup ↓</a>
-                <a class="dl-source" href="#package-title">Homebrew, Chocolatey, APT &amp; Flatpak →</a>
-              </div>
-            </div>
-          </article>
-
-          <article id="ios-downloads" class="dl-card dl-card-featured">
-            <div class="dl-card-inner">
-              <div class="dl-header">
-                <span class="dl-badge sky">iOS &amp; iPadOS</span>
-                <h3>iPhone &amp; iPad</h3>
-                <p>Install free with your own signing setup. The App Store edition with Safari Clipper is in review ($3.99 one-time purchase in the US).</p>
-              </div>
-              <div class="dl-buttons">
-                <a class="dl-btn" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases">
-                  <span><strong>Download IPA</strong><small>Sign with your preferred installer</small></span>
-                  <span aria-hidden="true">↓</span>
-                </a>
-                <button type="button" class="dl-btn" data-action="copy-altstore">
-                  <span><strong>Copy source URL</strong><small>Feather, SideStore or AltStore Classic</small></span>
-                  <span aria-hidden="true">⧉</span>
-                </button>
-                <a class="dl-source" href="https://fredddi43.github.io/suzaku/altstore-source.json">View source JSON ↗</a>
-                <input class="source-fallback" aria-label="iOS source URL" readonly hidden>
-              </div>
-            </div>
-          </article>
-
-          <article id="android-downloads" class="dl-card">
-            <div class="dl-card-inner">
-              <div class="dl-header">
-                <span class="dl-badge jade">Android</span>
-                <h3>Android phones &amp; tablets</h3>
-                <p>Install the signed APK directly, or follow GitHub releases with Obtainium for updates. No Google Play account required.</p>
-              </div>
-              <div class="dl-buttons">
-                <a class="dl-btn" data-release="android" href="https://github.com/Fredddi43/suzaku/releases">
-                  <span><strong>Download APK</strong><small>Android 8.0+ · ARM64</small></span>
-                  <span aria-hidden="true">↓</span>
-                </a>
-                <a class="dl-btn" href="https://fredddi43.github.io/suzaku/obtainium-config.json" download="suzaku-obtainium.json">
-                  <span><strong>Obtainium configuration</strong><small>Import this JSON file in Obtainium</small></span>
-                  <span aria-hidden="true">↓</span>
-                </a>
-                <a class="dl-source" href="https://github.com/Fredddi43/suzaku">View repository ↗</a>
-              </div>
-            </div>
-          </article>
-        </div>
-        <section class="package-options" aria-labelledby="package-title">
-          <h3 id="package-title">More ways to install</h3>
-          <nav class="package-nav" aria-label="Desktop installation methods">
-            <a class="install-badge" href="#linux"><img src="./assets/install/linux.svg" width="184" alt="Linux downloads"></a>
-            <a class="install-badge" href="#flatpak"><img src="./assets/install/flatpak.svg" width="184" alt="Install with Flatpak"></a>
-            <a class="install-badge" href="#apt"><img src="./assets/install/apt.svg" width="184" alt="Install with APT"></a>
-            <a class="install-badge" href="#homebrew"><img src="./assets/install/homebrew.svg" width="184" alt="Install with Homebrew"></a>
-            <a class="install-badge" href="#chocolatey"><img src="./assets/install/chocolatey.svg" width="184" alt="Install with Chocolatey"></a>
-          </nav>
-          <div class="package-panels">
-            <article id="linux" class="package-panel" tabindex="-1">
-              <h4>Choose your Linux build</h4>
-              <p>For a portable app, download the AppImage and make it executable. Use <a href="#flatpak">Flatpak</a> or <a href="#apt">APT</a> for updates through your package manager.</p>
-              <div class="linux-row" role="group" aria-label="x64 downloads">
-                <strong>x64 <small>Intel &amp; AMD</small></strong>
-                <div>
-                  <a aria-label="Download x64 AppImage" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases">AppImage <span aria-hidden="true">↓</span></a>
-                  <a aria-label="Download x64 Debian" data-release="linux-deb" href="https://github.com/Fredddi43/suzaku/releases">Debian <span aria-hidden="true">↓</span></a>
-                  <a aria-label="Download x64 Flatpak" data-release="linux-flatpak" href="https://github.com/Fredddi43/suzaku/releases">Flatpak <span aria-hidden="true">↓</span></a>
-                  <a aria-label="Download x64 Archive" data-release="linux" href="https://github.com/Fredddi43/suzaku/releases">Archive <span aria-hidden="true">↓</span></a>
-                  <a aria-label="Download x64 CLI only" data-release="linux-cli" href="https://github.com/Fredddi43/suzaku/releases">CLI only <span aria-hidden="true">↓</span></a>
-                </div>
-              </div>
-              <div class="linux-row" role="group" aria-label="ARM64 downloads">
-                <strong>ARM64 <small>64-bit ARM</small></strong>
-                <div>
-                  <a aria-label="Download ARM64 AppImage" data-release="linux-arm-appimage" href="https://github.com/Fredddi43/suzaku/releases">AppImage <span aria-hidden="true">↓</span></a>
-                  <a aria-label="Download ARM64 Debian" data-release="linux-arm-deb" href="https://github.com/Fredddi43/suzaku/releases">Debian <span aria-hidden="true">↓</span></a>
-                  <a aria-label="Download ARM64 Flatpak" data-release="linux-arm-flatpak" href="https://github.com/Fredddi43/suzaku/releases">Flatpak <span aria-hidden="true">↓</span></a>
-                  <a aria-label="Download ARM64 Archive" data-release="linux-arm" href="https://github.com/Fredddi43/suzaku/releases">Archive <span aria-hidden="true">↓</span></a>
-                  <a aria-label="Download ARM64 CLI only" data-release="linux-arm-cli" href="https://github.com/Fredddi43/suzaku/releases">CLI only <span aria-hidden="true">↓</span></a>
-                </div>
-              </div>
-              <p class="package-note">Unsure which one to pick? Run <code>uname -m</code>. Choose x64 for <code>x86_64</code> and ARM64 for <code>aarch64</code>. Native builds require glibc 2.35 or newer.</p>
-            </article>
-            <article id="flatpak" class="package-panel" tabindex="-1">
-              <h4>Flatpak for Linux</h4>
-              <p>Install from Suzaku’s signed repository. Flatpak uses the Freedesktop runtime from Flathub and handles future updates.</p>
-              <a class="package-download" href="https://fredddi43.github.io/suzaku/suzaku.flatpakref" download>Download the Flatpak installer ↓</a>
-              <div class="package-command">
-                <pre><code>flatpak install --user https://fredddi43.github.io/suzaku/suzaku.flatpakref
-flatpak run jp.lipphardt.suzaku</code></pre>
-                <button type="button" data-action="copy-package" aria-label="Copy Flatpak commands" hidden>Copy</button>
-              </div>
-            </article>
-            <article id="apt" class="package-panel" tabindex="-1">
-              <h4>APT for Debian and Ubuntu</h4>
-              <p>Add the <a href="https://fredddi43.github.io/suzaku/suzaku.sources">signed source</a> once to get Suzaku through your usual system updates. Requires APT 2.4 or newer. <a href="https://github.com/Fredddi43/suzaku/blob/main/scripts/linux/repository-key.asc">View signing key ↗</a></p>
-              <div class="package-command">
-                <pre><code>curl -fsSLO https://fredddi43.github.io/suzaku/suzaku.sources
-sudo install -m 644 suzaku.sources /etc/apt/sources.list.d/suzaku.sources
-sudo apt update
-sudo apt install suzaku</code></pre>
-                <button type="button" data-action="copy-package" aria-label="Copy APT commands" hidden>Copy</button>
-              </div>
-            </article>
-            <article id="homebrew" class="package-panel" tabindex="-1">
-              <h4>Homebrew for macOS</h4>
-              <p>On Apple Silicon, add the Suzaku repository once, then install the app and command-line tools. Requires macOS 13 or newer.</p>
-              <div class="package-command">
-                <pre><code>brew tap fredddi43/suzaku https://github.com/Fredddi43/suzaku.git
-brew install --cask fredddi43/suzaku/suzaku</code></pre>
-                <button type="button" data-action="copy-package" aria-label="Copy Homebrew commands" hidden>Copy</button>
-              </div>
-              <p class="package-note">If macOS blocks the first launch, review the app in System Settings → Privacy &amp; Security.</p>
-            </article>
-            <article id="chocolatey" class="package-panel" tabindex="-1">
-              <h4>Chocolatey for Windows</h4>
-              <p>Save the package to an empty folder. Open an administrator terminal in that folder and run the command below to install for everyone.</p>
-              <a class="package-download" data-release="chocolatey" href="https://github.com/Fredddi43/suzaku/releases">Download the Chocolatey package ↓</a>
-              <div class="package-command">
-                <pre><code>choco install suzaku --source .</code></pre>
-                <button type="button" data-action="copy-package" aria-label="Copy Chocolatey commands" hidden>Copy</button>
-              </div>
-              <p class="package-note">This package contains the same MSI as the Windows download. The <a href="#desktop-downloads">standalone installer</a> also offers a per-user setup.</p>
-            </article>
-          </div>
-        </section>
-        <p class="downloads-footer">
-          <a href="https://github.com/Fredddi43/suzaku/releases">All releases &amp; checksums ↗</a>
-          <a href="https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md">Desktop guide ↗</a>
-          <a href="https://github.com/Fredddi43/suzaku/blob/main/docs/guides/mobile-and-extensions.md">Mobile guide ↗</a>
-          <a href="https://github.com/Fredddi43/suzaku/blob/main/docs/release/code-signing-policy.md">Code signing policy ↗</a>
-        </p>
-
-        <div class="plugins-callout" data-reveal>
-          <div>
-            <span class="dl-badge violet">Community Plugins &amp; Clipper</span>
-            <h3>Extend Suzaku with Sandboxed WASM Plugins &amp; Free Browser Clipper</h3>
-            <p>
-              Explore PR-audited themes, exporters, and inspector panels in the Community Plugin Directory, or grab the free standalone Suzaku Clipper for Chrome, Firefox, Edge, and macOS Safari.
-            </p>
-          </div>
-          <div class="plugins-callout-actions">
-            <a class="btn btn-primary btn-md" href="./plugins.html">
-              <span>Browse Plugin Directory</span>
-              <span class="btn-orb" aria-hidden="true">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
-              </span>
-            </a>
-            <a class="btn btn-outline btn-md" href="./plugins.html#submit">Submit a Plugin</a>
-            <a class="btn btn-outline btn-md" href="#clipper">Browser Clipper</a>
-          </div>
-        </div>
-      </div>
-    </section>
-
     <!-- Open Source Contribution Callout: Missing something? Open a PR or issue -->
     <section id="contribute" class="section-tight contribute-section" aria-labelledby="contribute-heading">
       <div class="container">
@@ -1068,6 +1024,51 @@ brew install --cask fredddi43/suzaku/suzaku</code></pre>
         </div>
       </div>
     </section>
+
+    <details id="demo" class="demo-section">
+      <summary class="container">Explore a sample library in your browser</summary>
+      <div class="container">
+        <div class="demo-header-row">
+          <div>
+            <h2 id="demo-heading">Sample library</h2>
+            <p class="section-sub">This browser preview shows a few desktop features using 12 sample files.
+              <a href="#downloads">Download Suzaku</a> to use your own library.</p>
+          </div>
+          <div>
+            <button type="button" class="btn btn-outline btn-md" data-action="launch-fullscreen-demo">
+              <span>Full screen</span>
+              <span class="btn-orb" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6"/></svg>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="demo-guided-bar" role="group" aria-label="Quick demo actions">
+          <span class="guided-label">Jump straight to:</span>
+          <button type="button" class="guided-chip" data-quick-demo="color-vermilion">OKLab Terracotta Match</button>
+          <button type="button" class="guided-chip" data-quick-demo="query-dsl">Query: <code>star&gt;=5 tag:kyoto</code></button>
+          <button type="button" class="guided-chip" data-quick-demo="viewer">Lightbox Viewer + Filmstrip</button>
+          <button type="button" class="guided-chip" data-quick-demo="moodboard">PureRef Moodboard</button>
+          <button type="button" class="guided-chip" data-quick-demo="compare">2-Up Compare</button>
+          <button type="button" class="guided-chip" data-quick-demo="video-ab">Video Study (A–B Repeat)</button>
+          <button type="button" class="guided-chip" data-quick-demo="vault">Unlock Client Vault (1234)</button>
+          <button type="button" class="guided-chip" data-quick-demo="mobile">iOS Preview</button>
+        </div>
+      </div>
+
+      <div class="demo-frame-outer">
+        <div class="bezel-shell">
+          <div id="suzaku-demo-shell" class="demo-shell" data-theme="dark">
+            <div class="demo-loading-fallback" role="region" aria-label="Interactive Studio launcher">
+              <strong>Suzaku Interactive Studio</strong>
+              <p>Browse the sample library without installing the app.</p>
+              <button type="button" class="btn btn-primary btn-md" data-action="load-demo-now">Open preview</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </details>
   </main>
 
   <!-- Footer -->
@@ -1090,11 +1091,11 @@ brew install --cask fredddi43/suzaku/suzaku</code></pre>
 
         <nav class="footer-links" aria-label="Footer navigation">
           <a href="#why-suzaku">Why Suzaku</a>
-          <a href="#demo">Live Demo</a>
           <a href="#features">Features</a>
           <a href="#clipper">Browser Clipper</a>
           <a href="#mobile">Mobile</a>
           <a href="#downloads">Downloads</a>
+          <a href="#demo" data-action="jump-demo">Browser preview</a>
           <a href="./plugins.html">Plugins</a>
           <a href="./privacy.html">Privacy Policy</a>
           <a href="https://github.com/Fredddi43/suzaku" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
@@ -1114,17 +1115,6 @@ brew install --cask fredddi43/suzaku/suzaku</code></pre>
       </div>
     </div>
   </footer>
-
-  <!-- Bottom-Right Fixed Motion Control -->
-  <button
-    type="button"
-    id="hero-motion-toggle"
-    class="motion-toggle-fab"
-    aria-pressed="false"
-  >
-    <span class="motion-fab-dot" aria-hidden="true"></span>
-    <span data-motion-label>Pause animation</span>
-  </button>
 
   <div id="site-toast" class="site-toast" role="status" aria-live="polite" hidden></div>
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
+import { initDownload, suggestedDownload } from '../src/landing.mjs';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const html = read('../index.html');
@@ -8,6 +9,72 @@ const readme = read('../../README.md');
 const site = 'https://fredddi43.github.io/suzaku/';
 const source = site + 'altstore-source.json';
 const repo = 'https://github.com/Fredddi43/suzaku';
+
+test('downloads precede the screenshot on GitHub and the optional browser preview on Pages', () => {
+  const beforeScreenshot = readme.split('docs/screenshots/')[0];
+  const hero = html.match(/<section class="hero"[\s\S]*?<\/section>/)[0];
+  assert.match(hero, /id="hero-download" class="btn btn-primary [^"]+" href="#downloads"/);
+  assert.doesNotMatch(html.split('id="downloads"')[0], /href="#demo"|jump-demo/);
+  assert.ok(html.indexOf('id="downloads"') < html.indexOf('id="why-suzaku"'));
+  assert.match(html, /id="contribute"[\s\S]*<details id="demo" class="demo-section">/);
+  for (const [name, target] of Object.entries({
+    windows: repo + '/releases/latest/download/suzaku-windows-x86_64.msi',
+    macos: site + '#macos-download', linux: site + '#linux',
+    ios: site + '#ios-downloads', android: site + '#android-downloads',
+  })) {
+    const file = 'assets/install/download-' + name + '.svg';
+    assert.ok(beforeScreenshot.includes('href="' + target + '"><img src="website/' + file + '"'), name);
+    assert.doesNotMatch(read('../' + file), /<script|<image|<foreignObject|href=/i);
+    const anchor = name === 'windows' ? 'windows-download' : target.split('#')[1];
+    assert.ok(hero.includes('href="#' + anchor + '"'));
+    assert.ok(html.includes('id="' + anchor + '"'));
+  }
+});
+
+test('the suggested package distinguishes phone, tablet, desktop and Linux CPU types', () => {
+  for (const [device, key] of [
+    [{ platform: 'Win32' }, 'windows'],
+    [{ platform: 'MacIntel', maxTouchPoints: 0 }, 'macos'],
+    [{ platform: 'MacIntel', maxTouchPoints: 5 }, 'ios'],
+    [{ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X)' }, 'ios'],
+    [{ platform: 'Linux aarch64', userAgent: 'Linux; Android 12' }, 'android'],
+    [{ platform: 'Linux x86_64' }, 'linux-appimage'],
+    [{ platform: 'Linux arm64' }, 'linux-arm-appimage'],
+    [{ platform: 'Linux x86_64', userAgent: 'CrOS x86_64' }, null],
+    [{ userAgent: 'Windows Phone 10.0; Android 6.0.1' }, null],
+    [{ platform: 'Linux armv7l' }, null], [{}, null],
+  ]) {
+    assert.equal(suggestedDownload(device)?.[0] ?? null, key);
+  }
+});
+
+test('only a published package can replace the all-platform fallback', () => {
+  const label = {};
+  const version = { hidden: true, parentElement: {} };
+  const all = { hidden: true };
+  const primary = { href: '#downloads', querySelector: () => label };
+  const detail = {};
+  const file = { getAttribute: () => repo + '/releases' };
+  const doc = {
+    getElementById: (id) => id === 'hero-download' ? primary : detail,
+    querySelector: (selector) => ({
+      '[data-release="macos"]': file, '[data-release-version]': version, '[data-all-downloads]': all,
+    })[selector],
+  };
+  const mac = { platform: 'MacIntel' };
+  initDownload(doc, mac);
+  assert.equal(primary.href, '#downloads');
+  assert.ok(all.hidden);
+  const url = repo + '/releases/download/v1.2.3/Suzaku-1.2.3-macos-arm64-unnotarized.dmg';
+  file.getAttribute = () => url;
+  initDownload(doc, mac);
+  assert.equal(primary.href, url);
+  assert.equal(label.textContent, 'Download for macOS');
+  assert.match(detail.textContent, /Apple Silicon.*Unnotarized DMG/);
+  assert.equal(version.textContent, 'v1.2.3');
+  assert.equal(version.parentElement.href, repo + '/releases/tag/v1.2.3');
+  assert.ok(!all.hidden && !version.hidden);
+});
 
 test('the Edge install links open the same published Clipper listing', () => {
   const listing = 'https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid';

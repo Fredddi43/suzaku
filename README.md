@@ -3,13 +3,29 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="crates/phoenix-desktop/assets/suzaku-icon-dark-256.png">
   <source media="(prefers-color-scheme: light)" srcset="crates/phoenix-desktop/assets/suzaku-icon-256.png">
-  <img alt="Suzaku" src="crates/phoenix-desktop/assets/suzaku-icon-256.png" width="112" height="112">
+  <img alt="Suzaku" src="crates/phoenix-desktop/assets/suzaku-icon-256.png" width="76" height="76">
 </picture>
 
 # Suzaku
 
-**Fast, local-first media organizer, viewer, and visual library built in Rust.**<br>
-Created primarily to keep massive media collections (**1M+ files**) instant and fluid while adding better local-first AI capabilities — with non-destructive Eagle `.library` compatibility, native iOS & Android companion apps, and an MV3 browser clipper.
+**A fast, local-first media organizer and viewer for libraries of 1M+ files.**<br>
+Built in Rust with local AI search, in-place Eagle library support and native mobile apps.
+
+## Download Suzaku
+
+<p align="center">
+  <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi"><img src="website/assets/install/download-windows.svg" width="164" alt="Download for Windows (x64 · MSI)"></a>
+  <a href="https://fredddi43.github.io/suzaku/#macos-download"><img src="website/assets/install/download-macos.svg" width="164" alt="Download for macOS (Apple Silicon)"></a>
+  <a href="https://fredddi43.github.io/suzaku/#linux"><img src="website/assets/install/download-linux.svg" width="164" alt="Download for Linux (x64 &amp; ARM64)"></a>
+</p>
+<p align="center">
+  <a href="https://fredddi43.github.io/suzaku/#ios-downloads"><img src="website/assets/install/download-ios.svg" width="164" alt="Download for iPhone &amp; iPad (Sideload · IPA)"></a>
+  <a href="https://fredddi43.github.io/suzaku/#android-downloads"><img src="website/assets/install/download-android.svg" width="164" alt="Download for Android (ARM64 · APK)"></a>
+</p>
+
+**[All downloads & checksums](https://github.com/Fredddi43/suzaku/releases/latest)** · [Windows portable ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) · [Package managers & mobile installers](#downloads)
+
+**[Official plugins ↗](https://github.com/Fredddi43/suzaku-plugins)** · [Website](https://fredddi43.github.io/suzaku/) · [Docs & Guides](#documentation) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Contributing](CONTRIBUTING.md)
 
 [![CI](https://github.com/Fredddi43/suzaku/actions/workflows/ci.yml/badge.svg)](https://github.com/Fredddi43/suzaku/actions/workflows/ci.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
@@ -18,15 +34,6 @@ Created primarily to keep massive media collections (**1M+ files**) instant and 
 [![Website](https://img.shields.io/badge/website-suzaku-E04A2A.svg)](https://fredddi43.github.io/suzaku/)
 [![GitHub Stars](https://img.shields.io/github/stars/Fredddi43/suzaku?style=flat)](https://github.com/Fredddi43/suzaku/stargazers)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-DEA584.svg)](Cargo.toml)
-
-[Website](https://fredddi43.github.io/suzaku/) · [Downloads](#downloads) · **[Official plugins ↗](https://github.com/Fredddi43/suzaku-plugins)** · [Docs & Guides](#documentation) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Contributing](CONTRIBUTING.md)
-
-<p align="center">
-  <a href="https://fredddi43.github.io/suzaku/#feather"><img src="website/assets/install/feather.svg" alt="Add to Feather" width="164"></a>
-  <a href="https://fredddi43.github.io/suzaku/#sidestore"><img src="website/assets/install/sidestore.svg" alt="Add to SideStore" width="164"></a>
-  <a href="https://fredddi43.github.io/suzaku/#altstore"><img src="website/assets/install/altstore.svg" alt="Add to AltStore" width="164"></a>
-  <a href="https://fredddi43.github.io/suzaku/#obtainium"><img src="website/assets/install/obtainium.svg" alt="Add to Obtainium" width="164"></a>
-</p>
 
 </div>
 
@@ -56,16 +63,14 @@ Created primarily to keep massive media collections (**1M+ files**) instant and 
 
 ---
 
-## Why Suzaku?
-
-Suzaku (朱雀, Japanese for phoenix) was built primarily as a **daily media organizer and high-speed viewer** to solve two problems that hit existing media managers:
-
-1. **Performance on large libraries:** Electron-based managers slow down, burn gigabytes of RAM, and stall on folder switches once a library grows past tens of thousands of files. Suzaku is written in native **Rust** with a GPU-accelerated UI (Metal / DirectX 12 / Vulkan), **SQLite WAL with covering indexes**, and **in-RAM Roaring bitmaps**, keeping 1M+ file collections responsive from launch to scrolling and filtering.
-2. **Better local-first AI capabilities:** Run local **WD v3 ONNX auto-tagging** (via plugin), **local vision image descriptions**, and a tool-calling **AI Library Assistant** with reviewable ChangeSets and one-click Undo — backed by local `llama.cpp` / Ollama / LM Studio or 20+ bring-your-own providers, with API keys kept in your OS keychain and zero cloud lock-in.
-
----
-
 ## Downloads
+
+<p align="center">
+  <a href="https://fredddi43.github.io/suzaku/#feather"><img src="website/assets/install/feather.svg" alt="Add to Feather" width="164"></a>
+  <a href="https://fredddi43.github.io/suzaku/#sidestore"><img src="website/assets/install/sidestore.svg" alt="Add to SideStore" width="164"></a>
+  <a href="https://fredddi43.github.io/suzaku/#altstore"><img src="website/assets/install/altstore.svg" alt="Add to AltStore" width="164"></a>
+  <a href="https://fredddi43.github.io/suzaku/#obtainium"><img src="website/assets/install/obtainium.svg" alt="Add to Obtainium" width="164"></a>
+</p>
 
 <p align="center">
   <a href="https://fredddi43.github.io/suzaku/#linux"><img src="website/assets/install/linux.svg" width="158" alt="Linux downloads"></a>
@@ -98,6 +103,13 @@ Choose a badge to see downloads and installation commands. On iPhone or iPad, yo
 > **Mobile companion note:** Suzaku Mobile pairs with Suzaku Desktop over your local network or private VPN/Tailscale via QR code and also includes a built-in demo library so you can explore the app before pairing.
 
 ---
+
+## Why Suzaku?
+
+Suzaku (朱雀, Japanese for phoenix) was built primarily as a **daily media organizer and high-speed viewer** to solve two problems that hit existing media managers:
+
+1. **Performance on large libraries:** Electron-based managers slow down, burn gigabytes of RAM, and stall on folder switches once a library grows past tens of thousands of files. Suzaku is written in native **Rust** with a GPU-accelerated UI (Metal / DirectX 12 / Vulkan), **SQLite WAL with covering indexes**, and **in-RAM Roaring bitmaps**, keeping 1M+ file collections responsive from launch to scrolling and filtering.
+2. **Better local-first AI capabilities:** Run local **WD v3 ONNX auto-tagging** (via plugin), **local vision image descriptions**, and a tool-calling **AI Library Assistant** with reviewable ChangeSets and one-click Undo — backed by local `llama.cpp` / Ollama / LM Studio or 20+ bring-your-own providers, with API keys kept in your OS keychain and zero cloud lock-in.
 
 ### Comparison
 
