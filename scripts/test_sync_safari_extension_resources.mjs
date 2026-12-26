@@ -9,11 +9,17 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_SOURCE_DIR,
   REPO_ROOT,
+  assertSafeRelativePath,
   buildSafariManifest,
   listManifestReferencedFiles,
   resolveXcodeResourcesOutDir,
   syncSafariExtensionResources,
 } from './sync_safari_extension_resources.mjs';
+import {
+  assertSafeRelativePath as sharedAssertSafeRelativePath,
+  listManifestReferencedFiles as sharedListManifestReferencedFiles,
+  transformMv3Manifest,
+} from './lib/mv3_manifest.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SYNC_SCRIPT = path.join(__dirname, 'sync_safari_extension_resources.mjs');
@@ -293,4 +299,10 @@ test('buildSafariManifest rejects invalid manifests', () => {
       }),
     /service_worker/,
   );
+
+  // Reuses the shared MV3 manifest helper rather than duplicating logic
+  assert.equal(listManifestReferencedFiles, sharedListManifestReferencedFiles);
+  assert.equal(assertSafeRelativePath, sharedAssertSafeRelativePath);
+  const raw = JSON.parse(fs.readFileSync(path.join(DEFAULT_SOURCE_DIR, 'manifest.json'), 'utf8'));
+  assert.deepEqual(buildSafariManifest(raw), transformMv3Manifest(raw, 'safari'));
 });

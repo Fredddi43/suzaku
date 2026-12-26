@@ -1,7 +1,10 @@
 // Lightweight zero-dependency i18n helper for the popup and in-page overlays.
 
+export const SUPPORTED_I18N_LANGS = Object.freeze(["en", "ja", "zh", "de"]);
+
 const STRINGS = {
   en: {
+    "common.back": "Back",
     "status.checking": "Connecting…",
     "status.localOffline": "Start Suzaku Desktop to connect",
     "status.remoteOffline": "Remote server unreachable",
@@ -70,8 +73,42 @@ const STRINGS = {
     "modal.note": "Note",
     "modal.cancel": "Cancel",
     "modal.save": "Save",
+    "batch.rescan": "Rescan",
+    "batch.filterAll": "All",
+    "batch.filterImages": "Images",
+    "batch.filterVideos": "Videos",
+    "batch.sizeFilterLabel": "Minimum dimension",
+    "batch.sizeAny": "Any size",
+    "batch.selectAll": "All",
+    "batch.selectNone": "None",
+    "batch.folderLabel": "Destination Folder",
+    "batch.folderRoot": "(Library Root / Unfiled)",
+    "batch.newFolder": "+ New",
+    "batch.newFolderTitle": "Create folder",
+    "batch.tagsPlaceholder": "Tags (comma-separated)",
+    "batch.summary": "{selected} of {total} selected",
+    "batch.summaryFiltered": "{selected} of {visible} shown selected ({total} total)",
+    "batch.saveSelected": "Save Selected ({count})",
+    "batch.saving": "Saving…",
+    "batch.savingCount": "Saving {count}…",
+    "batch.emptyPage": "No capturable images or videos found on this page.",
+    "batch.emptyFiltered": "No media matches the current filters.",
+    "batch.skippedBlobVideos": "Skipped {count} streaming blob: video source(s).",
+    "batch.resultSaved": "Saved",
+    "batch.resultDuplicate": "Duplicate",
+    "batch.resultError": "Error",
+    "batch.statusSaved": "Saved {succeeded}/{total}.",
+    "batch.statusSavedWithFailures": "Saved {succeeded}/{total} ({failed} failed).",
+    "batch.errNoActiveTab": "No active tab available to scan.",
+    "batch.errHttpOnly": "Batch Save works on http:// and https:// pages.",
+    "batch.errScanFailed": "Failed to scan page media.",
+    "batch.errSaveFailed": "Batch save failed.",
+    "batch.folderCreated": "Created folder \"{name}\".",
+    "batch.errCreateFolder": "Failed to create folder.",
+    "batch.videoLabel": "VIDEO",
   },
   ja: {
+    "common.back": "戻る",
     "status.checking": "接続確認中…",
     "status.localOffline": "Suzaku Desktopを起動して接続",
     "status.remoteOffline": "リモートサーバーに接続できません",
@@ -140,8 +177,42 @@ const STRINGS = {
     "modal.note": "メモ",
     "modal.cancel": "キャンセル",
     "modal.save": "保存",
+    "batch.rescan": "再スキャン",
+    "batch.filterAll": "すべて",
+    "batch.filterImages": "画像",
+    "batch.filterVideos": "動画",
+    "batch.sizeFilterLabel": "最小サイズ",
+    "batch.sizeAny": "すべてのサイズ",
+    "batch.selectAll": "すべて選択",
+    "batch.selectNone": "選択解除",
+    "batch.folderLabel": "保存先フォルダ",
+    "batch.folderRoot": "(ライブラリルート / 未分類)",
+    "batch.newFolder": "+ 新規",
+    "batch.newFolderTitle": "フォルダを作成",
+    "batch.tagsPlaceholder": "タグ（カンマ区切り）",
+    "batch.summary": "{total}件中 {selected}件を選択",
+    "batch.summaryFiltered": "表示中の{visible}件中 {selected}件を選択（全{total}件）",
+    "batch.saveSelected": "選択項目を保存 ({count})",
+    "batch.saving": "保存中…",
+    "batch.savingCount": "{count}件を保存中…",
+    "batch.emptyPage": "このページに保存可能な画像や動画が見つかりませんでした。",
+    "batch.emptyFiltered": "現在のフィルタに一致するメディアがありません。",
+    "batch.skippedBlobVideos": "{count}件のストリーミング（blob:）動画ソースをスキップしました。",
+    "batch.resultSaved": "保存済み",
+    "batch.resultDuplicate": "重複",
+    "batch.resultError": "エラー",
+    "batch.statusSaved": "{succeeded}/{total}件を保存しました。",
+    "batch.statusSavedWithFailures": "{succeeded}/{total}件を保存しました（{failed}件失敗）。",
+    "batch.errNoActiveTab": "スキャン可能なアクティブタブがありません。",
+    "batch.errHttpOnly": "一括保存は http:// および https:// ページでのみ利用できます。",
+    "batch.errScanFailed": "ページ内メディアのスキャンに失敗しました。",
+    "batch.errSaveFailed": "一括保存に失敗しました。",
+    "batch.folderCreated": "フォルダ「{name}」を作成しました。",
+    "batch.errCreateFolder": "フォルダの作成に失敗しました。",
+    "batch.videoLabel": "動画",
   },
   zh: {
+    "common.back": "返回",
     "status.checking": "正在连接…",
     "status.localOffline": "请启动 Suzaku Desktop 以连接",
     "status.remoteOffline": "无法连接到远程服务器",
@@ -209,8 +280,42 @@ const STRINGS = {
     "modal.note": "备注",
     "modal.cancel": "取消",
     "modal.save": "保存",
+    "batch.rescan": "重新扫描",
+    "batch.filterAll": "全部",
+    "batch.filterImages": "图片",
+    "batch.filterVideos": "视频",
+    "batch.sizeFilterLabel": "最小尺寸",
+    "batch.sizeAny": "不限尺寸",
+    "batch.selectAll": "全选",
+    "batch.selectNone": "取消全选",
+    "batch.folderLabel": "目标文件夹",
+    "batch.folderRoot": "（资源库根目录 / 未分类）",
+    "batch.newFolder": "+ 新建",
+    "batch.newFolderTitle": "新建文件夹",
+    "batch.tagsPlaceholder": "标签（逗号分隔）",
+    "batch.summary": "已选 {selected} / {total} 项",
+    "batch.summaryFiltered": "当前显示 {visible} 项中已选 {selected} 项（共 {total} 项）",
+    "batch.saveSelected": "保存已选 ({count})",
+    "batch.saving": "正在保存…",
+    "batch.savingCount": "正在保存 {count} 项…",
+    "batch.emptyPage": "当前页面未找到可收藏的图片或视频。",
+    "batch.emptyFiltered": "没有符合当前筛选条件的媒体。",
+    "batch.skippedBlobVideos": "已跳过 {count} 个流式 blob: 视频源。",
+    "batch.resultSaved": "已保存",
+    "batch.resultDuplicate": "重复",
+    "batch.resultError": "错误",
+    "batch.statusSaved": "已保存 {succeeded}/{total} 项。",
+    "batch.statusSavedWithFailures": "已保存 {succeeded}/{total} 项（{failed} 项失败）。",
+    "batch.errNoActiveTab": "没有可供扫描的活动标签页。",
+    "batch.errHttpOnly": "批量收藏仅适用于 http:// 和 https:// 页面。",
+    "batch.errScanFailed": "扫描页面媒体失败。",
+    "batch.errSaveFailed": "批量保存失败。",
+    "batch.folderCreated": "已创建文件夹“{name}”。",
+    "batch.errCreateFolder": "创建文件夹失败。",
+    "batch.videoLabel": "视频",
   },
   de: {
+    "common.back": "Zurück",
     "status.checking": "Verbinde…",
     "status.localOffline": "Suzaku Desktop starten zum Verbinden",
     "status.remoteOffline": "Remote-Server nicht erreichbar",
@@ -279,8 +384,52 @@ const STRINGS = {
     "modal.note": "Notiz",
     "modal.cancel": "Abbrechen",
     "modal.save": "Speichern",
+    "batch.rescan": "Neu scannen",
+    "batch.filterAll": "Alle",
+    "batch.filterImages": "Bilder",
+    "batch.filterVideos": "Videos",
+    "batch.sizeFilterLabel": "Mindestgröße",
+    "batch.sizeAny": "Alle Größen",
+    "batch.selectAll": "Alle",
+    "batch.selectNone": "Keine",
+    "batch.folderLabel": "Zielordner",
+    "batch.folderRoot": "(Bibliotheksstamm / Nicht zugeordnet)",
+    "batch.newFolder": "+ Neu",
+    "batch.newFolderTitle": "Ordner erstellen",
+    "batch.tagsPlaceholder": "Tags (kommagetrennt)",
+    "batch.summary": "{selected} von {total} ausgewählt",
+    "batch.summaryFiltered": "{selected} von {visible} angezeigten ausgewählt ({total} gesamt)",
+    "batch.saveSelected": "Auswahl speichern ({count})",
+    "batch.saving": "Speichere…",
+    "batch.savingCount": "Speichere {count}…",
+    "batch.emptyPage": "Keine erfassbaren Bilder oder Videos auf dieser Seite gefunden.",
+    "batch.emptyFiltered": "Keine Medien entsprechen den aktuellen Filtern.",
+    "batch.skippedBlobVideos": "{count} Streaming-Videoquelle(n) (blob:) übersprungen.",
+    "batch.resultSaved": "Gespeichert",
+    "batch.resultDuplicate": "Duplikat",
+    "batch.resultError": "Fehler",
+    "batch.statusSaved": "{succeeded}/{total} gespeichert.",
+    "batch.statusSavedWithFailures": "{succeeded}/{total} gespeichert ({failed} fehlgeschlagen).",
+    "batch.errNoActiveTab": "Kein aktiver Tab zum Scannen verfügbar.",
+    "batch.errHttpOnly": "Stapel-Speichern funktioniert nur auf http://- und https://-Seiten.",
+    "batch.errScanFailed": "Scannen der Seitenmedien fehlgeschlagen.",
+    "batch.errSaveFailed": "Stapel-Speichern fehlgeschlagen.",
+    "batch.folderCreated": "Ordner „{name}“ erstellt.",
+    "batch.errCreateFolder": "Ordner konnte nicht erstellt werden.",
+    "batch.videoLabel": "VIDEO",
   },
 };
+
+export function formatMessage(template, vars) {
+  if (!vars || typeof vars !== "object") {
+    return template;
+  }
+  return String(template).replace(/\{(\w+)\}/g, (match, name) =>
+    Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined
+      ? String(vars[name])
+      : match,
+  );
+}
 
 export function resolveLanguage(languagePref = "auto", browserLang = "") {
   if (languagePref && languagePref !== "auto" && STRINGS[languagePref]) {
@@ -294,12 +443,17 @@ export function resolveLanguage(languagePref = "auto", browserLang = "") {
   return STRINGS[detected] ? detected : "en";
 }
 
-export function t(lang, key) {
+export function t(lang, key, vars) {
   const dict = STRINGS[lang] || STRINGS.en;
-  return dict[key] ?? STRINGS.en[key] ?? key;
+  const template = dict[key] ?? STRINGS.en[key] ?? key;
+  return formatMessage(template, vars);
 }
 
 export function getMessagesForLanguage(languagePref = "auto", browserLang = "") {
   const lang = resolveLanguage(languagePref, browserLang);
   return { lang, messages: { ...STRINGS.en, ...(STRINGS[lang] || {}) } };
+}
+
+export function getRawMessagesForLanguage(lang) {
+  return STRINGS[lang] ? { ...STRINGS[lang] } : {};
 }

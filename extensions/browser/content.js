@@ -101,8 +101,16 @@
     });
   }
 
-  function msg(key, fallback) {
-    return cachedMessages[key] || fallback;
+  function msg(key, fallback, vars) {
+    const template = cachedMessages[key] || fallback;
+    if (!vars || typeof vars !== "object") {
+      return template;
+    }
+    return String(template).replace(/\{(\w+)\}/g, (match, name) =>
+      Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined
+        ? String(vars[name])
+        : match,
+    );
   }
 
   // ---------- Closed Shadow DOM Host ----------
@@ -508,6 +516,13 @@
       max-height: 320px;
       overflow-y: auto;
       padding: 2px;
+    }
+    .sz-batch-empty {
+      grid-column: 1 / -1;
+      text-align: center;
+      padding: 20px 10px;
+      font-size: 12px;
+      color: var(--muted);
     }
     .sz-batch-card {
       position: relative;
@@ -1601,6 +1616,7 @@
   }
 
   async function openInPageBatchModal() {
+    await syncSettingsAndMessages();
     const rawItems = collectRawDocumentMedia();
     const normRes = await sendRuntime({
       type: "suzaku:normalize-scanned-media",
@@ -1612,7 +1628,7 @@
       selected: true,
     }));
     if (items.length === 0) {
-      showToast("No capturable images or videos found on this page.", "warn");
+      showToast(msg("batch.emptyPage", "No capturable images or videos found on this page."), "warn");
       return;
     }
     ensureShadowHost();
@@ -1648,12 +1664,14 @@
     controls.style.flexWrap = "wrap";
     controls.style.justifyContent = "space-between";
 
+    const imageCount = items.filter((i) => i.kind === "image").length;
+    const videoCount = items.filter((i) => i.kind === "video").length;
     const filterGroup = document.createElement("div");
     filterGroup.className = "sz-row";
     for (const [val, lbl] of [
-      ["all", "All"],
-      ["image", "Images"],
-      ["video", "Videos"],
+      ["all", `${msg("batch.filterAll", "All")} (${items.length})`],
+      ["image", `${msg("batch.filterImages", "Images")} (${imageCount})`],
+      ["video", `${msg("batch.filterVideos", "Videos")} (${videoCount})`],
     ]) {
       const chip = document.createElement("button");
       chip.type = "button";
@@ -1671,10 +1689,12 @@
     const sizeSelect = document.createElement("select");
     sizeSelect.className = "sz-input";
     sizeSelect.style.width = "auto";
+    sizeSelect.setAttribute("aria-label", msg("batch.sizeFilterLabel", "Minimum dimension"));
     for (const [val, lbl] of [
-      ["0", "Any size"],
+      ["0", msg("batch.sizeAny", "Any size")],
       ["200", "≥ 200px"],
       ["500", "≥ 500px"],
+      ["1000", "≥ 1000px"],
     ]) {
       const opt = document.createElement("option");
       opt.value = val;
@@ -1691,11 +1711,11 @@
     const allBtn = document.createElement("button");
     allBtn.type = "button";
     allBtn.className = "sz-btn";
-    allBtn.textContent = "Select All";
+    allBtn.textContent = msg("batch.selectAll", "All");
     const noneBtn = document.createElement("button");
     noneBtn.type = "button";
     noneBtn.className = "sz-btn";
-    noneBtn.textContent = "None";
+    noneBtn.textContent = msg("batch.selectNone", "None");
     selRow.append(sizeSelect, allBtn, noneBtn);
     controls.append(filterGroup, selRow);
 
@@ -1704,9 +1724,10 @@
     const folderSelect = document.createElement("select");
     folderSelect.className = "sz-input";
     folderSelect.style.flex = "1";
+    folderSelect.setAttribute("aria-label", msg("batch.folderLabel", "Destination Folder"));
     const rootOpt = document.createElement("option");
     rootOpt.value = "";
-    rootOpt.textContent = "(Library Root / Unfiled)";
+    rootOpt.textContent = msg("batch.folderRoot", "(Library Root / Unfiled)");
     folderSelect.appendChild(rootOpt);
     for (const f of cachedFolders) {
       const opt = document.createElement("option");
@@ -1720,7 +1741,7 @@
     const tagsInput = document.createElement("input");
     tagsInput.className = "sz-input";
     tagsInput.style.flex = "1";
-    tagsInput.placeholder = "Tags (comma-separated)";
+    tagsInput.placeholder = msg("batch.tagsPlaceholder", "Tags (comma-separated)");
     tagsInput.value = currentSettings.defaultTags || "";
     metaRow.append(folderSelect, tagsInput);
 
@@ -1729,6 +1750,10 @@
 
     const foot = document.createElement("div");
     foot.className = "sz-modal-foot";
+    const summaryEl = document.createElement("span");
+    summaryEl.style.marginRight = "auto";
+    summaryEl.style.fontSize = "11.5px";
+    summaryEl.style.color = "var(--muted)";
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.className = "sz-btn";
@@ -1737,7 +1762,7 @@
     const saveBtn = document.createElement("button");
     saveBtn.type = "button";
     saveBtn.className = "sz-btn sz-btn-primary";
-    foot.append(cancelBtn, saveBtn);
+    foot.append(summaryEl, cancelBtn, saveBtn);
 
     const visibleItems = () =>
       items.filter((i) => {
@@ -1746,15 +1771,38 @@
         return true;
       });
 
+    const uploadableItems = () => visibleItems().filter((i) => Boolean(i.selected));
+
     const updateSaveBtn = () => {
-      const count = items.filter((i) => i.selected).length;
-      saveBtn.textContent = `Save Selected (${count})`;
+      const visible = visibleItems();
+      const count = visible.filter((i) => Boolean(i.selected)).length;
+      summaryEl.textContent =
+        visible.length < items.length
+          ? msg(
+              "batch.summaryFiltered",
+              "{selected} of {visible} shown selected ({total} total)",
+              { selected: count, visible: visible.length, total: items.length },
+            )
+          : msg("batch.summary", "{selected} of {total} selected", {
+              selected: count,
+              total: items.length,
+            });
+      saveBtn.textContent = msg("batch.saveSelected", "Save Selected ({count})", { count });
       saveBtn.disabled = count === 0;
     };
 
     const renderGrid = () => {
       grid.replaceChildren();
-      for (const item of visibleItems()) {
+      const visible = visibleItems();
+      if (visible.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "sz-batch-empty";
+        empty.textContent = msg("batch.emptyFiltered", "No media matches the current filters.");
+        grid.appendChild(empty);
+        updateSaveBtn();
+        return;
+      }
+      for (const item of visible) {
         const card = document.createElement("label");
         card.className = `sz-batch-card${item.selected ? " selected" : ""}`;
 
@@ -1771,7 +1819,7 @@
         } else {
           const ph = document.createElement("span");
           ph.className = "sz-batch-video-ph";
-          ph.textContent = "VIDEO";
+          ph.textContent = msg("batch.videoLabel", "VIDEO");
           thumbWrap.appendChild(ph);
         }
 
@@ -1803,15 +1851,15 @@
       renderGrid();
     });
     noneBtn.addEventListener("click", () => {
-      for (const item of visibleItems()) item.selected = false;
+      for (const item of items) item.selected = false;
       renderGrid();
     });
 
     saveBtn.addEventListener("click", async () => {
-      const chosen = items.filter((i) => i.selected);
+      const chosen = uploadableItems();
       if (chosen.length === 0) return;
       saveBtn.disabled = true;
-      saveBtn.textContent = `Saving ${chosen.length}…`;
+      saveBtn.textContent = msg("batch.savingCount", "Saving {count}…", { count: chosen.length });
       const res = await sendRuntime({
         type: "suzaku:batch-save",
         payload: {
@@ -1824,12 +1872,16 @@
       closeModal();
       if (res && res.ok) {
         const { succeeded, failed, total } = res.outcome;
-        showToast(
-          `Saved ${succeeded}/${total} items to Suzaku${failed ? ` (${failed} failed)` : ""}.`,
-          failed === 0 ? "ok" : succeeded > 0 ? "warn" : "error",
-        );
+        const toastMsg = failed
+          ? msg("batch.statusSavedWithFailures", "Saved {succeeded}/{total} ({failed} failed).", {
+              succeeded,
+              total,
+              failed,
+            })
+          : msg("batch.statusSaved", "Saved {succeeded}/{total}.", { succeeded, total });
+        showToast(toastMsg, failed === 0 ? "ok" : succeeded > 0 ? "warn" : "error");
       } else {
-        showToast(res?.error || "Batch save failed.", "error");
+        showToast(res?.error || msg("batch.errSaveFailed", "Batch save failed."), "error");
       }
     });
 

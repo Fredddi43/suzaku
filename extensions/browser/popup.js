@@ -1,3 +1,9 @@
+import {
+  applyBatchSelectionAction,
+  filterBatchItems,
+  getBatchSelectionCounts,
+  getUploadableBatchItems,
+} from "./lib/batch-save.js";
 import { getMessagesForLanguage, t } from "./lib/i18n.js";
 import { normalizeScannedMedia, scanDocumentMedia } from "./lib/page-scanner.js";
 import {
@@ -168,6 +174,26 @@ function applyLanguage(languagePref) {
       node.textContent = t(lang, key);
     }
   }
+  for (const node of document.querySelectorAll("[data-i18n-placeholder]")) {
+    const key = node.getAttribute("data-i18n-placeholder");
+    if (key) {
+      node.setAttribute("placeholder", t(lang, key));
+    }
+  }
+  for (const node of document.querySelectorAll("[data-i18n-title]")) {
+    const key = node.getAttribute("data-i18n-title");
+    if (key) {
+      node.setAttribute("title", t(lang, key));
+    }
+  }
+  for (const node of document.querySelectorAll("[data-i18n-aria-label]")) {
+    const key = node.getAttribute("data-i18n-aria-label");
+    if (key) {
+      node.setAttribute("aria-label", t(lang, key));
+    }
+  }
+  syncFolderSelects(state.folders);
+  renderBatchGrid();
   renderShortcutsList();
 }
 
@@ -218,7 +244,7 @@ function populateFolderSelect(selectEl, folders, selectedId) {
   selectEl.replaceChildren();
   const rootOpt = document.createElement("option");
   rootOpt.value = "";
-  rootOpt.textContent = "(Library Root / Unfiled)";
+  rootOpt.textContent = t(state.lang, "batch.folderRoot");
   selectEl.appendChild(rootOpt);
   for (const folder of folders) {
     const opt = document.createElement("option");
@@ -352,34 +378,48 @@ async function triggerTabCapture(action) {
 }
 
 // ---------- Batch Save View ----------
+function currentBatchFilter() {
+  return { typeFilter: state.batchFilter, minEdge: state.batchMinEdge };
+}
+
 function visibleBatchItems() {
-  return state.batchItems.filter((item) => {
-    if (state.batchFilter !== "all" && item.kind !== state.batchFilter) return false;
-    if (state.batchMinEdge > 0 && Math.max(item.width, item.height) < state.batchMinEdge) {
-      return false;
-    }
-    return true;
-  });
+  return filterBatchItems(state.batchItems, currentBatchFilter());
 }
 
 function updateBatchCounters() {
-  const imageCount = state.batchItems.filter((i) => i.kind === "image").length;
-  const videoCount = state.batchItems.filter((i) => i.kind === "video").length;
-  const selectedCount = state.batchItems.filter((i) => i.selected).length;
+  const counts = getBatchSelectionCounts(state.batchItems, currentBatchFilter());
 
-  els.countAll.textContent = String(state.batchItems.length);
-  els.countImage.textContent = String(imageCount);
-  els.countVideo.textContent = String(videoCount);
-  els.batchSummary.textContent = `${selectedCount} of ${state.batchItems.length} selected`;
+  els.countAll.textContent = String(counts.total);
+  els.countImage.textContent = String(counts.images);
+  els.countVideo.textContent = String(counts.videos);
+  els.batchSummary.textContent = counts.isFiltered
+    ? t(state.lang, "batch.summaryFiltered", {
+        selected: counts.visibleSelected,
+        visible: counts.visible,
+        total: counts.total,
+      })
+    : t(state.lang, "batch.summary", {
+        selected: counts.visibleSelected,
+        total: counts.total,
+      });
   els.batchSubmitBtn.textContent = state.batchBusy
-    ? "Saving…"
-    : `Save Selected (${selectedCount})`;
-  els.batchSubmitBtn.disabled = state.batchBusy || selectedCount === 0;
+    ? t(state.lang, "batch.saving")
+    : t(state.lang, "batch.saveSelected", { count: counts.visibleSelected });
+  els.batchSubmitBtn.disabled = state.batchBusy || counts.visibleSelected === 0;
 }
 
 function renderBatchGrid() {
   els.batchGrid.replaceChildren();
-  for (const item of visibleBatchItems()) {
+  const visible = visibleBatchItems();
+  if (visible.length === 0 && state.batchItems.length > 0) {
+    const empty = document.createElement("div");
+    empty.className = "batch-empty-state";
+    empty.textContent = t(state.lang, "batch.emptyFiltered");
+    els.batchGrid.appendChild(empty);
+    updateBatchCounters();
+    return;
+  }
+  for (const item of visible) {
     const card = document.createElement("label");
     card.className = `media-card${item.selected ? " selected" : ""}`;
     card.title = item.resultError ? `${item.name} — ${item.resultError}` : `${item.name}\n${item.url}`;
@@ -398,7 +438,7 @@ function renderBatchGrid() {
     } else {
       const ph = document.createElement("span");
       ph.className = "media-video-placeholder";
-      ph.textContent = "VIDEO";
+      ph.textContent = t(state.lang, "batch.videoLabel");
       thumbWrap.appendChild(ph);
     }
 
@@ -425,10 +465,10 @@ function renderBatchGrid() {
       rb.dataset.status = item.resultStatus;
       rb.textContent =
         item.resultStatus === "success"
-          ? "Saved"
+          ? t(state.lang, "batch.resultSaved")
           : item.resultStatus === "duplicate"
-            ? "Duplicate"
-            : item.resultError || "Error";
+            ? t(state.lang, "batch.resultDuplicate")
+            : item.resultError || t(state.lang, "batch.resultError");
       thumbWrap.appendChild(rb);
     }
 
@@ -463,10 +503,10 @@ async function scanActiveTabForBatch() {
   try {
     const tab = await getActiveTab();
     if (!tab || typeof tab.id !== "number") {
-      throw new Error("No active tab available to scan.");
+      throw new Error(t(state.lang, "batch.errNoActiveTab"));
     }
     if (!tab.url || (!tab.url.startsWith("http://") && !tab.url.startsWith("https://"))) {
-      throw new Error("Batch Save works on http:// and https:// pages.");
+      throw new Error(t(state.lang, "batch.errHttpOnly"));
     }
     const executions = await ext.scripting.executeScript({
       target: { tabId: tab.id },
@@ -492,24 +532,26 @@ async function scanActiveTabForBatch() {
     }));
 
     if (normalized.skippedBlobVideos > 0) {
-      els.batchBlobNote.textContent = `Skipped ${normalized.skippedBlobVideos} streaming blob: video source(s).`;
+      els.batchBlobNote.textContent = t(state.lang, "batch.skippedBlobVideos", {
+        count: normalized.skippedBlobVideos,
+      });
       els.batchBlobNote.hidden = false;
     } else {
       els.batchBlobNote.hidden = true;
     }
 
     if (state.batchItems.length === 0) {
-      showFeedback(els.batchFeedback, "warn", "No capturable images or videos found on this page.");
+      showFeedback(els.batchFeedback, "warn", t(state.lang, "batch.emptyPage"));
     }
     renderBatchGrid();
   } catch (err) {
-    showFeedback(els.batchFeedback, "error", err?.message || "Failed to scan page media.");
+    showFeedback(els.batchFeedback, "error", err?.message || t(state.lang, "batch.errScanFailed"));
   }
 }
 
 async function handleBatchSubmit() {
   clearFeedback(els.batchFeedback);
-  const chosen = state.batchItems.filter((i) => i.selected);
+  const chosen = getUploadableBatchItems(state.batchItems, currentBatchFilter());
   if (chosen.length === 0) return;
 
   state.batchBusy = true;
@@ -531,7 +573,7 @@ async function handleBatchSubmit() {
       },
     });
     if (!res || !res.ok) {
-      throw new Error(res?.error || "Batch capture failed.");
+      throw new Error(res?.error || t(state.lang, "batch.errSaveFailed"));
     }
     const outcome = res.outcome;
     for (const entry of outcome.results) {
@@ -543,20 +585,26 @@ async function handleBatchSubmit() {
         target.selected = false;
       } else {
         target.resultStatus = "error";
-        target.resultError = entry.error || "Capture failed";
+        target.resultError = entry.error || t(state.lang, "batch.resultError");
       }
     }
     const tone = outcome.failed === 0 ? "ok" : outcome.succeeded > 0 ? "warn" : "error";
-    showFeedback(
-      els.batchFeedback,
-      tone,
-      `Saved ${outcome.succeeded}/${outcome.total}${outcome.failed ? ` (${outcome.failed} failed)` : ""}.`,
-    );
+    const statusText = outcome.failed
+      ? t(state.lang, "batch.statusSavedWithFailures", {
+          succeeded: outcome.succeeded,
+          total: outcome.total,
+          failed: outcome.failed,
+        })
+      : t(state.lang, "batch.statusSaved", {
+          succeeded: outcome.succeeded,
+          total: outcome.total,
+        });
+    showFeedback(els.batchFeedback, tone, statusText);
   } catch (err) {
     showFeedback(
       els.batchFeedback,
       "error",
-      redactSecret(err?.message || "Batch save failed.", state.settings.token),
+      redactSecret(err?.message || t(state.lang, "batch.errSaveFailed"), state.settings.token),
     );
   } finally {
     state.batchBusy = false;
@@ -581,9 +629,9 @@ async function createInlineFolder(inputEl, rowEl, selectEl, feedbackEl, parentId
     }
     inputEl.value = "";
     rowEl.hidden = true;
-    showFeedback(feedbackEl, "ok", `Created folder "${res.folder.name}".`);
+    showFeedback(feedbackEl, "ok", t(state.lang, "batch.folderCreated", { name: res.folder.name }));
   } else {
-    showFeedback(feedbackEl, "error", res?.error || "Failed to create folder.");
+    showFeedback(feedbackEl, "error", res?.error || t(state.lang, "batch.errCreateFolder"));
   }
 }
 
@@ -783,11 +831,11 @@ async function init() {
     renderBatchGrid();
   });
   els.selectAllBtn.addEventListener("click", () => {
-    for (const item of visibleBatchItems()) item.selected = true;
+    applyBatchSelectionAction(state.batchItems, currentBatchFilter(), true);
     renderBatchGrid();
   });
   els.selectNoneBtn.addEventListener("click", () => {
-    for (const item of visibleBatchItems()) item.selected = false;
+    applyBatchSelectionAction(state.batchItems, currentBatchFilter(), false);
     renderBatchGrid();
   });
   els.batchSubmitBtn.addEventListener("click", () => void handleBatchSubmit());
