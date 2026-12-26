@@ -9,9 +9,11 @@ import {
   CHROME_ZIP_NAME,
   DEFAULT_EXTENSION_DIR,
   FIREFOX_ZIP_NAME,
+  assertSafeRelativePath,
   buildStoreManifest,
   collectStoreEnvSecrets,
   createDeterministicZip,
+  listManifestReferencedFiles,
   mintAmoJwt,
   mintGoogleServiceAccountJwt,
   packageExtensions,
@@ -23,6 +25,12 @@ import {
   redactSecrets,
   runCli,
 } from './publish_extensions.mjs';
+import {
+  assertSafeRelativePath as sharedAssertSafeRelativePath,
+  listManifestReferencedFiles as sharedListManifestReferencedFiles,
+  transformMv3Manifest,
+  validateMv3Manifest,
+} from './lib/mv3_manifest.mjs';
 
 const TEST_EDGE_PRODUCT_GUID = '11111111-2222-3333-4444-555555555555';
 
@@ -70,6 +78,33 @@ test('buildStoreManifest strips Firefox-only keys for Chrome/Edge and Chrome-onl
 
   // Original object untouched
   assert.equal(JSON.stringify(raw), snapshot);
+
+  // Shared helper is reused (no duplicated implementations)
+  assert.equal(listManifestReferencedFiles, sharedListManifestReferencedFiles);
+  assert.equal(assertSafeRelativePath, sharedAssertSafeRelativePath);
+  assert.throws(() => buildStoreManifest(raw, 'safari'), /Unsupported manifest target/);
+  assert.throws(() => validateMv3Manifest({ manifest_version: 2 }), /manifest_version 3/);
+  assert.throws(() => transformMv3Manifest(raw, 'unknown'), /Unsupported manifest target/);
+});
+
+test('packageExtensions rejects unsafe traversal paths referenced in manifest.json', () => {
+  const srcDir = makeTempDir('suzaku-ext-bad-manifest-');
+  const outDir = makeTempDir('suzaku-ext-bad-out-');
+  try {
+    fs.cpSync(DEFAULT_EXTENSION_DIR, srcDir, { recursive: true });
+    const manifestPath = path.join(srcDir, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    manifest.action.default_popup = '../escape.html';
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
+
+    assert.throws(
+      () => packageExtensions({ extDir: srcDir, outDir }),
+      /unsafe/i,
+    );
+  } finally {
+    fs.rmSync(srcDir, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
 });
 
 test('packageExtensions creates deterministic clean zips excluding tests, package.json, README.md, and dotfiles', () => {

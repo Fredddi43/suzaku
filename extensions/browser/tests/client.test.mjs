@@ -277,13 +277,68 @@ test("SuzakuClient.addFromUrls chunks >100 items and aggregates per-item results
   assert.equal(progressEvents[1].completed, 105);
 });
 
-test("SuzakuClient.addFromUrls aborts immediately on 401 auth failure", async () => {
-  let calls = 0;
+test("SuzakuClient.addFromUrls uploads chunks with bounded concurrency and handles partial chunk failures", async () => {
+  let inFlight = 0;
+  let peakInFlight = 0;
+  let requestSeq = 0;
   const client = new SuzakuClient({
+    serverUrl: "http://127.0.0.1:47120",
+    token: "valid-token",
+    fetchImpl: async (_url, init) => {
+      const seq = requestSeq;
+      requestSeq += 1;
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      inFlight -= 1;
+
+      const parsed = JSON.parse(init.body);
+      if (seq === 2) {
+        return jsonResponse({ status: "error", error: "Temporary server error" }, 500);
+      }
+      return jsonResponse({
+        status: "success",
+        data: parsed.items.map((it, idx) => ({
+          index: idx,
+          status: "success",
+          data: { id: `saved-${it.url}` },
+        })),
+      });
+    },
+  });
+
+  const items = Array.from({ length: 70 }, (_, i) => ({
+    url: `https://cdn.example.com/item-${i}.jpg`,
+  }));
+
+  const progress = [];
+  const outcome = await client.addFromUrls(items, {
+    maxBatchSize: 10,
+    maxConcurrency: 3,
+    onChunkProgress: (evt) => progress.push(evt),
+  });
+
+  assert.equal(peakInFlight, 3, `expected bounded upload concurrency 3, got ${peakInFlight}`);
+  assert.equal(outcome.total, 70);
+  assert.equal(outcome.succeeded, 60);
+  assert.equal(outcome.failed, 10);
+  for (let i = 20; i < 30; i += 1) {
+    assert.equal(outcome.results[i].status, "error");
+    assert.match(outcome.results[i].error, /Temporary server error/);
+  }
+  assert.equal(outcome.results[0].status, "success");
+  assert.equal(outcome.results[69].status, "success");
+  assert.equal(progress.length, 7);
+  assert.equal(progress[progress.length - 1].completed, 70);
+});
+
+test("SuzakuClient.addFromUrls aborts immediately on 401 auth failure", async () => {
+  let seqCalls = 0;
+  const seqClient = new SuzakuClient({
     serverUrl: "http://127.0.0.1:47120",
     token: "expired-token",
     fetchImpl: async () => {
-      calls += 1;
+      seqCalls += 1;
       return jsonResponse({ ok: false, error: "missing or invalid bearer token" }, 401);
     },
   });
@@ -293,10 +348,44 @@ test("SuzakuClient.addFromUrls aborts immediately on 401 auth failure", async ()
   }));
 
   await assert.rejects(
-    () => client.addFromUrls(items),
+    () => seqClient.addFromUrls(items, { maxConcurrency: 1 }),
     (err) => err instanceof SuzakuApiError && err.status === 401,
   );
-  assert.equal(calls, 1, "must not send second chunk after 401");
+  assert.equal(seqCalls, 1, "must not send second chunk after 401");
+
+  // Under concurrent uploads, queued chunks must never start and in-flight chunks receive abort signal.
+  let concurrentCalls = 0;
+  let abortedSignals = 0;
+  const concClient = new SuzakuClient({
+    serverUrl: "http://127.0.0.1:47120",
+    token: "expired-token",
+    fetchImpl: async (_url, init) => {
+      const idx = concurrentCalls;
+      concurrentCalls += 1;
+      if (idx === 0) {
+        return jsonResponse({ ok: false, error: "missing or invalid bearer token" }, 401);
+      }
+      return new Promise((_, reject) => {
+        const onAbort = () => {
+          abortedSignals += 1;
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+        };
+        if (init.signal?.aborted) onAbort();
+        else init.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+  });
+  const manyItems = Array.from({ length: 500 }, (_, i) => ({
+    url: `https://cdn.example.com/pic-${i}.jpg`,
+  }));
+  await assert.rejects(
+    () => concClient.addFromUrls(manyItems, { maxConcurrency: 2 }),
+    (err) => err instanceof SuzakuApiError && err.status === 401,
+  );
+  assert.ok(concurrentCalls <= 2, `must not dispatch queued chunks after 401 (got ${concurrentCalls})`);
+  assert.equal(abortedSignals, concurrentCalls - 1);
 });
 
 test("SuzakuClient.addFromUrls aborts immediately on 423 read-only and network errors", async () => {
@@ -314,7 +403,7 @@ test("SuzakuClient.addFromUrls aborts immediately on 423 read-only and network e
     },
   });
   await assert.rejects(
-    () => readOnlyClient.addFromUrls(items),
+    () => readOnlyClient.addFromUrls(items, { maxConcurrency: 1 }),
     (err) => err instanceof SuzakuApiError && err.status === 423 && err.code === "READ_ONLY",
   );
   assert.equal(readOnlyCalls, 1, "must not send second chunk after 423");
@@ -329,7 +418,7 @@ test("SuzakuClient.addFromUrls aborts immediately on 423 read-only and network e
     },
   });
   await assert.rejects(
-    () => offlineClient.addFromUrls(items),
+    () => offlineClient.addFromUrls(items, { maxConcurrency: 1 }),
     (err) => err instanceof SuzakuApiError && err.status === 0 && err.code === "NETWORK_ERROR",
   );
   assert.equal(netCalls, 1, "must not send second chunk after network error");

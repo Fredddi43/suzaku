@@ -1,4 +1,8 @@
 import {
+  DEFAULT_FETCH_CONCURRENCY,
+  runBatchSavePipeline,
+} from "./lib/batch-save.js";
+import {
   MIN_CAPTURE_INTERVAL_MS,
   buildScreenshotName,
   computeCropRect,
@@ -7,7 +11,11 @@ import {
   resolveStitchSlice,
   screenshotMimeAndQuality,
 } from "./lib/capture-math.js";
-import { SuzakuApiError, resolveClientForSettings } from "./lib/client.js";
+import {
+  DEFAULT_UPLOAD_CONCURRENCY,
+  SuzakuApiError,
+  resolveClientForSettings,
+} from "./lib/client.js";
 import { getMessagesForLanguage } from "./lib/i18n.js";
 import { normalizeScannedMedia, parseSrcsetBestUrl } from "./lib/page-scanner.js";
 import {
@@ -415,27 +423,17 @@ async function performBatchSave(payload, tabId) {
     const folderId =
       payload.folderId !== undefined ? payload.folderId || undefined : settings.folderId || undefined;
 
-    const preparedItems = [];
-    for (const item of payload.items || []) {
-      let url = item.url;
-      const name = inferItemName(url, item.name || "");
-      const isData = typeof url === "string" && url.slice(0, 5).toLowerCase() === "data:";
-      if (useBrowserDownload && !isData && item.kind !== "video" && typeof tabId === "number") {
-        const fetchedDataUrl = await fetchMediaViaTab(tabId, url);
-        if (fetchedDataUrl) {
-          url = fetchedDataUrl;
-        }
-      }
-      preparedItems.push({
-        url,
-        name,
-        website: item.website || payload.pageUrl || "",
-        referer: item.referer || payload.pageUrl || "",
-        tags,
-      });
-    }
-
-    const outcome = await resolved.client.addFromUrls(preparedItems, { folderId });
+    const outcome = await runBatchSavePipeline({
+      items: payload.items || [],
+      pageUrl: payload.pageUrl || "",
+      tags,
+      folderId,
+      useBrowserDownload,
+      fetchMedia: typeof tabId === "number" ? (url) => fetchMediaViaTab(tabId, url) : null,
+      client: resolved.client,
+      fetchConcurrency: DEFAULT_FETCH_CONCURRENCY,
+      uploadConcurrency: DEFAULT_UPLOAD_CONCURRENCY,
+    });
     if (folderId && outcome.succeeded > 0) {
       const recentFolderIds = recordRecentFolderId(settings.recentFolderIds, folderId);
       await saveSettings({ recentFolderIds });

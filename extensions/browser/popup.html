@@ -123,49 +123,49 @@
     <!-- VIEW 2: BATCH SAVE VIEW -->
     <div id="view-batch" class="view" hidden>
       <header class="sub-header">
-        <button id="batch-back-btn" type="button" class="back-btn" aria-label="Back">←</button>
+        <button id="batch-back-btn" type="button" class="back-btn" aria-label="Back" data-i18n-aria-label="common.back">←</button>
         <h2 class="sub-title" data-i18n="action.batchSave">Batch Save</h2>
-        <button id="batch-rescan-btn" type="button" class="btn-link">Rescan</button>
+        <button id="batch-rescan-btn" type="button" class="btn-link" data-i18n="batch.rescan">Rescan</button>
       </header>
 
       <div class="sub-body">
         <div class="batch-controls">
           <div class="filter-group" role="group" aria-label="Filter media type">
             <button type="button" class="chip active" data-filter="all">
-              All (<span id="count-all">0</span>)
+              <span data-i18n="batch.filterAll">All</span> (<span id="count-all">0</span>)
             </button>
             <button type="button" class="chip" data-filter="image">
-              Images (<span id="count-image">0</span>)
+              <span data-i18n="batch.filterImages">Images</span> (<span id="count-image">0</span>)
             </button>
             <button type="button" class="chip" data-filter="video">
-              Videos (<span id="count-video">0</span>)
+              <span data-i18n="batch.filterVideos">Videos</span> (<span id="count-video">0</span>)
             </button>
           </div>
           <div class="batch-right-controls">
-            <select id="batch-size-filter" class="compact-select" aria-label="Minimum dimension">
-              <option value="0">Any size</option>
+            <select id="batch-size-filter" class="compact-select" aria-label="Minimum dimension" data-i18n-aria-label="batch.sizeFilterLabel">
+              <option value="0" data-i18n="batch.sizeAny">Any size</option>
               <option value="200">≥ 200px</option>
               <option value="500">≥ 500px</option>
               <option value="1000">≥ 1000px</option>
             </select>
-            <button id="select-all-btn" type="button" class="btn-link">All</button>
+            <button id="select-all-btn" type="button" class="btn-link" data-i18n="batch.selectAll">All</button>
             <span class="sep">·</span>
-            <button id="select-none-btn" type="button" class="btn-link">None</button>
+            <button id="select-none-btn" type="button" class="btn-link" data-i18n="batch.selectNone">None</button>
           </div>
         </div>
 
         <div class="batch-meta-row">
-          <select id="batch-folder-select" class="input-field" aria-label="Destination Folder">
-            <option value="">(Library Root / Unfiled)</option>
+          <select id="batch-folder-select" class="input-field" aria-label="Destination Folder" data-i18n-aria-label="batch.folderLabel">
+            <option value="" data-i18n="batch.folderRoot">(Library Root / Unfiled)</option>
           </select>
-          <button id="batch-new-folder-btn" type="button" class="btn-ghost btn-compact" title="Create folder">
+          <button id="batch-new-folder-btn" type="button" class="btn-ghost btn-compact" title="Create folder" data-i18n="batch.newFolder" data-i18n-title="batch.newFolderTitle">
             + New
           </button>
         </div>
 
         <div id="batch-new-folder-row" class="input-row" hidden>
-          <input id="batch-new-folder-input" type="text" class="input-field" placeholder="New folder name…" />
-          <button id="batch-new-folder-save" type="button" class="btn-primary btn-compact">Create</button>
+          <input id="batch-new-folder-input" type="text" class="input-field" placeholder="New folder name…" data-i18n-placeholder="overlay.createFolderPlaceholder" />
+          <button id="batch-new-folder-save" type="button" class="btn-primary btn-compact" data-i18n="overlay.createBtn">Create</button>
         </div>
 
         <input
@@ -173,6 +173,7 @@
           type="text"
           class="input-field"
           placeholder="Tags (comma-separated)"
+          data-i18n-placeholder="batch.tagsPlaceholder"
           autocomplete="off"
         />
 

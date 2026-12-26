@@ -19,6 +19,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
+import {
+  assertManifestReferencesExist,
+  assertSafeRelativePath,
+  listManifestReferencedFiles,
+  transformMv3Manifest,
+} from './lib/mv3_manifest.mjs';
+
+export { assertSafeRelativePath, listManifestReferencedFiles };
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -94,70 +103,10 @@ export function redactSecrets(text, secrets = []) {
  * - `firefox` (AMO): strips `background.service_worker` and `minimum_chrome_version`.
  */
 export function buildStoreManifest(rawManifest, target) {
-  if (!rawManifest || typeof rawManifest !== 'object' || Array.isArray(rawManifest)) {
-    throw new Error('manifest.json must be a JSON object');
+  if (target !== 'chrome' && target !== 'firefox') {
+    throw new Error(`Unsupported manifest target: ${target}`);
   }
-  if (rawManifest.manifest_version !== 3) {
-    throw new Error(`Expected manifest_version 3, got ${rawManifest.manifest_version}`);
-  }
-  if (typeof rawManifest.name !== 'string' || !rawManifest.name.trim()) {
-    throw new Error('manifest.json must declare a non-empty name');
-  }
-  if (typeof rawManifest.version !== 'string' || !/^\d+(\.\d+){0,3}$/.test(rawManifest.version)) {
-    throw new Error(`manifest.json version is invalid: ${rawManifest.version}`);
-  }
-
-  const manifest = structuredClone(rawManifest);
-
-  if (target === 'chrome') {
-    if (manifest.background && typeof manifest.background === 'object') {
-      delete manifest.background.scripts;
-    }
-    delete manifest.browser_specific_settings;
-
-    if (typeof manifest.background?.service_worker !== 'string' || !manifest.background.service_worker) {
-      throw new Error('Chrome/Edge manifest requires background.service_worker');
-    }
-    return manifest;
-  }
-
-  if (target === 'firefox') {
-    if (manifest.background && typeof manifest.background === 'object') {
-      delete manifest.background.service_worker;
-    }
-    delete manifest.minimum_chrome_version;
-
-    if (!Array.isArray(manifest.background?.scripts) || manifest.background.scripts.length === 0) {
-      throw new Error('Firefox manifest requires non-empty background.scripts');
-    }
-    if (typeof manifest.browser_specific_settings?.gecko?.id !== 'string' || !manifest.browser_specific_settings.gecko.id.trim()) {
-      throw new Error('Firefox manifest requires browser_specific_settings.gecko.id');
-    }
-    return manifest;
-  }
-
-  throw new Error(`Unsupported manifest target: ${target}`);
-}
-
-export function listManifestReferencedFiles(manifest) {
-  const refs = new Set();
-  if (manifest.action?.default_popup) refs.add(manifest.action.default_popup);
-  if (manifest.background?.service_worker) refs.add(manifest.background.service_worker);
-  for (const script of manifest.background?.scripts ?? []) {
-    refs.add(script);
-  }
-  for (const cs of manifest.content_scripts ?? []) {
-    for (const js of cs.js ?? []) refs.add(js);
-    for (const css of cs.css ?? []) refs.add(css);
-  }
-  for (const war of manifest.web_accessible_resources ?? []) {
-    for (const res of war.resources ?? []) {
-      if (!res.includes('*')) refs.add(res);
-    }
-  }
-  for (const icon of Object.values(manifest.icons ?? {})) refs.add(icon);
-  for (const icon of Object.values(manifest.action?.default_icon ?? {})) refs.add(icon);
-  return [...refs].sort();
+  return transformMv3Manifest(rawManifest, target);
 }
 
 // ---- Deterministic Zero-Dependency ZIP Writer & Reader -------------------------------------
@@ -199,13 +148,9 @@ export function createDeterministicZip(entries) {
   const seenNames = new Set();
 
   for (const entry of sorted) {
-    if (
-      typeof entry.name !== 'string' ||
-      !entry.name ||
-      entry.name.startsWith('/') ||
-      entry.name.includes('\\') ||
-      entry.name.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')
-    ) {
+    try {
+      assertSafeRelativePath(entry.name, 'Zip entry path');
+    } catch {
       throw new Error(`Unsafe zip entry path: ${entry.name}`);
     }
     if (seenNames.has(entry.name)) {
@@ -389,11 +334,7 @@ export function packageExtensions({ extDir = DEFAULT_EXTENSION_DIR, outDir }) {
 
   const buildOne = (target, zipName) => {
     const manifest = buildStoreManifest(rawManifest, target);
-    for (const ref of listManifestReferencedFiles(manifest)) {
-      if (!fileSet.has(ref)) {
-        throw new Error(`${target} manifest references missing file: ${ref}`);
-      }
-    }
+    assertManifestReferencesExist(manifest, fileSet, `${target} manifest`);
 
     const zipEntries = [
       { name: 'manifest.json', data: Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8') },

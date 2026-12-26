@@ -22,6 +22,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {
+  assertManifestReferencesExist,
+  assertSafeRelativePath,
+  listManifestReferencedFiles,
+  transformMv3Manifest,
+} from './lib/mv3_manifest.mjs';
+
+export { assertSafeRelativePath, listManifestReferencedFiles };
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -40,23 +49,6 @@ export const SYNCED_SUBDIRS = Object.freeze([
   { dir: 'lib', ext: '.js' },
   { dir: 'icons', ext: '.png' },
 ]);
-
-/**
- * Validates that a relative path contains no traversal (`..`, `.`), backslashes,
- * empty segments, or leading slash / drive root.
- */
-export function assertSafeRelativePath(relPath, label = 'Path') {
-  if (typeof relPath !== 'string' || !relPath.trim()) {
-    throw new Error(`${label} must be a non-empty relative path`);
-  }
-  if (path.isAbsolute(relPath) || relPath.startsWith('/') || relPath.includes('\\')) {
-    throw new Error(`${label} must be a safe POSIX relative path (got ${JSON.stringify(relPath)})`);
-  }
-  const segments = relPath.split('/');
-  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
-    throw new Error(`${label} contains unsafe path segment (got ${JSON.stringify(relPath)})`);
-  }
-}
 
 function lstatOrNull(targetPath) {
   try {
@@ -83,61 +75,7 @@ function assertNotSymlink(targetPath, label) {
  * `background.scripts`) and enforces `background: { service_worker, type: "module" }`.
  */
 export function buildSafariManifest(rawManifest) {
-  if (!rawManifest || typeof rawManifest !== 'object' || Array.isArray(rawManifest)) {
-    throw new Error('manifest.json must be a JSON object');
-  }
-  if (rawManifest.manifest_version !== 3) {
-    throw new Error(`Expected manifest_version 3, got ${rawManifest.manifest_version}`);
-  }
-  if (typeof rawManifest.name !== 'string' || !rawManifest.name.trim()) {
-    throw new Error('manifest.json must declare a non-empty name');
-  }
-  if (typeof rawManifest.version !== 'string' || !/^\d+(\.\d+){0,3}$/.test(rawManifest.version)) {
-    throw new Error(`manifest.json version is invalid: ${rawManifest.version}`);
-  }
-
-  const manifest = structuredClone(rawManifest);
-
-  delete manifest.minimum_chrome_version;
-  delete manifest.browser_specific_settings;
-
-  if (!manifest.background || typeof manifest.background !== 'object' || Array.isArray(manifest.background)) {
-    throw new Error('Safari MV3 manifest requires a background object');
-  }
-  delete manifest.background.scripts;
-
-  if (typeof manifest.background.service_worker !== 'string' || !manifest.background.service_worker.trim()) {
-    throw new Error('Safari MV3 manifest requires background.service_worker');
-  }
-  if (manifest.background.type !== 'module') {
-    throw new Error(`Safari MV3 manifest requires background.type === "module" (got ${manifest.background.type})`);
-  }
-
-  return manifest;
-}
-
-/**
- * Lists all relative file paths referenced by a Safari MV3 manifest.
- */
-export function listManifestReferencedFiles(manifest) {
-  const refs = new Set();
-  if (manifest.action?.default_popup) refs.add(manifest.action.default_popup);
-  if (manifest.background?.service_worker) refs.add(manifest.background.service_worker);
-  for (const script of manifest.background?.scripts ?? []) {
-    refs.add(script);
-  }
-  for (const cs of manifest.content_scripts ?? []) {
-    for (const js of cs.js ?? []) refs.add(js);
-    for (const css of cs.css ?? []) refs.add(css);
-  }
-  for (const war of manifest.web_accessible_resources ?? []) {
-    for (const res of war.resources ?? []) {
-      if (!res.includes('*')) refs.add(res);
-    }
-  }
-  for (const icon of Object.values(manifest.icons ?? {})) refs.add(icon);
-  for (const icon of Object.values(manifest.action?.default_icon ?? {})) refs.add(icon);
-  return [...refs].sort();
+  return transformMv3Manifest(rawManifest, 'safari');
 }
 
 /**
@@ -208,12 +146,7 @@ export function syncSafariExtensionResources({ sourceDir = DEFAULT_SOURCE_DIR, o
   const resourceFiles = collectExtensionResources(sourceDir);
   const resourceSet = new Set(resourceFiles);
 
-  for (const ref of listManifestReferencedFiles(safariManifest)) {
-    assertSafeRelativePath(ref, 'Manifest referenced file');
-    if (!resourceSet.has(ref)) {
-      throw new Error(`Manifest references file not included in Safari resource sync: ${ref}`);
-    }
-  }
+  assertManifestReferencesExist(safariManifest, resourceSet, 'Safari manifest');
 
   const outStat = assertNotSymlink(outDir, 'output directory');
   if (outStat && !outStat.isDirectory()) {

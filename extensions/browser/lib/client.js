@@ -12,6 +12,8 @@ import {
   redactSecret,
 } from "./suzaku-core.js";
 
+export const DEFAULT_UPLOAD_CONCURRENCY = 3;
+
 export class SuzakuApiError extends Error {
   constructor(message, { status = 0, code = "HTTP_ERROR" } = {}) {
     super(message);
@@ -19,6 +21,16 @@ export class SuzakuApiError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+export function isFatalBatchError(error) {
+  return (
+    error instanceof SuzakuApiError &&
+    (error.status === 401 ||
+      error.status === 403 ||
+      error.status === 423 ||
+      error.status === 0)
+  );
 }
 
 function classifyStatusCode(status) {
@@ -90,6 +102,12 @@ export class SuzakuClient {
       }
       response = await this.fetchImpl(`${this.baseUrl}${path}`, fetchInit);
     } catch (error) {
+      if (signal?.aborted || error?.name === "AbortError") {
+        throw new SuzakuApiError("Request cancelled.", {
+          status: 0,
+          code: "ABORTED",
+        });
+      }
       const detail = redactSecret(error?.message || "Network error", this.token);
       throw new SuzakuApiError(`Cannot reach Suzaku at ${this.baseUrl}: ${detail}`, {
         status: 0,
@@ -194,99 +212,185 @@ export class SuzakuClient {
   }
 
   /**
-   * Submits an arbitrary number of media URLs in sequential chunks of at most 100 items
-   * (`phoenixd`'s `MAX_URL_BATCH`), preserving per-item success/error feedback across chunks.
+   * Submits an arbitrary number of media URLs in bounded-concurrency chunks of at most 100 items
+   * (`phoenixd`'s `MAX_URL_BATCH`), preserving per-item success/error feedback across chunks and
+   * aborting remaining chunks immediately on fatal auth/read-only/network/abort errors.
    */
-  async addFromUrls(items, { folderId, maxBatchSize = MAX_BATCH_SIZE, onChunkProgress } = {}) {
+  async addFromUrls(
+    items,
+    {
+      folderId,
+      maxBatchSize = MAX_BATCH_SIZE,
+      maxConcurrency = DEFAULT_UPLOAD_CONCURRENCY,
+      signal,
+      onChunkProgress,
+    } = {},
+  ) {
     if (!Array.isArray(items) || items.length === 0) {
       throw new SuzakuApiError("No items selected for capture.", {
         status: 400,
         code: "BAD_REQUEST",
       });
     }
-    const chunks = chunkBatchItems(items, maxBatchSize);
+    if (signal?.aborted) {
+      throw new SuzakuApiError("Batch capture cancelled.", {
+        status: 0,
+        code: "ABORTED",
+      });
+    }
+
+    const rawChunks = chunkBatchItems(items, maxBatchSize);
+    const chunks = [];
+    let runningOffset = 0;
+    for (let i = 0; i < rawChunks.length; i += 1) {
+      chunks.push({
+        chunkIndex: i,
+        startOffset: runningOffset,
+        chunk: rawChunks[i],
+      });
+      runningOffset += rawChunks[i].length;
+    }
+
+    const concurrency = Math.max(
+      1,
+      Math.min(chunks.length, Math.floor(maxConcurrency) || DEFAULT_UPLOAD_CONCURRENCY),
+    );
+    const batchAbort = new AbortController();
+    const onExternalAbort = () => {
+      batchAbort.abort(signal?.reason);
+    };
+    if (signal) {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
     const results = new Array(items.length);
     let succeeded = 0;
     let failed = 0;
-    let offset = 0;
+    let completedChunks = 0;
+    let completedItems = 0;
+    let nextCursor = 0;
+    let fatalError = null;
 
-    for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
-      const chunk = chunks[chunkIndex];
-      const payload = buildAddFromUrlsPayload(chunk, { folderId });
-      let envelope;
-      try {
-        envelope = await this._request("/api/item/addFromURLs", {
-          method: "POST",
-          body: payload,
-          requireAuth: true,
-        });
-      } catch (error) {
-        if (
-          error instanceof SuzakuApiError &&
-          (error.status === 401 ||
-            error.status === 403 ||
-            error.status === 423 ||
-            error.status === 0)
-        ) {
-          throw error;
+    const runWorker = async () => {
+      while (!fatalError && !batchAbort.signal.aborted) {
+        const cursor = nextCursor;
+        if (cursor >= chunks.length) {
+          break;
         }
-        const message = redactSecret(error?.message || "Batch request failed", this.token);
+        nextCursor += 1;
+
+        const { startOffset, chunk } = chunks[cursor];
+        const payload = buildAddFromUrlsPayload(chunk, { folderId });
+        let envelope;
+        try {
+          envelope = await this._request("/api/item/addFromURLs", {
+            method: "POST",
+            body: payload,
+            requireAuth: true,
+            signal: batchAbort.signal,
+          });
+        } catch (error) {
+          if (signal?.aborted) {
+            if (!fatalError) {
+              fatalError = new SuzakuApiError("Batch capture cancelled.", {
+                status: 0,
+                code: "ABORTED",
+              });
+            }
+            batchAbort.abort(fatalError);
+            break;
+          }
+          if (fatalError) {
+            break;
+          }
+          if (isFatalBatchError(error)) {
+            fatalError = error;
+            batchAbort.abort(error);
+            break;
+          }
+          const message = redactSecret(error?.message || "Batch request failed", this.token);
+          for (let i = 0; i < chunk.length; i += 1) {
+            results[startOffset + i] = {
+              index: startOffset + i,
+              status: "error",
+              error: message,
+            };
+            failed += 1;
+          }
+          completedChunks += 1;
+          completedItems += chunk.length;
+          if (typeof onChunkProgress === "function") {
+            onChunkProgress({
+              chunkIndex: completedChunks,
+              totalChunks: chunks.length,
+              completed: completedItems,
+              total: items.length,
+            });
+          }
+          continue;
+        }
+
+        if (fatalError || batchAbort.signal.aborted) {
+          break;
+        }
+
+        const entries = Array.isArray(envelope?.data) ? envelope.data : [];
         for (let i = 0; i < chunk.length; i += 1) {
-          results[offset + i] = {
-            index: offset + i,
-            status: "error",
-            error: message,
-          };
-          failed += 1;
+          const entry = entries.find((candidate) => candidate && candidate.index === i) ?? entries[i];
+          if (entry && entry.status === "success") {
+            results[startOffset + i] = {
+              index: startOffset + i,
+              status: "success",
+              data: entry.data ?? null,
+            };
+            succeeded += 1;
+          } else {
+            results[startOffset + i] = {
+              index: startOffset + i,
+              status: "error",
+              error: redactSecret(entry?.error || "Capture failed", this.token),
+            };
+            failed += 1;
+          }
         }
-        offset += chunk.length;
+        completedChunks += 1;
+        completedItems += chunk.length;
         if (typeof onChunkProgress === "function") {
           onChunkProgress({
-            chunkIndex: chunkIndex + 1,
+            chunkIndex: completedChunks,
             totalChunks: chunks.length,
-            completed: offset,
+            completed: completedItems,
             total: items.length,
           });
         }
-        continue;
       }
+    };
 
-      const entries = Array.isArray(envelope?.data) ? envelope.data : [];
-      for (let i = 0; i < chunk.length; i += 1) {
-        const entry = entries.find((candidate) => candidate && candidate.index === i) ?? entries[i];
-        if (entry && entry.status === "success") {
-          results[offset + i] = {
-            index: offset + i,
-            status: "success",
-            data: entry.data ?? null,
-          };
-          succeeded += 1;
-        } else {
-          results[offset + i] = {
-            index: offset + i,
-            status: "error",
-            error: redactSecret(entry?.error || "Capture failed", this.token),
-          };
-          failed += 1;
-        }
-      }
-      offset += chunk.length;
-      if (typeof onChunkProgress === "function") {
-        onChunkProgress({
-          chunkIndex: chunkIndex + 1,
-          totalChunks: chunks.length,
-          completed: offset,
-          total: items.length,
+    try {
+      const workers = Array.from({ length: concurrency }, () => runWorker());
+      await Promise.all(workers);
+
+      if (signal?.aborted && !fatalError) {
+        throw new SuzakuApiError("Batch capture cancelled.", {
+          status: 0,
+          code: "ABORTED",
         });
       }
-    }
+      if (fatalError) {
+        throw fatalError;
+      }
 
-    return {
-      total: items.length,
-      succeeded,
-      failed,
-      results,
-    };
+      return {
+        total: items.length,
+        succeeded,
+        failed,
+        results,
+      };
+    } finally {
+      if (signal) {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
+    }
   }
 }
 
