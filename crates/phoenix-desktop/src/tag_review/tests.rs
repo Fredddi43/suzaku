@@ -136,6 +136,10 @@ fn prompt_preview_is_separate_skips_existing_and_can_be_cancelled_or_undone_once
     assert_eq!(added.provenance.source, "metadata:positive-prompt");
     assert_eq!(added.provenance.confidence_bps, None);
     assert!(s.tag_id_by_name("trees").is_none());
+    // While the undo journal commits, the catalog deliberately returns None
+    // until the writer restamps its SQLite data version.
+    let journal = s.undo.journal().unwrap().clone();
+    assert!(journal.flush(std::time::Duration::from_secs(10)));
     assert!(
         lib.with_fresh_catalog(|cat| {
             let slot = cat.slot_of(3).unwrap();
@@ -151,6 +155,8 @@ fn prompt_preview_is_separate_skips_existing_and_can_be_cancelled_or_undone_once
     assert!(s.undo_last_edit());
     assert_eq!(tags(&s, 3).len(), 1);
     assert!(tags(&s, 4).is_empty());
+    assert!(journal.flush(std::time::Duration::from_secs(10)));
+    drop(journal);
     assert!(
         lib.with_fresh_catalog(|cat| {
             let slot = cat.slot_of(4).unwrap();

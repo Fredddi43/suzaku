@@ -3315,10 +3315,7 @@ mod tests {
 
     #[test]
     fn board_grayscale_tiles_convert_off_ui_thread_and_cache_rec709_pixels() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering as AtomicOrdering},
-        };
+        use std::sync::{Arc, mpsc};
         use std::time::{Duration, Instant};
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3329,10 +3326,9 @@ mod tests {
             .unwrap();
         assets::invalidate_cached_path(&path);
 
-        let woken = Arc::new(AtomicBool::new(false));
-        let woken_flag = Arc::clone(&woken);
+        let (wake, frame) = mpsc::channel();
         let waker: rune::Waker = Arc::new(move || {
-            woken_flag.store(true, AtomicOrdering::Release);
+            let _ = wake.send(());
         });
 
         let edit = ItemEdit::default();
@@ -3343,18 +3339,22 @@ mod tests {
             "cache miss with waker must offload grayscale conversion off the UI thread"
         );
 
+        // A busy decode queue also requests a new frame. Retry only on a real
+        // wake, like the UI, and require the worker to populate the cache.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !woken.load(AtomicOrdering::Acquire) {
-            assert!(
-                Instant::now() < deadline,
-                "background grayscale tile worker did not wake UI"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        // Subsequent UI-thread lookup hits TILE_CACHE immediately with Rec.709 grayscale RGBA.
-        let gray = assets::load_board_tile_async(&path, edit, true, Some(waker))
-            .expect("cached grayscale tile ready after background wake");
+        let gray = loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("tile timed out");
+            frame
+                .recv_timeout(remaining)
+                .expect("no grayscale tile wake");
+            if let Some(pixels) =
+                assets::load_board_tile_async(&path, edit, true, Some(Arc::clone(&waker)))
+            {
+                break pixels;
+            }
+        };
         assert!(assets::load_grayscale_tile_cached(&path, edit).is_some());
         let expected_lum = ((240u32 * 54 + 40u32 * 183 + 20u32 * 19 + 128) >> 8) as u8;
         let checked = gray.with_rgba(|w, h, data| {
