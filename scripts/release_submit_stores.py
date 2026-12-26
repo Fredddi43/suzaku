@@ -46,6 +46,10 @@ DEFAULT_MACOS_SAFARI_APP_ID = "6852240733"
 DEFAULT_LOCALE = "en-US"
 
 EXTENSION_STORES: tuple[str, ...] = ("chrome", "firefox", "edge")
+STORE_ENV_PREFIX = {"chrome": "CWS_", "firefox": "AMO_", "edge": "EDGE_"}
+# Preserve the original 0.2.0 submissions while this patch goes to GitHub and Edge.
+# Match the extension version so a later desktop tag cannot resubmit the same patch.
+DEFERRED_EXTENSION_STORES = {"0.2.1": {"chrome", "firefox"}}
 DEFAULT_EXTENSION_MANIFEST = REPO_ROOT / "extensions" / "browser" / "manifest.json"
 DEFAULT_SAFARI_MAC_DIR = REPO_ROOT / "extensions" / "safari-macos"
 DEFAULT_SAFARI_MAC_SCHEME = "Suzaku Clipper for Safari"
@@ -114,7 +118,7 @@ class SubmissionError(RuntimeError):
 class ExtensionStoreResult:
     store: str
     version: str
-    status: str  # submitted | already_submitted | skipped | failed | dry_run
+    status: str  # submitted | already_submitted | deferred | skipped | failed | dry_run
     details: str
 
 
@@ -426,6 +430,12 @@ def submit_extensions(
     results: list[ExtensionStoreResult] = []
 
     for store in EXTENSION_STORES:
+        if store in DEFERRED_EXTENSION_STORES.get(ext_version, ()):
+            results.append(ExtensionStoreResult(
+                store=store, version=ext_version, status="deferred",
+                details="Preserving the previous submission. No store API calls made.",
+            ))
+            continue
         # A maintainer may have submitted this exact version before enabling automation.
         # Never let an old receipt suppress a new version or a different store.
         recorded = effective_env.get(f"{store.upper()}_SUBMITTED_VERSION", "").strip()
@@ -462,7 +472,9 @@ def submit_extensions(
             )
             continue
 
-        child_env = dict(effective_env)
+        # Each publisher only receives the credentials for its own store.
+        other_prefixes = tuple(prefix for name, prefix in STORE_ENV_PREFIX.items() if name != store)
+        child_env = {k: v for k, v in effective_env.items() if not k.startswith(other_prefixes)}
         child_env.pop("DRY_RUN", None)
 
         print(f"==> [{store}] Submitting Suzaku Clipper v{ext_version}...")

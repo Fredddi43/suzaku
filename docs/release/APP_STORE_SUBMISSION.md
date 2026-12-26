@@ -2,7 +2,7 @@
 
 This runbook tracks App Store Connect identifiers, the release-readiness audit, all known blockers, compliance decisions, and the repeatable `asc` CLI submission workflow for **Suzaku** on iOS and iPadOS.
 
-> **Release policy:** Submitting for App Review and releasing an approved version are owner-gated outward actions. `scripts/asc_appstore_prep.py` defaults to **`MANUAL`** release so the maintainer triggers final publication explicitly, and supports `--release-type AFTER_APPROVAL` when explicitly requested by the owner.
+> **Release policy** · Pushing a release tag on `main` starts the [automated store submissions](#7-automated-tag-release-5-store-pipeline-githubworkflowsreleaseyml). Both Apple listings use `AFTER_APPROVAL`. The separate `scripts/asc_appstore_prep.py` tool defaults to `MANUAL` when preparing a listing by hand.
 
 ---
 
@@ -17,9 +17,9 @@ This runbook tracks App Store Connect identifiers, the release-readiness audit, 
 | **App Group** | `group.com.lipphardt.suzaku` | `NitroUI.entitlements`, `SuzakuShare/SharedStorage.entitlements` (not needed on `SuzakuSafari`) |
 | **Pricing** | **`$3.99` USD** one-time purchase | Default in `scripts/asc_appstore_prep.py` (`--price 3.99 --base-territory US`; supports `--free` when needed). Zero IAP, zero subscriptions. |
 | **SKU** | `suzaku-ios` | Live ASC audit (`2026-12-26`) |
-| **App Store Version ID** | `f663a953-b63f-460f-8bbd-a3ff0495be13` | State: `PREPARE_FOR_SUBMISSION` |
-| **Version String Alignment** | ASC `"1.0"` → must align to **`"0.1.0"`** | `MARKETING_VERSION = 0.1.0` in `project.pbxproj`; mismatched version strings prevent uploaded builds from attaching |
-| **Release Type** | Default **`MANUAL`** (supports `AFTER_APPROVAL` on explicit owner request) | Controlled by `--release-type MANUAL|AFTER_APPROVAL` in `scripts/asc_appstore_prep.py` |
+| **App Store Version ID** | `f663a953-b63f-460f-8bbd-a3ff0495be13` | Submitted for review with build 40 |
+| **Version String Alignment** | `0.1.0` | Matches `MARKETING_VERSION` in `project.pbxproj` |
+| **Release Type** | `AFTER_APPROVAL` | The manual preparation tool accepts `--release-type AFTER_APPROVAL` |
 | **AppInfo ID** | `551c6b7c-5a8b-42b5-bc19-33765256229b` | Live ASC audit (`2026-12-26`) |
 | **`en-US` AppInfoLocalization ID** | `2c8c2bc3-7a18-4ca1-8e23-4bb17ccc47ec` | Holds `name`, `subtitle`, `privacyPolicyUrl` |
 | **`en-US` Version Localization ID** | `1622d8ad-d4c1-4a80-bd24-26b6f43ad994` | Holds `description`, `keywords`, `promotionalText`, `whatsNew`, `supportUrl`, `marketingUrl` |
@@ -29,7 +29,9 @@ This runbook tracks App Store Connect identifiers, the release-readiness audit, 
 
 ---
 
-## 2. Release Readiness Audit Matrix (`2026-12-26`)
+## 2. Initial release readiness audit (`2026-12-26`)
+
+Sections 2 and 3 record the audit **before submission**. The team resolved the submission blockers and submitted both builds listed in the [submission log](#8-submission-log). Check the current status in App Store Connect before repeating any writes.
 
 | Area | System | Expected (Code Reference) | Live State (How Read) | Verdict |
 | --- | --- | --- | --- | --- |
@@ -47,14 +49,14 @@ This runbook tracks App Store Connect identifiers, the release-readiness audit, 
 | **8. Docs vs Live** | ASC Listing & Version State | Version `"0.1.0"`, `$3.99` USD pricing, `releaseType = MANUAL` (or `AFTER_APPROVAL` if explicitly selected), metadata, categories, age rating `4+`, 174 territories (excl. `CHN`), screenshots, attached build | 35 blocking issues from `asc validate` (`2026-12-26`); version `"1.0"` | **WRONG** (remediate via `scripts/asc_appstore_prep.py`) |
 | **9. Data Cleanup** | Sample / Review State | Built-in navigable sample library opens by default (`demoMode: true` in `mobile/src/ui/storage.ts:107`, `sample.ts`) | Verified in source; verify on physical iPhone/iPad release build | **UNVERIFIED** (smoke-test release build on device) |
 
-### Fix Now (Needs Owner OK Before Live Writes)
+### Original remediation plan
 1. Run `scripts/asc_appstore_prep.py --push-metadata --sync-version` (after reviewing `--dry-run`) to align version `"0.1.0"`, set release type (`MANUAL` default, or `--release-type AFTER_APPROVAL` if explicitly requested), upload `en-US` metadata, set categories, content rights, `$3.99` USD pricing (`--price 3.99`), 174 territories (excluding `CHN`), `4+` age rating, and review details.
 2. Capture and upload both iPhone 6.9" and iPad 13" screenshots via `scripts/asc_appstore_prep.py --push-screenshots --dir <path>`.
 3. Build a fresh release `.ipa` from `main` (containing `SuzakuShare/PrivacyInfo.xcprivacy`, `SuzakuSafari.appex` + `SuzakuSafari/PrivacyInfo.xcprivacy`, and `SUZAKU_INCLUDE_FUNSCRIPT=0`), upload via `scripts/deploy_testflight.sh`, verify all three `PrivacyInfo.xcprivacy` files in the `.ipa`, and attach it with `--attach-build <build_number>`.
 4. Complete the manual ASC web UI steps in Section 4 (App Privacy **Publish**, Export Compliance legal sign-off, EU DSA Trader declaration).
 5. Ensure `support_url`, `marketing_url`, and `privacy_url` return HTTP `200` publicly.
 
-### Cannot Verify Yet (Named Gaps)
+### Checks identified during the initial audit
 - **Live HTTP `200` on public URLs:** Public GitHub repo / GitHub Pages site (`https://fredddi43.github.io/suzaku/` and `privacy.html`) must be live and checked with `--preflight` before submitting.
 - **Packaged `.ipa` privacy manifests & secret scan:** Must be verified on the actual exported release `.ipa` built *after* `SuzakuShare/PrivacyInfo.xcprivacy` and `SuzakuSafari.appex` (`SuzakuSafari/PrivacyInfo.xcprivacy`) land on `main`. Never attach an older TestFlight build missing either extension privacy manifest.
 - **Physical device smoke test:** Verify first-launch sample library, Share Extension, QR scanner, and Local Network prompt on a release-signed TestFlight build on iPhone and iPad.
@@ -259,6 +261,7 @@ To verify signing without a store upload, run **iOS TestFlight and Apple signing
 
 ### Idempotency & Safety Guarantees (`scripts/release_submit_stores.py`)
 - Each browser store receives the version in `extensions/browser/manifest.json`. Bump this version when shipping extension changes. A missing account is reported as skipped. A failed upload to one store still allows the other stores to run.
+- Clipper `0.2.1` ships on GitHub and Microsoft Edge Add-ons only. The release job records Chrome and Firefox as `deferred` and leaves their `0.2.0` submissions in place. The exception follows the exact Clipper version across desktop releases. The next Clipper version targets all three stores automatically.
 - A version already submitted by hand can be recorded in the `extension-publish` environment with `CHROME_SUBMITTED_VERSION`, `FIREFOX_SUBMITTED_VERSION` or `EDGE_SUBMITTED_VERSION`. Only an exact match skips that store’s upload. Clear the matching entry before retrying a rejected manual submission with the same version. Generic conflicts, a pending review or a timeout alone cannot confirm that the intended version reached the store.
 - **iOS & macOS Safari (`--target ios`, `--target macos-safari`):**
   1. Queries `asc versions list --app <app_id> --platform <platform> --paginate --output json` first. If `--version` already exists in a submitted or live state (`WAITING_FOR_REVIEW`, `IN_REVIEW`, `PENDING_DEVELOPER_RELEASE`, `PENDING_APPLE_RELEASE`, `READY_FOR_SALE`, `READY_FOR_DISTRIBUTION`, `PREORDER_READY_FOR_SALE`, `PROCESSING_FOR_APP_STORE`), exits `0` with an `already_submitted` receipt without disrupting active review.
@@ -279,6 +282,7 @@ python3 -B scripts/release_submit_stores.py --target macos-safari --version 0.1.
 
 ## 8. Submission Log
 
-| Date | Version (Build) | Submission ID | Release Type | Status | Notes |
+| Date | Version (Build) | App | Release Type | Status | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `2026-12-26` | `0.1.0` (pending) | — | `MANUAL` (or `AFTER_APPROVAL`) | Prep in progress | Baseline audit completed; `SuzakuShare` & `SuzakuSafari` privacy manifests, `$3.99` USD iOS pricing, free macOS Safari extension, metadata, docs, and `scripts/asc_appstore_prep.py` added |
+| `2026-12-26` | `0.1.0` (40) | Suzaku for iOS and iPadOS | `AFTER_APPROVAL` | Submitted for review | Nine screenshots and Demo Library instructions for reviewers. US price $3.99. |
+| `2026-12-26` | `0.1.0` (3) | Suzaku Clipper for Safari on macOS | `AFTER_APPROVAL` | Submitted for review | Free standalone app with three screenshots. |

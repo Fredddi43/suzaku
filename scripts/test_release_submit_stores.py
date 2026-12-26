@@ -128,6 +128,42 @@ class ExtensionSubmissionTests(TempRepoMixin):
             **extra,
         )
 
+    def test_clipper_patch_preserves_the_two_reviews_and_only_submits_to_edge(self) -> None:
+        manifest = self.root / "extensions" / "browser" / "manifest.json"
+        original = json.loads(manifest.read_text(encoding="utf-8"))
+        env = self.full_store_env(
+            CHROME_SUBMITTED_VERSION="0.2.0", FIREFOX_SUBMITTED_VERSION="0.2.0",
+            EDGE_SUBMITTED_VERSION="0.2.0",
+        )
+        calls = []
+
+        def publish(argv, child_env, cwd):
+            store = argv[argv.index("--store") + 1]
+            self.assertIn("--submit", argv)
+            if store == "edge":
+                self.assertTrue(child_env["EDGE_API_KEY"])
+                self.assertFalse(any(key.startswith(("CWS_", "AMO_")) for key in child_env))
+            calls.append(store)
+            return completed(argv)
+
+        def submit(version, app_version):
+            manifest.write_text(json.dumps(dict(original, version=version)), encoding="utf-8")
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                code, results = mod.submit_extensions(
+                    repo_root=self.root, version=app_version, env=env, runner=publish,
+                )
+            self.assertEqual(code, 0)
+            return [result.status for result in results]
+
+        self.assertEqual(submit("0.2.1", "0.1.0"), ["deferred", "deferred", "submitted"])
+        self.assertEqual(calls, ["edge"])
+        env["EDGE_SUBMITTED_VERSION"] = "0.2.1"
+        self.assertEqual(submit("0.2.1", "0.1.1"), ["deferred", "deferred", "already_submitted"])
+        self.assertEqual(calls, [])
+        self.assertEqual(submit("0.2.2", "0.1.2"), ["submitted"] * 3)
+        self.assertEqual(calls, ["chrome", "firefox", "edge"])
+
     def test_manual_submission_receipts_only_skip_an_exact_store_and_manifest_version(self) -> None:
         seen = []
 

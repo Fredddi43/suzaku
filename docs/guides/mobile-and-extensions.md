@@ -26,6 +26,8 @@ For Android 8.0 or later on ARM64 devices, [download the signed APK](https://fre
 
 Save images, videos, bookmarks, and screenshots directly into Suzaku from **Chrome / Brave**, **Microsoft Edge**, **Firefox**, and **Safari (macOS & iOS)**.
 
+In Microsoft Edge, [get Suzaku Clipper from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid). Open Suzaku Desktop, then select the extension in your browser toolbar.
+
 - **Zero-Config Local Auto-Detection:** When Suzaku Desktop is running locally (`127.0.0.1:47120`), Suzaku Clipper connects automatically with no setup or token copying required.
 - **Optional Remote Mode:** Switch to Remote in Connection Settings to clip into a Suzaku Desktop instance running on another machine over LAN or Tailscale using a bearer token.
 - **Capture Modes:**

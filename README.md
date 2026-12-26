@@ -80,7 +80,7 @@ Tap a badge above, then confirm your choice on the [downloads page](https://fred
 | **Android** (8.0+, arm64) | Free signed `.apk` via GitHub Releases / Obtainium | [GitHub Releases (`.apk`)](https://github.com/Fredddi43/suzaku/releases/latest) · [Obtainium Config](https://fredddi43.github.io/suzaku/obtainium-config.json) |
 | **Safari (macOS 13+)** | Free **Suzaku Clipper for Safari** (Mac App Store review pending) | [`extensions/safari-macos/`](extensions/safari-macos/) |
 | **Chrome / Brave / Chromium** | Free **Suzaku Clipper** (Manifest V3) | [Chrome Web Store](https://chromewebstore.google.com/detail/fllbbkeecmpkjfdpfjkbaklhfclpebhn) *(in review / sideload via [`extensions/browser/`](extensions/browser/README.md))* |
-| **Microsoft Edge** | Free **Suzaku Clipper** (CRX ID `clmdefoepemipoogookdoacbpbpbcjid`, Store ID `0RDCKBSHDXNV`) | [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid) *(in review / sideload via [`extensions/browser/`](extensions/browser/README.md))* |
+| **Microsoft Edge** | Free **Suzaku Clipper** | [Get it from Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid) |
 | **Firefox** (128+) | Free **Suzaku Clipper** (AMO) | [Firefox Setup (`extensions/browser/`)](extensions/browser/README.md) *(AMO in review)* |
 
 > **Pricing & open-source note:** Suzaku Desktop (Windows, macOS, Linux), Android, Chrome/Firefox/Edge extensions, **macOS Safari Clipper**, Feather/SideStore/AltStore Classic sideloads, and building from source are **100% free**. The iOS App Store build is a **$3.99 USD one-time purchase** (no subscription, no IAP, includes the iOS/iPadOS Safari Web Extension) that directly supports ongoing open-source development.

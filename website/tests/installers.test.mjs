@@ -9,6 +9,15 @@ const site = 'https://fredddi43.github.io/suzaku/';
 const source = site + 'altstore-source.json';
 const repo = 'https://github.com/Fredddi43/suzaku';
 
+test('the Edge install links open the same published Clipper listing', () => {
+  const listing = 'https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid';
+  assert.ok(html.includes('href="' + listing + '"'));
+  assert.match(html, /Add to Microsoft Edge/);
+  for (const page of [readme, read('../../extensions/browser/README.md'), read('../../docs/guides/mobile-and-extensions.md')]) {
+    assert.ok(page.includes('](' + listing + ')'));
+  }
+});
+
 test('README badges reach the same named installer and local badge on Pages', () => {
   for (const name of ['feather', 'sidestore', 'altstore', 'obtainium']) {
     const svg = read('../assets/install/' + name + '.svg');

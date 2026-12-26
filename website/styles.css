@@ -1746,6 +1746,7 @@ html[data-page-theme="light"] .hero-ambient {
   max-width: 58ch;
 }
 
+.clipper-install-links,
 .plugins-callout-actions {
   display: flex;
   flex-wrap: wrap;
@@ -3707,12 +3708,14 @@ html[data-motion-paused="true"] *::after {
     gap: 16px;
   }
 
+  .clipper-install-links,
   .plugins-callout-actions,
   .contribute-actions {
     width: 100%;
     flex-direction: column;
   }
 
+  .clipper-install-links .btn,
   .plugins-callout-actions .btn,
   .contribute-actions .btn {
     width: 100%;

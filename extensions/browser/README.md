@@ -64,7 +64,7 @@ Suzaku ships ready-to-build Safari Web Extension projects that reuse `extensions
 ## Store Distribution & Packaging
 
 - **Chrome Web Store:** <https://chromewebstore.google.com/detail/fllbbkeecmpkjfdpfjkbaklhfclpebhn> *(in review)*
-- **Microsoft Edge Add-ons:** CRX ID `clmdefoepemipoogookdoacbpbpbcjid` (<https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid>, Partner Center Store ID `0RDCKBSHDXNV`, *in review*). For automated publishing via `scripts/publish_extensions.mjs`, set `EDGE_PRODUCT_ID` to the Partner Center Product ID 128-bit GUID (e.g. `11111111-2222-3333-4444-555555555555`).
+- [Install Suzaku Clipper from Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid). Its CRX ID is `clmdefoepemipoogookdoacbpbpbcjid` and its Store ID is `0RDCKBSHDXNV`. For automated publishing via `scripts/publish_extensions.mjs`, set `EDGE_PRODUCT_ID` to the Partner Center Product ID (a GUID).
 - **Firefox Add-ons (AMO):** Add-on ID `suzaku-clipper@suzaku.local` *(in review)*
 
 Build clean store-specific `.zip` packages (stripping Firefox-only keys for Chrome/Edge and Chrome-only keys for Firefox, and omitting tests/docs/dotfiles) with [`scripts/publish_extensions.mjs`](../../scripts/publish_extensions.mjs):
