@@ -905,6 +905,54 @@ fn apply_change_set_guarded_closes_locked_folder_toctou() {
     assert_eq!(item_rating_fav(&state, 11), (0, false));
 }
 
+#[test]
+fn undo_enforces_locked_folders_for_compact_and_legacy_ops_json() {
+    let dir = tempfile::tempdir().expect("dir");
+    let state = DaemonState::open_in_memory()
+        .expect("open state")
+        .with_data_dir(dir.path());
+    seed_folder(&state, 1, Some("FLDR_OPEN"), "Open", None);
+    seed_locked_folder(&state, 2, "FLDR_LOCK", "Vault");
+    seed_item(&state, 10, "ITEM_FREE", "free", "png", &[], &[]);
+
+    let ops = vec![phoenix_core::ChangeOp::AddToFolder {
+        item_id: ItemId(10),
+        folder_id: FolderId(2),
+    }];
+    let cs = phoenix_core::ChangeSet {
+        id: phoenix_core::ChangeSetId(9002),
+        summary: "vault add".into(),
+        actor: "assistant".into(),
+        created_at_ms: 1000,
+        state: phoenix_core::ChangeSetState::Proposed,
+        ops: ops.clone(),
+    };
+    state.apply_change_set(cs).expect("apply change set");
+
+    // 1. Newly applied change set has compact ops_json receipt; undo must reconstruct ops
+    // from op_log.forward_json and refuse because folder 2 is password-locked.
+    let err = state
+        .undo_change_set_for_session(phoenix_core::ChangeSetId(9002), None, None)
+        .expect_err("locked folder undo must be rejected for compact receipt");
+    assert!(matches!(err, phoenix_core::PhoenixError::Unauthorized(_)));
+
+    // 2. Overwrite ops_json with legacy JSON array; undo must still refuse.
+    let legacy_json = serde_json::to_string(&ops).expect("serialize legacy ops");
+    state
+        .lock_db()
+        .expect("lock db")
+        .conn()
+        .execute(
+            "UPDATE change_sets SET ops_json = ?1 WHERE id = 9002",
+            [&legacy_json],
+        )
+        .expect("write legacy ops_json");
+    let err = state
+        .undo_change_set_for_session(phoenix_core::ChangeSetId(9002), None, None)
+        .expect_err("locked folder undo must be rejected for legacy ops_json");
+    assert!(matches!(err, phoenix_core::PhoenixError::Unauthorized(_)));
+}
+
 #[tokio::test]
 async fn preview_skips_unreferenced_join_tables_and_bulk_tags_commit_in_one_tx() {
     let dir = tempfile::tempdir().expect("dir");

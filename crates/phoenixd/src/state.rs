@@ -2530,20 +2530,7 @@ const UNDO_PATCH_LIMIT: usize = 64;
 
 /// The ops of a recorded change set (empty when it is unknown).
 fn change_set_ops(db: &PhoenixDb, id: ChangeSetId) -> Result<Vec<ChangeOp>> {
-    let ops_json: Option<String> = db
-        .conn()
-        .query_row(
-            "SELECT ops_json FROM change_sets WHERE id = ?1",
-            [id.0 as i64],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| PhoenixError::Storage(format!("read change set ops: {e}")))?;
-    match ops_json {
-        Some(json) => serde_json::from_str(&json)
-            .map_err(|e| PhoenixError::Storage(format!("parse change set ops: {e}"))),
-        None => Ok(Vec::new()),
-    }
+    phoenix_db::op_log::read_change_set_ops(db.conn(), id)
 }
 
 fn error_code(error: &PhoenixError) -> &'static str {
