@@ -7178,7 +7178,29 @@ pub async fn item_stream(
                 .ok_or_else(|| ApiError::bad_request("Invalid X-Suzaku-Blake3"))?,
         ),
     };
-    let metadata = json!({"displayWidth":dimension("x-suzaku-width"),"displayHeight":dimension("x-suzaku-height"),"filename": params.get("filename"), "mimeType":params.get("mimeType"), "folderId":params.get("folderId"), "url":params.get("url"), "expectedBlake3": expected_hash});
+    let stream_tags: Vec<String> = match params.get("tags") {
+        None => Vec::new(),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else if trimmed.starts_with('[') {
+                serde_json::from_str::<Vec<String>>(trimmed)
+                    .map_err(|_| ApiError::bad_request("tags must be a JSON array of strings"))?
+                    .into_iter()
+                    .map(|tag| tag.trim().to_string())
+                    .filter(|tag| !tag.is_empty())
+                    .collect()
+            } else {
+                trimmed
+                    .split(',')
+                    .map(|tag| tag.trim().to_string())
+                    .filter(|tag| !tag.is_empty())
+                    .collect()
+            }
+        }
+    };
+    let metadata = json!({"displayWidth":dimension("x-suzaku-width"),"displayHeight":dimension("x-suzaku-height"),"filename": params.get("filename"), "mimeType":params.get("mimeType"), "folderId":params.get("folderId"), "url":params.get("url"), "tags": stream_tags, "expectedBlake3": expected_hash});
     let (stage, range) = tokio::task::spawn_blocking(move || {
         let dir = upload_root(&target)?.join("staging");
         std::fs::create_dir_all(&dir).map_err(storage_error)?;
@@ -7635,6 +7657,108 @@ fn persist_upload(
     finish_write(state, db)?;
     json["duplicate"] = Value::Bool(false);
     Ok(json)
+}
+
+/// Maximum number of BLAKE3 hashes accepted in one `POST /api/item/check-hashes` request.
+pub(crate) const MAX_CHECK_HASHES_BATCH: usize = 256;
+/// Maximum request body size for `POST /api/item/check-hashes` (256 × 64-char hex + JSON overhead).
+pub(crate) const MAX_CHECK_HASHES_BODY_BYTES: usize = 64 * 1024;
+
+fn decode_blake3_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    for i in 0..32 {
+        let hi = match bytes[i * 2] {
+            b'0'..=b'9' => bytes[i * 2] - b'0',
+            b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match bytes[i * 2 + 1] {
+            b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+            _ => return None,
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn encode_blake3_hex(hash: &[u8]) -> String {
+    let mut out = String::with_capacity(hash.len() * 2);
+    for byte in hash {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Batch pre-upload deduplication check. Accepts `{"hashes": ["<64-char lowercase hex>", ...]}`
+/// (up to 256 hashes) and returns `{"existing": ["<hex>", ...]}` for active non-trashed items.
+pub async fn check_hashes(State(state): State<DaemonState>, Json(body): Json<Value>) -> Response {
+    run_json(move || check_hashes_impl(&state, &body)).await
+}
+
+fn check_hashes_impl(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
+    let raw_hashes = match body.get("hashes") {
+        Some(Value::Array(hashes)) => hashes,
+        _ => {
+            return Err(ApiError::bad_request(
+                "hashes must be an array of 64-character lowercase hex strings",
+            ));
+        }
+    };
+    if raw_hashes.len() > MAX_CHECK_HASHES_BATCH {
+        return Err(ApiError::bad_request(format!(
+            "at most {MAX_CHECK_HASHES_BATCH} hashes per request"
+        )));
+    }
+    let mut decoded: Vec<[u8; 32]> = Vec::with_capacity(raw_hashes.len());
+    let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(raw_hashes.len());
+    for entry in raw_hashes {
+        let hex = entry.as_str().ok_or_else(|| {
+            ApiError::bad_request("each hash must be a 64-character lowercase hex string")
+        })?;
+        let bytes = decode_blake3_hex(hex).ok_or_else(|| {
+            ApiError::bad_request("each hash must be a 64-character lowercase hex string")
+        })?;
+        if seen.insert(bytes) {
+            decoded.push(bytes);
+        }
+    }
+    if decoded.is_empty() {
+        return Ok(json!({ "existing": [] }));
+    }
+    let db = read_db(state)?;
+    let _view = snapshot(&db)?;
+    let placeholders = (1..=decoded.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT DISTINCT blake3_hash FROM items \
+         WHERE blake3_hash IN ({placeholders}) AND trashed_at_ms IS NULL"
+    );
+    let mut stmt = db
+        .conn()
+        .prepare(&sql)
+        .map_err(sql_err("prepare hash lookup"))?;
+    let slices: Vec<&[u8]> = decoded.iter().map(|h| h.as_slice()).collect();
+    let params: Vec<&dyn rusqlite::ToSql> =
+        slices.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+    let rows = stmt
+        .query_map(params.as_slice(), |row| row.get::<_, Vec<u8>>(0))
+        .map_err(sql_err("query existing hashes"))?;
+    let mut existing = Vec::new();
+    for row in rows {
+        let blob = row.map_err(sql_err("read existing hash"))?;
+        if blob.len() == 32 {
+            existing.push(encode_blake3_hex(&blob));
+        }
+    }
+    Ok(json!({ "existing": existing }))
 }
 
 /// Active item with the same content hash, if any.

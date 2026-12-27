@@ -58,6 +58,15 @@ interface NativeModule {
   recoverTransfers(paths: string): Promise<boolean>
   waitingForWifi(): boolean
   setWifiOnly(enabled:boolean): void
+  waitingForCharging?(): boolean
+  setChargingOnly?(enabled: boolean): void
+  cameraBackupPermission?(request: boolean): Promise<string>
+  cameraBackupAlbums?(): Promise<string>
+  cameraBackupAssets?(albumIdsJson: string, sinceMs: number, limit: number): Promise<string>
+  hashCameraAsset?(assetId: string): Promise<string>
+  stageCameraAsset?(assetId: string): Promise<string>
+  configureCameraBackup?(configJson: string): Promise<boolean>
+  observeCameraBackup?(callback?: (eventJson: string) => void): void
   configurePaste(view: import("nitro-ui-renderer").ViewRef, onLink?: (text: string) => void): void
   supportsMenus(): boolean
   supportsSymbols?(): boolean
@@ -938,5 +947,199 @@ export function observeAccess(
   return () => {
     accessListeners.delete(callback);
     syncAccessObserver();
+  };
+}
+
+// ---- Background camera-roll backup & charging gate ----
+
+export type CameraBackupPermissionStatus = "authorized" | "limited" | "denied" | "not_determined";
+
+export interface CameraBackupAlbum {
+  readonly id: string;
+  readonly title: string;
+  readonly count: number;
+}
+
+export interface CameraBackupAsset {
+  readonly id: string;
+  readonly albumId: string;
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly modifiedAtMs: number;
+  readonly isVideo: boolean;
+}
+
+export interface StagedCameraAsset {
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly transferPath: string;
+  readonly blake3: string;
+  readonly base64Data: "";
+}
+
+export interface NativeCameraBackupConfig {
+  readonly enabled: boolean;
+  readonly albumIds: readonly string[];
+  readonly wifiOnly: boolean;
+  readonly chargingOnly: boolean;
+  readonly serverUrl: string;
+  readonly folderId: string | null;
+  readonly tags: readonly string[];
+}
+
+export const waitingForCharging = (): boolean => {
+  try {
+    return native()?.waitingForCharging?.() ?? false;
+  } catch {
+    return false;
+  }
+};
+
+export const setChargingOnly = (enabled: boolean): void => {
+  try {
+    native()?.setChargingOnly?.(enabled);
+  } catch {
+    // Ignore when native module is absent.
+  }
+};
+
+export async function cameraBackupPermission(request: boolean): Promise<CameraBackupPermissionStatus> {
+  const raw = await optional("not_determined", (n) =>
+    typeof n.cameraBackupPermission === "function" ? n.cameraBackupPermission(request) : Promise.resolve("not_determined"),
+  );
+  if (raw === "authorized" || raw === "limited" || raw === "denied" || raw === "not_determined") return raw;
+  return "not_determined";
+}
+
+export async function cameraBackupAlbums(): Promise<CameraBackupAlbum[]> {
+  const raw = await optional("[]", (n) =>
+    typeof n.cameraBackupAlbums === "function" ? n.cameraBackupAlbums() : Promise.resolve("[]"),
+  );
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((entry) => {
+      if (!entry || typeof entry !== "object") return [];
+      const r = entry as Record<string, unknown>;
+      if (typeof r.id !== "string" || !r.id || typeof r.title !== "string") return [];
+      const count = typeof r.count === "number" && Number.isFinite(r.count) ? Math.max(0, Math.floor(r.count)) : 0;
+      return [{ id: r.id, title: r.title, count }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function cameraBackupAssets(
+  albumIds: readonly string[],
+  sinceMs = 0,
+  limit = 500,
+): Promise<CameraBackupAsset[]> {
+  if (!albumIds.length) return [];
+  const raw = await optional("[]", (n) =>
+    typeof n.cameraBackupAssets === "function"
+      ? n.cameraBackupAssets(JSON.stringify(albumIds), sinceMs, limit)
+      : Promise.resolve("[]"),
+  );
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((entry) => {
+      if (!entry || typeof entry !== "object") return [];
+      const r = entry as Record<string, unknown>;
+      if (typeof r.id !== "string" || !r.id || typeof r.filename !== "string" || !r.filename) return [];
+      return [{
+        id: r.id,
+        albumId: typeof r.albumId === "string" ? r.albumId : "",
+        filename: r.filename,
+        mimeType: typeof r.mimeType === "string" && r.mimeType ? r.mimeType : "application/octet-stream",
+        sizeBytes: typeof r.sizeBytes === "number" && Number.isFinite(r.sizeBytes) ? Math.max(0, r.sizeBytes) : 0,
+        modifiedAtMs: typeof r.modifiedAtMs === "number" && Number.isFinite(r.modifiedAtMs) ? r.modifiedAtMs : 0,
+        isVideo: Boolean(r.isVideo),
+      }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function hashCameraAsset(assetId: string): Promise<string | null> {
+  const raw = await optional("", (n) =>
+    typeof n.hashCameraAsset === "function" ? n.hashCameraAsset(assetId) : Promise.resolve(""),
+  );
+  const trimmed = raw.trim().toLowerCase();
+  return /^[0-9a-f]{64}$/.test(trimmed) ? trimmed : null;
+}
+
+export async function stageCameraAsset(assetId: string): Promise<StagedCameraAsset | null> {
+  const raw = await optional("", (n) =>
+    typeof n.stageCameraAsset === "function" ? n.stageCameraAsset(assetId) : Promise.resolve(""),
+  );
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      typeof parsed.filename !== "string" ||
+      !parsed.filename ||
+      typeof parsed.mimeType !== "string" ||
+      typeof parsed.sizeBytes !== "number" ||
+      !Number.isSafeInteger(parsed.sizeBytes) ||
+      parsed.sizeBytes <= 0 ||
+      typeof parsed.transferPath !== "string" ||
+      !validTransfer(parsed.transferPath)
+    ) {
+      return null;
+    }
+    const blake3 = typeof parsed.blake3 === "string" ? parsed.blake3.trim().toLowerCase() : "";
+    return {
+      filename: parsed.filename,
+      mimeType: parsed.mimeType,
+      sizeBytes: parsed.sizeBytes,
+      transferPath: parsed.transferPath,
+      blake3: /^[0-9a-f]{64}$/.test(blake3) ? blake3 : "",
+      base64Data: "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function configureCameraBackup(config: NativeCameraBackupConfig): Promise<boolean> {
+  return optional(false, (n) =>
+    typeof n.configureCameraBackup === "function"
+      ? n.configureCameraBackup(JSON.stringify(config))
+      : Promise.resolve(false),
+  );
+}
+
+export function observeCameraBackup(callback?: (event: { readonly type: string; readonly queued?: number; readonly skipped?: number }) => void): () => void {
+  const module = native();
+  if (!module || typeof module.observeCameraBackup !== "function") return () => {};
+  if (!callback) {
+    module.observeCameraBackup(undefined);
+    return () => {};
+  }
+  let active = true;
+  module.observeCameraBackup((raw: string) => {
+    if (!active) return;
+    try {
+      const parsed = JSON.parse(raw) as { type?: unknown; queued?: unknown; skipped?: unknown };
+      if (typeof parsed.type === "string") {
+        callback({
+          type: parsed.type,
+          ...(typeof parsed.queued === "number" ? { queued: parsed.queued } : {}),
+          ...(typeof parsed.skipped === "number" ? { skipped: parsed.skipped } : {}),
+        });
+      }
+    } catch {
+      // Ignore malformed native event.
+    }
+  });
+  return () => {
+    if (!active) return;
+    active = false;
+    native()?.observeCameraBackup?.(undefined);
   };
 }

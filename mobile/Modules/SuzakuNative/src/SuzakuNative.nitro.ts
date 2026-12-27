@@ -247,4 +247,47 @@ export declare class SuzakuNative extends HybridObject {
    * `{"screenReader":bool,"reduceTransparency":bool,"reduceMotion":bool}`. Pass nothing to stop.
    */
   observeAccess(callback?: (json: string) => void): void
+
+  // ---- Background camera-roll backup & charging gate ----
+
+  /**
+   * Checks or requests photo-library read access. Returns
+   * `"authorized" | "limited" | "denied" | "not_determined"`.
+   */
+  cameraBackupPermission(request: boolean): Promise<string>
+  /**
+   * Enumerates device photo/video albums as JSON array
+   * `[{"id","title","count"}]`.
+   */
+  cameraBackupAlbums(): Promise<string>
+  /**
+   * Lists candidate camera-roll assets in the selected albums as JSON array
+   * `[{"id","albumId","filename","mimeType","sizeBytes","modifiedAtMs","isVideo"}]`.
+   */
+  cameraBackupAssets(albumIdsJson: string, sinceMs: number, limit: number): Promise<string>
+  /**
+   * Streams the asset from disk and returns its 64-char lowercase hex BLAKE3 digest,
+   * or `""` when the asset is unavailable.
+   */
+  hashCameraAsset(assetId: string): Promise<string>
+  /**
+   * Stages the asset into `uploads/<uuid>.transfer` directly from disk while computing BLAKE3.
+   * Returns JSON `{"filename","mimeType","sizeBytes","transferPath","blake3","base64Data":""}`,
+   * or `""` when unavailable.
+   */
+  stageCameraAsset(assetId: string): Promise<string>
+  /**
+   * Configures native background watchers and schedulers (`WorkManager` on Android,
+   * `PHPhotoLibraryChangeObserver` + `BGProcessingTaskRequest` on iOS).
+   */
+  configureCameraBackup(configJson: string): Promise<boolean>
+  /**
+   * Observes native photo-library change events and background backup status updates.
+   * Pass nothing to stop.
+   */
+  observeCameraBackup(callback?: (eventJson: string) => void): void
+  /** True when charging-only is active and the device is not currently plugged into power. */
+  waitingForCharging(): boolean
+  /** Updates the charging-only transfer gate for background camera backup. */
+  setChargingOnly(enabled: boolean): void
 }

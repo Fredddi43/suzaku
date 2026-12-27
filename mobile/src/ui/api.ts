@@ -65,6 +65,7 @@ export interface PendingUpload {
   dataBase64: string;
   transferPath?:string;
   sizeBytes?:number;
+  requiresCharging?: boolean;
 }
 
 export class NetworkError extends SuzakuApiError {
@@ -911,11 +912,38 @@ export class PhoenixClient {
     );
     return normalizeDelta(unwrapEnvelope(data));
   }
+  /**
+   * `POST /api/item/check-hashes`: batch pre-upload BLAKE3 deduplication check.
+   * Returns the set of matched 64-char lowercase hex hashes on the server, or `null` when
+   * the paired desktop runs an older `phoenixd` without this endpoint (404 / 405).
+   */
+  async checkHashes(hashes: readonly string[]): Promise<Set<string> | null> {
+    if (hashes.length === 0) return new Set();
+    try {
+      const data = await this.post(buildApiUrl(this.baseUrl, "/api/item/check-hashes"), { hashes });
+      const record = (typeof data === "object" && data !== null ? data : {}) as Record<string, unknown>;
+      const existing = Array.isArray(record["existing"]) ? record["existing"] : [];
+      const matched = new Set<string>();
+      for (const entry of existing) {
+        if (typeof entry === "string" && /^[0-9a-f]{64}$/i.test(entry)) {
+          matched.add(entry.toLowerCase());
+        }
+      }
+      return matched;
+    } catch (error) {
+      if (error instanceof SuzakuApiError && (error.status === 404 || error.status === 405)) {
+        return null;
+      }
+      throw error;
+    }
+  }
   async uploadItem(upload: PendingUpload, confirmed?: (bytes: number) => void): Promise<PhoenixItem> {
     let result:unknown;
+    const requestedTags = (upload.tags ?? []).map(tag => tag.trim()).filter(Boolean);
     if (upload.transferPath) {
       const fields = "filename="+encodeURIComponent(upload.filename)+"&mimeType="+encodeURIComponent(upload.mimeType)
-        +(upload.folderId?"&folderId="+encodeURIComponent(upload.folderId):"");
+        +(upload.folderId?"&folderId="+encodeURIComponent(upload.folderId):"")
+        +(requestedTags.length?"&tags="+encodeURIComponent(requestedTags.join(",")):"");
       let reply:{status:number;body:string;transferError?:string;confirmedBytes?:number};
       try {
         reply=await disk.uploadFile(uploadUrl(this.baseUrl)+"/stream?"+fields+(this.resumable?"&resume=1":""),this.token,upload.transferPath);
@@ -949,6 +977,21 @@ export class PhoenixClient {
     const item = normalizeItem(result);
     if (!item && upload.transferPath) throw transferFailure("error.upload_missing_result_retrying");
     if (!item) throw apiError("error.invalid_response");
+    if (upload.transferPath && requestedTags.length > 0) {
+      const existingTags = new Set(item.tags.map(tag => tag.toLowerCase()));
+      const missingTags = requestedTags.filter(tag => !existingTags.has(tag.toLowerCase()));
+      if (missingTags.length > 0) {
+        try {
+          const updated = await this.updateItem(
+            item.id,
+            this.listDelta ? { addTags: missingTags } : { tags: [...item.tags, ...missingTags] },
+          );
+          if (updated) return updated;
+        } catch {
+          // Best-effort post-upload tag fallback for older phoenixd builds.
+        }
+      }
+    }
     return item;
   }
   /** `GET /api/item/comments`: the item's region, time and item comments, in order (conditional ETag cached in memory). */

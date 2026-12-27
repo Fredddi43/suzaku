@@ -3,6 +3,7 @@ internal import ImageIO
 internal import Network
 internal import NitroModules
 internal import NitroUIRenderer
+internal import UIKit
 
 final class TransferPolicy: @unchecked Sendable {
   static let shared = TransferPolicy()
@@ -18,12 +19,28 @@ final class TransferPolicy: @unchecked Sendable {
     get { lock.withLock { wifi } }
     set { lock.withLock { wifi = newValue } }
   }
+  private var charging = false
+  var chargingOnly: Bool {
+    get { lock.withLock { charging } }
+    set {
+      lock.withLock { charging = newValue }
+      if newValue {
+        Task { @MainActor in UIDevice.current.isBatteryMonitoringEnabled = true }
+      }
+    }
+  }
+  var waitingForCharging: Bool {
+    guard chargingOnly else { return false }
+    let state = UIDevice.current.batteryState
+    return state != .charging && state != .full
+  }
 }
 
 @MainActor
 public func prepareUploads() {
   LaunchProbe.start = ProcessInfo.processInfo.systemUptime
   BackgroundUploads.shared.attach()
+  CameraBackup.shared.registerBackgroundTasks()
 }
 
 @MainActor
@@ -161,6 +178,15 @@ final class BackgroundUploads: NSObject, @preconcurrency URLSessionDataDelegate 
     }
     try data.write(to: chunk, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     return chunk
+  }
+
+  func enqueueDetached(_ original: URLRequest, source: URL, path: String) {
+    attach()
+    let total = Downloader.fileSize(source)
+    var request = original
+    request.setValue(String(total), forHTTPHeaderField: "Content-Length")
+    let task = session.uploadTask(with: request, fromFile: source)
+    start(task, in: session, path: path)
   }
 
   fileprivate func upload(_ original: URLRequest, source: URL, path: String, sink: ProgressSink) async throws -> String {
@@ -435,6 +461,9 @@ extension HybridSuzakuNative {
       }
       request.allowsCellularAccess = !TransferPolicy.shared.wifiOnly
       request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+      if let checksum = try? Blake3Hasher.hashFile(at: source), checksum.count == 64 {
+        request.setValue(checksum, forHTTPHeaderField: "X-Suzaku-Blake3")
+      }
       for (name, value) in Downloader.headers(bearerToken: bearerToken) {
         request.setValue(value, forHTTPHeaderField: name)
       }

@@ -206,6 +206,9 @@ internal object ImportPayload {
   private val launch = UUID.randomUUID().toString()
   const val MAX_BYTES: Long = 8L * 1024 * 1024 * 1024
 
+  /** Streams [input] through BLAKE3 without staging a copy on disk. */
+  fun hashStream(input: InputStream, checkActive: () -> Unit = {}): String = digest(input, null, checkActive)
+
   /** BLAKE3 covers the entire original, including the prefix of a resumed request. */
   private fun digest(input: InputStream, output: OutputStream?, checkActive: () -> Unit = {}): String {
     val hash = Blake3Digest()
@@ -286,12 +289,13 @@ internal object ImportPayload {
     val marker = File(destination.path + ".stage")
     val record = JSONArray().put(launch).put(move?.name ?: "")
     marker.writeText(record.toString())
+    var computedHash = ""
     try {
       if (move != null) {
         if (!move.renameTo(destination)) { move.copyTo(destination, overwrite = true); move.delete() }
       } else {
-        val hash = open().use { input -> destination.outputStream().use { output -> digest(input, output) } }
-        saveDigest(marker, record, hash)
+        computedHash = open().use { input -> destination.outputStream().use { output -> digest(input, output) } }
+        saveDigest(marker, record, computedHash)
       }
       val bytes = destination.length()
       if (bytes <= 0 || bytes > MAX_BYTES) throw IllegalArgumentException(L10n.text(SuzakuNativeModule.context, R.string.suzaku_choose_nonempty_file))
@@ -300,6 +304,8 @@ internal object ImportPayload {
       throw error
     }
     return JSONObject().put("filename", filename).put("mimeType", mime).put("sizeBytes", destination.length())
-      .put("transferPath", path).put("base64Data", "").toString()
+      .put("transferPath", path).put("base64Data", "")
+      .apply { if (computedHash.isNotEmpty()) put("blake3", computedHash) }
+      .toString()
   }
 }

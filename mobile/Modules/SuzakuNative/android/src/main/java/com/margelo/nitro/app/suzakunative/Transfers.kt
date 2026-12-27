@@ -3,10 +3,13 @@ package com.margelo.nitro.app.suzakunative
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.BatteryManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.exifinterface.media.ExifInterface
@@ -50,6 +53,27 @@ internal object TransferPolicy {
     get() = selected ?: false
     set(value) { selected = value }
 
+  @Volatile private var selectedChargingOnly: Boolean? = null
+  var chargingOnly: Boolean
+    get() = selectedChargingOnly ?: false
+    set(value) { selectedChargingOnly = value }
+
+  /** True when charging-only is active and the device is not currently plugged into power. */
+  fun waitingForCharging(scheduledChargingOnly: Boolean = false): Boolean {
+    val restricted = selectedChargingOnly ?: scheduledChargingOnly
+    if (!restricted) return false
+    val ctx = SuzakuNativeModule.context
+    val manager = ctx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+    if (manager != null && manager.isCharging) return false
+    val battery = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return true
+    val status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+    val plugged = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+    val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+      status == BatteryManager.BATTERY_STATUS_FULL ||
+      plugged != 0
+    return !charging
+  }
+
   /** During a network handoff the transport may be unknown. Don't send over cellular by default. */
   fun waiting(scheduledWifiOnly: Boolean = false, requireConnection: Boolean = false): Boolean {
     val restricted = selected ?: scheduledWifiOnly
@@ -75,6 +99,7 @@ internal object Transfers {
   private const val FIELD_URL = "url"
   private const val PAIRING = "pairing"
   const val WIFI_ONLY = "wifiOnly"
+  const val CHARGING_ONLY = "chargingOnly"
   private const val FIELD_PATH = "path"
   const val PROGRESS = "percent"
   const val CONFIRMED = "confirmed"
@@ -87,9 +112,10 @@ internal object Transfers {
   private fun binding(url: String, token: String, path: String) =
     MessageDigest.getInstance("SHA-256").digest("$url\u0000$path\u0000$token".toByteArray())
 
-  fun input(url: String, token: String, path: String): Data =
+  fun input(url: String, token: String, path: String, chargingOnly: Boolean = false): Data =
     Data.Builder().putString(FIELD_URL, url).putString(FIELD_PATH, path)
       .putBoolean(WIFI_ONLY, TransferPolicy.wifiOnly)
+      .putBoolean(CHARGING_ONLY, chargingOnly)
       .apply { if (token.isNotEmpty()) putByteArray(PAIRING, binding(url, token, path)) }
       .build()
 
@@ -146,13 +172,16 @@ internal object Transfers {
 
   // KEEP can discard the new id. Wait for enqueue before observing the job Android kept,
   // including a background job which finishes between enqueue and our first observation.
-  internal suspend fun enqueue(manager: WorkManager, url: String, token: String, path: String): WorkInfo? =
+  internal suspend fun enqueue(manager: WorkManager, url: String, token: String, path: String, chargingOnly: Boolean = false): WorkInfo? =
     withContext(Dispatchers.IO) {
       val name = workName(path)
       // Metered Wi-Fi is still Wi-Fi. The worker checks the actual transport at execution time.
-      val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+      val constraints = Constraints.Builder()
+        .setRequiredNetworkType(NetworkType.CONNECTED)
+        .setRequiresCharging(chargingOnly)
+        .build()
       val request = OneTimeWorkRequestBuilder<UploadWorker>()
-        .setInputData(input(url, token, path))
+        .setInputData(input(url, token, path, chargingOnly))
         .setConstraints(constraints)
         .addTag("suzaku-upload")
         .build()
@@ -235,9 +264,11 @@ internal object Transfers {
         val context = currentCoroutineContext()
         val checksum = ImportPayload.checksum(source) { context.ensureActive() }
         val wifiOnly = input.getBoolean(WIFI_ONLY, false)
+        val chargingOnly = input.getBoolean(CHARGING_ONLY, false)
         fun checkNetwork() {
           context.ensureActive()
           if (TransferPolicy.waiting(wifiOnly)) throw Failure(-1009, "Waiting for Wi-Fi.")
+          if (chargingOnly && TransferPolicy.waitingForCharging(true)) throw Failure(-1009, "Waiting for charging.")
         }
         var conflicts = 0
         var previousOffset = 0L

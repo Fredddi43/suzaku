@@ -106,6 +106,16 @@ class HybridSuzakuNative : HybridSuzakuNativeSpec() {
   }
   override fun waitingForWifi(): Boolean = TransferPolicy.waiting()
   override fun setWifiOnly(enabled: Boolean) { TransferPolicy.wifiOnly = enabled }
+  override fun waitingForCharging(): Boolean = TransferPolicy.waitingForCharging()
+  override fun setChargingOnly(enabled: Boolean) { TransferPolicy.chargingOnly = enabled }
+  override fun cameraBackupPermission(request: Boolean): Promise<String> = Promise.async { CameraBackup.permission(request) }
+  override fun cameraBackupAlbums(): Promise<String> = io { CameraBackup.listAlbums() }
+  override fun cameraBackupAssets(albumIdsJson: String, sinceMs: Double, limit: Double): Promise<String> =
+    io { CameraBackup.listAssets(albumIdsJson, sinceMs.toLong(), limit.toInt()) }
+  override fun hashCameraAsset(assetId: String): Promise<String> = io { CameraBackup.hashAsset(assetId) }
+  override fun stageCameraAsset(assetId: String): Promise<String> = io { CameraBackup.stageAsset(assetId) }
+  override fun configureCameraBackup(configJson: String): Promise<Boolean> = io { CameraBackup.configure(configJson) }
+  override fun observeCameraBackup(callback: Callback<(String) -> Unit>?) = onMain { CameraBackup.observe(callback) }
   override fun configurePaste(view: HybridViewSpec, onLink: Callback<(String) -> Unit>?) = onMain { host(view)?.let { Paste.configure(it, onLink) } ?: Unit }
   override fun supportsMenus(): Boolean = true
   override fun deviceIdentity(): String = DeviceIdentity.json()

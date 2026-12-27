@@ -128,6 +128,7 @@ const describe = (error: unknown): string | MessageText => accessDenied(error)
 /** Outcome of an import: only `uploaded` means the server has the file. */
 export interface UploadResult {
   readonly status: "uploaded" | "queued" | "failed";
+  readonly key?: number;
   readonly error?: string;
   /** Why a queued upload is waiting: no connection, or the server is refusing/failing for now. */
   readonly reason?: "offline" | "server";
@@ -307,6 +308,8 @@ export interface PhoenixActions {
   deleteBoard(boardId: string): Promise<BoardDeleteResult>;
   addItemsToBoard(boardId: string, itemIds: readonly string[]): Promise<BoardWriteResult>;
   uploadItem(upload: PendingUpload): Promise<UploadResult>;
+  checkUploadHashes(hashes: readonly string[]): Promise<Set<string> | null>;
+  uploadQueueStatus(key: number): { readonly status: "uploaded" | "queued" | "failed"; readonly error?: string };
   /** Wipes cached media and re-queues pinned folders for download. Queued upload payloads are kept. */
   clearDiskCache(): Promise<CacheClearResult>;
   syncNow(): Promise<void>;
@@ -2589,9 +2592,19 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         }
         setQueue(s.index.queue);
         await flush();
-        if (active.current !== s) return { status: "queued" };
+        if (active.current !== s) return { status: "queued", key };
         const outcome = s.index.uploadStatus(key);
-        return outcome.status === "queued" ? { ...outcome, reason: s.online ? "server" : "offline" } : outcome;
+        return outcome.status === "queued" ? { ...outcome, key, reason: s.online ? "server" : "offline" } : { ...outcome, key };
+      },
+      checkUploadHashes: async hashes => {
+        const s = active.current;
+        if (!s || demoRef.current || !s.online) return null;
+        return s.client.checkHashes(hashes);
+      },
+      uploadQueueStatus: key => {
+        const s = active.current;
+        if (!s) return { status: "queued" };
+        return s.index.uploadStatus(key);
       },
       clearDiskCache: async () => {
         const s = active.current;

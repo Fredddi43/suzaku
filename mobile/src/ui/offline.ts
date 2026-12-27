@@ -82,7 +82,7 @@ const FRONT_LIMIT = 120;
 /** Ids per SQLite statement when reading bodies back. */
 const LOAD_CHUNK = 500;
 export type QueueEntry = ({ key: number; type: "edit"; id: string; update: ItemUpdate } |
-  { key: number; type: "upload"; filename: string; sizeBytes?:number; payloadPath?: string; attempts?: number; confirmedBytes?: number; busyCount?: number; retryAt?: number }) & StoredFailure;
+  { key: number; type: "upload"; filename: string; sizeBytes?:number; payloadPath?: string; requiresCharging?: boolean; attempts?: number; confirmedBytes?: number; busyCount?: number; retryAt?: number }) & StoredFailure;
 /** Upload metadata in MMKV. The base64 payload lives in the disk cache (`payloadPath`), inline only without native storage. */
 type StoredUpload = Omit<PendingUpload, "dataBase64"> & { dataBase64?: string; payloadPath?: string };
 type ReplayChanges = (changed: ReadonlySet<string>, entering: ReadonlySet<string>) => void;
@@ -1858,7 +1858,7 @@ export class OfflineLibrary {
       if (!servers.includes(this.serverUrl)) this.kv.set(transferServers, JSON.stringify([...servers, this.serverUrl]));
     }
     this.records.write(`upload/${key}`, stored);
-    this.writeQueue([...this.queue, { key, type: "upload", filename: upload.filename, ...(upload.sizeBytes ? {sizeBytes:upload.sizeBytes}:{}), ...(onDisk ? { payloadPath } : {}) }]);
+    this.writeQueue([...this.queue, { key, type: "upload", filename: upload.filename, ...(upload.sizeBytes ? {sizeBytes:upload.sizeBytes}:{}), ...(onDisk ? { payloadPath } : {}), ...(upload.requiresCharging ? { requiresCharging: true } : {}) }]);
     return key;
   }
   /** Where an enqueued upload stands: gone from the queue = the server has it. */
@@ -1970,7 +1970,7 @@ export class OfflineLibrary {
               }
               ids.add(e.id);
             }else{
-              if(skipUploads || e.error || disk.waitingForWifi() || (e.retryAt??0)>Date.now()){cursor++;continue;}
+              if(skipUploads || e.error || disk.waitingForWifi() || (e.requiresCharging && disk.waitingForCharging()) || (e.retryAt??0)>Date.now()){cursor++;continue;}
               if(window.length)break;
             }
             cursor++;

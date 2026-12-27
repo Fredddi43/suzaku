@@ -180,8 +180,9 @@ const LOCAL_DESKTOP_PATHS: [&str; 15] = [
 ];
 
 /// Routes that require the bearer token whenever one is configured.
-const AUTH_REQUIRED_PATHS: [&str; 16] = [
+const AUTH_REQUIRED_PATHS: [&str; 17] = [
     "/api/item/infos",
+    "/api/item/check-hashes",
     "/api/item/similar",
     "/api/item/scrubPreview",
     "/api/changeset/status",
@@ -511,6 +512,10 @@ pub fn build_router_with_options(state: DaemonState, options: RouterOptions) -> 
             )),
         )
         .route("/api/item/update-matching", post(api::update_matching))
+        .route(
+            "/api/item/check-hashes",
+            post(api::check_hashes).layer(DefaultBodyLimit::max(api::MAX_CHECK_HASHES_BODY_BYTES)),
+        )
         .route("/api/item/upload/stream", post(api::item_stream))
         .route(
             "/api/item/upload",
@@ -3299,6 +3304,169 @@ mod tests {
             large_res.status(),
             StatusCode::PAYLOAD_TOO_LARGE,
             "17 MiB addFromURL body must not hit the 16 MiB RPC frame limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_hashes_and_stream_tags_route_behaviour() {
+        let token = "backup-check-tok";
+        let (addr, _dir) = spawn_authenticated_daemon(RouterOptions {
+            bearer_token: Some(token.to_string()),
+            ..RouterOptions::default()
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let auth = format!("Bearer {token}");
+
+        // 1) Requires auth when bearer token is configured.
+        let unauth = client
+            .post(rpc_url(addr, "/api/item/check-hashes"))
+            .json(&json!({ "hashes": [] }))
+            .send()
+            .await
+            .expect("unauth check-hashes");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2) Create a folder to test folderId + tags routing on /api/item/upload/stream.
+        let folder_res = client
+            .post(rpc_url(addr, "/api/folder/create"))
+            .header(header::AUTHORIZATION, &auth)
+            .json(&json!({ "folderName": "Camera Roll" }))
+            .send()
+            .await
+            .expect("create folder");
+        assert_eq!(folder_res.status(), StatusCode::OK);
+        let folder_json: Value = folder_res.json().await.expect("folder json");
+        let folder_id = folder_json["data"]["id"]
+            .as_str()
+            .expect("folder id")
+            .to_string();
+
+        // Build two distinct valid PNG payloads.
+        let make_png = |rgba: [u8; 4]| {
+            let mut img = image::RgbaImage::new(2, 2);
+            for pixel in img.pixels_mut() {
+                *pixel = image::Rgba(rgba);
+            }
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut buf, image::ImageFormat::Png)
+                .expect("encode png");
+            buf.into_inner()
+        };
+        let active_bytes = make_png([10, 20, 30, 255]);
+        let trashed_bytes = make_png([200, 100, 50, 255]);
+        let active_hash = blake3::hash(&active_bytes).to_hex().to_string();
+        let trashed_hash = blake3::hash(&trashed_bytes).to_hex().to_string();
+        let missing_hash = blake3::hash(b"not-uploaded-yet").to_hex().to_string();
+
+        // 3) Stream-upload active_bytes with folderId + tags + X-Suzaku-Blake3.
+        let stream_url = format!(
+            "{}?filename=IMG_0001.png&mimeType=image%2Fpng&folderId={}&tags=camera-backup,phone",
+            rpc_url(addr, "/api/item/upload/stream"),
+            folder_id
+        );
+        let up1 = client
+            .post(&stream_url)
+            .header(header::AUTHORIZATION, &auth)
+            .header("x-suzaku-blake3", &active_hash)
+            .body(active_bytes)
+            .send()
+            .await
+            .expect("stream upload 1");
+        assert_eq!(up1.status(), StatusCode::OK);
+        let up1_json: Value = up1.json().await.expect("up1 json");
+        assert_eq!(up1_json["data"]["folders"], json!([folder_id]));
+        let tags: Vec<String> = up1_json["data"]["tags"]
+            .as_array()
+            .expect("tags array")
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert!(tags.contains(&"camera-backup".to_string()));
+        assert!(tags.contains(&"phone".to_string()));
+
+        // Stream-upload second image and move it to trash so check-hashes ignores it.
+        let up2 = client
+            .post(format!(
+                "{}?filename=IMG_0002.png&mimeType=image%2Fpng",
+                rpc_url(addr, "/api/item/upload/stream")
+            ))
+            .header(header::AUTHORIZATION, &auth)
+            .header("x-suzaku-blake3", &trashed_hash)
+            .body(trashed_bytes)
+            .send()
+            .await
+            .expect("stream upload 2");
+        assert_eq!(up2.status(), StatusCode::OK);
+        let up2_json: Value = up2.json().await.expect("up2 json");
+        let trashed_id = up2_json["data"]["id"].as_str().expect("trashed id");
+        let trash_res = client
+            .post(rpc_url(addr, "/api/item/moveToTrash"))
+            .header(header::AUTHORIZATION, &auth)
+            .json(&json!({ "itemIds": [trashed_id] }))
+            .send()
+            .await
+            .expect("trash item");
+        assert_eq!(trash_res.status(), StatusCode::OK);
+
+        // 4) Batch check returns only the active non-trashed hash.
+        let check_res = client
+            .post(rpc_url(addr, "/api/item/check-hashes"))
+            .header(header::AUTHORIZATION, &auth)
+            .json(&json!({ "hashes": [active_hash, trashed_hash, missing_hash] }))
+            .send()
+            .await
+            .expect("check-hashes");
+        assert_eq!(check_res.status(), StatusCode::OK);
+        let check_json: Value = check_res.json().await.expect("check json");
+        assert_eq!(check_json["status"], json!("success"));
+        assert_eq!(check_json["data"]["existing"], json!([active_hash]));
+
+        // 5) Malformed hex, uppercase hex, non-string, and >256 batches return HTTP 400.
+        for bad_body in [
+            json!({}),
+            json!({ "hashes": "not-an-array" }),
+            json!({ "hashes": ["abcd"] }),
+            json!({ "hashes": [active_hash.to_uppercase()] }),
+            json!({ "hashes": ["z".repeat(64)] }),
+            json!({ "hashes": [12345] }),
+            json!({ "hashes": (0..257).map(|i| blake3::hash(format!("h{i}").as_bytes()).to_hex().to_string()).collect::<Vec<_>>() }),
+        ] {
+            let bad = client
+                .post(rpc_url(addr, "/api/item/check-hashes"))
+                .header(header::AUTHORIZATION, &auth)
+                .json(&bad_body)
+                .send()
+                .await
+                .expect("bad check-hashes");
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "body: {bad_body}");
+        }
+
+        // 6) 256-hash batch completes well under 50 ms.
+        let mut batch: Vec<String> = (0..255)
+            .map(|i| {
+                blake3::hash(format!("probe-{i}").as_bytes())
+                    .to_hex()
+                    .to_string()
+            })
+            .collect();
+        batch.push(active_hash.clone());
+        let start = std::time::Instant::now();
+        let perf_res = client
+            .post(rpc_url(addr, "/api/item/check-hashes"))
+            .header(header::AUTHORIZATION, &auth)
+            .json(&json!({ "hashes": batch }))
+            .send()
+            .await
+            .expect("perf check-hashes");
+        let elapsed = start.elapsed();
+        assert_eq!(perf_res.status(), StatusCode::OK);
+        let perf_json: Value = perf_res.json().await.expect("perf json");
+        assert_eq!(perf_json["data"]["existing"], json!([active_hash]));
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "256-hash batch took {elapsed:?}, expected < 50ms"
         );
     }
 }
