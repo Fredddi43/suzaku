@@ -749,6 +749,35 @@ fn login_item_registered(result: &Result<LoginItemStatus, String>) -> Option<boo
     }
 }
 
+/// Packaged apps declare a startup task in AppxManifest.xml. A Run-key entry
+/// would be virtualized and would point to a version-specific install path.
+#[cfg(all(windows, feature = "microsoft-store", not(test)))]
+fn store_login_item(request: Option<bool>) -> Result<LoginItemStatus, String> {
+    use windows::ApplicationModel::{StartupTask, StartupTaskState as State};
+
+    let task = StartupTask::GetAsync(windows::core::h!("SuzakuStartup"))
+        .and_then(|operation| operation.join())
+        .map_err(|e| e.to_string())?;
+    let status = match request {
+        Some(true) => task
+            .RequestEnableAsync()
+            .and_then(|operation| operation.join()),
+        Some(false) => task.Disable().and_then(|_| task.State()),
+        None => task.State(),
+    }
+    .map_err(|e| e.to_string())?;
+    match status {
+        State::Enabled | State::EnabledByPolicy => Ok(LoginItemStatus::Enabled),
+        State::DisabledByUser if request == Some(true) => {
+            Err("Enable Suzaku in Windows Settings → Apps → Startup.".into())
+        }
+        State::DisabledByPolicy if request == Some(true) => {
+            Err("Your administrator disabled startup for Suzaku.".into())
+        }
+        _ => Ok(LoginItemStatus::Disabled),
+    }
+}
+
 /// Reads the real login-item state off the UI thread and lands it in `slot` as an observed
 /// outcome, so [`DesktopState::drain_login_item_job`] can correct a stale Start at Boot
 /// preference (the entry was removed in Task Manager, the app moved, a reinstall …).
@@ -764,14 +793,22 @@ pub fn observe_login_item(
     }
     #[cfg(not(test))]
     {
+        #[cfg(not(all(windows, feature = "microsoft-store")))]
         let options = login_item_options(start_minimized);
+        #[cfg(all(windows, feature = "microsoft-store"))]
+        let _ = start_minimized;
         let _ = std::thread::Builder::new()
             .name("suzaku-login-item-status".to_string())
             .spawn(move || {
+                #[cfg(all(windows, feature = "microsoft-store"))]
+                let status = store_login_item(None).unwrap_or(LoginItemStatus::Unsupported);
+                #[cfg(not(all(windows, feature = "microsoft-store")))]
                 let status = rune::login_item::status_with(&options);
                 let mut outcome = LoginItemOutcome::observed(status);
-                // Startup reconcile of the daemon's own entry, both ways.
-                if let Some(registered) = login_item_registered(&outcome.result) {
+                // Store packages must leave other installations’ Run keys alone.
+                if !crate::MICROSOFT_STORE
+                    && let Some(registered) = login_item_registered(&outcome.result)
+                {
                     outcome.daemon = reconcile_daemon_autostart_for_os(
                         registered,
                         saved_daemon_autostart.as_deref(),
@@ -797,6 +834,8 @@ pub fn sync_login_item(
     waker: Option<rune::Waker>,
 ) {
     let options = login_item_options(start_minimized);
+    #[cfg(all(windows, feature = "microsoft-store", not(test)))]
+    let _ = options;
     let finish = move |result: Result<LoginItemStatus, String>, daemon: DaemonAutostartChange| {
         if let Ok(mut guard) = slot.lock() {
             *guard = Some(LoginItemOutcome {
@@ -829,9 +868,13 @@ pub fn sync_login_item(
             .spawn({
                 let finish = finish.clone();
                 move || {
+                    #[cfg(all(windows, feature = "microsoft-store"))]
+                    let result = store_login_item(Some(enabled));
+                    #[cfg(not(all(windows, feature = "microsoft-store")))]
                     let result = rune::login_item::set_enabled_with(enabled, &options)
                         .map_err(|e| e.to_string());
                     let daemon = login_item_registered(&result)
+                        .filter(|_| !crate::MICROSOFT_STORE)
                         .map(|registered| {
                             reconcile_daemon_autostart_for_os(
                                 registered,

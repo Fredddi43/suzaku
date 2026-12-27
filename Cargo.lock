@@ -3865,6 +3865,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "windows",
  "windows-registry",
  "zip",
 ]

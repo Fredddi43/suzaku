@@ -32,7 +32,7 @@ on:
       targets:
         description: 'No publication. Only verify-macos on main uses Developer ID and Apple notarization.'
         type: choice
-        options: [all, desktop, ios, android, extensions, verify-macos, verify-managers]
+        options: [all, desktop, ios, android, extensions, verify-macos, verify-managers, verify-store]
         default: all
       skip_ci:
         description: 'Skip the full CI gate (dry runs only, tag releases always run it)'
@@ -82,7 +82,7 @@ jobs:
           if [ "$IS_RELEASE" = "true" ]; then TARGETS=all; fi
           case "$TARGETS" in
             all) targets=desktop,ios,android,extensions ;;
-            desktop|ios|android|extensions|verify-managers) targets="$TARGETS" ;;
+            desktop|ios|android|extensions|verify-managers|verify-store) targets="$TARGETS" ;;
             verify-macos)
               [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]] ||
                 { echo "::error::Notarization verification requires a manual run on main."; exit 1; }
@@ -647,7 +647,7 @@ jobs:
     needs: [gate, linux-repositories, sign-windows, verify-windows, build-macos, package-macos, build-ios, sign-android]
     if: >-
       ${{ !cancelled() && needs.gate.result == 'success' &&
-      needs.gate.outputs.targets != 'verify-macos' && needs.gate.outputs.targets != 'verify-managers' &&
+      needs.gate.outputs.targets != 'verify-macos' && needs.gate.outputs.targets != 'verify-managers' && needs.gate.outputs.targets != 'verify-store' &&
       (!contains(needs.gate.outputs.targets, 'desktop') || (needs.linux-repositories.result == 'success' &&
       needs.verify-windows.result == 'success' && needs.package-macos.result == 'success')) &&
       (!contains(needs.gate.outputs.targets, 'ios') || needs.build-ios.result == 'success') &&
@@ -1054,3 +1054,62 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 -B scripts/ci_apple_signing.py cleanup
+
+  build-microsoft-store:
+    name: Package Microsoft Store MSIX (x64)
+    needs: [gate, ci]
+    if: >-
+      ${{ !cancelled() && needs.gate.result == 'success' &&
+      (github.event_name == 'push' || needs.gate.outputs.targets == 'verify-store') &&
+      (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && github.event_name == 'workflow_dispatch')) }}
+    runs-on: windows-latest
+    timeout-minutes: 100
+    env:
+      SUZAKU_OFFICIAL_DESKTOP_BUILD: "0"
+      SUZAKU_SENTRY_DSN: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and validate with the Windows SDK
+        shell: pwsh
+        run: |
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$sdk) { throw "Windows SDK MakeAppx not found" }
+          python -B scripts/windows/store/build.py --makeappx $sdk.FullName
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: microsoft-store-msix
+          path: target/store/*.msix
+          if-no-files-found: error
+
+  submit-microsoft-store:
+    name: Submit Microsoft Store package
+    needs: [gate, publish-release, build-microsoft-store]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.publish-release.result == 'success' && needs.build-microsoft-store.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: microsoft-store
+    concurrency:
+      group: microsoft-store-submission
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: microsoft-store-msix
+          path: target/store
+      - name: Submit package only via Microsoft Entra federation
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          STORE_TENANT_ID: ${{ vars.STORE_TENANT_ID }}
+          STORE_CLIENT_ID: ${{ vars.STORE_CLIENT_ID }}
+        run: python3 -B -m scripts.windows.store.submit "$VERSION"
