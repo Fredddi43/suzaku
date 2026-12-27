@@ -25,7 +25,7 @@ import {
   buildDebugReport,
   flattenFolderTree,
   inferItemName,
-  isPregrantedServerUrl,
+  isLocalCorsServerUrl,
   orderFoldersForQuickDrop,
   parseTagsInput,
   pickContentSettings,
@@ -134,9 +134,31 @@ function registerContextMenus() {
   return menuRegistrationChain;
 }
 
+// Chromium can retain the old required loopback grants as optional grants on
+// upgrade. With either grant, GETs omit the extension Origin that identifies
+// Clipper to the daemon. Drop only those exact grants before the first request.
+async function migrateLocalPermissions() {
+  if (!ext.runtime.getURL?.("").startsWith("chrome-extension://") ||
+      !ext.permissions?.getAll || !ext.permissions.remove) return;
+  const { origins = [] } = await ext.permissions.getAll();
+  const legacy = origins.filter(origin =>
+    origin === "http://127.0.0.1/*" || origin === "http://localhost/*"
+  );
+  if (legacy.length) await ext.permissions.remove({ origins: legacy });
+}
+
+let localPermissionsReady;
+
 async function resolveConnection(settings) {
+  if (settings.connectionMode === "local") {
+    localPermissionsReady ??= migrateLocalPermissions().catch(() => {
+      // A temporary permissions API failure should not prevent a normal fetch.
+      localPermissionsReady = null;
+    });
+    await localPermissionsReady;
+  }
   if (settings.connectionMode === "remote") {
-    if (!isPregrantedServerUrl(settings.serverUrl)) {
+    if (!isLocalCorsServerUrl(settings.serverUrl)) {
       const pattern = serverOriginMatchPattern(settings.serverUrl);
       const granted = await hasOriginPermission(pattern);
       if (!granted) {
@@ -196,10 +218,11 @@ async function performCheckConnection({ forContentScript = false } = {}) {
   const checkedAt = new Date().toISOString();
   try {
     const resolved = await resolveConnection(settings);
-    const [libraryInfo, rawFolders] = await Promise.all([
-      resolved.client.getLibraryInfo(),
-      resolved.client.listFolders(),
-    ]);
+    // The directory already contains the folders. Avoid a second, expensive
+    // cover lookup on every popup open, especially for large libraries.
+    const { name, discoveryName, totalItems, folders } = await resolved.client.getLibraryInfo();
+    const libraryInfo = { name, discoveryName, totalItems };
+    const rawFolders = Array.isArray(folders) ? folders : await resolved.client.listFolders();
     const flattened = flattenFolderTree(rawFolders);
     const libraryName = libraryInfo.discoveryName || libraryInfo.name || "Library";
     const status = {

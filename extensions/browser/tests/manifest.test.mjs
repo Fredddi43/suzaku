@@ -18,7 +18,9 @@ test("manifest.json is valid MV3 for Chrome/Edge/Firefox/Safari and references e
     assert.ok(manifest.permissions.includes(perm), `missing permission: ${perm}`);
   }
 
-  assert.deepEqual(manifest.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
+  // Chromium strips Origin from privileged GETs, including grants implicit in
+  // content script matches. The local daemon needs that origin in LAN mode.
+  assert.deepEqual(manifest.host_permissions ?? [], []);
   assert.deepEqual(manifest.optional_host_permissions, ["http://*/*", "https://*/*"]);
   assert.equal(manifest.minimum_chrome_version, "121");
   assert.ok(manifest.browser_specific_settings?.gecko?.id, "gecko extension id required");
@@ -26,7 +28,7 @@ test("manifest.json is valid MV3 for Chrome/Edge/Firefox/Safari and references e
 
   // Content scripts for zero-click drag-and-drop overlay and customizable shortcuts.
   assert.ok(Array.isArray(manifest.content_scripts) && manifest.content_scripts.length >= 1);
-  assert.deepEqual(manifest.content_scripts[0].matches, ["http://*/*", "https://*/*"]);
+  assert.deepEqual(manifest.content_scripts.flatMap((cs) => cs.matches), ["https://*/*"]);
   assert.deepEqual(manifest.content_scripts[0].js, ["lib/theme-tokens.js", "content.js"]);
   assert.equal(manifest.content_scripts[0].run_at, "document_idle");
 

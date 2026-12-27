@@ -455,12 +455,10 @@ export function isLoopbackServerUrl(raw) {
 }
 
 /**
- * Returns `true` only when the normalized server URL matches the origins pre-granted in
- * `manifest.json` (`http://127.0.0.1/*` or `http://localhost/*`). Non-pre-granted loopback URLs
- * such as `https://localhost`, `https://127.0.0.1`, or `http://[::1]` still need an optional
- * host permission check/request.
+ * The default loopback endpoints use the daemon's extension CORS policy.
+ * Asking Chromium for host access here would suppress Origin on GET requests.
  */
-export function isPregrantedServerUrl(raw) {
+export function isLocalCorsServerUrl(raw) {
   const normalized = normalizeServerUrl(raw);
   const { protocol, hostname } = new URL(normalized);
   const host = hostname.toLowerCase();

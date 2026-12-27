@@ -20,7 +20,7 @@ import {
   SHORTCUT_ACTIONS,
   clampScrollDelay,
   eventToShortcut,
-  isPregrantedServerUrl,
+  isLocalCorsServerUrl,
   normalizeServerUrl,
   redactSecret,
   resolveSelectedFolderId,
@@ -28,6 +28,7 @@ import {
 } from "./lib/suzaku-core.js";
 import {
   ext,
+  ensureContentScriptInjected,
   getActiveTab,
   getShortcutCapabilities,
   loadSettings,
@@ -344,10 +345,13 @@ async function refreshConnection() {
     state.connected = false;
     const mode = state.settings.connectionMode;
     if (mode === "local") {
-      setStatus("error", "Local offline");
-      els.offlineBannerText.textContent = t(state.lang, "status.localOffline");
+      const offline = res?.code === "LOCAL_OFFLINE";
+      const label = t(state.lang, offline ? "status.localOfflineLabel" : "status.connectionError");
+      const detail = offline ? t(state.lang, "status.localOffline") : res?.error || label;
+      setStatus("error", label);
+      els.offlineBannerText.textContent = detail;
       els.offlineBanner.hidden = false;
-      els.connLocalStatus.textContent = t(state.lang, "status.localOffline");
+      els.connLocalStatus.textContent = detail;
     } else if (res?.code === "AUTH_REQUIRED") {
       setStatus("warn", t(state.lang, "status.remoteTokenRequired"));
       els.offlineBannerText.textContent = res.error || t(state.lang, "status.remoteTokenRequired");
@@ -700,7 +704,7 @@ async function handleSaveRemote(event) {
     return;
   }
 
-  if (!isPregrantedServerUrl(normalizedUrl)) {
+  if (!isLocalCorsServerUrl(normalizedUrl)) {
     const pattern = serverOriginMatchPattern(normalizedUrl);
     const granted = await requestOriginPermission(pattern);
     if (!granted) {
@@ -886,6 +890,13 @@ async function handleDownloadDebugReport() {
 
 // ---------- Init ----------
 async function init() {
+  // On HTTP pages Chromium grants activeTab when the user opens the popup.
+  // The content script guards against duplicate listeners on repeated opens.
+  void getActiveTab().then((tab) => {
+    if (tab?.url?.startsWith("http://") && typeof tab.id === "number") {
+      return ensureContentScriptInjected(tab.id);
+    }
+  }).catch(() => {});
   const [loadedSettings, commandsRes] = await Promise.all([
     loadSettings(),
     sendRuntimeMessage({ type: "suzaku:get-commands" }),

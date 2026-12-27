@@ -8,7 +8,7 @@ Zero-dependency Manifest V3 WebExtension for capturing images, videos, screensho
   - Automatically detects a local Suzaku Desktop / `suzakud` daemon on `http://127.0.0.1:47120` (with `http://localhost:47120` fallback) with **no bearer token setup required**.
   - Optional **Remote / LAN Server** mode in **Preferences → Connection Settings** for connecting over LAN or Tailscale using a custom Server URL + Bearer Token (`mobile.token`) with per-origin host permission prompts.
 - **In-Page Drag & Drop Floating Collector Overlay** (isolated closed Shadow DOM):
-  - Automatically appears when dragging any `<img>`, `<picture>`, `<video>`, media link, or image file on any webpage.
+  - Automatically appears when dragging any `<img>`, `<picture>`, `<video>`, media link, or image file on supported pages.
   - **Popup mode (default):** Centered translucent two-pane card with a dashed drop zone + scrollable quick-drop folder list (filterable, recent/default prioritized) + **`+ Create or select folder`** (creates new folders via `POST /api/folder/create`).
   - **Bottom mode:** Compact horizontal drop dock anchored across the bottom of the viewport with quick folder pills + `+ Folder`.
   - **Disabled mode:** Turns off the drag overlay completely.
@@ -39,6 +39,8 @@ Zero-dependency Manifest V3 WebExtension for capturing images, videos, screensho
 2. Enable **Developer mode** (top right).
 3. Click **Load unpacked** and select this `extensions/browser` directory.
 4. Pin **Suzaku Clipper** to your toolbar — it connects to your local Suzaku Desktop automatically!
+
+On HTTPS pages, drag-and-drop and Alt+right-click work automatically. On a plain HTTP page, open the Clipper toolbar popup once after loading the page to enable these controls for that tab. This lets Chromium send the extension origin when reading the local library, including when LAN sharing is on.
 
 (Chromium may display a harmless manifest warning about `background.scripts`; that key is kept alongside `background.service_worker` for Firefox and Safari compatibility and is ignored by Chrome/Edge/Brave 121+.)
 

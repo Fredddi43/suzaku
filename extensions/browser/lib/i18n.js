@@ -6,6 +6,8 @@ const STRINGS = {
   en: {
     "common.back": "Back",
     "status.checking": "Connecting…",
+    "status.localOfflineLabel": "Local offline",
+    "status.connectionError": "Connection error",
     "status.localOffline": "Start Suzaku Desktop to connect",
     "status.remoteOffline": "Remote server unreachable",
     "status.remoteTokenRequired": "Bearer token required",
@@ -144,6 +146,8 @@ const STRINGS = {
   ja: {
     "common.back": "戻る",
     "status.checking": "接続確認中…",
+    "status.localOfflineLabel": "未接続",
+    "status.connectionError": "接続エラー",
     "status.localOffline": "Suzaku Desktopを起動して接続",
     "status.remoteOffline": "リモートサーバーに接続できません",
     "status.remoteTokenRequired": "ベアラートークンが必要です",
@@ -282,6 +286,8 @@ const STRINGS = {
   zh: {
     "common.back": "返回",
     "status.checking": "正在连接…",
+    "status.localOfflineLabel": "本地离线",
+    "status.connectionError": "连接错误",
     "status.localOffline": "请启动 Suzaku Desktop 以连接",
     "status.remoteOffline": "无法连接到远程服务器",
     "status.remoteTokenRequired": "需要填写访问令牌",
@@ -418,6 +424,8 @@ const STRINGS = {
   de: {
     "common.back": "Zurück",
     "status.checking": "Verbinde…",
+    "status.localOfflineLabel": "Lokal offline",
+    "status.connectionError": "Verbindungsfehler",
     "status.localOffline": "Suzaku Desktop starten zum Verbinden",
     "status.remoteOffline": "Remote-Server nicht erreichbar",
     "status.remoteTokenRequired": "Bearer-Token erforderlich",

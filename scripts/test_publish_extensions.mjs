@@ -67,6 +67,13 @@ test('buildStoreManifest strips Firefox-only keys for Chrome/Edge and Chrome-onl
   assert.equal('scripts' in chrome.background, false);
   assert.equal('browser_specific_settings' in chrome, false);
   assert.equal(chrome.minimum_chrome_version, '121');
+  assert.deepEqual(chrome.host_permissions ?? [], []);
+  assert.deepEqual(chrome.content_scripts[0].matches, ['https://*/*']);
+  for (const target of ['firefox', 'safari']) {
+    const manifest = transformMv3Manifest(raw, target);
+    assert.deepEqual(manifest.host_permissions, ['http://127.0.0.1/*', 'http://localhost/*']);
+    assert.deepEqual(manifest.content_scripts[0].matches, ['http://*/*', 'https://*/*']);
+  }
 
   const firefox = buildStoreManifest(raw, 'firefox');
   assert.equal(firefox.manifest_version, 3);

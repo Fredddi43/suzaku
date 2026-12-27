@@ -68,7 +68,9 @@ export class SuzakuClient {
     this.baseUrl = normalizeServerUrl(serverUrl);
     this.token = typeof token === "string" ? token.trim() : "";
     this.allowTokenless = Boolean(allowTokenless) && isLoopbackServerUrl(this.baseUrl);
-    this.fetchImpl = fetchImpl;
+    // Browser fetch is a method of Window or WorkerGlobalScope. Calling it with
+    // the client as its receiver throws "Illegal invocation" before any request.
+    this.fetchImpl = fetchImpl.bind(globalThis);
   }
 
   async _request(path, { method = "GET", body, requireAuth = true, signal } = {}) {

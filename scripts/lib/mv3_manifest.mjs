@@ -78,6 +78,17 @@ export function transformMv3Manifest(rawManifest, target) {
     return manifest;
   }
 
+  // The unpacked manifest targets Chromium, where access to all HTTP pages
+  // suppresses the extension Origin on local reads. Preserve the existing
+  // automatic HTTP content scripts and loopback grants in the other packages.
+  if (target === 'firefox' || target === 'safari') {
+    const collector = manifest.content_scripts?.find(cs => cs.js?.includes('content.js'));
+    if (collector && !collector.matches.includes('http://*/*')) {
+      collector.matches.unshift('http://*/*');
+    }
+    manifest.host_permissions ??= ['http://127.0.0.1/*', 'http://localhost/*'];
+  }
+
   if (target === 'firefox') {
     if (manifest.background && typeof manifest.background === 'object' && !Array.isArray(manifest.background)) {
       delete manifest.background.service_worker;

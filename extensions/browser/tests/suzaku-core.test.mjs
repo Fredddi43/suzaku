@@ -17,7 +17,7 @@ import {
   flattenFolderTree,
   inferItemName,
   isLoopbackServerUrl,
-  isPregrantedServerUrl,
+  isLocalCorsServerUrl,
   matchShortcutAction,
   normalizeServerUrl,
   normalizeSettings,
@@ -57,20 +57,20 @@ test("normalizeServerUrl validates and normalizes root daemon URLs", () => {
   }
 });
 
-test("isLoopbackServerUrl, isPregrantedServerUrl, and serverOriginMatchPattern handle loopback, LAN, and Tailscale", () => {
+test("isLoopbackServerUrl, isLocalCorsServerUrl, and serverOriginMatchPattern handle loopback, LAN, and Tailscale", () => {
   assert.equal(isLoopbackServerUrl("http://127.0.0.1:47120"), true);
   assert.equal(isLoopbackServerUrl("http://localhost:47120"), true);
   assert.equal(isLoopbackServerUrl("http://[::1]:47120"), true);
   assert.equal(isLoopbackServerUrl("http://192.168.1.25:47120"), false);
   assert.equal(isLoopbackServerUrl("https://my-box.ts.net"), false);
 
-  assert.equal(isPregrantedServerUrl("http://127.0.0.1:47120"), true);
-  assert.equal(isPregrantedServerUrl("http://localhost:47120"), true);
-  assert.equal(isPregrantedServerUrl("https://localhost:47120"), false);
-  assert.equal(isPregrantedServerUrl("https://127.0.0.1:47120"), false);
-  assert.equal(isPregrantedServerUrl("http://[::1]:47120"), false);
-  assert.equal(isPregrantedServerUrl("http://192.168.1.25:47120"), false);
-  assert.equal(isPregrantedServerUrl("https://my-box.ts.net"), false);
+  assert.equal(isLocalCorsServerUrl("http://127.0.0.1:47120"), true);
+  assert.equal(isLocalCorsServerUrl("http://localhost:47120"), true);
+  assert.equal(isLocalCorsServerUrl("https://localhost:47120"), false);
+  assert.equal(isLocalCorsServerUrl("https://127.0.0.1:47120"), false);
+  assert.equal(isLocalCorsServerUrl("http://[::1]:47120"), false);
+  assert.equal(isLocalCorsServerUrl("http://192.168.1.25:47120"), false);
+  assert.equal(isLocalCorsServerUrl("https://my-box.ts.net"), false);
 
   assert.equal(serverOriginMatchPattern("http://192.168.1.25:47120"), "http://192.168.1.25/*");
   assert.equal(serverOriginMatchPattern("https://my-box.ts.net:8443"), "https://my-box.ts.net/*");
