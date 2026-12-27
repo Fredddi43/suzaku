@@ -128,6 +128,38 @@ class HostedWorkflows(unittest.TestCase):
         self.assertIn("startsWith(github.ref, 'refs/tags/v') && secrets.LINUX_REPOSITORY_SIGNING_KEY", signing)
         self.assertIn("needs.linux-repositories.result == 'success'", after)
 
+    def test_windows_signing_uses_a_dedicated_tag_environment(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        before, signing = release.split("\n  sign-windows:\n")
+        signing, after = signing.split("\n  verify-windows:\n")
+        self.assertNotIn("SIGNPATH_API_TOKEN", before + after)
+        self.assertEqual(signing.count("secrets.SIGNPATH_API_TOKEN"), 2)
+        self.assertIn("environment: ${{ github.event_name == 'push' && 'windows-signing' || 'package-rehearsal' }}", signing)
+        self.assertEqual(
+            signing.count("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN"),
+            2,
+        )
+        self.assertIn("needs.sign-windows.result == 'success'", after)
+
+    def test_android_signing_uses_a_dedicated_tag_environment(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        before, signing = release.split("\n  sign-android:\n")
+        signing, after = signing.split("\n  assemble:\n")
+        self.assertIn("environment: ${{ github.event_name == 'push' && 'android-signing' || 'package-rehearsal' }}", signing)
+        for name in (
+            "ANDROID_KEYSTORE_BASE64",
+            "ANDROID_KEYSTORE_PASSWORD",
+            "ANDROID_KEY_ALIAS",
+            "ANDROID_KEY_PASSWORD",
+        ):
+            self.assertNotIn(name, before + after)
+            self.assertEqual(signing.count("secrets." + name), 1)
+            self.assertEqual(
+                signing.count("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets." + name),
+                1,
+            )
+        self.assertIn("needs.sign-android.result == 'success'", after)
+
     def test_macos_verification_is_main_only_and_cannot_publish(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
         before, rest = release.split("\n  package-macos:\n")
@@ -183,6 +215,22 @@ class HostedWorkflows(unittest.TestCase):
         self.assertNotIn("workflow_call:", (workflows / "ios-testflight.yml").read_text())
         setup = (ROOT / ".github/actions/prepare-apple/action.yml").read_text()
         self.assertNotIn("secrets.", setup)
+
+    def test_rust_ci_runs_tests_on_windows(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        rust_job = ci.split("\n  rust:\n", 1)[1].split("\n  mobile:\n", 1)[0]
+        self.assertIn("windows-latest", rust_job)
+        test_step = rust_job.split("- name: Unit, integration and documentation tests\n", 1)[1]
+        self.assertNotIn("runner.os != 'Windows'", rust_job)
+        self.assertIn("scripts/ci_ensure_nextest.sh", test_step)
+        self.assertIn("cargo nextest run", test_step)
+        self.assertIn("--doc", test_step)
+        eol = subprocess.check_output(
+            ["git", "check-attr", "eol", "--", "scripts/ci_ensure_nextest.sh"],
+            cwd=ROOT,
+            text=True,
+        )
+        self.assertIn("eol: lf", eol)
 
 
 class SigningProfiles(unittest.TestCase):
