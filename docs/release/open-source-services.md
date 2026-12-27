@@ -38,7 +38,7 @@ Suzaku will continue to ship the x64 MSI and portable executables without Authen
 
 ### Release behavior
 
-Only pushed release tags can send packages to SignPath. With no configuration, the workflow clearly labels both Windows packages as unsigned. A partial configuration blocks publication. With all four settings in place, the job waits up to 75 minutes for approval. Manual dry runs always use unsigned packages.
+The Windows job uses the `windows-signing` environment for release tags and `package-rehearsal` for dry runs. SignPath is inactive. Only pushed release tags can send packages to SignPath. With no configuration, the workflow clearly labels both Windows packages as unsigned. A partial configuration blocks publication. With all four settings in place, the job waits up to 75 minutes for approval. Manual dry runs always use unsigned packages.
 
 A separate GitHub-hosted Windows machine checks both packages before publication. It verifies all three executable names and versions, exercises installation and upgrade in both scopes, checks the Start menu shortcut and verifies that uninstall preserves unrelated files. For signed releases it also checks Windows trust and the publisher of the MSI and each executable. The release workflow computes checksums after these checks pass.
 
@@ -156,10 +156,12 @@ A ready-to-import template is committed at [`docs/release/obtainium-config.json`
 `release.yml` builds the minified `arm64-v8a` APK on GitHub-hosted Ubuntu whenever Android is selected. A separate job signs it on release tags. Dry runs and builds without a keystore leave the unsigned APK in the `unsigned-android` workflow artifact. Only signed APKs are published for Android and Obtainium.
 
 1. Keep the original release keystore and its backup outside GitHub. Replacing the key would prevent existing installations from accepting updates.
-2. Suzaku uses four configured Actions secrets, `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. The signing job rejects partial configuration and debug certificates.
+2. Create a GitHub environment named `android-signing` restricted to `v*` tags and store the four environment secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` there. Dry runs use `package-rehearsal` and never receive the keystore. The signing job rejects partial configuration and debug certificates.
 3. On a pushed `v*` tag, the `sign-android` job signs the finished APK with `apksigner`, verifies it and attaches `Suzaku-<version>.apk`. Gradle and npm code never run in the job that has the key.
 4. Raise `versionCode` in `mobile/android/app/build.gradle.kts` for every release. From the second release on, the version check fails when it is not higher than at the previous tag.
 5. Users import `obtainium-config.json` in Obtainium via **Import/Export → Obtainium Import**, or manually add `https://github.com/Fredddi43/suzaku`. Both need the repository to be public.
+
+> **One-time migration:** Before tagging a release, create the `v*`-restricted `android-signing` environment, copy the four Android secrets listed above into it, and then delete the old repository-level secrets (do the same with `windows-signing` and `SIGNPATH_API_TOKEN` if optional SignPath signing is ever enabled). Deleting repository-level secrets before populating the environment causes `sign-android` to fall back to an unsigned APK. Leaving them in place defeats environment isolation.
 
 ### 4.3 IzzyOnDroid (Android F-Droid-Compatible Repo) — *Planned*
 
