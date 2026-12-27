@@ -27,7 +27,7 @@ test("manifest.json is valid MV3 for Chrome/Edge/Firefox/Safari and references e
   // Content scripts for zero-click drag-and-drop overlay and customizable shortcuts.
   assert.ok(Array.isArray(manifest.content_scripts) && manifest.content_scripts.length >= 1);
   assert.deepEqual(manifest.content_scripts[0].matches, ["http://*/*", "https://*/*"]);
-  assert.deepEqual(manifest.content_scripts[0].js, ["content.js"]);
+  assert.deepEqual(manifest.content_scripts[0].js, ["lib/theme-tokens.js", "content.js"]);
   assert.equal(manifest.content_scripts[0].run_at, "document_idle");
 
   // MV3 commands: Chrome caps `suggested_key` at 4 entries per extension.

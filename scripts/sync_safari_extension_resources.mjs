@@ -39,6 +39,7 @@ export const DEFAULT_SOURCE_DIR = path.join(REPO_ROOT, 'extensions', 'browser');
 
 export const ROOT_FILES = Object.freeze([
   'popup.html',
+  'tokens.css',
   'popup.css',
   'popup.js',
   'content.js',

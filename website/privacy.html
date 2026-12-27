@@ -13,7 +13,8 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
+  <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"></noscript>
   <script>
     (function () {
       try {
@@ -40,8 +41,18 @@
     <nav class="site-nav" aria-label="Primary navigation">
       <a class="nav-brand" href="./index.html">
         <span class="brand-icon-wrap" aria-hidden="true">
-          <img class="brand-icon-light" src="./assets/suzaku-icon-light-64.png" alt="" width="28" height="28">
-          <img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28">
+          <img
+            class="brand-icon"
+            data-brand-icon
+            data-src-dark="./assets/suzaku-icon-dark-64.png"
+            data-src-light="./assets/suzaku-icon-light-64.png"
+            alt=""
+            width="28"
+            height="28"
+            decoding="async"
+            hidden
+          >
+          <noscript><img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28"></noscript>
         </span>
         <span class="nav-title">Suzaku</span>
         <span class="nav-pill-tag">Privacy</span>
@@ -54,7 +65,7 @@
         <a href="./index.html#downloads">Downloads</a>
         <a href="./plugins.html">Plugins</a>
         <a href="./index.html#contact">Contact</a>
-        <a href="./privacy.html" class="is-active">Privacy</a>
+        <a href="./privacy.html" class="is-active" aria-current="page">Privacy</a>
       </div>
 
       <div class="nav-actions">
@@ -196,8 +207,8 @@
             <h2>5. Open Source Verification &amp; Contact</h2>
             <p>
               Suzaku is open source under <strong>AGPL-3.0-only</strong>, so you can inspect the exact network and storage behavior in source code at any time.
-              For privacy questions, <a href="./index.html#contact" style="text-decoration:underline;">contact the developer</a>.
-              Please <a href="https://github.com/Fredddi43/suzaku/security/advisories/new" style="text-decoration:underline;">report security concerns privately</a> through GitHub.
+              For privacy questions, <a href="./index.html#contact">contact the developer</a>.
+              Please <a href="https://github.com/Fredddi43/suzaku/security/advisories/new">report security concerns privately</a> through GitHub.
             </p>
           </article>
         </div>
@@ -211,8 +222,19 @@
         <div>
           <div class="footer-brand-row">
             <span class="brand-icon-wrap" aria-hidden="true">
-              <img class="brand-icon-light" src="./assets/suzaku-icon-light-64.png" alt="" width="28" height="28">
-              <img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28">
+              <img
+                class="brand-icon"
+                data-brand-icon
+                data-src-dark="./assets/suzaku-icon-dark-64.png"
+                data-src-light="./assets/suzaku-icon-light-64.png"
+                alt=""
+                width="28"
+                height="28"
+                loading="lazy"
+                decoding="async"
+                hidden
+              >
+              <noscript><img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28"></noscript>
             </span>
             <strong>Suzaku</strong>
             <span class="agpl-badge">AGPL-3.0-only Open Source</span>

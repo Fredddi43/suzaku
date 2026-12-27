@@ -16,9 +16,11 @@ import {
 import {
   createHeroMotionController,
   createLazyDemoLoader,
+  initHeroStageSwitcher,
   wireMobileNavDrawer,
 } from '../src/landing.mjs';
 import {
+  applyPageTheme,
   formatStarCount,
   initGitHubStars,
 } from '../src/site-chrome.mjs';
@@ -916,6 +918,62 @@ test('toggle buttons satisfy WCAG 2.5.3 Label-in-Name with non-inverted aria-pre
   assert.ok(demoUi.includes('data-focus-key="viewer-shortcuts" aria-pressed="${state.shortcutsEnabled}" aria-label="Single-key shortcuts"'));
 });
 
+test('nav.hero-platforms links satisfy WCAG 2.5.3 Label-in-Name', () => {
+  const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
+  const heroPlatforms = indexHtml.match(/<nav\b[^>]*class="hero-platforms"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? '';
+  const anchors = [...heroPlatforms.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)];
+  assert.equal(anchors.length, 6, 'nav.hero-platforms should contain 6 platform links');
+
+  const HTML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", nbsp: ' ' };
+  const normalize = (text) =>
+    text
+      .replace(/&(amp|lt|gt|quot|#39|nbsp);/g, (_, name) => HTML_ENTITIES[name])
+      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+
+  const extractVisibleText = (html) => {
+    let text = '';
+    let i = 0;
+    let svgDepth = 0;
+    while (i < html.length) {
+      if (html[i] === '<') {
+        const closeIdx = html.indexOf('>', i + 1);
+        if (closeIdx === -1) break;
+        const tag = html.slice(i + 1, closeIdx).trim().toLowerCase();
+        if (tag.startsWith('svg') && (tag.length === 3 || /[\s/>]/.test(tag[3])) && !tag.endsWith('/')) {
+          svgDepth += 1;
+        } else if (tag === '/svg' && svgDepth > 0) {
+          svgDepth -= 1;
+        }
+        i = closeIdx + 1;
+        continue;
+      }
+      if (svgDepth === 0) {
+        text += html[i];
+      }
+      i += 1;
+    }
+    return text;
+  };
+
+  for (const [, attrs, innerHtml] of anchors) {
+    const ariaLabel = attrs.match(/\baria-label="([^"]*)"/)?.[1];
+    const visibleText = normalize(extractVisibleText(innerHtml));
+    const imgAlt = innerHtml.match(/<img\b[^>]*\balt="([^"]*)"/)?.[1];
+    const labelSource = visibleText || (imgAlt !== undefined ? normalize(imgAlt) : '');
+    assert.ok(labelSource.length > 0, `hero-platforms link must have visible text or non-empty img alt: ${innerHtml}`);
+    if (ariaLabel !== undefined) {
+      const accessibleName = normalize(ariaLabel);
+      assert.ok(
+        accessibleName.includes(labelSource),
+        `WCAG 2.5.3 Label-in-Name violation: aria-label "${ariaLabel}" must contain visible label "${labelSource}"`,
+      );
+    }
+  }
+});
+
 test('mountEl keydown handler does not hijack browser modifier shortcuts (Ctrl/Cmd+0, Ctrl/Cmd++, Alt+ArrowLeft)', () => {
   const fakeMount = {
     dataset: {},
@@ -1228,4 +1286,282 @@ test('mobile overhaul: responsive layout rules, comparison cards, demo mobile dr
     contributeHrefs.has('https://github.com/Fredddi43/suzaku/blob/main/CONTRIBUTING.md'),
     'contribute section must link to CONTRIBUTING.md',
   );
+});
+
+test('prose links are underlined with WCAG AA ember-ink contrast and active nav links distinguish pages from locations', () => {
+  const stylesCss = fs.readFileSync(path.join(WEBSITE_DIR, 'styles.css'), 'utf8');
+  const privacyHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'privacy.html'), 'utf8');
+  const pluginsHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'plugins.html'), 'utf8');
+
+  // 1. .prose-body link rules: persistent underline, --ember-ink color, hover and focus-visible states
+  const proseLinkBlock = stylesCss.match(/\.prose-body\s+a\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+  assert.ok(proseLinkBlock, 'styles.css must define a .prose-body a rule');
+  assert.match(proseLinkBlock, /color:\s*var\(--ember-ink\);/, '.prose-body a must set color: var(--ember-ink)');
+  assert.match(proseLinkBlock, /text-decoration:\s*underline;/, '.prose-body a must set text-decoration: underline');
+  assert.match(proseLinkBlock, /text-underline-offset:\s*0\.2em;/, '.prose-body a must set text-underline-offset: 0.2em');
+  assert.match(proseLinkBlock, /text-decoration-thickness:\s*1px;/, '.prose-body a must set text-decoration-thickness: 1px');
+
+  const proseLinkHoverBlock = stylesCss.match(/\.prose-body\s+a:hover\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+  assert.ok(proseLinkHoverBlock, 'styles.css must define a .prose-body a:hover rule');
+  assert.match(proseLinkHoverBlock, /color:\s*var\(--ink\);/, '.prose-body a:hover must set color: var(--ink)');
+  assert.match(
+    proseLinkHoverBlock,
+    /text-decoration-thickness:\s*2px;/,
+    '.prose-body a:hover must set text-decoration-thickness: 2px',
+  );
+
+  const proseLinkFocusBlock = stylesCss.match(/\.prose-body\s+a:focus-visible\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+  assert.ok(proseLinkFocusBlock, 'styles.css must define a .prose-body a:focus-visible rule');
+  assert.match(
+    proseLinkFocusBlock,
+    /border-radius:\s*2px;/,
+    '.prose-body a:focus-visible must set border-radius: 2px',
+  );
+
+  // Verify --ember-ink on --bg-surface meets WCAG AA (>= 4.5:1) in both dark and light themes
+  const rootVars = extractCssVars(stylesCss, /:root\s*\{([\s\S]*?)\n\}/);
+  const lightVars = extractCssVars(stylesCss, /html\[data-page-theme="light"\]\s*\{([\s\S]*?)\n\}/);
+  for (const [modeName, vars] of [
+    ['dark', rootVars],
+    ['light', lightVars],
+  ]) {
+    const ratio = contrastRatio(parseCssColor(vars['--ember-ink']), parseCssColor(vars['--bg-surface']));
+    assert.ok(
+      ratio >= 4.5,
+      `styles.css (${modeName}) --ember-ink (${vars['--ember-ink']}) on --bg-surface contrast is ${ratio.toFixed(2)}:1 (expected >= 4.5:1)`,
+    );
+  }
+
+  // 2. privacy.html must not rely on inline text-decoration styles
+  assert.equal(
+    /style="[^"]*text-decoration/i.test(privacyHtml),
+    false,
+    'privacy.html must not use inline text-decoration styles',
+  );
+
+  assert.match(privacyHtml, /href="\.\/privacy\.html" class="is-active" aria-current="page"/);
+  assert.match(pluginsHtml, /href="#directory" class="is-active" aria-current="location"/);
+  assert.match(pluginsHtml, /id="mobile-nav-drawer"[\s\S]*?href="#directory" aria-current="location"/);
+});
+
+test('Google Fonts load asynchronously with noscript fallback across all three pages', () => {
+  for (const page of ['index.html', 'plugins.html', 'privacy.html']) {
+    const html = fs.readFileSync(path.join(WEBSITE_DIR, page), 'utf8');
+    assert.ok(
+      html.includes('<link rel="preconnect" href="https://fonts.googleapis.com">'),
+      `${page} missing fonts.googleapis.com preconnect`,
+    );
+    assert.ok(
+      html.includes('<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'),
+      `${page} missing fonts.gstatic.com preconnect`,
+    );
+
+    const withoutNoscript = html.replace(/<noscript>[\s\S]*?<\/noscript>/gi, '');
+    const fontLinks = [...withoutNoscript.matchAll(/<link\b[^>]*fonts\.googleapis\.com\/css2[^>]*>/gi)];
+    assert.equal(fontLinks.length, 1, `${page} must have exactly one non-noscript Google Fonts stylesheet link`);
+    const tag = fontLinks[0][0];
+    assert.match(tag, /\bmedia="print"/, `${page} Google Fonts link must use media="print" to avoid render-blocking`);
+    assert.match(tag, /\bonload="this\.media='all'"/, `${page} Google Fonts link must switch media to all on load`);
+
+    assert.match(
+      html,
+      /<noscript>\s*<link\b[^>]*rel="stylesheet"[^>]*fonts\.googleapis\.com\/css2[^>]*>\s*<\/noscript>/i,
+      `${page} must provide a <noscript> stylesheet fallback for Google Fonts`,
+    );
+  }
+});
+
+test('homepage hero stage fetches only one high-priority active screenshot and defers inactive variants', () => {
+  const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
+  const heroWrap = indexHtml.match(/<div class="hero-stage-img-wrap"[\s\S]*?<button\b[^>]*id="hero-motion-toggle"/)?.[0] ?? '';
+  assert.ok(heroWrap.length > 0, 'hero-stage-img-wrap markup not found');
+
+  const withoutNoscript = heroWrap.replace(/<noscript>[\s\S]*?<\/noscript>/gi, '');
+  const activeImgs = [...withoutNoscript.matchAll(/<img\b[^>]*>/gi)].map((m) => m[0]);
+
+  const highPriorityImgs = activeImgs.filter((tag) => /\bfetchpriority="high"/.test(tag));
+  assert.equal(highPriorityImgs.length, 1, 'hero stage must declare exactly one fetchpriority="high" <img> outside <noscript>');
+
+  const heroActive = highPriorityImgs[0];
+  assert.match(heroActive, /\bclass="hero-shot-active"/, 'single high-priority hero image must use .hero-shot-active');
+  assert.equal(/\bsrc="/.test(heroActive), false, '.hero-shot-active must not hardcode eager src before theme resolution');
+  assert.ok(
+    heroActive.includes('data-src-dark="./assets/screenshots/desktop-studio-dark.webp"'),
+    '.hero-shot-active missing data-src-dark',
+  );
+  assert.ok(
+    heroActive.includes('data-src-light="./assets/screenshots/desktop-studio-light.webp"'),
+    '.hero-shot-active missing data-src-light',
+  );
+  assert.match(heroActive, /\bwidth="1920"/, '.hero-shot-active missing width="1920"');
+  assert.match(heroActive, /\bheight="1200"/, '.hero-shot-active missing height="1200"');
+
+  assert.match(
+    heroWrap,
+    /<noscript>[\s\S]*?<img\b[^>]*src="\.\/assets\/screenshots\/desktop-studio-dark\.webp"[^>]*>[\s\S]*?<\/noscript>/i,
+    'hero stage must include a <noscript> fallback for desktop-studio-dark.webp',
+  );
+
+  // Verify initHeroStageSwitcher swaps src on pill clicks and suzaku:themechange
+  const createEl = (attrs = {}, dataset = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const listeners = new Map();
+    const classes = new Set();
+    return {
+      dataset: { ...dataset },
+      hidden: Boolean(attrs.hidden),
+      textContent: '',
+      classList: {
+        toggle(name, force) {
+          if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        has: (name) => classes.has(name),
+      },
+      getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+      setAttribute: (k, v) => map.set(k, String(v)),
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch: (type, ev = {}) => {
+        for (const fn of listeners.get(type) || []) fn(ev);
+      },
+    };
+  };
+
+  const activeImg = createEl(
+    { hidden: true },
+    {
+      srcDark: './assets/screenshots/desktop-studio-dark.webp',
+      altDark: 'Dark alt',
+      srcLight: './assets/screenshots/desktop-studio-light.webp',
+      altLight: 'Light alt',
+    },
+  );
+  const viewerImg = createEl({ hidden: true });
+  const label = createEl();
+  const wrap = createEl({}, { shotMode: 'auto' });
+  wrap.querySelector = (sel) => {
+    if (sel === '.hero-shot-active') return activeImg;
+    if (sel === '.hero-shot-override') return viewerImg;
+    return null;
+  };
+  const pillAuto = createEl({ 'data-hero-shot': 'auto', 'aria-pressed': 'true' });
+  const pillDark = createEl({ 'data-hero-shot': 'dark', 'aria-pressed': 'false' });
+  const pillLight = createEl({ 'data-hero-shot': 'light', 'aria-pressed': 'false' });
+  const pillViewer = createEl({ 'data-hero-shot': 'viewer', 'aria-pressed': 'false' });
+
+  const winListeners = new Map();
+  const mockWin = {
+    addEventListener: (type, fn) => {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent: (ev) => {
+      for (const fn of winListeners.get(ev.type) || []) fn(ev);
+    },
+  };
+  const mockDoc = {
+    documentElement: { dataset: { pageTheme: 'dark' } },
+    getElementById: (id) => {
+      if (id === 'hero-stage-img-wrap') return wrap;
+      if (id === 'hero-stage-label') return label;
+      return null;
+    },
+    querySelectorAll: (sel) => (sel === '[data-hero-shot]' ? [pillAuto, pillDark, pillLight, pillViewer] : []),
+  };
+
+  initHeroStageSwitcher({ doc: mockDoc, win: mockWin });
+  assert.equal(activeImg.getAttribute('src'), './assets/screenshots/desktop-studio-dark.webp');
+  assert.equal(activeImg.hidden, false);
+  assert.equal(viewerImg.hidden, true);
+
+  // Theme change in auto mode swaps hero image to light
+  mockDoc.documentElement.dataset.pageTheme = 'light';
+  mockWin.dispatchEvent({ type: 'suzaku:themechange', detail: { theme: 'light' } });
+  assert.equal(activeImg.getAttribute('src'), './assets/screenshots/desktop-studio-light.webp');
+  assert.equal(activeImg.getAttribute('alt'), 'Light alt');
+
+  // Clicking Dark Studio pins dark mode even if page theme changes
+  pillDark.dispatch('click');
+  assert.equal(activeImg.getAttribute('src'), './assets/screenshots/desktop-studio-dark.webp');
+  assert.equal(pillDark.getAttribute('aria-pressed'), 'true');
+  mockWin.dispatchEvent({ type: 'suzaku:themechange', detail: { theme: 'light' } });
+  assert.equal(activeImg.getAttribute('src'), './assets/screenshots/desktop-studio-dark.webp');
+
+  // Clicking Lightbox Viewer hides activeImg and reveals lazy viewerImg
+  pillViewer.dispatch('click');
+  assert.equal(activeImg.hidden, true);
+  assert.equal(viewerImg.hidden, false);
+
+  // Returning to Auto Theme resumes tracking active page theme
+  pillAuto.dispatch('click');
+  assert.equal(viewerImg.hidden, true);
+  assert.equal(activeImg.hidden, false);
+  assert.equal(activeImg.getAttribute('src'), './assets/screenshots/desktop-studio-light.webp');
+});
+
+test('brand icons avoid duplicate eager theme fetches and sync on applyPageTheme', () => {
+  for (const page of ['index.html', 'plugins.html', 'privacy.html']) {
+    const html = fs.readFileSync(path.join(WEBSITE_DIR, page), 'utf8');
+    const withoutNoscript = html.replace(/<noscript>[\s\S]*?<\/noscript>/gi, '');
+    const wraps = [...withoutNoscript.matchAll(/<span class="brand-icon-wrap"[\s\S]*?<\/span>/gi)];
+    assert.ok(wraps.length >= 1, `${page} missing .brand-icon-wrap`);
+    for (const [wrapHtml] of wraps) {
+      const imgs = [...wrapHtml.matchAll(/<img\b[^>]*>/gi)];
+      assert.equal(imgs.length, 1, `${page} .brand-icon-wrap must contain only one <img> outside <noscript>`);
+      assert.ok(imgs[0][0].includes('data-brand-icon'), `${page} brand icon must carry data-brand-icon`);
+      assert.equal(/\bsrc="/.test(imgs[0][0]), false, `${page} brand icon must not eagerly hardcode src before theme resolution`);
+    }
+  }
+
+  const brandIconAttrs = new Map();
+  const mockBrandIcon = {
+    dataset: {
+      srcDark: './assets/suzaku-icon-dark-64.png',
+      srcLight: './assets/suzaku-icon-light-64.png',
+    },
+    hidden: true,
+    getAttribute: (k) => brandIconAttrs.get(k) ?? null,
+    setAttribute: (k, v) => brandIconAttrs.set(k, v),
+  };
+  const mockDoc = {
+    documentElement: { dataset: {}, style: {}, classList: { add() {}, remove() {} } },
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel === '[data-brand-icon]' ? [mockBrandIcon] : []),
+  };
+
+  applyPageTheme('dark', { doc: mockDoc, win: null });
+  assert.equal(mockBrandIcon.getAttribute('src'), './assets/suzaku-icon-dark-64.png');
+  assert.equal(mockBrandIcon.hidden, false);
+
+  applyPageTheme('light', { doc: mockDoc, win: null });
+  assert.equal(mockBrandIcon.getAttribute('src'), './assets/suzaku-icon-light-64.png');
+});
+
+test('all 18 below-the-fold install badges use lazy loading, async decoding, and explicit dimensions', () => {
+  const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
+  const downloadsSection = indexHtml.match(/<section id="downloads"[\s\S]*?<\/section>\s*<\/div>|<section id="downloads"[\s\S]*?<section id="contribute"/)?.[0] ?? '';
+  assert.ok(downloadsSection.length > 0, 'downloads section not found');
+  const badgeImgs = [...downloadsSection.matchAll(/<img\b[^>]*src="\.\/assets\/install\/[^"]+\.svg"[^>]*>/gi)].map((m) => m[0]);
+  assert.equal(badgeImgs.length, 18, `expected 18 below-the-fold install badge <img> elements, found ${badgeImgs.length}`);
+
+  for (const tag of badgeImgs) {
+    assert.match(tag, /\bloading="lazy"/, `install badge missing loading="lazy": ${tag}`);
+    assert.match(tag, /\bdecoding="async"/, `install badge missing decoding="async": ${tag}`);
+    assert.match(tag, /\bwidth="(?:164|184)"/, `install badge missing explicit width: ${tag}`);
+    const expectedHeight = tag.includes('download-app-store.svg') ? /\bheight="55"/ : /\bheight="56"/;
+    assert.match(tag, expectedHeight, `install badge missing expected explicit height: ${tag}`);
+  }
+
+  const packageNav = indexHtml.match(/<nav class="package-nav"[\s\S]*?<\/nav>/)?.[0] ?? '';
+  const packageImgs = [...packageNav.matchAll(/<img\b[^>]*>/gi)].map((m) => m[0]);
+  assert.equal(packageImgs.length, 7, 'expected 7 package manager badges in .package-nav');
+  for (const tag of packageImgs) {
+    assert.match(tag, /\bwidth="184"/, `package manager badge missing width="184": ${tag}`);
+    assert.match(tag, /\bheight="56"/, `package manager badge missing height="56": ${tag}`);
+    assert.match(tag, /\bloading="lazy"/, `package manager badge missing loading="lazy": ${tag}`);
+    assert.match(tag, /\bdecoding="async"/, `package manager badge missing decoding="async": ${tag}`);
+  }
 });

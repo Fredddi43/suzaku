@@ -106,7 +106,7 @@ export async function ensureContentScriptInjected(tabId) {
   try {
     await ext.scripting.executeScript({
       target: { tabId },
-      files: ["content.js"],
+      files: ["lib/theme-tokens.js", "content.js"],
     });
     return true;
   } catch {
@@ -129,18 +129,215 @@ export async function sendMessageToTab(tabId, message) {
   }
 }
 
-export async function openShortcutsPage() {
-  if (!ext.tabs || typeof ext.tabs.create !== "function") {
+/**
+ * Sends a runtime message to the extension background worker cleanly across both Promise-only
+ * (`browser.runtime.sendMessage`, Firefox/Safari) and callback-based (`chrome.runtime.sendMessage`,
+ * Chromium) APIs. Always consumes `runtime.lastError` in callback mode and never passes a callback
+ * function to `globalThis.browser.runtime.sendMessage`.
+ */
+export function sendRuntimeMessage(
+  message,
+  runtime = globalThis.browser?.runtime ?? globalThis.chrome?.runtime ?? ext?.runtime,
+) {
+  if (!runtime || typeof runtime.sendMessage !== "function") {
+    return Promise.resolve({ ok: false, error: "Extension runtime is unavailable." });
+  }
+
+  const isBrowserNamespace =
+    typeof globalThis.browser !== "undefined" &&
+    globalThis.browser?.runtime === runtime;
+
+  if (isBrowserNamespace) {
+    return Promise.resolve()
+      .then(() => runtime.sendMessage(message))
+      .then(
+        (reply) => reply || { ok: false, error: "No response from background worker." },
+        (err) => ({ ok: false, error: err?.message || "Message failed." }),
+      );
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    try {
+      const maybePromise = runtime.sendMessage(message, (reply) => {
+        const lastErr = runtime.lastError;
+        if (lastErr && !reply) {
+          finish({ ok: false, error: lastErr.message || "Message failed." });
+          return;
+        }
+        finish(reply || { ok: false, error: "No response from background worker." });
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(
+          (reply) => finish(reply || { ok: false, error: "No response from background worker." }),
+          (err) => finish({ ok: false, error: err?.message || "Message failed." }),
+        );
+      }
+    } catch (err) {
+      finish({ ok: false, error: err?.message || "Extension error." });
+    }
+  });
+}
+
+const WEBEXT_KEY_MAP = Object.freeze({
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  ",": "Comma",
+  ".": "Period",
+});
+
+/**
+ * Converts an internal canonical shortcut string (e.g. `"Meta+Shift+2"`, `"Alt+ArrowUp"`)
+ * into a WebExtension `commands.update` shortcut string (e.g. `"Command+Shift+2"`, `"Alt+Up"`).
+ */
+export function toWebExtCommandShortcut(shortcut, platform = globalThis.navigator?.platform) {
+  if (typeof shortcut !== "string") {
+    return "";
+  }
+  const parts = shortcut
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 2) {
+    return "";
+  }
+  return parts
+    .map((part) => {
+      if (part === "Meta") return "Command";
+      // Firefox maps Ctrl to Command on macOS. MacCtrl preserves the physical Control key.
+      if (part === "Ctrl" && /^Mac/.test(platform)) return "MacCtrl";
+      if (Object.prototype.hasOwnProperty.call(WEBEXT_KEY_MAP, part)) {
+        return WEBEXT_KEY_MAP[part];
+      }
+      return part;
+    })
+    .join("+");
+}
+
+/**
+ * Detects browser-specific extension shortcut capabilities:
+ * - Firefox: supports inline `browser.commands.update` / `browser.commands.reset` (cannot open `about:addons`).
+ * - Safari: requires manual configuration in Safari Settings (cannot open `chrome://` URLs).
+ * - Chromium: opens `chrome://extensions/shortcuts` via `tabs.create`.
+ */
+export function getShortcutCapabilities({
+  commands = globalThis.browser?.commands ?? globalThis.chrome?.commands ?? ext?.commands,
+  tabs = globalThis.browser?.tabs ?? globalThis.chrome?.tabs ?? ext?.tabs,
+  userAgent = typeof navigator !== "undefined" ? navigator.userAgent || "" : "",
+} = {}) {
+  const ua = String(userAgent || "");
+  const canUpdateCommands = Boolean(commands && typeof commands.update === "function");
+  const canResetCommands = Boolean(commands && typeof commands.reset === "function");
+  const isFirefoxUa = /firefox|fxios/i.test(ua);
+  const isChromiumUa = /chrome|chromium|crios|edg|edgios|opr|brave|vivaldi/i.test(ua);
+  const isSafariUa = !isFirefoxUa && !isChromiumUa && (/safari/i.test(ua) || /applewebkit/i.test(ua));
+
+  if (isFirefoxUa || (canUpdateCommands && !isChromiumUa && !isSafariUa)) {
+    return {
+      browser: "firefox",
+      mode: canUpdateCommands ? "inline" : "manual",
+      canOpenShortcutsPage: false,
+      canUpdateCommands,
+      canResetCommands,
+      shortcutsUrl: null,
+    };
+  }
+
+  if (isSafariUa) {
+    return {
+      browser: "safari",
+      mode: "manual",
+      canOpenShortcutsPage: false,
+      canUpdateCommands: false,
+      canResetCommands: false,
+      shortcutsUrl: null,
+    };
+  }
+
+  const canOpenShortcutsPage = Boolean(tabs && typeof tabs.create === "function");
+  return {
+    browser: "chromium",
+    mode: canOpenShortcutsPage ? "page" : "manual",
+    canOpenShortcutsPage,
+    canUpdateCommands: false,
+    canResetCommands: false,
+    shortcutsUrl: canOpenShortcutsPage ? "chrome://extensions/shortcuts" : null,
+  };
+}
+
+export async function openShortcutsPage({
+  commands = globalThis.browser?.commands ?? globalThis.chrome?.commands ?? ext?.commands,
+  tabs = globalThis.browser?.tabs ?? globalThis.chrome?.tabs ?? ext?.tabs,
+  userAgent = typeof navigator !== "undefined" ? navigator.userAgent || "" : "",
+} = {}) {
+  const caps = getShortcutCapabilities({ commands, tabs, userAgent });
+  if (!caps.canOpenShortcutsPage || !caps.shortcutsUrl || !tabs || typeof tabs.create !== "function") {
     return false;
   }
-  const isFirefox =
-    typeof navigator !== "undefined" && /firefox/i.test(navigator.userAgent || "");
-  const url = isFirefox ? "about:addons" : "chrome://extensions/shortcuts";
   try {
-    await ext.tabs.create({ url });
+    await tabs.create({ url: caps.shortcutsUrl });
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Updates a browser-managed keyboard command shortcut (supported natively on Firefox via
+ * `browser.commands.update`).
+ */
+export async function updateBrowserCommand(
+  name,
+  shortcut,
+  {
+    commands = globalThis.browser?.commands ?? globalThis.chrome?.commands ?? ext?.commands,
+  } = {},
+) {
+  if (!commands || typeof commands.update !== "function") {
+    return { ok: false, error: "This browser does not support updating shortcuts inline." };
+  }
+  const commandName = typeof name === "string" ? name.trim() : "";
+  const formatted = toWebExtCommandShortcut(shortcut);
+  if (!commandName || !formatted) {
+    return { ok: false, error: "Invalid command name or shortcut combination." };
+  }
+  try {
+    await commands.update({ name: commandName, shortcut: formatted });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || "Failed to update browser shortcut." };
+  }
+}
+
+/**
+ * Resets a browser-managed keyboard command shortcut to its manifest default (supported on Firefox
+ * via `browser.commands.reset`).
+ */
+export async function resetBrowserCommand(
+  name,
+  {
+    commands = globalThis.browser?.commands ?? globalThis.chrome?.commands ?? ext?.commands,
+  } = {},
+) {
+  if (!commands || typeof commands.reset !== "function") {
+    return { ok: false, error: "This browser does not support resetting shortcuts inline." };
+  }
+  const commandName = typeof name === "string" ? name.trim() : "";
+  if (!commandName) {
+    return { ok: false, error: "Invalid command name." };
+  }
+  try {
+    await commands.reset(commandName);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || "Failed to reset browser shortcut." };
   }
 }
 

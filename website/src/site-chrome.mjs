@@ -66,6 +66,16 @@ export function applyPageTheme(
     metaTheme.setAttribute('content', resolved === 'light' ? '#f7f4ee' : '#0c0b0e');
   }
 
+  doc.querySelectorAll?.('[data-brand-icon]').forEach((img) => {
+    const nextSrc = resolved === 'light' ? img.dataset?.srcLight : img.dataset?.srcDark;
+    if (nextSrc && img.getAttribute?.('src') !== nextSrc) {
+      img.setAttribute('src', nextSrc);
+    }
+    if ('hidden' in img) {
+      img.hidden = false;
+    }
+  });
+
   doc.querySelectorAll?.('[data-theme-toggle]').forEach((btn) => {
     btn.setAttribute('aria-pressed', String(resolved === 'light'));
     btn.setAttribute(

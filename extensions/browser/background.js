@@ -19,6 +19,8 @@ import {
 import { getMessagesForLanguage } from "./lib/i18n.js";
 import { normalizeScannedMedia, parseSrcsetBestUrl } from "./lib/page-scanner.js";
 import {
+  ACTION_TO_COMMAND_NAME,
+  BROWSER_COMMAND_ONLY_ACTIONS,
   COMMAND_NAME_TO_ACTION,
   buildDebugReport,
   flattenFolderTree,
@@ -40,6 +42,7 @@ import {
   ext,
   getActiveTab,
   getBrowserCommands,
+  getShortcutCapabilities,
   hasOriginPermission,
   loadConnectionStatus,
   loadDiagnosticLogs,
@@ -47,11 +50,15 @@ import {
   openShortcutsPage,
   recordDiagnosticLog,
   removeAllContextMenus,
+  resetBrowserCommand,
   saveConnectionStatus,
   saveSettings,
   sendMessageToTab,
   showNotification,
+  updateBrowserCommand,
 } from "./lib/webext.js";
+
+const SCREENSHOT_COMMANDS = BROWSER_COMMAND_ONLY_ACTIONS.map(action => ACTION_TO_COMMAND_NAME[action]);
 
 const MENU_IDS = Object.freeze({
   IMAGE: "suzaku-save-image",
@@ -724,12 +731,55 @@ async function handleRuntimeMessage(message, sender) {
 
     case "suzaku:get-commands": {
       const commands = await getBrowserCommands();
-      return { ok: true, commands };
+      const capabilities = getShortcutCapabilities();
+      return { ok: true, commands, capabilities };
     }
 
     case "suzaku:open-shortcuts": {
+      const capabilities = getShortcutCapabilities();
+      if (!capabilities.canOpenShortcutsPage) {
+        return {
+          ok: false,
+          error:
+            capabilities.browser === "safari"
+              ? "Safari extension shortcuts must be configured in Safari Settings."
+              : "This browser does not allow opening a shortcuts page directly.",
+          capabilities,
+        };
+      }
       const opened = await openShortcutsPage();
-      return { ok: opened };
+      return opened
+        ? { ok: true, capabilities }
+        : { ok: false, error: "Could not open browser shortcuts page.", capabilities };
+    }
+
+    case "suzaku:update-command": {
+      const name = typeof message.name === "string" ? message.name.trim() : "";
+      if (!SCREENSHOT_COMMANDS.includes(name)) {
+        return { ok: false, error: `Unknown command: ${String(message.name || "")}` };
+      }
+      const result = await updateBrowserCommand(name, message.shortcut);
+      const commands = await getBrowserCommands();
+      if (!result.ok) {
+        return { ok: false, error: result.error || "Failed to update shortcut.", commands };
+      }
+      return { ok: true, commands };
+    }
+
+    case "suzaku:reset-commands": {
+      // Bookmark and batch bindings are edited in-page. Preserve their native overrides.
+      let firstError = null;
+      for (const name of SCREENSHOT_COMMANDS) {
+        const res = await resetBrowserCommand(name);
+        if (!res.ok && !firstError) {
+          firstError = res.error || "Failed to reset shortcut.";
+        }
+      }
+      const commands = await getBrowserCommands();
+      if (firstError) {
+        return { ok: false, error: firstError, commands };
+      }
+      return { ok: true, commands };
     }
 
     case "suzaku:get-i18n": {

@@ -1,0 +1,41 @@
+/* Shared WCAG 2.2 Level AA semantic tokens for Suzaku Browser Clipper.
+ * Kept in exact parity with lib/theme-tokens.js (verified by tests/accessibility-tokens.test.mjs).
+ */
+
+:root {
+  --accent-fill: #c94429;
+  --accent-fill-hover: #b03820;
+  --accent-text: #ff856b;
+  --accent-soft: rgba(201, 68, 41, 0.16);
+  --border-control: #81899f;
+  --target-min: 24px;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --accent-fill: #c53e23;
+    --accent-fill-hover: #a9321b;
+    --accent-text: #b8361c;
+    --accent-soft: rgba(197, 62, 35, 0.12);
+    --border-control: #72798b;
+    --target-min: 24px;
+  }
+}
+
+:root[data-theme="light"] {
+  --accent-fill: #c53e23;
+  --accent-fill-hover: #a9321b;
+  --accent-text: #b8361c;
+  --accent-soft: rgba(197, 62, 35, 0.12);
+  --border-control: #72798b;
+  --target-min: 24px;
+}
+
+:root[data-theme="dark"] {
+  --accent-fill: #c94429;
+  --accent-fill-hover: #b03820;
+  --accent-text: #ff856b;
+  --accent-soft: rgba(201, 68, 41, 0.16);
+  --border-control: #81899f;
+  --target-min: 24px;
+}

@@ -391,6 +391,18 @@ export async function initPluginDirectory() {
 
   initSharedSiteChrome();
 
+  function syncCurrentLocation() {
+    const current = window.location.hash === '#submit' ? '#submit' : '#directory';
+    for (const link of document.querySelectorAll(':is(.nav-links, .mobile-nav-drawer) > a:is([href="#directory"], [href="#submit"])')) {
+      const active = link.getAttribute('href') === current;
+      link.classList.toggle('is-active', active);
+      if (active) link.setAttribute('aria-current', 'location');
+      else link.removeAttribute('aria-current');
+    }
+  }
+  syncCurrentLocation();
+  window.addEventListener('hashchange', syncCurrentLocation);
+
   const searchInput = document.getElementById('plugin-search');
   const searchClearBtn = document.getElementById('plugin-search-clear');
   const sortSelect = document.getElementById('plugin-sort');
