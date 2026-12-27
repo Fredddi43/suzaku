@@ -3,7 +3,7 @@
 //! row and control helpers are shared from there.
 
 use phoenix_core::ItemId;
-use rune::{TextEdit, Tx, col, el, icon, row, text, text_input};
+use rune::{Color, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::assets;
 use crate::prefs_ext::{FolderDoubleClick, FolderOpenClick, FolderTreeSort, ItemDoubleClick};
@@ -13,7 +13,10 @@ use crate::settings::{
 };
 use crate::state::{DesktopState, ViewerWheelMode};
 use crate::theme as ui;
-use crate::theme::{PhoenixTheme, TYPE_META, TYPE_MICRO, TYPE_MICRO_SEMIBOLD, TYPE_SUBHEAD, rgba};
+use crate::theme::{
+    PhoenixTheme, TYPE_META, TYPE_MICRO, TYPE_MICRO_CONTROL, TYPE_MICRO_SEMIBOLD, TYPE_SUBHEAD,
+    rgba,
+};
 
 pub(crate) fn divider(theme: &PhoenixTheme) -> rune::El {
     el().w_full().h(1.0).fill(theme.border)
@@ -690,6 +693,100 @@ pub fn auto_import_tab(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
             crate::auto_import::WatchStatus::Failed(reason) => Some(reason),
             _ => None,
         };
+        let confirming = state.auto_import.confirm_remove.as_deref() == Some(folder.path.as_str());
+        let folder_path = folder.path.clone();
+        let controls = if confirming {
+            let confirm_path = folder_path.clone();
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    row()
+                        .key(format!("set-watch-remove-cancel-{index}"))
+                        .h(26.0)
+                        .px(8.0)
+                        .center()
+                        .radius(ui::RADIUS_SMALL)
+                        .role("button")
+                        .label(format!("Cancel removing {}", folder.path))
+                        .focusable(true)
+                        .press_scale(0.96)
+                        .fill(theme.ctl)
+                        .hover_fill(theme.ctl_strong)
+                        .border(1.0, theme.border)
+                        .on_press(|s: &mut DesktopState| {
+                            s.auto_import.confirm_remove = None;
+                        })
+                        .child(
+                            text("Cancel")
+                                .font(TYPE_MICRO_CONTROL)
+                                .color(theme.text_secondary),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(format!("set-watch-remove-confirm-{index}"))
+                        .h(26.0)
+                        .px(9.0)
+                        .center()
+                        .radius(ui::RADIUS_SMALL)
+                        .role("button")
+                        .label(format!("Confirm removing {}", folder.path))
+                        .focusable(true)
+                        .press_scale(0.96)
+                        .fill(theme.destructive)
+                        .hover_brightness(1.08)
+                        .on_press(move |s: &mut DesktopState| {
+                            if let Some(pos) = s
+                                .prefs
+                                .auto_import
+                                .folders
+                                .iter()
+                                .position(|f| f.path == confirm_path)
+                            {
+                                s.remove_watched_folder(pos);
+                            } else {
+                                s.auto_import.confirm_remove = None;
+                            }
+                        })
+                        .child(text("Remove").font(TYPE_MICRO_SEMIBOLD).color(Color::WHITE)),
+                )
+        } else {
+            let ask_path = folder_path.clone();
+            row()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    small_button(
+                        format!("watch-rules-{index}"),
+                        "Rules",
+                        &assets::FOLDER_SIMPLE,
+                        theme,
+                    )
+                    .on_press(move |s: &mut DesktopState| s.edit_watch(index, false)),
+                )
+                .child(toggle_switch(
+                    format!("set-watch-toggle-{index}"),
+                    format!("Watch {}", folder.path),
+                    folder.enabled,
+                    theme,
+                    move |s: &mut DesktopState| s.toggle_watched_folder(index),
+                ))
+                .child(
+                    el().key(format!("set-watch-remove-{index}"))
+                        .size(26.0, 26.0)
+                        .radius(ui::RADIUS_SMALL)
+                        .center()
+                        .role("button")
+                        .label(format!("Stop watching {}", folder.path))
+                        .focusable(true)
+                        .hover_fill(theme.hover)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.auto_import.confirm_remove = Some(ask_path.clone());
+                        })
+                        .child(icon(&assets::X_MARK, 12.0).color(theme.text_secondary)),
+                )
+        };
         list = list.child(divider(theme)).child(
             row()
                 .key(format!("set-watch-row-{index}"))
@@ -719,36 +816,11 @@ pub fn auto_import_tab(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                                 .wrap()
                         })),
                 )
-                .child(
-                    small_button(
-                        format!("watch-rules-{index}"),
-                        "Rules",
-                        &assets::FOLDER_SIMPLE,
-                        theme,
-                    )
-                    .on_press(move |s: &mut DesktopState| s.edit_watch(index, false)),
-                )
-                .child(toggle_switch(
-                    format!("set-watch-toggle-{index}"),
-                    format!("Watch {}", folder.path),
-                    folder.enabled,
-                    theme,
-                    move |s: &mut DesktopState| s.toggle_watched_folder(index),
-                ))
-                .child(
-                    el().key(format!("set-watch-remove-{index}"))
-                        .size(26.0, 26.0)
-                        .radius(ui::RADIUS_SMALL)
-                        .center()
-                        .role("button")
-                        .label(format!("Stop watching {}", folder.path))
-                        .focusable(true)
-                        .hover_fill(theme.hover)
-                        .on_press(move |s: &mut DesktopState| s.remove_watched_folder(index))
-                        .child(icon(&assets::X_MARK, 12.0).color(theme.text_secondary)),
-                ),
+                .child(controls),
         );
-        if state.auto_import.editor.path.as_deref() == Some(folder.path.as_str()) {
+        if !state.auto_import.editor.enable
+            && state.auto_import.editor.path.as_deref() == Some(folder.path.as_str())
+        {
             list = list.child(watch_editor(state, theme));
         } else if let Some(rules) = &folder.rules {
             let destination = rules
@@ -773,6 +845,43 @@ pub fn auto_import_tab(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                     .wrap(),
             );
         }
+    }
+    if state.auto_import.editor.enable
+        && let Some(pending_path) = state.auto_import.editor.path.as_deref()
+    {
+        list = list
+            .child(divider(theme))
+            .child(
+                row()
+                    .key("set-watch-pending")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(icon(&assets::FOLDER_DOWNLOAD, ui::ICON_ROW).color(theme.text_secondary))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text(pending_path.to_owned())
+                                    .font(crate::theme::TYPE_BODY_MEDIUM)
+                                    .color(theme.text_primary)
+                                    .w_full()
+                                    .wrap(),
+                            )
+                            .child(
+                                text("New watch · not saved yet")
+                                    .font(TYPE_MICRO)
+                                    .color(theme.text_tertiary)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    ),
+            )
+            .child(watch_editor(state, theme));
     }
     list = list.child(divider(theme)).child(row().child(
         small_button("set-watch-add", "Add Folder…", &assets::PLUS, theme).on_press_tx(
@@ -806,7 +915,7 @@ pub fn auto_import_tab(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
         .key("settings-auto-import-how")
         .child(card_title("Import rules", theme))
         .child(
-            text("New watches start paused and belong to the current library. Save and enable to start importing. Without a destination, files go to Unsorted unless you mirror subfolders.")
+            text("New watches belong to the current library and are saved when you click Save and enable. Without a destination, files go to Unsorted unless you mirror subfolders.")
                 .font(TYPE_META)
                 .color(theme.text_tertiary)
                 .w_full()

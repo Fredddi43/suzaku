@@ -982,6 +982,7 @@ fn start_watch(
 #[derive(Clone, Default)]
 pub struct AutoImportRuntime {
     pub(crate) editor: rules::WatchEditor,
+    pub(crate) confirm_remove: Option<String>,
     pub(crate) active: Option<WatchBatch>,
     next_watch: usize,
     /// The import now running was started by a watched folder (picks the toast category).
@@ -1141,21 +1142,25 @@ impl DesktopState {
         self.create_watch(path, true)
     }
 
-    /// A new watch is saved paused until the user has had a chance to pick its rules.
+    /// Stages a new watch in the rule editor without persisting it until the user saves.
     pub(crate) fn configure_new_watch(&mut self, path: &Path) {
         if self.live_library.is_none() {
             self.status_toast = Some("Open a library before adding a watch.".into());
             return;
         }
-        if self.create_watch(path, false) {
-            self.edit_watch(self.prefs.auto_import.folders.len() - 1, true);
+        let Some(text) = self.validate_new_watch(path) else {
+            return;
+        };
+        let path_str = text.to_owned();
+        if let Some(lib) = self.live_library.as_ref() {
+            self.auto_import.editor = rules::WatchEditor::new_watch(path_str, lib);
         }
     }
 
-    fn create_watch(&mut self, path: &Path, enabled: bool) -> bool {
+    fn validate_new_watch<'a>(&mut self, path: &'a Path) -> Option<&'a str> {
         let Some(text) = path.to_str() else {
             self.status_toast = Some("Choose a folder with a readable path.".into());
-            return false;
+            return None;
         };
         if self
             .prefs
@@ -1165,13 +1170,21 @@ impl DesktopState {
             .any(|f| paths_overlap(Path::new(&f.path), path))
         {
             self.status_toast = Some("That folder overlaps an existing watch".to_string());
-            return false;
+            return None;
         }
         if let Some(reason) = self.watch_refusal(path) {
             self.status_toast_filter = None;
             self.status_toast = Some(reason.to_string());
-            return false;
+            return None;
         }
+        Some(text)
+    }
+
+    #[cfg(test)]
+    fn create_watch(&mut self, path: &Path, enabled: bool) -> bool {
+        let Some(text) = self.validate_new_watch(path) else {
+            return false;
+        };
         self.prefs.auto_import.folders.push(WatchedFolder {
             path: text.into(),
             enabled,
@@ -1196,9 +1209,14 @@ impl DesktopState {
 
     pub fn remove_watched_folder(&mut self, index: usize) {
         if index < self.prefs.auto_import.folders.len() {
-            self.auto_import
-                .cancel_watch(&self.prefs.auto_import.folders[index].path);
-            self.auto_import.editor = Default::default();
+            let path = self.prefs.auto_import.folders[index].path.clone();
+            self.auto_import.cancel_watch(&path);
+            if self.auto_import.editor.path.as_deref() == Some(path.as_str()) {
+                self.auto_import.editor = Default::default();
+            }
+            if self.auto_import.confirm_remove.as_deref() == Some(path.as_str()) {
+                self.auto_import.confirm_remove = None;
+            }
             self.prefs.auto_import.folders.remove(index);
             self.save_prefs();
         }
@@ -1207,7 +1225,6 @@ impl DesktopState {
     pub fn toggle_watched_folder(&mut self, index: usize) {
         if let Some(f) = self.prefs.auto_import.folders.get_mut(index) {
             self.auto_import.cancel_watch(&f.path);
-            self.auto_import.editor = Default::default();
             f.enabled = !f.enabled;
             self.save_prefs();
         }
@@ -2592,5 +2609,145 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&inbox);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn toggling_or_removing_another_watch_preserves_watch_editor_edits() {
+        let root_a = temp("preserve-a");
+        let root_b = temp("preserve-b");
+        let lib = crate::state::test_adopted_eagle_library("preserve-editor");
+        let data_dir = lib.db_path.parent().unwrap().to_path_buf();
+        let mut s = DesktopState {
+            live_library: Some(lib),
+            ..Default::default()
+        };
+        assert!(s.add_watched_folder(&root_a));
+        assert!(s.add_watched_folder(&root_b));
+        let path_a = root_a.to_str().unwrap().to_owned();
+        let path_b = root_b.to_str().unwrap().to_owned();
+
+        s.edit_watch(0, false);
+        s.auto_import.editor.tags = rune::TextEdit::new("DraftTag");
+        s.auto_import.editor.mirror = true;
+
+        // Toggling another watch preserves the active editor draft.
+        s.toggle_watched_folder(1);
+        assert_eq!(s.auto_import.editor.path.as_deref(), Some(path_a.as_str()));
+        assert_eq!(s.auto_import.editor.tags.text, "DraftTag");
+        assert!(s.auto_import.editor.mirror);
+
+        // Toggling the edited watch itself also preserves the active editor draft.
+        s.toggle_watched_folder(0);
+        assert_eq!(s.auto_import.editor.path.as_deref(), Some(path_a.as_str()));
+        assert_eq!(s.auto_import.editor.tags.text, "DraftTag");
+        assert!(s.auto_import.editor.mirror);
+
+        // Removing another watch clears its confirmation state and preserves the editor draft.
+        s.auto_import.confirm_remove = Some(path_b);
+        s.remove_watched_folder(1);
+        assert!(s.auto_import.confirm_remove.is_none());
+        assert_eq!(s.prefs.auto_import.folders.len(), 1);
+        assert_eq!(s.auto_import.editor.path.as_deref(), Some(path_a.as_str()));
+        assert_eq!(s.auto_import.editor.tags.text, "DraftTag");
+        assert!(s.auto_import.editor.mirror);
+
+        // Removing the watch currently being edited clears the editor.
+        s.auto_import.confirm_remove = Some(path_a);
+        s.remove_watched_folder(0);
+        assert!(s.auto_import.confirm_remove.is_none());
+        assert!(s.auto_import.editor.path.is_none());
+        assert!(s.prefs.auto_import.folders.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root_a);
+        let _ = std::fs::remove_dir_all(&root_b);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn staging_a_new_watch_does_not_persist_until_saved_and_discards_cleanly() {
+        let root = temp("staged-new-watch");
+        let lib = crate::state::test_adopted_eagle_library("staged-new-watch");
+        let data_dir = lib.db_path.parent().unwrap().to_path_buf();
+        let mut s = DesktopState {
+            live_library: Some(lib),
+            ..Default::default()
+        };
+        let root_str = root.to_str().unwrap().to_owned();
+
+        // Staging a new watch populates the editor without adding a paused folder to preferences.
+        s.configure_new_watch(&root);
+        assert!(s.prefs.auto_import.folders.is_empty());
+        assert!(s.auto_import.editor.enable);
+        assert_eq!(
+            s.auto_import.editor.path.as_deref(),
+            Some(root_str.as_str())
+        );
+
+        // Canceling the editor leaves no orphan paused watch.
+        s.auto_import.editor = Default::default();
+        assert!(s.prefs.auto_import.folders.is_empty());
+
+        // Closing Settings discards both the staged watch and any pending removal confirmation.
+        s.configure_new_watch(&root);
+        s.auto_import.confirm_remove = Some("/tmp/stale".into());
+        s.close_settings();
+        assert!(s.prefs.auto_import.folders.is_empty());
+        assert!(s.auto_import.editor.path.is_none());
+        assert!(s.auto_import.confirm_remove.is_none());
+
+        // Saving a staged watch persists and enables it with the chosen rules.
+        s.configure_new_watch(&root);
+        s.auto_import.editor.tags = rune::TextEdit::new("Inbox, Scans");
+        s.auto_import.editor.mirror = true;
+        s.save_watch();
+        assert!(s.auto_import.editor.path.is_none());
+        assert!(s.auto_import.editor.error.is_none());
+        assert_eq!(s.prefs.auto_import.folders.len(), 1);
+        let saved = &s.prefs.auto_import.folders[0];
+        assert_eq!(saved.path, root_str);
+        assert!(saved.enabled);
+        let rules = saved.rules.as_ref().unwrap();
+        assert_eq!(rules.tags, ["Inbox", "Scans"]);
+        assert!(rules.mirror);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn saving_a_staged_watch_rejects_library_change_or_overlap_without_adding() {
+        let root = temp("staged-invalid");
+        let nested = root.join("Nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let lib = crate::state::test_adopted_eagle_library("staged-invalid-a");
+        let other_lib = crate::state::test_adopted_eagle_library("staged-invalid-b");
+        let data_dir_a = lib.db_path.parent().unwrap().to_path_buf();
+        let data_dir_b = other_lib.db_path.parent().unwrap().to_path_buf();
+        let mut s = DesktopState {
+            live_library: Some(lib.clone()),
+            ..Default::default()
+        };
+
+        // Library change before save keeps the error in editor.error and adds nothing.
+        s.configure_new_watch(&root);
+        s.live_library = Some(other_lib);
+        s.save_watch();
+        assert!(s.auto_import.editor.error.is_some());
+        assert!(s.prefs.auto_import.folders.is_empty());
+
+        // Overlapping watch added before save keeps the error in editor.error and adds nothing.
+        s.live_library = Some(lib);
+        assert!(s.add_watched_folder(&nested));
+        s.save_watch();
+        assert!(s.auto_import.editor.error.is_some());
+        assert_eq!(s.prefs.auto_import.folders.len(), 1);
+        assert_eq!(
+            s.prefs.auto_import.folders[0].path,
+            nested.to_str().unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(data_dir_a);
+        let _ = std::fs::remove_dir_all(data_dir_b);
     }
 }

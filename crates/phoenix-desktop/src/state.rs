@@ -8796,6 +8796,7 @@ impl DesktopState {
 
     pub fn close_settings(&mut self) {
         self.auto_import.editor = Default::default();
+        self.auto_import.confirm_remove = None;
         self.capturing_shortcut = None;
         self.paired_device_confirm_revoke = None;
         self.pairing_modal_open = false;
