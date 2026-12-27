@@ -138,8 +138,6 @@
       --border: rgba(255, 255, 255, 0.13);
       --text: #f3f5fa;
       --muted: #a1a8bc;
-      --accent: #e05a3f;
-      --accent-soft: rgba(224, 90, 63, 0.20);
       --ok: #38c172;
       --warn: #f2b749;
       --err: #ef5350;
@@ -155,12 +153,14 @@
       --border: rgba(20, 26, 40, 0.12);
       --text: #191d26;
       --muted: #5d6475;
-      --accent: #d3482d;
-      --accent-soft: rgba(211, 72, 45, 0.14);
       --ok: #1f9d55;
       --warn: #c78512;
       --err: #d12c29;
       --shadow: 0 18px 50px rgba(15, 20, 35, 0.22);
+    }
+    .sz-root :is(button, input, select, textarea):focus-visible {
+      outline: 2px solid var(--accent-text);
+      outline-offset: 1px;
     }
 
     .sz-drag-backdrop {
@@ -212,7 +212,7 @@
     }
     .sz-drop-pane.over .sz-drop-well,
     .sz-drop-well.over {
-      border-color: var(--accent);
+      border-color: var(--accent-fill);
       background: var(--accent-soft);
       transform: scale(0.99);
     }
@@ -255,13 +255,12 @@
       width: 100%;
       padding: 6px 9px;
       border-radius: 7px;
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-control);
       background: var(--surface-alt);
       color: var(--text);
       font-size: 12.5px;
-      outline: none;
     }
-    .sz-input:focus { border-color: var(--accent); }
+    .sz-input:focus { border-color: var(--accent-text); }
     .sz-folder-list {
       flex: 1;
       overflow-y: auto;
@@ -285,7 +284,7 @@
     .sz-folder-row:hover,
     .sz-folder-row.over {
       background: var(--accent-soft);
-      border-color: var(--accent);
+      border-color: var(--accent-text);
     }
     .sz-folder-name {
       white-space: nowrap;
@@ -310,9 +309,9 @@
       width: 100%;
       padding: 6px 10px;
       border-radius: 8px;
-      border: 1px dashed var(--border);
+      border: 1px dashed var(--border-control);
       background: transparent;
-      color: var(--accent);
+      color: var(--accent-text);
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
@@ -320,7 +319,7 @@
     }
     .sz-create-trigger:hover {
       background: var(--accent-soft);
-      border-color: var(--accent);
+      border-color: var(--accent-text);
     }
     .sz-inline-create { display: flex; gap: 6px; }
 
@@ -355,7 +354,7 @@
       transition: border-color 110ms ease, background 110ms ease;
     }
     .sz-dock-main.over {
-      border-color: var(--accent);
+      border-color: var(--accent-fill);
       background: var(--accent-soft);
     }
     .sz-dock-pills {
@@ -369,7 +368,7 @@
     .sz-dock-pill {
       padding: 7px 12px;
       border-radius: 999px;
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-control);
       background: var(--surface);
       color: var(--text);
       font-size: 12px;
@@ -380,7 +379,7 @@
     .sz-dock-pill:hover,
     .sz-dock-pill.over {
       background: var(--accent-soft);
-      border-color: var(--accent);
+      border-color: var(--accent-text);
     }
 
     .sz-modal-backdrop {
@@ -457,6 +456,11 @@
     .sz-row { display: flex; align-items: center; gap: 6px; }
     .sz-stars { display: flex; align-items: center; gap: 4px; }
     .sz-star {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: var(--target-min);
+      min-height: var(--target-min);
       background: none;
       border: none;
       padding: 2px 3px;
@@ -472,33 +476,37 @@
       resize: vertical;
       padding: 7px 9px;
       border-radius: 7px;
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-control);
       background: var(--surface-alt);
       color: var(--text);
       font-size: 12.5px;
-      outline: none;
     }
-    .sz-textarea:focus { border-color: var(--accent); }
+    .sz-textarea:focus { border-color: var(--accent-text); }
     .sz-btn {
       padding: 7px 13px;
       border-radius: 7px;
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-control);
       background: var(--surface-alt);
       color: var(--text);
       font-size: 12.5px;
       font-weight: 500;
       cursor: pointer;
     }
-    .sz-btn:hover:not(:disabled) { border-color: var(--accent); }
+    .sz-btn:hover:not(:disabled) { border-color: var(--accent-text); }
     .sz-btn:disabled { opacity: 0.5; cursor: not-allowed; }
     .sz-btn-primary {
-      background: var(--accent);
+      background: var(--accent-fill);
       border-color: transparent;
       color: #fff;
       font-weight: 600;
     }
-    .sz-btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+    .sz-btn-primary:hover:not(:disabled) { background: var(--accent-fill-hover); }
     .sz-btn-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: var(--target-min);
+      min-height: var(--target-min);
       background: transparent;
       border: none;
       color: var(--muted);
@@ -527,14 +535,14 @@
     .sz-batch-card {
       position: relative;
       border-radius: 8px;
-      border: 1.5px solid var(--border);
+      border: 1.5px solid var(--border-control);
       background: var(--surface-alt);
       overflow: hidden;
       cursor: pointer;
       display: flex;
       flex-direction: column;
     }
-    .sz-batch-card.selected { border-color: var(--accent); }
+    .sz-batch-card.selected { border-color: var(--accent-fill); }
     .sz-batch-thumb-wrap {
       position: relative;
       width: 100%;
@@ -561,7 +569,7 @@
       position: absolute;
       top: 5px;
       left: 5px;
-      accent-color: var(--accent);
+      accent-color: var(--accent-fill);
     }
     .sz-batch-meta {
       padding: 5px 6px;
@@ -572,17 +580,22 @@
       text-overflow: ellipsis;
     }
     .sz-chip {
-      padding: 4px 9px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: var(--target-min);
+      min-height: var(--target-min);
+      padding: 3px 9px;
       border-radius: 999px;
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-control);
       background: var(--surface-alt);
       color: var(--muted);
       font-size: 11.5px;
       cursor: pointer;
     }
     .sz-chip.active {
-      background: var(--accent);
-      border-color: var(--accent);
+      background: var(--accent-fill);
+      border-color: var(--accent-fill);
       color: #fff;
     }
 
@@ -610,8 +623,8 @@
     }
     .sz-area-box {
       position: fixed;
-      border: 2px solid #e05a3f;
-      background: rgba(224, 90, 63, 0.08);
+      border: 2px solid var(--accent-fill);
+      background: rgba(201, 68, 41, 0.08);
       box-shadow: 0 0 0 99999px rgba(0, 0, 0, 0.42);
       pointer-events: none;
     }
@@ -682,7 +695,8 @@
     shadowRoot = hostEl.attachShadow({ mode: "closed" });
 
     const style = document.createElement("style");
-    style.textContent = SHADOW_CSS;
+    const tokenCss = globalThis.SUZAKU_THEME_TOKENS?.shadowCss || "";
+    style.textContent = `${tokenCss}\n${SHADOW_CSS}`;
     shadowRoot.appendChild(style);
 
     const root = document.createElement("div");

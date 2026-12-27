@@ -106,7 +106,7 @@ export async function ensureContentScriptInjected(tabId) {
   try {
     await ext.scripting.executeScript({
       target: { tabId },
-      files: ["content.js"],
+      files: ["lib/theme-tokens.js", "content.js"],
     });
     return true;
   } catch {

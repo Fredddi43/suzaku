@@ -32,7 +32,7 @@ function copySourceTree(destDir) {
   fs.mkdirSync(path.join(destDir, 'lib'), { recursive: true });
   fs.mkdirSync(path.join(destDir, 'icons'), { recursive: true });
   fs.copyFileSync(path.join(DEFAULT_SOURCE_DIR, 'manifest.json'), path.join(destDir, 'manifest.json'));
-  for (const f of ['popup.html', 'popup.css', 'popup.js', 'content.js', 'background.js']) {
+  for (const f of ['popup.html', 'tokens.css', 'popup.css', 'popup.js', 'content.js', 'background.js']) {
     fs.copyFileSync(path.join(DEFAULT_SOURCE_DIR, f), path.join(destDir, f));
   }
   for (const sub of ['lib', 'icons']) {
@@ -99,11 +99,13 @@ test('syncSafariExtensionResources packages clean Safari MV3 files and preserves
     for (const expected of [
       'manifest.json',
       'popup.html',
+      'tokens.css',
       'popup.css',
       'popup.js',
       'content.js',
       'background.js',
       'lib/client.js',
+      'lib/theme-tokens.js',
       'lib/webext.js',
       'lib/suzaku-core.js',
       'icons/icon-16.png',
