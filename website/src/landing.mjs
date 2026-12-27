@@ -31,7 +31,7 @@ export function suggestedDownload({ platform = '', userAgent = '', maxTouchPoint
     return ['android', 'Android', 'Android 8.0+ · ARM64 APK'];
   }
   if (/Windows|Win32|Win64/i.test(device)) {
-    return ['windows', 'Windows', 'Unsigned x64 MSI · Windows may show “Unknown publisher”'];
+    return ['windows', 'Windows', 'x64 MSI · Install for everyone or just you'];
   }
   if (/Macintosh|MacIntel|Mac OS X/i.test(device)) {
     return ['macos', 'macOS', 'Apple Silicon · macOS 13+ · DMG'];
@@ -55,10 +55,11 @@ export function initDownload(doc, device) {
   }
   // The App Store has its own release cycle. Keep the GitHub version off this button.
   if (key === 'ios') {
-    const listing = doc.getElementById('app-store-download');
+    const listing = doc.getElementById('hero-app-store');
     if (!listing) return;
-    button.href = listing.href;
-    button.querySelector('[data-download-label]').textContent = 'View on the App Store';
+    // Promote the official badge without duplicating it in the platform row.
+    listing.setAttribute('aria-describedby', 'download-detail');
+    button.replaceWith(listing);
     doc.getElementById('download-detail').textContent = requirements;
     doc.querySelector('[data-all-downloads]').hidden = false;
     return;
