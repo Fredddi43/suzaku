@@ -929,13 +929,34 @@ test('nav.hero-platforms links satisfy WCAG 2.5.3 Label-in-Name', () => {
       .trim()
       .toLowerCase();
 
+  const extractVisibleText = (html) => {
+    let text = '';
+    let i = 0;
+    let svgDepth = 0;
+    while (i < html.length) {
+      if (html[i] === '<') {
+        const closeIdx = html.indexOf('>', i + 1);
+        if (closeIdx === -1) break;
+        const tag = html.slice(i + 1, closeIdx).trim().toLowerCase();
+        if (tag.startsWith('svg') && (tag.length === 3 || /[\s/>]/.test(tag[3])) && !tag.endsWith('/')) {
+          svgDepth += 1;
+        } else if (tag === '/svg' && svgDepth > 0) {
+          svgDepth -= 1;
+        }
+        i = closeIdx + 1;
+        continue;
+      }
+      if (svgDepth === 0) {
+        text += html[i];
+      }
+      i += 1;
+    }
+    return text;
+  };
+
   for (const [, attrs, innerHtml] of anchors) {
     const ariaLabel = attrs.match(/\baria-label="([^"]*)"/)?.[1];
-    const visibleText = normalize(
-      innerHtml
-        .replace(/<svg\b[\s\S]*?<\/svg>/g, '')
-        .replace(/<[^>]+>/g, ''),
-    );
+    const visibleText = normalize(extractVisibleText(innerHtml));
     assert.ok(visibleText.length > 0, `hero-platforms link must have visible text: ${innerHtml}`);
     if (ariaLabel !== undefined) {
       const accessibleName = normalize(ariaLabel);
