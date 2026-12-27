@@ -12,19 +12,23 @@ Zero-dependency Manifest V3 WebExtension for capturing images, videos, screensho
   - **Popup mode (default):** Centered translucent two-pane card with a dashed drop zone + scrollable quick-drop folder list (filterable, recent/default prioritized) + **`+ Create or select folder`** (creates new folders via `POST /api/folder/create`).
   - **Bottom mode:** Compact horizontal drop dock anchored across the bottom of the viewport with quick folder pills + `+ Folder`.
   - **Disabled mode:** Turns off the drag overlay completely.
+- **Alt+Right-Click Quick Save** (Option+Right-Click on macOS):
+  - Hold `Alt` and right-click any webpage image, video, or media link to save it in one step — even when covered by transparent overlays (via `elementsFromPoint` hit-testing).
+  - Honors **Ask where to save** and **Download through the browser**, and falls back to the native browser context menu on non-media targets, editable fields, or modifier chords.
 - **Action-First Toolbar Popup & Keyboard Shortcuts**:
   - **Save URL** (`Alt+0`) — saves the active page as a `.url` bookmark with a visible-tab thumbnail.
   - **Batch Save** (`Alt+1`) — scans all images & videos on the active tab with thumbnails, dimensions, type/size filters, select all/none, folder + inline `+ New` folder + tags picker, and chunked saving with per-item result badges.
-  - **Capture Area** (`Alt+2`) — interactive crosshair drag-to-select overlay with live pixel dimensions (`Esc` to cancel), Retina 2x support, and PNG/JPEG encoding.
+  - **Capture Area** (`Alt+2`) — drag to capture immediately, or choose two corners in Two-click mode and press Capture. Arrow keys move the selection, Shift+Arrow keys resize it, and Esc cancels.
   - **Capture Visible** (`Alt+3`) — captures the visible viewport honoring Retina 2x and PNG/JPEG settings.
   - **Capture Page** (`Alt+4`) — full-page scroll-and-stitch capture with configurable scroll delay, automatic fixed/sticky header hiding on subsequent frames, safe max-height cap, and scroll-position restoration.
 - **Eagle-Class Collect & Screenshot Preferences**:
   - **Theme:** Light / Dark / System (live preview cards updating popup & in-page overlays).
   - **Language:** Browser Language, English, 日本語, 中文, Deutsch.
+  - **Alt+Right-Click quick save:** toggles one-step `Alt+Right-Click` (Option+Right-Click on macOS) saving on images and videos (enabled by default).
   - **Ask where to save when saving images:** opens an in-page modal to pick/create a folder, add tags, set a 1–5 star rating, and add a note before saving.
   - **Download through the browser:** fetches image bytes directly inside the active tab with browser credentials (`credentials: "include"` + canvas fallback) and uploads a `data:` URL so login-gated sites save reliably.
   - **Screenshot Format** (`PNG` / `JPEG`), **Retina 2x** toggle, and **Scroll delay** (`0.1s`–`5.0s`).
-  - **Shortcuts:** `Save Bookmark` (`Alt+0`) and `Batch Save` (`Alt+1`) can be customized in Preferences; screenshot shortcuts (`Capture Area`, `Capture Visible`, `Capture Page`) display live browser bindings and open Browser Shortcuts so MV3 `activeTab` capture permissions are granted automatically.
+  - **Shortcuts:** `Save Bookmark` (`Alt+0`) and `Batch Save` (`Alt+1`) can be customized in Preferences; screenshot shortcuts use native browser commands for MV3 `activeTab`. Edit them in Preferences on Firefox or open Browser Shortcuts on Chromium. Safari shows manual setup guidance.
   - **Download Debug Report:** exports a strictly sanitized JSON diagnostic bundle (never includes bearer tokens or `Authorization` headers).
 - **Right-Click Context Menus**:
   - **Save Image to Suzaku**, **Save Video to Suzaku**, and **Save Page Bookmark to Suzaku** — honoring **Download through the browser** and **Ask where to save**.

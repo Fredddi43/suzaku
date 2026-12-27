@@ -147,6 +147,28 @@ test('only a published package can replace the all-platform fallback', () => {
   assert.match(detail.textContent, /Apple Silicon.*Notarized DMG/);
 });
 
+test('a missing mobile card does not break the chooser or the official iPhone badge', () => {
+  const primary = { href: '#downloads', replaceWith(item) { this.replacement = item; } };
+  const all = { hidden: true };
+  const nodes = { 'hero-download': primary, 'download-detail': {} };
+  const doc = {
+    getElementById: id => nodes[id],
+    querySelector: selector => selector === '[data-all-downloads]' ? all : null,
+  };
+  const phone = { userAgent: 'iPhone' };
+  initDownload(doc, phone);
+  initDownload(doc, { userAgent: 'Android' });
+  assert.equal(primary.href, '#downloads');
+  assert.equal(primary.replacement, undefined);
+  assert.ok(all.hidden);
+
+  const badge = { setAttribute() {} };
+  nodes['hero-app-store'] = badge;
+  initDownload(doc, phone);
+  assert.equal(primary.replacement, badge);
+  assert.ok(!all.hidden);
+});
+
 test('the Edge install links open the same published Clipper listing', () => {
   const listing = 'https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid';
   assert.ok(html.includes('href="' + listing + '"'));

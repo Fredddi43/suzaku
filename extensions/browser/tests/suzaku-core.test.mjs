@@ -83,6 +83,7 @@ test("normalizeSettings persists drag mode, preferences, clamps scroll delay, an
   const defaults = normalizeSettings({});
   assert.equal(defaults.connectionMode, "local");
   assert.equal(defaults.dragMode, "popup");
+  assert.equal(defaults.altRightClickSave, true);
   assert.equal(defaults.theme, "system");
   assert.equal(defaults.screenshotFormat, "png");
   assert.equal(defaults.retinaCapture, true);
@@ -96,6 +97,7 @@ test("normalizeSettings persists drag mode, preferences, clamps scroll delay, an
     theme: "dark",
     language: "ja",
     dragMode: "bottom",
+    altRightClickSave: false,
     askWhereToSave: true,
     downloadViaBrowser: true,
     screenshotFormat: "jpeg",
@@ -109,6 +111,7 @@ test("normalizeSettings persists drag mode, preferences, clamps scroll delay, an
   assert.equal(custom.theme, "dark");
   assert.equal(custom.language, "ja");
   assert.equal(custom.dragMode, "bottom");
+  assert.equal(custom.altRightClickSave, false);
   assert.equal(custom.askWhereToSave, true);
   assert.equal(custom.downloadViaBrowser, true);
   assert.equal(custom.screenshotFormat, "jpeg");
@@ -133,6 +136,7 @@ test("shortcut normalization, macOS Option-key code matching, and editable-targe
   assert.equal(normalizeShortcut("option+4"), "Alt+4");
   assert.equal(normalizeShortcut("A"), null);
   assert.equal(normalizeShortcut("Alt+"), null);
+  assert.equal(eventToShortcut({ ctrlKey: true, key: " ", code: "Space" }), "Ctrl+Space");
 
   // macOS Option+2 produces dead/special character `™` in `event.key`, but `code: "Digit2"` resolves cleanly.
   assert.equal(
@@ -251,12 +255,16 @@ test("buildDebugReport strictly redacts bearer tokens and Authorization headers"
 });
 
 test("pickContentSettings excludes bearer token, serverUrl, and connectionMode from webpage content scripts", () => {
+  const defaultContentSafe = pickContentSettings({});
+  assert.equal(defaultContentSafe.altRightClickSave, true);
+
   const contentSafe = pickContentSettings({
     connectionMode: "remote",
     serverUrl: "https://private.ts.net:47120",
     token: "top-secret-bearer-token-never-in-tab",
     theme: "dark",
     dragMode: "bottom",
+    altRightClickSave: false,
     askWhereToSave: true,
     downloadViaBrowser: true,
     screenshotFormat: "jpeg",
@@ -271,6 +279,7 @@ test("pickContentSettings excludes bearer token, serverUrl, and connectionMode f
   assert.equal("connectionMode" in contentSafe, false);
   assert.equal(contentSafe.theme, "dark");
   assert.equal(contentSafe.dragMode, "bottom");
+  assert.equal(contentSafe.altRightClickSave, false);
   assert.equal(contentSafe.askWhereToSave, true);
   assert.equal(contentSafe.downloadViaBrowser, true);
   assert.equal(contentSafe.screenshotFormat, "jpeg");

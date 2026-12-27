@@ -13,7 +13,8 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
+  <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"></noscript>
   <script>
     (function () {
       try {
@@ -41,8 +42,18 @@
     <nav class="site-nav" aria-label="Primary navigation">
       <a class="nav-brand" href="#top">
         <span class="brand-icon-wrap" aria-hidden="true">
-          <img class="brand-icon-light" src="./assets/suzaku-icon-light-64.png" alt="" width="28" height="28">
-          <img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28">
+          <img
+            class="brand-icon"
+            data-brand-icon
+            data-src-dark="./assets/suzaku-icon-dark-64.png"
+            data-src-light="./assets/suzaku-icon-light-64.png"
+            alt=""
+            width="28"
+            height="28"
+            decoding="async"
+            hidden
+          >
+          <noscript><img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28"></noscript>
         </span>
         <span class="nav-title">Suzaku</span>
         <span class="nav-pill-tag">AGPL-3.0</span>
@@ -173,7 +184,7 @@
           <a aria-label="Download for macOS (Apple Silicon DMG)" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon macos" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-macos.svg#mark"/></svg>macOS</a>
           <a aria-label="Download for Linux (x64 AppImage)" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon linux" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-linux.svg#mark"/></svg>Linux</a>
           <a id="hero-app-store" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" alt="Download on the App Store for iPhone and iPad"></a>
-          <a aria-label="iOS · IPA download for iPhone and iPad" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon ios" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-ios.svg#mark"/></svg>iOS · IPA</a>
+          <a aria-label="iOS · IPA (download for iPhone and iPad)" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon ios" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-ios.svg#mark"/></svg>iOS · IPA</a>
           <a aria-label="Download for Android (ARM64 APK)" data-release="android" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon android" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-android.svg#mark"/></svg>Android</a>
         </nav>
 
@@ -202,21 +213,37 @@
             </div>
             <div class="hero-stage-img-wrap" id="hero-stage-img-wrap" data-shot-mode="auto">
               <img
-                class="theme-shot-dark"
-                src="./assets/screenshots/desktop-studio-dark.webp"
+                class="hero-shot-active"
+                data-src-dark="./assets/screenshots/desktop-studio-dark.webp"
+                data-alt-dark="Suzaku Desktop running in Obsidian Dark mode showing Studio.library with justified reference grid, sidebar folders, filter strip, and right-hand Info Inspector"
+                data-src-light="./assets/screenshots/desktop-studio-light.webp"
+                data-alt-light="Suzaku Desktop running in Museum Alabaster Light mode showing Studio.library with justified reference grid, sidebar folders, filter strip, and right-hand Info Inspector"
                 alt="Suzaku Desktop running in Obsidian Dark mode showing Studio.library with justified reference grid, sidebar folders, filter strip, and right-hand Info Inspector"
                 width="1920"
                 height="1200"
                 fetchpriority="high"
+                hidden
               >
-              <img
-                class="theme-shot-light"
-                src="./assets/screenshots/desktop-studio-light.webp"
-                alt="Suzaku Desktop running in Museum Alabaster Light mode showing Studio.library with justified reference grid, sidebar folders, filter strip, and right-hand Info Inspector"
-                width="1920"
-                height="1200"
-                fetchpriority="high"
-              >
+              <script>
+                (function () {
+                  var img = document.currentScript && document.currentScript.previousElementSibling;
+                  if (!img) return;
+                  var isLight = document.documentElement.dataset.pageTheme === 'light';
+                  img.src = isLight ? img.dataset.srcLight : img.dataset.srcDark;
+                  img.alt = isLight ? img.dataset.altLight : img.dataset.altDark;
+                  img.hidden = false;
+                })();
+              </script>
+              <noscript>
+                <img
+                  class="theme-shot-dark"
+                  src="./assets/screenshots/desktop-studio-dark.webp"
+                  alt="Suzaku Desktop running in Obsidian Dark mode showing Studio.library with justified reference grid, sidebar folders, filter strip, and right-hand Info Inspector"
+                  width="1920"
+                  height="1200"
+                  fetchpriority="high"
+                >
+              </noscript>
               <img
                 class="hero-shot-override"
                 src="./assets/screenshots/desktop-studio-viewer.webp"
@@ -308,7 +335,7 @@
                 <p>Get Suzaku with Safari Clipper on the App Store ($3.99 one-time purchase in the US), or download the free IPA and sign it yourself.</p>
               </div>
               <div class="dl-buttons">
-                <a id="app-store-download" class="install-badge" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" alt="Download on the App Store for iPhone and iPad"></a>
+                <a id="app-store-download" class="install-badge" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" loading="lazy" decoding="async" alt="Download on the App Store for iPhone and iPad"></a>
                 <a class="dl-btn" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases">
                   <svg class="platform-icon ios" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-ios.svg#mark"/></svg>
                   <span><strong>Download IPA</strong><small>Sideload with your own signing setup</small></span>
@@ -352,13 +379,13 @@
             <h3 id="ios-installers">iPhone &amp; iPad <span>· Add the source</span></h3>
             <div class="install-badges">
               <a id="feather" class="install-badge" href="feather://source/https://fredddi43.github.io/suzaku/altstore-source.json">
-                <img src="./assets/install/feather.svg" width="184" height="56" alt="Add to Feather">
+                <img src="./assets/install/feather.svg" width="184" height="56" loading="lazy" decoding="async" alt="Add to Feather">
               </a>
               <a id="sidestore" class="install-badge" href="sidestore://source?url=https%3A%2F%2Ffredddi43.github.io%2Fsuzaku%2Faltstore-source.json">
-                <img src="./assets/install/sidestore.svg" width="184" height="56" alt="Add to SideStore">
+                <img src="./assets/install/sidestore.svg" width="184" height="56" loading="lazy" decoding="async" alt="Add to SideStore">
               </a>
               <a id="altstore" class="install-badge" href="altstore://source?url=https%3A%2F%2Ffredddi43.github.io%2Fsuzaku%2Faltstore-source.json">
-                <img src="./assets/install/altstore.svg" width="184" height="56" alt="Add to AltStore Classic">
+                <img src="./assets/install/altstore.svg" width="184" height="56" loading="lazy" decoding="async" alt="Add to AltStore Classic">
               </a>
             </div>
           </div>
@@ -366,7 +393,7 @@
             <h3 id="android-installers">Android <span>· Track releases</span></h3>
             <div class="install-badges">
               <a id="obtainium" class="install-badge" href="obtainium://add/https%3A%2F%2Fgithub.com%2FFredddi43%2Fsuzaku">
-                <img src="./assets/install/obtainium.svg" width="184" height="56" alt="Add to Obtainium">
+                <img src="./assets/install/obtainium.svg" width="184" height="56" loading="lazy" decoding="async" alt="Add to Obtainium">
               </a>
             </div>
           </div>
@@ -376,25 +403,25 @@
         <section class="package-options" aria-labelledby="package-title">
           <h3 id="package-title">More ways to install</h3>
           <nav class="direct-downloads" aria-label="Direct downloads">
-            <a class="install-badge" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-windows.svg" width="164" height="56" alt="Download for Windows (x64 MSI)"></a>
-            <a class="install-badge" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-macos.svg" width="164" height="56" alt="Download for macOS (Apple Silicon DMG)"></a>
-            <a class="install-badge" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-linux.svg" width="164" height="56" alt="Download for Linux (x64 AppImage)"></a>
-            <a class="install-badge" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" alt="Download on the App Store for iPhone and iPad"></a>
-            <a class="install-badge" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-ios.svg" width="164" height="56" alt="Download for iPhone and iPad (IPA)"></a>
-            <a class="install-badge" data-release="android" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-android.svg" width="164" height="56" alt="Download for Android (ARM64 APK)"></a>
+            <a class="install-badge" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-windows.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for Windows (x64 MSI)"></a>
+            <a class="install-badge" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-macos.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for macOS (Apple Silicon DMG)"></a>
+            <a class="install-badge" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-linux.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for Linux (x64 AppImage)"></a>
+            <a class="install-badge" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" loading="lazy" decoding="async" alt="Download on the App Store for iPhone and iPad"></a>
+            <a class="install-badge" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-ios.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for iPhone and iPad (IPA)"></a>
+            <a class="install-badge" data-release="android" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-android.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for Android (ARM64 APK)"></a>
           </nav>
           <div class="extra-downloads">
             <a data-release="windows-portable" href="https://github.com/Fredddi43/suzaku/releases">Windows portable ZIP ↓</a>
             <a data-release="linux-arm-appimage" href="https://github.com/Fredddi43/suzaku/releases">Linux ARM64 AppImage ↓</a>
           </div>
           <nav class="package-nav" aria-label="Desktop installation methods">
-            <a class="install-badge" href="#linux"><img src="./assets/install/linux.svg" width="184" alt="Linux downloads"></a>
-            <a class="install-badge" href="#flatpak"><img src="./assets/install/flatpak.svg" width="184" alt="Install with Flatpak"></a>
-            <a class="install-badge" href="#apt"><img src="./assets/install/apt.svg" width="184" alt="Install with APT"></a>
-            <a class="install-badge" href="#homebrew"><img src="./assets/install/homebrew.svg" width="184" alt="Install with Homebrew"></a>
-            <a class="install-badge" href="#winget"><img src="./assets/install/winget.svg" width="184" alt="Install with WinGet"></a>
-            <a class="install-badge" href="#scoop"><img src="./assets/install/scoop.svg" width="184" alt="Install with Scoop"></a>
-            <a class="install-badge" href="#chocolatey"><img src="./assets/install/chocolatey.svg" width="184" alt="Install with Chocolatey"></a>
+            <a class="install-badge" href="#linux"><img src="./assets/install/linux.svg" width="184" height="56" loading="lazy" decoding="async" alt="Linux downloads"></a>
+            <a class="install-badge" href="#flatpak"><img src="./assets/install/flatpak.svg" width="184" height="56" loading="lazy" decoding="async" alt="Install with Flatpak"></a>
+            <a class="install-badge" href="#apt"><img src="./assets/install/apt.svg" width="184" height="56" loading="lazy" decoding="async" alt="Install with APT"></a>
+            <a class="install-badge" href="#homebrew"><img src="./assets/install/homebrew.svg" width="184" height="56" loading="lazy" decoding="async" alt="Install with Homebrew"></a>
+            <a class="install-badge" href="#winget"><img src="./assets/install/winget.svg" width="184" height="56" loading="lazy" decoding="async" alt="Install with WinGet"></a>
+            <a class="install-badge" href="#scoop"><img src="./assets/install/scoop.svg" width="184" height="56" loading="lazy" decoding="async" alt="Install with Scoop"></a>
+            <a class="install-badge" href="#chocolatey"><img src="./assets/install/chocolatey.svg" width="184" height="56" loading="lazy" decoding="async" alt="Install with Chocolatey"></a>
           </nav>
           <div class="package-panels">
             <article id="linux" class="package-panel" tabindex="-1">
@@ -911,8 +938,19 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
                 <div class="clipper-popup-head">
                   <div style="display:flex;align-items:center;gap:10px;">
                     <span class="brand-icon-wrap" aria-hidden="true">
-                      <img class="brand-icon-light" src="./assets/suzaku-icon-light-64.png" alt="" width="24" height="24">
-                      <img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="24" height="24">
+                      <img
+                        class="brand-icon"
+                        data-brand-icon
+                        data-src-dark="./assets/suzaku-icon-dark-64.png"
+                        data-src-light="./assets/suzaku-icon-light-64.png"
+                        alt=""
+                        width="24"
+                        height="24"
+                        loading="lazy"
+                        decoding="async"
+                        hidden
+                      >
+                      <noscript><img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="24" height="24"></noscript>
                     </span>
                     <div>
                       <strong style="display:block;font-size:0.9rem;">Suzaku Clipper</strong>
@@ -1167,8 +1205,19 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
         <div>
           <div class="footer-brand-row">
             <span class="brand-icon-wrap" aria-hidden="true">
-              <img class="brand-icon-light" src="./assets/suzaku-icon-light-64.png" alt="" width="28" height="28">
-              <img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28">
+              <img
+                class="brand-icon"
+                data-brand-icon
+                data-src-dark="./assets/suzaku-icon-dark-64.png"
+                data-src-light="./assets/suzaku-icon-light-64.png"
+                alt=""
+                width="28"
+                height="28"
+                loading="lazy"
+                decoding="async"
+                hidden
+              >
+              <noscript><img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28"></noscript>
             </span>
             <strong>Suzaku</strong>
             <span class="agpl-badge">AGPL-3.0-only Open Source</span>

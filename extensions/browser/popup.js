@@ -7,6 +7,12 @@ import {
 import { getMessagesForLanguage, t } from "./lib/i18n.js";
 import { normalizeScannedMedia, scanDocumentMedia } from "./lib/page-scanner.js";
 import {
+  bindRadioGroup,
+  bindToggleGroup,
+  createViewFocusManager,
+  syncDocumentLanguage,
+} from "./lib/popup-a11y.js";
+import {
   ACTION_TO_COMMAND_NAME,
   BROWSER_COMMAND_ONLY_ACTIONS,
   DEFAULT_SETTINGS,
@@ -23,9 +29,11 @@ import {
 import {
   ext,
   getActiveTab,
+  getShortcutCapabilities,
   loadSettings,
   requestOriginPermission,
   saveSettings,
+  sendRuntimeMessage,
 } from "./lib/webext.js";
 
 const views = {
@@ -79,6 +87,7 @@ const els = {
   formatBtns: Array.from(document.querySelectorAll("[data-format-choice]")),
   connModeBtns: Array.from(document.querySelectorAll("[data-conn-mode]")),
   prefLanguage: document.getElementById("pref-language"),
+  prefAltRightClick: document.getElementById("pref-alt-right-click"),
   prefAskWhere: document.getElementById("pref-ask-where"),
   prefDownloadBrowser: document.getElementById("pref-download-browser"),
   prefRetina: document.getElementById("pref-retina"),
@@ -100,6 +109,7 @@ const els = {
   refreshFoldersBtn: document.getElementById("refresh-folders-btn"),
   prefDefaultTags: document.getElementById("pref-default-tags"),
   shortcutsList: document.getElementById("shortcuts-list"),
+  prefsShortcutsFeedback: document.getElementById("prefs-shortcuts-feedback"),
   resetShortcutsBtn: document.getElementById("reset-shortcuts-btn"),
   openBrowserShortcutsBtn: document.getElementById("open-browser-shortcuts-btn"),
   downloadDebugBtn: document.getElementById("download-debug-btn"),
@@ -108,6 +118,7 @@ const els = {
 const state = {
   settings: { ...DEFAULT_SETTINGS },
   browserCommands: {},
+  shortcutCapabilities: getShortcutCapabilities(),
   lang: "en",
   connected: false,
   folders: [],
@@ -120,26 +131,70 @@ const state = {
   recordingShortcutAction: null,
 };
 
-function sendRuntime(message) {
-  return new Promise((resolve) => {
-    try {
-      const res = ext.runtime.sendMessage(message, (reply) => {
-        void ext.runtime.lastError;
-        resolve(reply || { ok: false, error: "No response from background worker." });
-      });
-      if (res && typeof res.then === "function") {
-        res.then(resolve, (err) => resolve({ ok: false, error: err?.message || "Message failed." }));
-      }
-    } catch (err) {
-      resolve({ ok: false, error: err?.message || "Extension error." });
-    }
-  });
-}
+const viewFocusManager = createViewFocusManager({
+  views,
+  entryTargets: {
+    batch: els.batchBackBtn,
+    prefs: els.prefsBackBtn,
+  },
+  defaultView: "main",
+  fallbackFocusTarget: els.actSaveUrl,
+  doc: document,
+});
 
-function showView(name) {
-  for (const [key, node] of Object.entries(views)) {
-    node.hidden = key !== name;
-  }
+const themeRadioGroup = bindRadioGroup({
+  buttons: els.themeCards,
+  getValue: (card) => card.dataset.themeChoice,
+  onSelect: (theme) => {
+    applyTheme(theme);
+    void updatePreference({ theme });
+  },
+});
+
+const dragRadioGroup = bindRadioGroup({
+  buttons: els.dragCards,
+  getValue: (card) => card.dataset.dragChoice,
+  onSelect: (dragMode) => {
+    applyDragModeUI(dragMode);
+    void updatePreference({ dragMode });
+  },
+});
+
+const formatRadioGroup = bindRadioGroup({
+  buttons: els.formatBtns,
+  getValue: (btn) => btn.dataset.formatChoice,
+  onSelect: (screenshotFormat) => {
+    applyFormatUI(screenshotFormat);
+    void updatePreference({ screenshotFormat });
+  },
+});
+
+const connModeRadioGroup = bindRadioGroup({
+  buttons: els.connModeBtns,
+  getValue: (btn) => btn.dataset.connMode,
+  onSelect: async (connectionMode) => {
+    clearFeedback(els.prefsConnFeedback);
+    applyConnectionModeUI(connectionMode);
+    await updatePreference({ connectionMode });
+    if (connectionMode === "local") {
+      await refreshConnection();
+    }
+  },
+});
+
+const filterToggleGroup = bindToggleGroup({
+  buttons: els.filterChips,
+  getValue: (chip) => chip.dataset.filter || "all",
+  onSelect: (filter) => {
+    state.batchFilter = filter || "all";
+    renderBatchGrid();
+  },
+});
+
+const shortcutRows = new Map();
+
+function showView(name, options) {
+  viewFocusManager.showView(name, options);
   document.body.classList.toggle("wide-view", name !== "main");
 }
 
@@ -160,14 +215,13 @@ function applyTheme(theme) {
   } else {
     delete document.documentElement.dataset.theme;
   }
-  for (const card of els.themeCards) {
-    card.classList.toggle("active", card.dataset.themeChoice === theme);
-  }
+  themeRadioGroup.sync(theme);
 }
 
 function applyLanguage(languagePref) {
   const { lang } = getMessagesForLanguage(languagePref);
   state.lang = lang;
+  syncDocumentLanguage(document, lang);
   for (const node of document.querySelectorAll("[data-i18n]")) {
     const key = node.getAttribute("data-i18n");
     if (key) {
@@ -201,7 +255,7 @@ function displayShortcutForAction(action) {
   const commandName = ACTION_TO_COMMAND_NAME[action];
   const browserShortcut = commandName ? state.browserCommands[commandName] : "";
   if (BROWSER_COMMAND_ONLY_ACTIONS.includes(action)) {
-    return browserShortcut || "Not set";
+    return browserShortcut || t(state.lang, "prefs.shortcutNotSet");
   }
   const custom = state.settings.shortcuts?.[action];
   if (custom && custom !== DEFAULT_SHORTCUTS[action]) {
@@ -221,21 +275,15 @@ function updateShortcutBadges() {
 
 function applyDragModeUI(mode) {
   els.inlineDragMode.value = mode;
-  for (const card of els.dragCards) {
-    card.classList.toggle("active", card.dataset.dragChoice === mode);
-  }
+  dragRadioGroup.sync(mode);
 }
 
 function applyFormatUI(format) {
-  for (const btn of els.formatBtns) {
-    btn.classList.toggle("active", btn.dataset.formatChoice === format);
-  }
+  formatRadioGroup.sync(format);
 }
 
 function applyConnectionModeUI(mode) {
-  for (const btn of els.connModeBtns) {
-    btn.classList.toggle("active", btn.dataset.connMode === mode);
-  }
+  connModeRadioGroup.sync(mode);
   els.connLocalBox.hidden = mode !== "local";
   els.connRemoteForm.hidden = mode !== "remote";
 }
@@ -281,7 +329,7 @@ async function refreshConnection() {
   els.connLocalStatus.textContent = "Probing http://127.0.0.1:47120…";
   state.connected = false;
 
-  const res = await sendRuntime({ type: "suzaku:check-connection" });
+  const res = await sendRuntimeMessage({ type: "suzaku:check-connection" });
   if (res && res.ok) {
     state.connected = true;
     els.offlineBanner.hidden = true;
@@ -330,7 +378,7 @@ async function handleSaveUrl() {
     if (!tab?.url) {
       throw new Error("No active tab found.");
     }
-    const res = await sendRuntime({
+    const res = await sendRuntimeMessage({
       type: "suzaku:save-bookmark",
       payload: {
         url: tab.url,
@@ -365,7 +413,7 @@ async function triggerTabCapture(action) {
     showFeedback(els.mainFeedback, "warn", "Screenshots work on http:// and https:// pages.");
     return;
   }
-  const res = await sendRuntime({
+  const res = await sendRuntimeMessage({
     type: "suzaku:dispatch-action",
     action,
     tabId: tab.id,
@@ -489,12 +537,12 @@ function renderBatchGrid() {
   updateBatchCounters();
 }
 
-async function openBatchView() {
+async function openBatchView(opener = null) {
   clearFeedback(els.mainFeedback);
   clearFeedback(els.batchFeedback);
   els.batchTagsInput.value = state.settings.defaultTags || "";
   populateFolderSelect(els.batchFolderSelect, state.folders, state.settings.folderId);
-  showView("batch");
+  showView("batch", { opener });
   await scanActiveTabForBatch();
 }
 
@@ -520,9 +568,7 @@ async function scanActiveTabForBatch() {
     state.batchFilter = "all";
     state.batchMinEdge = 0;
     els.batchSizeFilter.value = "0";
-    for (const chip of els.filterChips) {
-      chip.classList.toggle("active", chip.dataset.filter === "all");
-    }
+    filterToggleGroup.sync("all");
 
     state.batchItems = normalized.items.map((item) => ({
       ...item,
@@ -562,7 +608,7 @@ async function handleBatchSubmit() {
   renderBatchGrid();
 
   try {
-    const res = await sendRuntime({
+    const res = await sendRuntimeMessage({
       type: "suzaku:batch-save",
       tabId: state.batchTabId,
       payload: {
@@ -615,7 +661,7 @@ async function handleBatchSubmit() {
 async function createInlineFolder(inputEl, rowEl, selectEl, feedbackEl, parentId = "") {
   const folderName = inputEl.value.trim();
   if (!folderName) return;
-  const res = await sendRuntime({
+  const res = await sendRuntimeMessage({
     type: "suzaku:create-folder",
     folderName,
     parent: parentId || undefined,
@@ -691,49 +737,89 @@ async function handleSaveRemote(event) {
   }
 }
 
-function renderShortcutsList() {
-  els.shortcutsList.replaceChildren();
+async function handleOpenBrowserShortcuts() {
+  const caps = state.shortcutCapabilities || getShortcutCapabilities();
+  if (caps.browser === "safari") {
+    showFeedback(els.prefsShortcutsFeedback, "warn", t(state.lang, "prefs.shortcutsSafariGuide"));
+    return;
+  }
+  if (!caps.canOpenShortcutsPage) {
+    showFeedback(els.prefsShortcutsFeedback, "error", t(state.lang, "prefs.shortcutsOpenFailed"));
+    return;
+  }
+  clearFeedback(els.prefsShortcutsFeedback);
+  const res = await sendRuntimeMessage({ type: "suzaku:open-shortcuts" });
+  if (!res || !res.ok) {
+    showFeedback(
+      els.prefsShortcutsFeedback,
+      "error",
+      t(state.lang, "prefs.shortcutsOpenFailed"),
+    );
+  }
+}
+
+const shortcutHint = document.createElement("p");
+shortcutHint.className = "hint";
+
+function ensureShortcutsListDom() {
+  if (shortcutRows.size > 0) return;
   for (const action of SHORTCUT_ACTIONS) {
-    const isBrowserManaged = BROWSER_COMMAND_ONLY_ACTIONS.includes(action);
     const row = document.createElement("div");
     row.className = "shortcut-row";
-
     const label = document.createElement("span");
     label.className = "shortcut-name";
-    label.textContent = t(state.lang, `shortcut.${action}`);
-
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = `shortcut-btn${state.recordingShortcutAction === action ? " recording" : ""}`;
-    btn.textContent =
-      state.recordingShortcutAction === action
-        ? "Press keys…"
-        : displayShortcutForAction(action);
-    btn.title = isBrowserManaged
-      ? "Managed in Browser Shortcuts so screenshot permissions work cleanly — click to customize"
-      : "Click to change in-page shortcut (Esc to cancel)";
+    btn.className = "shortcut-btn";
+    btn.dataset.shortcutAction = action;
+    const isBrowserManaged = BROWSER_COMMAND_ONLY_ACTIONS.includes(action);
     btn.addEventListener("click", () => {
-      if (isBrowserManaged) {
-        void sendRuntime({ type: "suzaku:open-shortcuts" });
+      clearFeedback(els.prefsShortcutsFeedback);
+      if (isBrowserManaged && !state.shortcutCapabilities.canUpdateCommands) {
+        state.recordingShortcutAction = null;
+        renderShortcutsList();
+        void handleOpenBrowserShortcuts();
         return;
       }
       state.recordingShortcutAction = state.recordingShortcutAction === action ? null : action;
       renderShortcutsList();
     });
-
     row.append(label, btn);
     els.shortcutsList.appendChild(row);
+    shortcutRows.set(action, { label, btn, isBrowserManaged });
   }
-  const note = document.createElement("p");
-  note.className = "hint";
-  note.textContent =
-    "Screenshot shortcuts (Area, Visible, Page) are configured via Browser Shortcuts so MV3 activeTab capture permissions are granted automatically.";
-  els.shortcutsList.appendChild(note);
+  els.shortcutsList.appendChild(shortcutHint);
+}
+
+function renderShortcutsList() {
+  ensureShortcutsListDom();
+  const caps = state.shortcutCapabilities;
+  const isSafari = caps.browser === "safari";
+  for (const [action, { label, btn, isBrowserManaged }] of shortcutRows) {
+    const editable = !isBrowserManaged || caps.canUpdateCommands;
+    const recording = state.recordingShortcutAction === action;
+    label.textContent = t(state.lang, `shortcut.${action}`);
+    btn.classList.toggle("recording", recording);
+    btn.textContent = recording ? t(state.lang, "prefs.shortcutPressKeys") : displayShortcutForAction(action);
+    btn.setAttribute("aria-label", `${label.textContent} — ${btn.textContent}`);
+    btn.title = t(state.lang, editable ? "prefs.shortcutEditInlineTitle"
+      : isSafari ? "prefs.shortcutSafariTitle" : "prefs.shortcutOpenBrowserTitle");
+    if (editable) btn.setAttribute("aria-pressed", String(recording));
+    else btn.removeAttribute("aria-pressed");
+  }
+  shortcutHint.textContent = t(state.lang, caps.canUpdateCommands ? "prefs.shortcutsFirefoxHint"
+    : isSafari ? "prefs.shortcutsSafariGuide" : "prefs.shortcutsBrowserHint");
+  els.openBrowserShortcutsBtn.hidden = !caps.canOpenShortcutsPage;
   updateShortcutBadges();
 }
 
 document.addEventListener("keydown", async (event) => {
   if (!state.recordingShortcutAction) return;
+  if (event.key === "Tab") {
+    state.recordingShortcutAction = null;
+    renderShortcutsList();
+    return;
+  }
   event.preventDefault();
   event.stopPropagation();
   if (event.key === "Escape") {
@@ -745,13 +831,42 @@ document.addEventListener("keydown", async (event) => {
   if (!combo) return;
   const action = state.recordingShortcutAction;
   state.recordingShortcutAction = null;
+
+  const isBrowserManaged = BROWSER_COMMAND_ONLY_ACTIONS.includes(action);
+  if (isBrowserManaged && state.shortcutCapabilities?.canUpdateCommands) {
+    const commandName = ACTION_TO_COMMAND_NAME[action];
+    const res = await sendRuntimeMessage({
+      type: "suzaku:update-command",
+      name: commandName,
+      shortcut: combo,
+    });
+    if (res && res.ok) {
+      if (res.commands) {
+        state.browserCommands = res.commands;
+      }
+      clearFeedback(els.prefsShortcutsFeedback);
+    } else {
+      if (res?.commands) {
+        state.browserCommands = res.commands;
+      }
+      showFeedback(
+        els.prefsShortcutsFeedback,
+        "error",
+        res?.error || t(state.lang, "prefs.shortcutUpdateFailed"),
+      );
+    }
+    renderShortcutsList();
+    return;
+  }
+
   const nextShortcuts = { ...(state.settings.shortcuts || DEFAULT_SHORTCUTS), [action]: combo };
   await updatePreference({ shortcuts: nextShortcuts });
+  clearFeedback(els.prefsShortcutsFeedback);
   renderShortcutsList();
 });
 
 async function handleDownloadDebugReport() {
-  const res = await sendRuntime({ type: "suzaku:get-debug-report" });
+  const res = await sendRuntimeMessage({ type: "suzaku:get-debug-report" });
   if (!res || !res.ok || !res.report) {
     showFeedback(els.prefsConnFeedback, "error", "Could not generate debug report.");
     return;
@@ -773,18 +888,21 @@ async function handleDownloadDebugReport() {
 async function init() {
   const [loadedSettings, commandsRes] = await Promise.all([
     loadSettings(),
-    sendRuntime({ type: "suzaku:get-commands" }),
+    sendRuntimeMessage({ type: "suzaku:get-commands" }),
   ]);
   state.settings = loadedSettings;
   state.browserCommands = commandsRes?.ok && commandsRes.commands ? commandsRes.commands : {};
+  state.shortcutCapabilities = commandsRes?.capabilities || getShortcutCapabilities();
 
   applyTheme(state.settings.theme);
   applyLanguage(state.settings.language);
   applyDragModeUI(state.settings.dragMode);
   applyFormatUI(state.settings.screenshotFormat);
   applyConnectionModeUI(state.settings.connectionMode);
+  filterToggleGroup.sync(state.batchFilter);
 
   els.prefLanguage.value = state.settings.language;
+  els.prefAltRightClick.checked = state.settings.altRightClickSave;
   els.prefAskWhere.checked = state.settings.askWhereToSave;
   els.prefDownloadBrowser.checked = state.settings.downloadViaBrowser;
   els.prefRetina.checked = state.settings.retinaCapture;
@@ -798,12 +916,12 @@ async function init() {
     if (state.connected) {
       void refreshConnection();
     } else {
-      showView("prefs");
+      showView("prefs", { opener: els.statusPill });
     }
   });
   els.offlineRetryBtn.addEventListener("click", () => void refreshConnection());
   els.actSaveUrl.addEventListener("click", () => void handleSaveUrl());
-  els.actBatchSave.addEventListener("click", () => void openBatchView());
+  els.actBatchSave.addEventListener("click", () => void openBatchView(els.actBatchSave));
   els.actCaptureArea.addEventListener("click", () => void triggerTabCapture("captureArea"));
   els.actCaptureVisible.addEventListener("click", () => void triggerTabCapture("captureVisible"));
   els.actCapturePage.addEventListener("click", () => void triggerTabCapture("capturePage"));
@@ -812,20 +930,13 @@ async function init() {
     applyDragModeUI(mode);
     void updatePreference({ dragMode: mode });
   });
-  els.openPrefsBtn.addEventListener("click", () => showView("prefs"));
+  els.openPrefsBtn.addEventListener("click", () =>
+    showView("prefs", { opener: els.openPrefsBtn }),
+  );
 
   // Batch view listeners
   els.batchBackBtn.addEventListener("click", () => showView("main"));
   els.batchRescanBtn.addEventListener("click", () => void scanActiveTabForBatch());
-  for (const chip of els.filterChips) {
-    chip.addEventListener("click", () => {
-      state.batchFilter = chip.dataset.filter || "all";
-      for (const other of els.filterChips) {
-        other.classList.toggle("active", other === chip);
-      }
-      renderBatchGrid();
-    });
-  }
   els.batchSizeFilter.addEventListener("change", () => {
     state.batchMinEdge = Number(els.batchSizeFilter.value) || 0;
     renderBatchGrid();
@@ -855,17 +966,12 @@ async function init() {
 
   // Preferences listeners
   els.prefsBackBtn.addEventListener("click", () => {
-    state.recordingShortcutAction = null;
+    if (state.recordingShortcutAction) {
+      state.recordingShortcutAction = null;
+      renderShortcutsList();
+    }
     showView("main");
   });
-
-  for (const card of els.themeCards) {
-    card.addEventListener("click", () => {
-      const theme = card.dataset.themeChoice;
-      applyTheme(theme);
-      void updatePreference({ theme });
-    });
-  }
 
   els.prefLanguage.addEventListener("change", () => {
     const language = els.prefLanguage.value;
@@ -873,13 +979,9 @@ async function init() {
     void updatePreference({ language });
   });
 
-  for (const card of els.dragCards) {
-    card.addEventListener("click", () => {
-      const dragMode = card.dataset.dragChoice;
-      applyDragModeUI(dragMode);
-      void updatePreference({ dragMode });
-    });
-  }
+  els.prefAltRightClick.addEventListener("change", () => {
+    void updatePreference({ altRightClickSave: els.prefAltRightClick.checked });
+  });
 
   els.prefAskWhere.addEventListener("change", () => {
     void updatePreference({ askWhereToSave: els.prefAskWhere.checked });
@@ -888,14 +990,6 @@ async function init() {
   els.prefDownloadBrowser.addEventListener("change", () => {
     void updatePreference({ downloadViaBrowser: els.prefDownloadBrowser.checked });
   });
-
-  for (const btn of els.formatBtns) {
-    btn.addEventListener("click", () => {
-      const screenshotFormat = btn.dataset.formatChoice;
-      applyFormatUI(screenshotFormat);
-      void updatePreference({ screenshotFormat });
-    });
-  }
 
   els.prefRetina.addEventListener("change", () => {
     void updatePreference({ retinaCapture: els.prefRetina.checked });
@@ -906,18 +1000,6 @@ async function init() {
     els.prefScrollDelay.value = String(clamped);
     void updatePreference({ scrollDelaySec: clamped });
   });
-
-  for (const btn of els.connModeBtns) {
-    btn.addEventListener("click", async () => {
-      const connectionMode = btn.dataset.connMode;
-      clearFeedback(els.prefsConnFeedback);
-      applyConnectionModeUI(connectionMode);
-      await updatePreference({ connectionMode });
-      if (connectionMode === "local") {
-        await refreshConnection();
-      }
-    });
-  }
 
   els.connLocalReconnect.addEventListener("click", () => void refreshConnection());
   els.connRemoteForm.addEventListener("submit", (e) => void handleSaveRemote(e));
@@ -952,12 +1034,30 @@ async function init() {
 
   els.resetShortcutsBtn.addEventListener("click", async () => {
     state.recordingShortcutAction = null;
+    clearFeedback(els.prefsShortcutsFeedback);
     await updatePreference({ shortcuts: { ...DEFAULT_SHORTCUTS } });
+    if (state.shortcutCapabilities?.canResetCommands) {
+      const res = await sendRuntimeMessage({ type: "suzaku:reset-commands" });
+      if (res && res.ok) {
+        if (res.commands) {
+          state.browserCommands = res.commands;
+        }
+      } else {
+        if (res?.commands) {
+          state.browserCommands = res.commands;
+        }
+        showFeedback(
+          els.prefsShortcutsFeedback,
+          "error",
+          res?.error || t(state.lang, "prefs.shortcutResetFailed"),
+        );
+      }
+    }
     renderShortcutsList();
   });
 
   els.openBrowserShortcutsBtn.addEventListener("click", () => {
-    void sendRuntime({ type: "suzaku:open-shortcuts" });
+    void handleOpenBrowserShortcuts();
   });
 
   els.downloadDebugBtn.addEventListener("click", () => void handleDownloadDebugReport());

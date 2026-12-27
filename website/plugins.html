@@ -13,7 +13,8 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
+  <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"></noscript>
   <script>
     (function () {
       try {
@@ -41,8 +42,18 @@
     <nav class="site-nav" aria-label="Primary navigation">
       <a class="nav-brand" href="./index.html">
         <span class="brand-icon-wrap" aria-hidden="true">
-          <img class="brand-icon-light" src="./assets/suzaku-icon-light-64.png" alt="" width="28" height="28">
-          <img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28">
+          <img
+            class="brand-icon"
+            data-brand-icon
+            data-src-dark="./assets/suzaku-icon-dark-64.png"
+            data-src-light="./assets/suzaku-icon-light-64.png"
+            alt=""
+            width="28"
+            height="28"
+            decoding="async"
+            hidden
+          >
+          <noscript><img class="brand-icon-dark" src="./assets/suzaku-icon-dark-64.png" alt="" width="28" height="28"></noscript>
         </span>
         <span class="nav-title">Suzaku</span>
         <span class="nav-pill-tag">Plugins</span>
@@ -50,7 +61,7 @@
       <div class="nav-links">
         <a href="./index.html">Home</a>
         <a href="./index.html#downloads">Downloads</a>
-        <a href="#directory" class="is-active">Plugin Directory</a>
+        <a href="#directory" class="is-active" aria-current="location">Plugin Directory</a>
         <a href="#submit">Submit a Plugin</a>
         <a href="./index.html#contact">Contact</a>
       </div>
@@ -107,7 +118,7 @@
     <nav id="mobile-nav-drawer" class="mobile-nav-drawer" aria-label="Mobile navigation" hidden>
       <a href="./index.html">Home</a>
       <a href="./index.html#downloads">Downloads</a>
-      <a href="#directory">Plugin Directory</a>
+      <a href="#directory" aria-current="location">Plugin Directory</a>
       <a href="#submit">Submit a Plugin</a>
       <a href="./index.html#contact">Contact</a>
       <a href="./privacy.html">Privacy Policy</a>
