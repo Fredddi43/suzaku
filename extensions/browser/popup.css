@@ -266,7 +266,6 @@ body.wide-view {
   background: var(--surface-alt);
   color: var(--text);
   font: 12px/1.3 inherit;
-  outline: none;
 }
 
 .inline-select:focus,
@@ -274,6 +273,14 @@ body.wide-view {
 .input-field:focus,
 .delay-input:focus {
   border-color: var(--accent);
+}
+
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+.switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* Sub-views (Batch & Preferences) */
@@ -570,7 +577,6 @@ body.wide-view {
   color: var(--text);
   font: inherit;
   text-align: right;
-  outline: none;
 }
 
 .unit {
@@ -627,7 +633,6 @@ body.wide-view {
   background: var(--surface-alt);
   color: var(--text);
   font: inherit;
-  outline: none;
 }
 
 .input-row {

@@ -131,13 +131,13 @@
       <div class="sub-body">
         <div class="batch-controls">
           <div class="filter-group" role="group" aria-label="Filter media type">
-            <button type="button" class="chip active" data-filter="all">
+            <button type="button" class="chip active" data-filter="all" aria-pressed="true">
               <span data-i18n="batch.filterAll">All</span> (<span id="count-all">0</span>)
             </button>
-            <button type="button" class="chip" data-filter="image">
+            <button type="button" class="chip" data-filter="image" aria-pressed="false">
               <span data-i18n="batch.filterImages">Images</span> (<span id="count-image">0</span>)
             </button>
-            <button type="button" class="chip" data-filter="video">
+            <button type="button" class="chip" data-filter="video" aria-pressed="false">
               <span data-i18n="batch.filterVideos">Videos</span> (<span id="count-video">0</span>)
             </button>
           </div>
@@ -164,7 +164,15 @@
         </div>
 
         <div id="batch-new-folder-row" class="input-row" hidden>
-          <input id="batch-new-folder-input" type="text" class="input-field" placeholder="New folder name…" data-i18n-placeholder="overlay.createFolderPlaceholder" />
+          <input
+            id="batch-new-folder-input"
+            type="text"
+            class="input-field"
+            placeholder="New folder name…"
+            aria-label="New folder name"
+            data-i18n-aria-label="batch.newFolderInputLabel"
+            data-i18n-placeholder="overlay.createFolderPlaceholder"
+          />
           <button id="batch-new-folder-save" type="button" class="btn-primary btn-compact" data-i18n="overlay.createBtn">Create</button>
         </div>
 
@@ -173,6 +181,8 @@
           type="text"
           class="input-field"
           placeholder="Tags (comma-separated)"
+          aria-label="Tags (comma-separated)"
+          data-i18n-aria-label="batch.tagsLabel"
           data-i18n-placeholder="batch.tagsPlaceholder"
           autocomplete="off"
         />
@@ -194,7 +204,7 @@
     <!-- VIEW 3: PREFERENCES VIEW -->
     <div id="view-prefs" class="view" hidden>
       <header class="sub-header">
-        <button id="prefs-back-btn" type="button" class="back-btn" aria-label="Back">←</button>
+        <button id="prefs-back-btn" type="button" class="back-btn" aria-label="Back" data-i18n-aria-label="common.back">←</button>
         <h2 class="sub-title" data-i18n="prefs.title">Preferences</h2>
       </header>
 
@@ -206,21 +216,21 @@
           <div class="pref-group">
             <span class="pref-label" data-i18n="prefs.theme">Theme</span>
             <div class="preview-cards" role="radiogroup" aria-label="Theme">
-              <button type="button" class="preview-card" data-theme-choice="light">
+              <button type="button" class="preview-card" role="radio" aria-checked="false" tabindex="-1" data-theme-choice="light">
                 <span class="preview-thumb theme-light-thumb">
                   <span class="thumb-bar"></span>
                   <span class="thumb-lines"></span>
                 </span>
                 <span data-i18n="prefs.theme.light">Light</span>
               </button>
-              <button type="button" class="preview-card" data-theme-choice="dark">
+              <button type="button" class="preview-card" role="radio" aria-checked="false" tabindex="-1" data-theme-choice="dark">
                 <span class="preview-thumb theme-dark-thumb">
                   <span class="thumb-bar"></span>
                   <span class="thumb-lines"></span>
                 </span>
                 <span data-i18n="prefs.theme.dark">Dark</span>
               </button>
-              <button type="button" class="preview-card" data-theme-choice="system">
+              <button type="button" class="preview-card" role="radio" aria-checked="true" tabindex="0" data-theme-choice="system">
                 <span class="preview-thumb theme-system-thumb">
                   <span class="thumb-bar"></span>
                   <span class="thumb-lines"></span>
@@ -249,19 +259,19 @@
           <div class="pref-group">
             <span class="pref-label" data-i18n="prefs.dragMode">Drag Mode</span>
             <div class="preview-cards" role="radiogroup" aria-label="Drag Mode">
-              <button type="button" class="preview-card" data-drag-choice="popup">
+              <button type="button" class="preview-card" role="radio" aria-checked="true" tabindex="0" data-drag-choice="popup">
                 <span class="preview-thumb drag-popup-thumb">
                   <span class="mini-popup"></span>
                 </span>
                 <span data-i18n="drag.popup">Popup</span>
               </button>
-              <button type="button" class="preview-card" data-drag-choice="bottom">
+              <button type="button" class="preview-card" role="radio" aria-checked="false" tabindex="-1" data-drag-choice="bottom">
                 <span class="preview-thumb drag-bottom-thumb">
                   <span class="mini-dock"></span>
                 </span>
                 <span data-i18n="drag.bottom">Bottom</span>
               </button>
-              <button type="button" class="preview-card" data-drag-choice="disabled">
+              <button type="button" class="preview-card" role="radio" aria-checked="false" tabindex="-1" data-drag-choice="disabled">
                 <span class="preview-thumb drag-disabled-thumb">
                   <span class="mini-slash"></span>
                 </span>
@@ -298,8 +308,8 @@
           <div class="pref-row">
             <span class="pref-label" data-i18n="prefs.screenshotFormat">Screenshot Format</span>
             <div class="segmented" role="radiogroup" aria-label="Screenshot Format">
-              <button type="button" class="seg-btn" data-format-choice="png">PNG</button>
-              <button type="button" class="seg-btn" data-format-choice="jpeg">JPEG</button>
+              <button type="button" class="seg-btn" role="radio" aria-checked="true" tabindex="0" data-format-choice="png">PNG</button>
+              <button type="button" class="seg-btn" role="radio" aria-checked="false" tabindex="-1" data-format-choice="jpeg">JPEG</button>
             </div>
           </div>
 
@@ -334,10 +344,10 @@
           <h3 class="pref-heading" data-i18n="prefs.connection">Connection Settings</h3>
 
           <div class="segmented full-width" role="radiogroup" aria-label="Connection Mode">
-            <button type="button" class="seg-btn" data-conn-mode="local" data-i18n="prefs.modeLocal">
+            <button type="button" class="seg-btn" role="radio" aria-checked="true" tabindex="0" data-conn-mode="local" data-i18n="prefs.modeLocal">
               Local (Auto-detect)
             </button>
-            <button type="button" class="seg-btn" data-conn-mode="remote" data-i18n="prefs.modeRemote">
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" tabindex="-1" data-conn-mode="remote" data-i18n="prefs.modeRemote">
               Remote / LAN
             </button>
           </div>
@@ -403,8 +413,16 @@
               <option value="">(Library Root / Unfiled)</option>
             </select>
             <div id="pref-new-folder-row" class="input-row" hidden>
-              <input id="pref-new-folder-input" type="text" class="input-field" placeholder="New folder name…" />
-              <button id="pref-new-folder-save" type="button" class="btn-primary btn-compact">Create</button>
+              <input
+                id="pref-new-folder-input"
+                type="text"
+                class="input-field"
+                placeholder="New folder name…"
+                aria-label="New folder name"
+                data-i18n-aria-label="batch.newFolderInputLabel"
+                data-i18n-placeholder="overlay.createFolderPlaceholder"
+              />
+              <button id="pref-new-folder-save" type="button" class="btn-primary btn-compact" data-i18n="overlay.createBtn">Create</button>
             </div>
           </div>
 

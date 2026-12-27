@@ -7,6 +7,12 @@ import {
 import { getMessagesForLanguage, t } from "./lib/i18n.js";
 import { normalizeScannedMedia, scanDocumentMedia } from "./lib/page-scanner.js";
 import {
+  bindRadioGroup,
+  bindToggleGroup,
+  createViewFocusManager,
+  syncDocumentLanguage,
+} from "./lib/popup-a11y.js";
+import {
   ACTION_TO_COMMAND_NAME,
   BROWSER_COMMAND_ONLY_ACTIONS,
   DEFAULT_SETTINGS,
@@ -136,10 +142,70 @@ function sendRuntime(message) {
   });
 }
 
-function showView(name) {
-  for (const [key, node] of Object.entries(views)) {
-    node.hidden = key !== name;
-  }
+const viewFocusManager = createViewFocusManager({
+  views,
+  entryTargets: {
+    batch: els.batchBackBtn,
+    prefs: els.prefsBackBtn,
+  },
+  defaultView: "main",
+  fallbackFocusTarget: els.actSaveUrl,
+  doc: document,
+});
+
+const themeRadioGroup = bindRadioGroup({
+  buttons: els.themeCards,
+  getValue: (card) => card.dataset.themeChoice,
+  onSelect: (theme) => {
+    applyTheme(theme);
+    void updatePreference({ theme });
+  },
+});
+
+const dragRadioGroup = bindRadioGroup({
+  buttons: els.dragCards,
+  getValue: (card) => card.dataset.dragChoice,
+  onSelect: (dragMode) => {
+    applyDragModeUI(dragMode);
+    void updatePreference({ dragMode });
+  },
+});
+
+const formatRadioGroup = bindRadioGroup({
+  buttons: els.formatBtns,
+  getValue: (btn) => btn.dataset.formatChoice,
+  onSelect: (screenshotFormat) => {
+    applyFormatUI(screenshotFormat);
+    void updatePreference({ screenshotFormat });
+  },
+});
+
+const connModeRadioGroup = bindRadioGroup({
+  buttons: els.connModeBtns,
+  getValue: (btn) => btn.dataset.connMode,
+  onSelect: async (connectionMode) => {
+    clearFeedback(els.prefsConnFeedback);
+    applyConnectionModeUI(connectionMode);
+    await updatePreference({ connectionMode });
+    if (connectionMode === "local") {
+      await refreshConnection();
+    }
+  },
+});
+
+const filterToggleGroup = bindToggleGroup({
+  buttons: els.filterChips,
+  getValue: (chip) => chip.dataset.filter || "all",
+  onSelect: (filter) => {
+    state.batchFilter = filter || "all";
+    renderBatchGrid();
+  },
+});
+
+const shortcutRows = new Map();
+
+function showView(name, options) {
+  viewFocusManager.showView(name, options);
   document.body.classList.toggle("wide-view", name !== "main");
 }
 
@@ -160,14 +226,13 @@ function applyTheme(theme) {
   } else {
     delete document.documentElement.dataset.theme;
   }
-  for (const card of els.themeCards) {
-    card.classList.toggle("active", card.dataset.themeChoice === theme);
-  }
+  themeRadioGroup.sync(theme);
 }
 
 function applyLanguage(languagePref) {
   const { lang } = getMessagesForLanguage(languagePref);
   state.lang = lang;
+  syncDocumentLanguage(document, lang);
   for (const node of document.querySelectorAll("[data-i18n]")) {
     const key = node.getAttribute("data-i18n");
     if (key) {
@@ -221,21 +286,15 @@ function updateShortcutBadges() {
 
 function applyDragModeUI(mode) {
   els.inlineDragMode.value = mode;
-  for (const card of els.dragCards) {
-    card.classList.toggle("active", card.dataset.dragChoice === mode);
-  }
+  dragRadioGroup.sync(mode);
 }
 
 function applyFormatUI(format) {
-  for (const btn of els.formatBtns) {
-    btn.classList.toggle("active", btn.dataset.formatChoice === format);
-  }
+  formatRadioGroup.sync(format);
 }
 
 function applyConnectionModeUI(mode) {
-  for (const btn of els.connModeBtns) {
-    btn.classList.toggle("active", btn.dataset.connMode === mode);
-  }
+  connModeRadioGroup.sync(mode);
   els.connLocalBox.hidden = mode !== "local";
   els.connRemoteForm.hidden = mode !== "remote";
 }
@@ -489,12 +548,12 @@ function renderBatchGrid() {
   updateBatchCounters();
 }
 
-async function openBatchView() {
+async function openBatchView(opener = null) {
   clearFeedback(els.mainFeedback);
   clearFeedback(els.batchFeedback);
   els.batchTagsInput.value = state.settings.defaultTags || "";
   populateFolderSelect(els.batchFolderSelect, state.folders, state.settings.folderId);
-  showView("batch");
+  showView("batch", { opener });
   await scanActiveTabForBatch();
 }
 
@@ -520,9 +579,7 @@ async function scanActiveTabForBatch() {
     state.batchFilter = "all";
     state.batchMinEdge = 0;
     els.batchSizeFilter.value = "0";
-    for (const chip of els.filterChips) {
-      chip.classList.toggle("active", chip.dataset.filter === "all");
-    }
+    filterToggleGroup.sync("all");
 
     state.batchItems = normalized.items.map((item) => ({
       ...item,
@@ -691,24 +748,21 @@ async function handleSaveRemote(event) {
   }
 }
 
-function renderShortcutsList() {
-  els.shortcutsList.replaceChildren();
+function ensureShortcutsListDom() {
+  if (shortcutRows.size > 0) return;
   for (const action of SHORTCUT_ACTIONS) {
     const isBrowserManaged = BROWSER_COMMAND_ONLY_ACTIONS.includes(action);
     const row = document.createElement("div");
     row.className = "shortcut-row";
+    row.dataset.shortcutAction = action;
 
     const label = document.createElement("span");
     label.className = "shortcut-name";
-    label.textContent = t(state.lang, `shortcut.${action}`);
 
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = `shortcut-btn${state.recordingShortcutAction === action ? " recording" : ""}`;
-    btn.textContent =
-      state.recordingShortcutAction === action
-        ? "Press keys…"
-        : displayShortcutForAction(action);
+    btn.className = "shortcut-btn";
+    btn.dataset.shortcutAction = action;
     btn.title = isBrowserManaged
       ? "Managed in Browser Shortcuts so screenshot permissions work cleanly — click to customize"
       : "Click to change in-page shortcut (Esc to cancel)";
@@ -723,12 +777,29 @@ function renderShortcutsList() {
 
     row.append(label, btn);
     els.shortcutsList.appendChild(row);
+    shortcutRows.set(action, { row, label, btn, isBrowserManaged });
   }
   const note = document.createElement("p");
   note.className = "hint";
   note.textContent =
     "Screenshot shortcuts (Area, Visible, Page) are configured via Browser Shortcuts so MV3 activeTab capture permissions are granted automatically.";
   els.shortcutsList.appendChild(note);
+}
+
+function renderShortcutsList() {
+  ensureShortcutsListDom();
+  for (const action of SHORTCUT_ACTIONS) {
+    const entry = shortcutRows.get(action);
+    if (!entry) continue;
+    const { label, btn, isBrowserManaged } = entry;
+    const isRecording = state.recordingShortcutAction === action;
+    label.textContent = t(state.lang, `shortcut.${action}`);
+    btn.classList.toggle("recording", isRecording);
+    btn.textContent = isRecording ? "Press keys…" : displayShortcutForAction(action);
+    if (!isBrowserManaged) {
+      btn.setAttribute("aria-pressed", isRecording ? "true" : "false");
+    }
+  }
   updateShortcutBadges();
 }
 
@@ -783,6 +854,7 @@ async function init() {
   applyDragModeUI(state.settings.dragMode);
   applyFormatUI(state.settings.screenshotFormat);
   applyConnectionModeUI(state.settings.connectionMode);
+  filterToggleGroup.sync(state.batchFilter);
 
   els.prefLanguage.value = state.settings.language;
   els.prefAskWhere.checked = state.settings.askWhereToSave;
@@ -798,12 +870,12 @@ async function init() {
     if (state.connected) {
       void refreshConnection();
     } else {
-      showView("prefs");
+      showView("prefs", { opener: els.statusPill });
     }
   });
   els.offlineRetryBtn.addEventListener("click", () => void refreshConnection());
   els.actSaveUrl.addEventListener("click", () => void handleSaveUrl());
-  els.actBatchSave.addEventListener("click", () => void openBatchView());
+  els.actBatchSave.addEventListener("click", () => void openBatchView(els.actBatchSave));
   els.actCaptureArea.addEventListener("click", () => void triggerTabCapture("captureArea"));
   els.actCaptureVisible.addEventListener("click", () => void triggerTabCapture("captureVisible"));
   els.actCapturePage.addEventListener("click", () => void triggerTabCapture("capturePage"));
@@ -812,20 +884,13 @@ async function init() {
     applyDragModeUI(mode);
     void updatePreference({ dragMode: mode });
   });
-  els.openPrefsBtn.addEventListener("click", () => showView("prefs"));
+  els.openPrefsBtn.addEventListener("click", () =>
+    showView("prefs", { opener: els.openPrefsBtn }),
+  );
 
   // Batch view listeners
   els.batchBackBtn.addEventListener("click", () => showView("main"));
   els.batchRescanBtn.addEventListener("click", () => void scanActiveTabForBatch());
-  for (const chip of els.filterChips) {
-    chip.addEventListener("click", () => {
-      state.batchFilter = chip.dataset.filter || "all";
-      for (const other of els.filterChips) {
-        other.classList.toggle("active", other === chip);
-      }
-      renderBatchGrid();
-    });
-  }
   els.batchSizeFilter.addEventListener("change", () => {
     state.batchMinEdge = Number(els.batchSizeFilter.value) || 0;
     renderBatchGrid();
@@ -855,31 +920,18 @@ async function init() {
 
   // Preferences listeners
   els.prefsBackBtn.addEventListener("click", () => {
-    state.recordingShortcutAction = null;
+    if (state.recordingShortcutAction) {
+      state.recordingShortcutAction = null;
+      renderShortcutsList();
+    }
     showView("main");
   });
-
-  for (const card of els.themeCards) {
-    card.addEventListener("click", () => {
-      const theme = card.dataset.themeChoice;
-      applyTheme(theme);
-      void updatePreference({ theme });
-    });
-  }
 
   els.prefLanguage.addEventListener("change", () => {
     const language = els.prefLanguage.value;
     applyLanguage(language);
     void updatePreference({ language });
   });
-
-  for (const card of els.dragCards) {
-    card.addEventListener("click", () => {
-      const dragMode = card.dataset.dragChoice;
-      applyDragModeUI(dragMode);
-      void updatePreference({ dragMode });
-    });
-  }
 
   els.prefAskWhere.addEventListener("change", () => {
     void updatePreference({ askWhereToSave: els.prefAskWhere.checked });
@@ -888,14 +940,6 @@ async function init() {
   els.prefDownloadBrowser.addEventListener("change", () => {
     void updatePreference({ downloadViaBrowser: els.prefDownloadBrowser.checked });
   });
-
-  for (const btn of els.formatBtns) {
-    btn.addEventListener("click", () => {
-      const screenshotFormat = btn.dataset.formatChoice;
-      applyFormatUI(screenshotFormat);
-      void updatePreference({ screenshotFormat });
-    });
-  }
 
   els.prefRetina.addEventListener("change", () => {
     void updatePreference({ retinaCapture: els.prefRetina.checked });
@@ -906,18 +950,6 @@ async function init() {
     els.prefScrollDelay.value = String(clamped);
     void updatePreference({ scrollDelaySec: clamped });
   });
-
-  for (const btn of els.connModeBtns) {
-    btn.addEventListener("click", async () => {
-      const connectionMode = btn.dataset.connMode;
-      clearFeedback(els.prefsConnFeedback);
-      applyConnectionModeUI(connectionMode);
-      await updatePreference({ connectionMode });
-      if (connectionMode === "local") {
-        await refreshConnection();
-      }
-    });
-  }
 
   els.connLocalReconnect.addEventListener("click", () => void refreshConnection());
   els.connRemoteForm.addEventListener("submit", (e) => void handleSaveRemote(e));
