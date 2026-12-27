@@ -955,6 +955,32 @@ pub(crate) fn small_button(
         .child(text(label).font(TYPE_META_MEDIUM).color(theme.text_primary))
 }
 
+/// A compact primary accent button for prominent Settings actions such as Quit & Install.
+pub(crate) fn primary_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static rune::Icon,
+    theme: &PhoenixTheme,
+) -> El {
+    let label = label.into();
+    row()
+        .key(key.into())
+        .h(28.0)
+        .px(11.0)
+        .gap(ui::GAP_INLINE)
+        .center_y()
+        .radius(7.0)
+        .continuous_corners()
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .press_scale(0.96)
+        .fill(theme.accent_fill)
+        .hover_brightness(1.08)
+        .child(icon(glyph, 13.0).color(theme.on_accent))
+        .child(text(label).font(TYPE_META_MEDIUM).color(theme.on_accent))
+}
+
 /// General → Library storage: where the library's data lives, the database location (with a
 /// recommendation on a slow or removable disk) and the explicit Sync to Eagle.
 /// What the Library Storage card shows: the open library's, or a stand-in for `--snap` scenes.

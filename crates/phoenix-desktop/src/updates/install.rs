@@ -152,6 +152,21 @@ impl Pending {
         self.folder.path().join(&self.name)
     }
 
+    #[cfg(test)]
+    pub(super) fn test_ready(version: &str) -> Self {
+        let folder = tempfile::tempdir().expect("tempdir for test update");
+        Self {
+            version: version.to_owned(),
+            name: "test-update.bin".to_owned(),
+            package: Package {
+                size: 4,
+                sha256: "a".repeat(64),
+            },
+            target: Target::Portable(folder.path().to_path_buf()),
+            folder,
+        }
+    }
+
     pub fn install(self) -> Result<(), &'static str> {
         if Target::current()? != self.target {
             return Err(INVALID);

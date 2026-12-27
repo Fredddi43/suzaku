@@ -74,11 +74,16 @@ pub fn build_tray_menu(
     prefs: &DesktopPreferences,
     has_eagle: bool,
     server: ServerStatus,
+    ready_update: Option<&str>,
 ) -> Vec<TrayItem> {
     let mut menu = vec![TrayItem::action(ids::OPEN, "Open Suzaku")];
     if has_eagle {
         menu.push(TrayItem::action(ids::SYNC_EAGLE, "Sync from Another App…"));
     }
+    let quit_label = match ready_update {
+        Some(version) if !server.locked => format!("Quit & Install Suzaku {version}"),
+        _ => "Quit Suzaku".to_string(),
+    };
     menu.extend([
         TrayItem::Separator,
         TrayItem::action(ids::SERVER_STATUS, server.label()).enabled(false),
@@ -101,7 +106,7 @@ pub fn build_tray_menu(
             prefs.keep_running_in_background,
         ),
         TrayItem::Separator,
-        TrayItem::action(ids::QUIT, "Quit Suzaku"),
+        TrayItem::action(ids::QUIT, quit_label),
     ]);
     menu
 }
@@ -215,17 +220,26 @@ pub fn pairing_link_to_copy(state: &DesktopState) -> Option<String> {
     state.effective_pairing_uri()
 }
 
-/// `(start_at_boot, start_minimized, keep_running, has_eagle, server)`: what the shown menu
-/// reflects.
-type MenuKey = (bool, bool, bool, bool, ServerStatus);
+/// `(start_at_boot, start_minimized, keep_running, has_eagle, server, ready_update)`: what the
+/// shown menu reflects.
+type MenuKey = (bool, bool, bool, bool, ServerStatus, Option<String>);
 
-fn menu_key(prefs: &DesktopPreferences, has_eagle: bool, server: ServerStatus) -> MenuKey {
+fn menu_key(
+    prefs: &DesktopPreferences,
+    has_eagle: bool,
+    server: ServerStatus,
+    ready_update: Option<&str>,
+) -> MenuKey {
     (
         prefs.start_at_boot,
         prefs.start_minimized,
         prefs.keep_running_in_background,
         has_eagle,
         server,
+        (!server.locked)
+            .then_some(ready_update)
+            .flatten()
+            .map(str::to_owned),
     )
 }
 
@@ -256,13 +270,14 @@ pub fn install_tray(
     prefs: &DesktopPreferences,
     has_eagle: bool,
     server: ServerStatus,
+    ready_update: Option<&str>,
 ) -> Result<(), String> {
     let Some(handle) = HANDLE.with(|h| h.borrow().clone()) else {
         return Err("no app handle".to_string());
     };
     let spec = TraySpec::new(TRAY_ID, "Suzaku", tray_icon()?)
         .tooltip("Suzaku")
-        .menu(build_tray_menu(prefs, has_eagle, server));
+        .menu(build_tray_menu(prefs, has_eagle, server, ready_update));
     let tray = Tray::new(spec, move |event| {
         if let Some(command) = tray_command(&event) {
             dispatch(&handle, command);
@@ -272,7 +287,7 @@ pub fn install_tray(
     TRAY.with(|t| {
         *t.borrow_mut() = Some(LiveTray {
             tray,
-            shown: menu_key(prefs, has_eagle, server),
+            shown: menu_key(prefs, has_eagle, server, ready_update),
         });
     });
     Ok(())
@@ -311,14 +326,19 @@ pub fn tray_is_live() -> bool {
 
 /// Updates the live tray menu's checkmarks and items when they changed (cheap to call every
 /// poll); no-op without a tray.
-pub fn sync_tray_menu(prefs: &DesktopPreferences, has_eagle: bool, server: ServerStatus) {
-    let key = menu_key(prefs, has_eagle, server);
+pub fn sync_tray_menu(
+    prefs: &DesktopPreferences,
+    has_eagle: bool,
+    server: ServerStatus,
+    ready_update: Option<&str>,
+) {
+    let key = menu_key(prefs, has_eagle, server, ready_update);
     TRAY.with(|t| {
         if let Some(live) = t.borrow_mut().as_mut()
             && live.shown != key
         {
             live.tray
-                .set_menu(build_tray_menu(prefs, has_eagle, server));
+                .set_menu(build_tray_menu(prefs, has_eagle, server, ready_update));
             live.shown = key;
         }
     });
@@ -894,7 +914,7 @@ mod tests {
     #[test]
     fn the_tray_menu_reflects_the_preferences() {
         let prefs = DesktopPreferences::default();
-        let menu = build_tray_menu(&prefs, false, ServerStatus::default());
+        let menu = build_tray_menu(&prefs, false, ServerStatus::default(), None);
         assert_eq!(
             menu,
             vec![
@@ -925,7 +945,7 @@ mod tests {
             has_pairing_link: true,
             locked: false,
         };
-        let menu = build_tray_menu(&prefs, true, running);
+        let menu = build_tray_menu(&prefs, true, running, None);
         assert!(
             menu.contains(&TrayItem::action("sync-eagle", "Sync from Another App…")),
             "the tray names no app"
@@ -978,7 +998,7 @@ mod tests {
             has_pairing_link: false,
             locked: false,
         };
-        let menu = build_tray_menu(&prefs, false, local_only);
+        let menu = build_tray_menu(&prefs, false, local_only, None);
         assert_eq!(
             find(&menu, "server-status"),
             TrayItem::action("server-status", "Suzaku Server: Running").enabled(false)
@@ -1000,7 +1020,7 @@ mod tests {
             has_pairing_link: true,
             locked: false,
         };
-        let menu = build_tray_menu(&prefs, false, gone);
+        let menu = build_tray_menu(&prefs, false, gone, None);
         assert!(matches!(
             find(&menu, "copy-pairing-link"),
             TrayItem::Action { enabled: false, .. }
@@ -1016,7 +1036,7 @@ mod tests {
             has_pairing_link: true,
             locked: true,
         };
-        let menu = build_tray_menu(&prefs, false, locked);
+        let menu = build_tray_menu(&prefs, false, locked, None);
         assert!(matches!(
             find(&menu, "copy-pairing-link"),
             TrayItem::Action { enabled: false, .. }
@@ -1071,13 +1091,49 @@ mod tests {
     }
 
     #[test]
+    fn tray_menu_shows_quit_and_install_only_when_unlocked_and_staged() {
+        let prefs = DesktopPreferences::default();
+        let unlocked = ServerStatus {
+            locked: false,
+            ..ServerStatus::default()
+        };
+        let locked = ServerStatus {
+            locked: true,
+            ..ServerStatus::default()
+        };
+
+        let staged = build_tray_menu(&prefs, false, unlocked, Some("0.10.0"));
+        assert_eq!(
+            staged.last(),
+            Some(&TrayItem::action(ids::QUIT, "Quit & Install Suzaku 0.10.0"))
+        );
+        assert_ne!(
+            menu_key(&prefs, false, unlocked, Some("0.10.0")),
+            menu_key(&prefs, false, unlocked, None)
+        );
+
+        let staged_locked = build_tray_menu(&prefs, false, locked, Some("0.10.0"));
+        assert_eq!(
+            staged_locked.last(),
+            Some(&TrayItem::action(ids::QUIT, "Quit Suzaku"))
+        );
+
+        let reverted = build_tray_menu(&prefs, false, unlocked, None);
+        assert_eq!(
+            reverted.last(),
+            Some(&TrayItem::action(ids::QUIT, "Quit Suzaku"))
+        );
+    }
+
+    #[test]
     fn no_tray_exists_in_tests() {
         assert!(!tray_is_live());
         assert!(
             install_tray(
                 &DesktopPreferences::default(),
                 false,
-                ServerStatus::default()
+                ServerStatus::default(),
+                None,
             )
             .is_err()
         );
@@ -1086,6 +1142,7 @@ mod tests {
             &DesktopPreferences::default(),
             true,
             ServerStatus::default(),
+            None,
         );
         assert!(!tray_is_live());
     }

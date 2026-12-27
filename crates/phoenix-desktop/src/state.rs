@@ -5585,6 +5585,7 @@ impl DesktopState {
                 }
             }
         }
+        self.show_next_pending_notice();
     }
 
     /// Advances the auto-dismiss timer for transient (non-filter-linked) status toasts and the
@@ -5628,6 +5629,7 @@ impl DesktopState {
             self.status_toast_seen = None;
             self.status_toast_at_s = None;
             self.status_toast_undoable = None;
+            self.show_next_pending_notice();
             return true;
         }
         changed
@@ -6123,7 +6125,15 @@ impl DesktopState {
             &self.prefs,
             self.has_adopted_eagle_library(),
             self.tray_server_status(),
+            self.tray_ready_update(),
         );
+    }
+
+    /// Staged update version exposed to the tray menu, hidden while password-locked.
+    pub fn tray_ready_update(&self) -> Option<&str> {
+        (!self.is_locked())
+            .then(|| self.updates.ready_version())
+            .flatten()
     }
 
     /// The tray's Suzaku Server section, from the last reply of the local server.

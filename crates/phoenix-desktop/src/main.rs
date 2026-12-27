@@ -3937,7 +3937,6 @@ fn on_setup(state: &mut DesktopState, waker: Waker) {
         if mode == LaunchMode::Desktop {
             state.apply_loaded_prefs(crate::state::DesktopPreferences::load());
             state.prefs.save_if_missing();
-            updates::setup(state);
             state.refresh_wd3();
             plugins::setup_discovery(state, waker.clone());
             plugin_jobs::global().set_waker(waker.clone());
@@ -3949,6 +3948,7 @@ fn on_setup(state: &mut DesktopState, waker: Waker) {
             if let Some(notice) = crate::prefs_lenient::take_notice() {
                 state.show_launch_notice(notice);
             }
+            updates::setup(state);
             // Only after the saved prefs are in: remembering saves them.
             if let Some(path) = state.active_library_path() {
                 state.remember_recent_library(&path);
@@ -3965,6 +3965,7 @@ fn on_setup(state: &mut DesktopState, waker: Waker) {
                 &state.prefs,
                 state.has_adopted_eagle_library(),
                 state.tray_server_status(),
+                state.tray_ready_update(),
             ) {
                 eprintln!("suzaku: no system tray icon ({e})");
                 // Started hidden but nothing can bring the window back: show it now.
@@ -4271,7 +4272,6 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     if let Some(wait) = state.poll_server_status(std::time::Instant::now()) {
         tx.wake_after(wait);
     }
-    state.sync_tray_menu();
     let installed = updates::poll(state, tx)
         | plugins::drain_plugin_install(state)
         | plugins::drain_plugins_folder(state, tx)
@@ -4279,6 +4279,7 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
         | auto_filing_ui::drain_job(state)
         | runner_ui::drain(state, tx)
         | open_link::show_pending(state);
+    state.sync_tray_menu();
     // Transient toasts and the zoom badge dismiss themselves; keep waking until they have.
     let toast_ticked = state.tick_status_toast(now_s);
     if state.has_pending_auto_dismiss() {
