@@ -129,6 +129,7 @@ export interface LibraryStats {
   readonly lockGeneration?: string;
   /** Local fingerprint derived from desktop library path + name before path is dropped. */
   readonly libraryFingerprint?: string;
+  readonly backupLibraryId?: string;
   /** True when Suzaku Desktop's Read-Only Mode is active. */
   readonly readOnlyMode?: boolean;
 }
@@ -849,6 +850,8 @@ export function normalizeLibraryInfo(data: Json): LibraryStats {
     ...(num(record["mobileSearchVersion"]) > 0 ? {mobileSearchVersion:num(record["mobileSearchVersion"])} : {}),
     ...(groups.length ? { tagGroups: groups } : {}),
     ...(lockGeneration ? { lockGeneration } : {}),
+    ...(typeof record["backupLibraryId"] === "string" && /^[0-9a-f]{64}$/.test(record["backupLibraryId"])
+      ? { backupLibraryId: record["backupLibraryId"] } : {}),
     ...(fingerprint !== undefined ? { libraryFingerprint: fingerprint } : {}),
     ...(typeof record["readOnlyMode"] === "boolean"
       ? { readOnlyMode: record["readOnlyMode"] }

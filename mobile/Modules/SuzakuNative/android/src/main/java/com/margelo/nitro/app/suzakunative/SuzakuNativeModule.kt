@@ -46,6 +46,7 @@ object SuzakuNativeModule : NitroActivityInitializer {
     })
     if (previous != null && previous !== activity) {
       ImportPickers.onActivityReplaced()
+      CameraBackup.onActivityReplaced()
       QrScanner.onActivityReplaced()
       MediaPresenter.onActivityReplaced()
       InlineVideoPlayer.onActivityReplaced(previous.isChangingConfigurations)

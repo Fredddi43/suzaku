@@ -57,7 +57,15 @@
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Suzaku saves the photos and videos you choose to your Photos library.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Suzaku imports the photos and videos you pick into the library on your computer.</string>
+	<string>Suzaku imports photos and videos to your computer. If you enable automatic backup, Suzaku also uploads new photos and videos from the albums you select.</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.lipphardt.suzaku.camera-backup</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

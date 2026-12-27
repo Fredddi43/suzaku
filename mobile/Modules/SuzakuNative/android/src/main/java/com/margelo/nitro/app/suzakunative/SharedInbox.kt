@@ -206,6 +206,8 @@ internal object ImportPayload {
   private val launch = UUID.randomUUID().toString()
   const val MAX_BYTES: Long = 8L * 1024 * 1024 * 1024
 
+  fun hashStream(input: InputStream, checkActive: () -> Unit = {}): String = digest(input, null, checkActive)
+
   /** BLAKE3 covers the entire original, including the prefix of a resumed request. */
   private fun digest(input: InputStream, output: OutputStream?, checkActive: () -> Unit = {}): String {
     val hash = Blake3Digest()

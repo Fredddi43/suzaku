@@ -840,7 +840,7 @@ impl DaemonState {
     /// [`DaemonState::ensure_index_hydrated`]); DB-only paths such as the `/api/*` library
     /// API never pay for it.
     pub fn open_lazy(db_path: &Path) -> Result<Self> {
-        let mut state = Self::from_db(PhoenixDb::open(db_path)?);
+        let mut state = Self::from_db(PhoenixDb::open(db_path)?)?;
         if db_path.is_file() {
             state.readers = Arc::new(
                 (0..READER_CONNECTIONS)
@@ -862,13 +862,22 @@ impl DaemonState {
 
     /// Opens an in-memory database and hydrates the (empty) index.
     pub fn open_in_memory() -> Result<Self> {
-        let state = Self::from_db(PhoenixDb::open_in_memory()?);
+        let state = Self::from_db(PhoenixDb::open_in_memory()?)?;
         state.hydrate_index()?;
         Ok(state)
     }
 
-    fn from_db(db: PhoenixDb) -> Self {
-        Self {
+    fn from_db(db: PhoenixDb) -> Result<Self> {
+        // A replacement database at the same origin and filesystem path must not
+        // inherit a phone's consent to receive camera-roll backups.
+        db.conn()
+            .execute(
+                "INSERT OR IGNORE INTO schema_meta (key, value)
+                 VALUES ('camera_backup_id', lower(hex(randomblob(16))))",
+                [],
+            )
+            .map_err(|e| PhoenixError::Storage(format!("initialize backup identity: {e}")))?;
+        Ok(Self {
             db: Arc::new(Mutex::new(db)),
             readers: Arc::default(),
             next_reader: Arc::default(),
@@ -957,7 +966,7 @@ impl DaemonState {
             argon2_verify: Arc::new(tokio::sync::Semaphore::new(ARGON2_VERIFY_PERMITS)),
             unlock_limiter: Arc::default(),
             plugin_store_lock: Arc::new(Mutex::new(())),
-        }
+        })
     }
 
     /// Lets the capture routes download from loopback and private addresses, so tests can serve

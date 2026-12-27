@@ -1154,6 +1154,7 @@ fn build_library_info_payload(
             .unwrap_or(Value::Null))
     };
     let root = read_library_root(&db)?;
+    let backup_id = backup_library_id(&db)?;
     let (folders, covers) = if mobile {
         folders_with_covers(&db)?
     } else {
@@ -1250,6 +1251,9 @@ fn build_library_info_payload(
     data.insert("mobileSearchVersion".into(), json!(2));
     data.insert("totalTags".into(), json!(total_tags));
     data.insert("mobileDirectory".into(), json!(mobile));
+    if mobile {
+        data.insert("backupLibraryId".into(), json!(backup_id));
+    }
     data.insert("imageEditVersion".into(), json!(1));
     data.insert("extendedImageEdits".into(), json!(true));
     data.insert("similarVersion".into(), json!(1));
@@ -7183,8 +7187,41 @@ pub async fn item_stream(
                 .ok_or_else(|| ApiError::bad_request("Invalid X-Suzaku-Blake3"))?,
         ),
     };
-    let metadata = json!({"displayWidth":dimension("x-suzaku-width"),"displayHeight":dimension("x-suzaku-height"),"filename": params.get("filename"), "mimeType":params.get("mimeType"), "folderId":params.get("folderId"), "url":params.get("url"), "expectedBlake3": expected_hash});
+    let backup_id = headers
+        .get("x-suzaku-backup-library")
+        .map(|v| {
+            v.to_str()
+                .map(str::to_owned)
+                .map_err(|_| ApiError::bad_request("Invalid backup library"))
+        })
+        .transpose()?;
+    let stream_tags: Vec<String> = match params.get("tags") {
+        None => Vec::new(),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else if trimmed.starts_with('[') {
+                serde_json::from_str::<Vec<String>>(trimmed)
+                    .map_err(|_| ApiError::bad_request("tags must be a JSON array of strings"))?
+                    .into_iter()
+                    .map(|tag| tag.trim().to_string())
+                    .filter(|tag| !tag.is_empty())
+                    .collect()
+            } else {
+                trimmed
+                    .split(',')
+                    .map(|tag| tag.trim().to_string())
+                    .filter(|tag| !tag.is_empty())
+                    .collect()
+            }
+        }
+    };
+    let metadata = json!({"displayWidth":dimension("x-suzaku-width"),"displayHeight":dimension("x-suzaku-height"),"filename": params.get("filename"), "mimeType":params.get("mimeType"), "folderId":params.get("folderId"), "url":params.get("url"), "tags": stream_tags, "backupLibraryId": backup_id, "expectedBlake3": expected_hash});
     let (stage, range) = tokio::task::spawn_blocking(move || {
+        if let Some(id) = backup_id {
+            verify_backup_library(&*read_db(&target)?, Some(&id))?;
+        }
         let dir = upload_root(&target)?.join("staging");
         std::fs::create_dir_all(&dir).map_err(storage_error)?;
         if let Some(part) = &range {
@@ -7454,10 +7491,12 @@ fn persist_upload(
     });
     let mut probe = probe.unwrap_or_default();
 
+    let backup_id = body.get("backupLibraryId").and_then(Value::as_str);
     // Short critical section 1: resolve the folder and look for a duplicate.
     let session_id = current_session_id();
     let folder_id = {
         let db = lock_db_writable(state)?;
+        verify_backup_library(&db, backup_id)?;
         let folder_id = match &folder_raw {
             Some(raw) => {
                 let fid = resolve_folder_id(&db, raw)?
@@ -7556,6 +7595,7 @@ fn persist_upload(
 
     // Short critical section 2: insert (re-checking for a concurrent identical upload).
     let mut db = lock_db_writable(state).map_err(cleanup)?;
+    verify_backup_library(&db, backup_id).map_err(cleanup)?;
     if let Some(existing) = find_duplicate(&db, &hash).map_err(cleanup)? {
         let _ = std::fs::remove_dir_all(&info_dir);
         ensure_item_unlocked(state, &db, session_id, ItemId(existing))?;
@@ -7640,6 +7680,109 @@ fn persist_upload(
     finish_write(state, db)?;
     json["duplicate"] = Value::Bool(false);
     Ok(json)
+}
+
+/// Maximum number of BLAKE3 hashes accepted in one `POST /api/item/check-hashes` request.
+pub(crate) const MAX_CHECK_HASHES_BATCH: usize = 256;
+/// Maximum request body size for `POST /api/item/check-hashes` (256 × 64-char hex + JSON overhead).
+pub(crate) const MAX_CHECK_HASHES_BODY_BYTES: usize = 64 * 1024;
+
+fn backup_library_id(db: &PhoenixDb) -> Result<String, ApiError> {
+    let seed: String = db
+        .conn()
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='camera_backup_id'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err("read backup identity"))?;
+    let root = read_library_root(db)?.unwrap_or_default();
+    Ok(blake3::hash(format!("{seed}:{root}").as_bytes())
+        .to_hex()
+        .to_string())
+}
+
+fn verify_backup_library(db: &PhoenixDb, expected: Option<&str>) -> Result<(), ApiError> {
+    if let Some(expected) = expected
+        && expected != backup_library_id(db)?
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Backup library changed",
+        ));
+    }
+    Ok(())
+}
+
+/// Batch pre-upload deduplication check. Accepts `{"hashes": ["<64-char lowercase hex>", ...]}`
+/// (up to 256 hashes) and returns `{"existing": ["<hex>", ...]}` for active non-trashed items.
+pub async fn check_hashes(State(state): State<DaemonState>, Json(body): Json<Value>) -> Response {
+    run_json(move || check_hashes_impl(&state, &body)).await
+}
+
+fn check_hashes_impl(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
+    let raw_hashes = match body.get("hashes") {
+        Some(Value::Array(hashes)) => hashes,
+        _ => {
+            return Err(ApiError::bad_request(
+                "hashes must be an array of 64-character lowercase hex strings",
+            ));
+        }
+    };
+    if raw_hashes.len() > MAX_CHECK_HASHES_BATCH {
+        return Err(ApiError::bad_request(format!(
+            "at most {MAX_CHECK_HASHES_BATCH} hashes per request"
+        )));
+    }
+    let mut hashes = HashSet::new();
+    for value in raw_hashes {
+        let hash = value
+            .as_str()
+            .filter(|s| !s.bytes().any(|c| c.is_ascii_uppercase()))
+            .and_then(|s| blake3::Hash::from_hex(s).ok())
+            .ok_or_else(|| ApiError::bad_request("expected a lowercase BLAKE3 hash"))?;
+        hashes.insert(*hash.as_bytes());
+    }
+    let db = read_db(state)?;
+    let _view = snapshot(&db)?;
+    let id = backup_library_id(&db)?;
+    if let Some(expected) = body.get("backupLibraryId")
+        && expected.as_str() != Some(&id)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Backup library changed",
+        ));
+    }
+    let mut existing = Vec::new();
+    if !hashes.is_empty() {
+        let locked = state
+            .locked_folder_ids_for(&db, current_session_id())
+            .map_err(storage)?;
+        let mut sql = format!(
+            "SELECT DISTINCT lower(hex(blake3_hash)) FROM items
+             WHERE blake3_hash IN ({}) AND trashed_at_ms IS NULL",
+            placeholders(0, hashes.len())
+        );
+        let mut args = hashes
+            .into_iter()
+            .map(|h| SqlValue::Blob(h.to_vec()))
+            .collect();
+        append_excluded_folders_clause(&mut sql, &mut args, "items.id", &locked);
+        let mut stmt = db
+            .conn()
+            .prepare(&sql)
+            .map_err(sql_err("prepare hash lookup"))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(sql_err("query existing hashes"))?;
+        for row in rows {
+            existing.push(row.map_err(sql_err("read existing hash"))?);
+        }
+    }
+    Ok(json!({ "existing": existing, "backupLibraryId": id }))
 }
 
 /// Active item with the same content hash, if any.

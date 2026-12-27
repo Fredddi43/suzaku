@@ -58,6 +58,11 @@ interface NativeModule {
   recoverTransfers(paths: string): Promise<boolean>
   waitingForWifi(): boolean
   setWifiOnly(enabled:boolean): void
+  cameraBackupPermission?(request: boolean): Promise<string>
+  cameraBackupAlbums?(): Promise<string>
+  configureCameraBackup?(configJson: string, bearerToken: string): boolean
+  runCameraBackup?(scope: string): Promise<boolean>
+  cameraBackupStatus?(scope: string): Promise<string>
   configurePaste(view: import("nitro-ui-renderer").ViewRef, onLink?: (text: string) => void): void
   supportsMenus(): boolean
   supportsSymbols?(): boolean
@@ -940,3 +945,52 @@ export function observeAccess(
     syncAccessObserver();
   };
 }
+
+// ---- Background camera-roll backup & charging gate ----
+
+export type CameraBackupPermissionStatus = "authorized" | "limited" | "denied" | "not_determined";
+
+export interface CameraBackupAlbum {
+  readonly id: string;
+  readonly title: string;
+  readonly count: number;
+}
+
+export async function cameraBackupPermission(request: boolean): Promise<CameraBackupPermissionStatus> {
+  const raw = await optional("not_determined", (n) =>
+    typeof n.cameraBackupPermission === "function" ? n.cameraBackupPermission(request) : Promise.resolve("not_determined"),
+  );
+  if (raw === "authorized" || raw === "limited" || raw === "denied" || raw === "not_determined") return raw;
+  return "not_determined";
+}
+
+export async function cameraBackupAlbums(): Promise<CameraBackupAlbum[]> {
+  const raw = await optional("[]", (n) =>
+    typeof n.cameraBackupAlbums === "function" ? n.cameraBackupAlbums() : Promise.resolve("[]"),
+  );
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((entry) => {
+      if (!entry || typeof entry !== "object") return [];
+      const r = entry as Record<string, unknown>;
+      if (typeof r.id !== "string" || !r.id || typeof r.title !== "string") return [];
+      const count = typeof r.count === "number" && Number.isFinite(r.count) ? Math.max(0, Math.floor(r.count)) : 0;
+      return [{ id: r.id, title: r.title, count }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+export function configureCameraBackup(config: object | null, token: string): boolean {
+  try {
+    return native()?.configureCameraBackup?.(config ? JSON.stringify(config) : "", token) ?? false;
+  } catch { return false; }
+}
+
+export const runCameraBackup = (scope: string) =>
+  optional(false, n => n.runCameraBackup?.(scope) ?? Promise.resolve(false));
+
+export const cameraBackupStatus = (scope: string) =>
+  optional("", n => n.cameraBackupStatus?.(scope) ?? Promise.resolve(""));
