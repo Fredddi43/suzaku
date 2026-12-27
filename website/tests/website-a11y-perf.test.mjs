@@ -916,6 +916,37 @@ test('toggle buttons satisfy WCAG 2.5.3 Label-in-Name with non-inverted aria-pre
   assert.ok(demoUi.includes('data-focus-key="viewer-shortcuts" aria-pressed="${state.shortcutsEnabled}" aria-label="Single-key shortcuts"'));
 });
 
+test('nav.hero-platforms links satisfy WCAG 2.5.3 Label-in-Name', () => {
+  const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
+  const heroPlatforms = indexHtml.match(/<nav\b[^>]*class="hero-platforms"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? '';
+  const anchors = [...heroPlatforms.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)];
+  assert.equal(anchors.length, 6, 'nav.hero-platforms should contain 6 platform links');
+
+  const normalize = (text) =>
+    text
+      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+
+  for (const [, attrs, innerHtml] of anchors) {
+    const ariaLabel = attrs.match(/\baria-label="([^"]*)"/)?.[1];
+    const visibleText = normalize(
+      innerHtml
+        .replace(/<svg\b[\s\S]*?<\/svg>/g, '')
+        .replace(/<[^>]+>/g, ''),
+    );
+    assert.ok(visibleText.length > 0, `hero-platforms link must have visible text: ${innerHtml}`);
+    if (ariaLabel !== undefined) {
+      const accessibleName = normalize(ariaLabel);
+      assert.ok(
+        accessibleName.includes(visibleText),
+        `WCAG 2.5.3 Label-in-Name violation: aria-label "${ariaLabel}" must contain visible text "${visibleText}"`,
+      );
+    }
+  }
+});
+
 test('mountEl keydown handler does not hijack browser modifier shortcuts (Ctrl/Cmd+0, Ctrl/Cmd++, Alt+ArrowLeft)', () => {
   const fakeMount = {
     dataset: {},
