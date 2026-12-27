@@ -23,9 +23,11 @@ import {
 import {
   ext,
   getActiveTab,
+  getShortcutCapabilities,
   loadSettings,
   requestOriginPermission,
   saveSettings,
+  sendRuntimeMessage,
 } from "./lib/webext.js";
 
 const views = {
@@ -100,6 +102,7 @@ const els = {
   refreshFoldersBtn: document.getElementById("refresh-folders-btn"),
   prefDefaultTags: document.getElementById("pref-default-tags"),
   shortcutsList: document.getElementById("shortcuts-list"),
+  prefsShortcutsFeedback: document.getElementById("prefs-shortcuts-feedback"),
   resetShortcutsBtn: document.getElementById("reset-shortcuts-btn"),
   openBrowserShortcutsBtn: document.getElementById("open-browser-shortcuts-btn"),
   downloadDebugBtn: document.getElementById("download-debug-btn"),
@@ -108,6 +111,7 @@ const els = {
 const state = {
   settings: { ...DEFAULT_SETTINGS },
   browserCommands: {},
+  shortcutCapabilities: getShortcutCapabilities(),
   lang: "en",
   connected: false,
   folders: [],
@@ -119,22 +123,6 @@ const state = {
   batchBusy: false,
   recordingShortcutAction: null,
 };
-
-function sendRuntime(message) {
-  return new Promise((resolve) => {
-    try {
-      const res = ext.runtime.sendMessage(message, (reply) => {
-        void ext.runtime.lastError;
-        resolve(reply || { ok: false, error: "No response from background worker." });
-      });
-      if (res && typeof res.then === "function") {
-        res.then(resolve, (err) => resolve({ ok: false, error: err?.message || "Message failed." }));
-      }
-    } catch (err) {
-      resolve({ ok: false, error: err?.message || "Extension error." });
-    }
-  });
-}
 
 function showView(name) {
   for (const [key, node] of Object.entries(views)) {
@@ -201,7 +189,7 @@ function displayShortcutForAction(action) {
   const commandName = ACTION_TO_COMMAND_NAME[action];
   const browserShortcut = commandName ? state.browserCommands[commandName] : "";
   if (BROWSER_COMMAND_ONLY_ACTIONS.includes(action)) {
-    return browserShortcut || "Not set";
+    return browserShortcut || t(state.lang, "prefs.shortcutNotSet");
   }
   const custom = state.settings.shortcuts?.[action];
   if (custom && custom !== DEFAULT_SHORTCUTS[action]) {
@@ -281,7 +269,7 @@ async function refreshConnection() {
   els.connLocalStatus.textContent = "Probing http://127.0.0.1:47120…";
   state.connected = false;
 
-  const res = await sendRuntime({ type: "suzaku:check-connection" });
+  const res = await sendRuntimeMessage({ type: "suzaku:check-connection" });
   if (res && res.ok) {
     state.connected = true;
     els.offlineBanner.hidden = true;
@@ -330,7 +318,7 @@ async function handleSaveUrl() {
     if (!tab?.url) {
       throw new Error("No active tab found.");
     }
-    const res = await sendRuntime({
+    const res = await sendRuntimeMessage({
       type: "suzaku:save-bookmark",
       payload: {
         url: tab.url,
@@ -365,7 +353,7 @@ async function triggerTabCapture(action) {
     showFeedback(els.mainFeedback, "warn", "Screenshots work on http:// and https:// pages.");
     return;
   }
-  const res = await sendRuntime({
+  const res = await sendRuntimeMessage({
     type: "suzaku:dispatch-action",
     action,
     tabId: tab.id,
@@ -562,7 +550,7 @@ async function handleBatchSubmit() {
   renderBatchGrid();
 
   try {
-    const res = await sendRuntime({
+    const res = await sendRuntimeMessage({
       type: "suzaku:batch-save",
       tabId: state.batchTabId,
       payload: {
@@ -615,7 +603,7 @@ async function handleBatchSubmit() {
 async function createInlineFolder(inputEl, rowEl, selectEl, feedbackEl, parentId = "") {
   const folderName = inputEl.value.trim();
   if (!folderName) return;
-  const res = await sendRuntime({
+  const res = await sendRuntimeMessage({
     type: "suzaku:create-folder",
     folderName,
     parent: parentId || undefined,
@@ -691,7 +679,32 @@ async function handleSaveRemote(event) {
   }
 }
 
+async function handleOpenBrowserShortcuts() {
+  const caps = state.shortcutCapabilities || getShortcutCapabilities();
+  if (caps.browser === "safari") {
+    showFeedback(els.prefsShortcutsFeedback, "warn", t(state.lang, "prefs.shortcutsSafariGuide"));
+    return;
+  }
+  if (!caps.canOpenShortcutsPage) {
+    showFeedback(els.prefsShortcutsFeedback, "error", t(state.lang, "prefs.shortcutsOpenFailed"));
+    return;
+  }
+  clearFeedback(els.prefsShortcutsFeedback);
+  const res = await sendRuntimeMessage({ type: "suzaku:open-shortcuts" });
+  if (!res || !res.ok) {
+    showFeedback(
+      els.prefsShortcutsFeedback,
+      "error",
+      t(state.lang, "prefs.shortcutsOpenFailed"),
+    );
+  }
+}
+
 function renderShortcutsList() {
+  const caps = state.shortcutCapabilities || getShortcutCapabilities();
+  const canEditBrowserCommandsInline = Boolean(caps.canUpdateCommands);
+  const isSafari = caps.browser === "safari";
+
   els.shortcutsList.replaceChildren();
   for (const action of SHORTCUT_ACTIONS) {
     const isBrowserManaged = BROWSER_COMMAND_ONLY_ACTIONS.includes(action);
@@ -707,16 +720,31 @@ function renderShortcutsList() {
     btn.className = `shortcut-btn${state.recordingShortcutAction === action ? " recording" : ""}`;
     btn.textContent =
       state.recordingShortcutAction === action
-        ? "Press keys…"
+        ? t(state.lang, "prefs.shortcutPressKeys")
         : displayShortcutForAction(action);
-    btn.title = isBrowserManaged
-      ? "Managed in Browser Shortcuts so screenshot permissions work cleanly — click to customize"
-      : "Click to change in-page shortcut (Esc to cancel)";
+
+    if (isBrowserManaged && !canEditBrowserCommandsInline) {
+      btn.title = isSafari
+        ? t(state.lang, "prefs.shortcutSafariTitle")
+        : t(state.lang, "prefs.shortcutOpenBrowserTitle");
+    } else {
+      btn.title = t(state.lang, "prefs.shortcutEditInlineTitle");
+    }
+
     btn.addEventListener("click", () => {
-      if (isBrowserManaged) {
-        void sendRuntime({ type: "suzaku:open-shortcuts" });
+      if (isBrowserManaged && !canEditBrowserCommandsInline) {
+        if (isSafari) {
+          showFeedback(
+            els.prefsShortcutsFeedback,
+            "warn",
+            t(state.lang, "prefs.shortcutsSafariGuide"),
+          );
+          return;
+        }
+        void handleOpenBrowserShortcuts();
         return;
       }
+      clearFeedback(els.prefsShortcutsFeedback);
       state.recordingShortcutAction = state.recordingShortcutAction === action ? null : action;
       renderShortcutsList();
     });
@@ -724,11 +752,22 @@ function renderShortcutsList() {
     row.append(label, btn);
     els.shortcutsList.appendChild(row);
   }
+
   const note = document.createElement("p");
   note.className = "hint";
-  note.textContent =
-    "Screenshot shortcuts (Area, Visible, Page) are configured via Browser Shortcuts so MV3 activeTab capture permissions are granted automatically.";
+  if (canEditBrowserCommandsInline) {
+    note.textContent = t(state.lang, "prefs.shortcutsFirefoxHint");
+  } else if (isSafari) {
+    note.textContent = t(state.lang, "prefs.shortcutsSafariGuide");
+  } else {
+    note.textContent = t(state.lang, "prefs.shortcutsBrowserHint");
+  }
   els.shortcutsList.appendChild(note);
+
+  if (els.openBrowserShortcutsBtn) {
+    els.openBrowserShortcutsBtn.hidden = !caps.canOpenShortcutsPage;
+  }
+
   updateShortcutBadges();
 }
 
@@ -745,13 +784,42 @@ document.addEventListener("keydown", async (event) => {
   if (!combo) return;
   const action = state.recordingShortcutAction;
   state.recordingShortcutAction = null;
+
+  const isBrowserManaged = BROWSER_COMMAND_ONLY_ACTIONS.includes(action);
+  if (isBrowserManaged && state.shortcutCapabilities?.canUpdateCommands) {
+    const commandName = ACTION_TO_COMMAND_NAME[action];
+    const res = await sendRuntimeMessage({
+      type: "suzaku:update-command",
+      name: commandName,
+      shortcut: combo,
+    });
+    if (res && res.ok) {
+      if (res.commands) {
+        state.browserCommands = res.commands;
+      }
+      clearFeedback(els.prefsShortcutsFeedback);
+    } else {
+      if (res?.commands) {
+        state.browserCommands = res.commands;
+      }
+      showFeedback(
+        els.prefsShortcutsFeedback,
+        "error",
+        res?.error || t(state.lang, "prefs.shortcutUpdateFailed"),
+      );
+    }
+    renderShortcutsList();
+    return;
+  }
+
   const nextShortcuts = { ...(state.settings.shortcuts || DEFAULT_SHORTCUTS), [action]: combo };
   await updatePreference({ shortcuts: nextShortcuts });
+  clearFeedback(els.prefsShortcutsFeedback);
   renderShortcutsList();
 });
 
 async function handleDownloadDebugReport() {
-  const res = await sendRuntime({ type: "suzaku:get-debug-report" });
+  const res = await sendRuntimeMessage({ type: "suzaku:get-debug-report" });
   if (!res || !res.ok || !res.report) {
     showFeedback(els.prefsConnFeedback, "error", "Could not generate debug report.");
     return;
@@ -773,10 +841,11 @@ async function handleDownloadDebugReport() {
 async function init() {
   const [loadedSettings, commandsRes] = await Promise.all([
     loadSettings(),
-    sendRuntime({ type: "suzaku:get-commands" }),
+    sendRuntimeMessage({ type: "suzaku:get-commands" }),
   ]);
   state.settings = loadedSettings;
   state.browserCommands = commandsRes?.ok && commandsRes.commands ? commandsRes.commands : {};
+  state.shortcutCapabilities = commandsRes?.capabilities || getShortcutCapabilities();
 
   applyTheme(state.settings.theme);
   applyLanguage(state.settings.language);
@@ -952,12 +1021,30 @@ async function init() {
 
   els.resetShortcutsBtn.addEventListener("click", async () => {
     state.recordingShortcutAction = null;
+    clearFeedback(els.prefsShortcutsFeedback);
     await updatePreference({ shortcuts: { ...DEFAULT_SHORTCUTS } });
+    if (state.shortcutCapabilities?.canResetCommands) {
+      const res = await sendRuntimeMessage({ type: "suzaku:reset-commands" });
+      if (res && res.ok) {
+        if (res.commands) {
+          state.browserCommands = res.commands;
+        }
+      } else {
+        if (res?.commands) {
+          state.browserCommands = res.commands;
+        }
+        showFeedback(
+          els.prefsShortcutsFeedback,
+          "error",
+          res?.error || t(state.lang, "prefs.shortcutResetFailed"),
+        );
+      }
+    }
     renderShortcutsList();
   });
 
   els.openBrowserShortcutsBtn.addEventListener("click", () => {
-    void sendRuntime({ type: "suzaku:open-shortcuts" });
+    void handleOpenBrowserShortcuts();
   });
 
   els.downloadDebugBtn.addEventListener("click", () => void handleDownloadDebugReport());

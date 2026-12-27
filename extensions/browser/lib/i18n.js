@@ -51,6 +51,23 @@ const STRINGS = {
     "prefs.shortcuts": "Shortcuts Settings",
     "prefs.browserShortcuts": "Browser Shortcuts…",
     "prefs.resetShortcuts": "Reset Defaults",
+    "prefs.shortcutsBrowserHint":
+      "Screenshot shortcuts (Area, Visible, Page) are configured via Browser Shortcuts so MV3 activeTab capture permissions are granted automatically.",
+    "prefs.shortcutsFirefoxHint":
+      "Click any shortcut above and press your preferred key combination. Screenshot shortcuts are saved directly to Firefox extension commands.",
+    "prefs.shortcutsSafariGuide":
+      "In Safari, configure extension shortcuts in Safari Settings → Extensions → Suzaku Clipper (or System Settings → Keyboard → Keyboard Shortcuts).",
+    "prefs.shortcutsOpenFailed":
+      "Could not open the browser shortcuts page automatically. Open your browser's extension shortcuts settings manually.",
+    "prefs.shortcutUpdateFailed":
+      "Could not update shortcut. Use a valid modifier combination (e.g. Alt+Shift+2 or Ctrl+Shift+2).",
+    "prefs.shortcutResetFailed": "Could not reset browser shortcuts to defaults.",
+    "prefs.shortcutPressKeys": "Press keys…",
+    "prefs.shortcutNotSet": "Not set",
+    "prefs.shortcutEditInlineTitle": "Click to change shortcut (Esc to cancel)",
+    "prefs.shortcutOpenBrowserTitle":
+      "Managed in Browser Shortcuts so screenshot permissions work cleanly — click to customize",
+    "prefs.shortcutSafariTitle": "Configure in Safari Settings → Extensions → Suzaku Clipper",
     "prefs.support": "Support & Others",
     "prefs.debugReport": "Download Debug Report",
     "shortcut.saveBookmark": "Save Bookmark",
@@ -155,6 +172,23 @@ const STRINGS = {
     "prefs.shortcuts": "ショートカット設定",
     "prefs.browserShortcuts": "ブラウザのショートカット…",
     "prefs.resetShortcuts": "デフォルトに戻す",
+    "prefs.shortcutsBrowserHint":
+      "スクリーンショットのショートカット（範囲・表示領域・ページ全体）は、MV3 の activeTab 権限を自動で取得するためブラウザのショートカット設定で管理されます。",
+    "prefs.shortcutsFirefoxHint":
+      "上のショートカットをクリックして希望のキーを押してください。スクリーンショットのショートカットは Firefox の拡張機能コマンドに直接保存されます。",
+    "prefs.shortcutsSafariGuide":
+      "Safari では「Safari 設定 → 機能拡張 → Suzaku Clipper」（または「システム設定 → キーボード → キーボードショートカット」）から拡張機能のショートカットを設定してください。",
+    "prefs.shortcutsOpenFailed":
+      "ブラウザのショートカット設定ページを開けませんでした。ブラウザの拡張機能ショートカット設定を手動で開いてください。",
+    "prefs.shortcutUpdateFailed":
+      "ショートカットを更新できませんでした。有効な修飾キーの組み合わせ（例: Alt+Shift+2 や Ctrl+Shift+2）を使用してください。",
+    "prefs.shortcutResetFailed": "ブラウザのショートカットをデフォルトに戻せませんでした。",
+    "prefs.shortcutPressKeys": "キーを入力…",
+    "prefs.shortcutNotSet": "未設定",
+    "prefs.shortcutEditInlineTitle": "クリックしてショートカットを変更（Escでキャンセル）",
+    "prefs.shortcutOpenBrowserTitle":
+      "スクリーンショット権限のためブラウザのショートカットで管理されています — クリックして設定",
+    "prefs.shortcutSafariTitle": "Safari 設定 → 機能拡張 → Suzaku Clipper で設定してください",
     "prefs.support": "サポートとその他",
     "prefs.debugReport": "デバッグレポートをダウンロード",
     "shortcut.saveBookmark": "ブックマークを保存",
@@ -258,6 +292,23 @@ const STRINGS = {
     "prefs.shortcuts": "快捷键设置",
     "prefs.browserShortcuts": "浏览器快捷键…",
     "prefs.resetShortcuts": "恢复默认",
+    "prefs.shortcutsBrowserHint":
+      "截图快捷键（区域、可视区域、整页）通过浏览器快捷键进行配置，以便 MV3 自动授予 activeTab 截图权限。",
+    "prefs.shortcutsFirefoxHint":
+      "点击上方任意快捷键并按下新的组合键即可修改。截图快捷键将直接保存到 Firefox 扩展命令中。",
+    "prefs.shortcutsSafariGuide":
+      "在 Safari 中，请前往「Safari 浏览器设置 → 扩展 → Suzaku Clipper」（或「系统设置 → 键盘 → 键盘快捷键」）配置扩展快捷键。",
+    "prefs.shortcutsOpenFailed":
+      "无法自动打开浏览器快捷键页面，请手动打开浏览器的扩展快捷键设置。",
+    "prefs.shortcutUpdateFailed":
+      "无法更新快捷键，请使用有效的修饰键组合（例如 Alt+Shift+2 或 Ctrl+Shift+2）。",
+    "prefs.shortcutResetFailed": "无法将浏览器快捷键恢复为默认值。",
+    "prefs.shortcutPressKeys": "请按键…",
+    "prefs.shortcutNotSet": "未设置",
+    "prefs.shortcutEditInlineTitle": "点击修改快捷键（按 Esc 取消）",
+    "prefs.shortcutOpenBrowserTitle":
+      "由浏览器快捷键管理以确保截图权限正常 — 点击自定义",
+    "prefs.shortcutSafariTitle": "请在 Safari 设置 → 扩展 → Suzaku Clipper 中配置",
     "prefs.support": "支持与其他",
     "prefs.debugReport": "下载调试报告",
     "shortcut.saveBookmark": "保存书签",
@@ -362,6 +413,24 @@ const STRINGS = {
     "prefs.shortcuts": "Tastenkürzel",
     "prefs.browserShortcuts": "Browser-Tastenkürzel…",
     "prefs.resetShortcuts": "Zurücksetzen",
+    "prefs.shortcutsBrowserHint":
+      "Screenshot-Tastenkürzel (Bereich, Sichtbar, Ganze Seite) werden über die Browser-Tastenkürzel verwaltet, damit MV3 activeTab-Berechtigungen automatisch erteilt werden.",
+    "prefs.shortcutsFirefoxHint":
+      "Klicken Sie oben auf ein Tastenkürzel und drücken Sie die gewünschte Tastenkombination. Screenshot-Tastenkürzel werden direkt in den Firefox-Erweiterungsbefehlen gespeichert.",
+    "prefs.shortcutsSafariGuide":
+      "Konfigurieren Sie Erweiterungs-Tastenkürzel in Safari unter „Safari-Einstellungen → Erweiterungen → Suzaku Clipper“ (oder „Systemeinstellungen → Tastatur → Tastaturkurzbefehle“).",
+    "prefs.shortcutsOpenFailed":
+      "Die Browser-Tastenkürzelseite konnte nicht automatisch geöffnet werden. Öffnen Sie die Tastenkürzel-Einstellungen Ihres Browsers manuell.",
+    "prefs.shortcutUpdateFailed":
+      "Tastenkürzel konnte nicht aktualisiert werden. Verwenden Sie eine gültige Tastenkombination (z. B. Alt+Shift+2 oder Ctrl+Shift+2).",
+    "prefs.shortcutResetFailed":
+      "Browser-Tastenkürzel konnten nicht auf die Standardwerte zurückgesetzt werden.",
+    "prefs.shortcutPressKeys": "Tasten drücken…",
+    "prefs.shortcutNotSet": "Nicht festgelegt",
+    "prefs.shortcutEditInlineTitle": "Klicken zum Ändern des Tastenkürzels (Esc zum Abbrechen)",
+    "prefs.shortcutOpenBrowserTitle":
+      "Wird in den Browser-Tastenkürzeln verwaltet, damit Screenshot-Berechtigungen funktionieren — zum Anpassen klicken",
+    "prefs.shortcutSafariTitle": "In Safari-Einstellungen → Erweiterungen → Suzaku Clipper konfigurieren",
     "prefs.support": "Support & Sonstiges",
     "prefs.debugReport": "Debug-Bericht herunterladen",
     "shortcut.saveBookmark": "Lesezeichen speichern",

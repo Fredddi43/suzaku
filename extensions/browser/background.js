@@ -40,6 +40,7 @@ import {
   ext,
   getActiveTab,
   getBrowserCommands,
+  getShortcutCapabilities,
   hasOriginPermission,
   loadConnectionStatus,
   loadDiagnosticLogs,
@@ -47,10 +48,12 @@ import {
   openShortcutsPage,
   recordDiagnosticLog,
   removeAllContextMenus,
+  resetBrowserCommand,
   saveConnectionStatus,
   saveSettings,
   sendMessageToTab,
   showNotification,
+  updateBrowserCommand,
 } from "./lib/webext.js";
 
 const MENU_IDS = Object.freeze({
@@ -724,12 +727,68 @@ async function handleRuntimeMessage(message, sender) {
 
     case "suzaku:get-commands": {
       const commands = await getBrowserCommands();
-      return { ok: true, commands };
+      const capabilities = getShortcutCapabilities();
+      return { ok: true, commands, capabilities };
     }
 
     case "suzaku:open-shortcuts": {
+      const capabilities = getShortcutCapabilities();
+      if (!capabilities.canOpenShortcutsPage) {
+        return {
+          ok: false,
+          error:
+            capabilities.browser === "safari"
+              ? "Safari extension shortcuts must be configured in Safari Settings."
+              : "This browser does not allow opening a shortcuts page directly.",
+          capabilities,
+        };
+      }
       const opened = await openShortcutsPage();
-      return { ok: opened };
+      return opened
+        ? { ok: true, capabilities }
+        : { ok: false, error: "Could not open browser shortcuts page.", capabilities };
+    }
+
+    case "suzaku:update-command": {
+      const name = typeof message.name === "string" ? message.name.trim() : "";
+      if (!Object.prototype.hasOwnProperty.call(COMMAND_NAME_TO_ACTION, name)) {
+        return { ok: false, error: `Unknown command: ${String(message.name || "")}` };
+      }
+      const result = await updateBrowserCommand(name, message.shortcut);
+      const commands = await getBrowserCommands();
+      if (!result.ok) {
+        return { ok: false, error: result.error || "Failed to update shortcut.", commands };
+      }
+      return { ok: true, commands };
+    }
+
+    case "suzaku:reset-commands": {
+      const targetNames =
+        typeof message.name === "string" && message.name.trim()
+          ? [message.name.trim()]
+          : Array.isArray(message.names) && message.names.length > 0
+            ? message.names.map((n) => String(n || "").trim())
+            : Object.keys(COMMAND_NAME_TO_ACTION);
+
+      const validNames = targetNames.filter((n) =>
+        Object.prototype.hasOwnProperty.call(COMMAND_NAME_TO_ACTION, n),
+      );
+      if (validNames.length === 0) {
+        return { ok: false, error: "No valid commands specified to reset." };
+      }
+
+      let firstError = null;
+      for (const name of validNames) {
+        const res = await resetBrowserCommand(name);
+        if (!res.ok && !firstError) {
+          firstError = res.error || "Failed to reset shortcut.";
+        }
+      }
+      const commands = await getBrowserCommands();
+      if (firstError) {
+        return { ok: false, error: firstError, commands };
+      }
+      return { ok: true, commands };
     }
 
     case "suzaku:get-i18n": {

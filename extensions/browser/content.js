@@ -86,17 +86,48 @@
   }
 
   function sendRuntime(message) {
+    const runtime = ext?.runtime;
+    if (!runtime || typeof runtime.sendMessage !== "function") {
+      return Promise.resolve({ ok: false, error: "Extension runtime is unavailable." });
+    }
+
+    const isBrowserNamespace =
+      typeof globalThis.browser !== "undefined" &&
+      globalThis.browser?.runtime === runtime;
+
+    if (isBrowserNamespace) {
+      return Promise.resolve()
+        .then(() => runtime.sendMessage(message))
+        .then(
+          (reply) => reply || { ok: false, error: "No response from extension." },
+          (err) => ({ ok: false, error: err?.message || "Message failed." }),
+        );
+    }
+
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
       try {
-        const res = ext.runtime.sendMessage(message, (reply) => {
-          void ext.runtime.lastError;
-          resolve(reply || { ok: false, error: "No response from extension." });
+        const res = runtime.sendMessage(message, (reply) => {
+          const lastErr = runtime.lastError;
+          if (lastErr && !reply) {
+            finish({ ok: false, error: lastErr.message || "Message failed." });
+            return;
+          }
+          finish(reply || { ok: false, error: "No response from extension." });
         });
         if (res && typeof res.then === "function") {
-          res.then(resolve, (err) => resolve({ ok: false, error: err?.message || "Message failed." }));
+          res.then(
+            (reply) => finish(reply || { ok: false, error: "No response from extension." }),
+            (err) => finish({ ok: false, error: err?.message || "Message failed." }),
+          );
         }
       } catch (err) {
-        resolve({ ok: false, error: err?.message || "Extension context invalidated." });
+        finish({ ok: false, error: err?.message || "Extension context invalidated." });
       }
     });
   }
