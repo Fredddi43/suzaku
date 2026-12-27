@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="164" height="56" viewBox="0 0 164 56" role="img" aria-label="App Store for iPhone and iPad (in review)">
-  <title>App Store for iPhone and iPad (in review)</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="164" height="56" viewBox="0 0 164 56" role="img" aria-label="App Store for iPhone and iPad">
+  <title>App Store for iPhone and iPad</title>
   <defs>
     <linearGradient id="slate" x2=".8" y2="1">
       <stop stop-color="#293c5d"/>
@@ -15,6 +15,6 @@
   </g>
   <g font-family="system-ui, sans-serif" fill="#fff">
     <text x="54" y="25" font-size="16" font-weight="700">App Store</text>
-    <text x="54" y="42" font-size="12" font-weight="500" fill="#c9e5ff">In review</text>
+    <text x="54" y="42" font-size="12" font-weight="500" fill="#c9e5ff">iPhone &amp; iPad</text>
   </g>
 </svg>

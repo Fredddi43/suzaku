@@ -47,12 +47,48 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
       const anchors = section.match(/<a [^>]+>[\s\S]*?<\/a>/g).filter(link => link.includes(mark));
       assert.equal(anchors.length, 1, name);
       assert.ok(anchors[0].includes(target), anchors[0]);
-      if (name === 'app-store') assert.match(anchors[0], /in review/i);
+      if (name === 'app-store') assert.doesNotMatch(anchors[0], /in review/i);
     }
   }
   const extras = html.split('<div class="extra-downloads">')[1].split('</div>')[0];
   assert.match(extras, /data-release="windows-portable"[^>]+>Windows portable ZIP/);
   assert.match(extras, /data-release="linux-arm-appimage"[^>]+>Linux ARM64 AppImage/);
+});
+
+test('store availability and Windows signing guidance stay current across download surfaces', () => {
+  const storeBadge = read('../assets/install/download-app-store.svg');
+  const windowsBadge = read('../assets/install/download-windows.svg');
+  assert.match(storeBadge, /iPhone &amp; iPad/);
+  assert.doesNotMatch(storeBadge + html, /in review|opens after approval|seeking code signing/i);
+  assert.match(windowsBadge, /Unsigned MSI/);
+  for (const page of [html, readme]) {
+    assert.doesNotMatch(page, /App Store[^<\n]*in review/i);
+    assert.match(page, /MSI and portable EXEs will remain unsigned/);
+    assert.match(page, /SmartScreen/);
+    assert.ok(page.includes('code-signing-policy.md#verify-a-download'));
+    assert.ok(page.includes(repo + '"') || page.includes('](' + repo + ')'));
+  }
+});
+
+test('iOS recommends the App Store independently of the sideloaded IPA release', () => {
+  const href = html.match(/id="app-store-download"[^>]*href="([^"]+)"/)[1];
+  const label = {};
+  const primary = { href: '#downloads', querySelector: () => label };
+  const all = { hidden: true };
+  const detail = {};
+  const card = { parentElement: { prepend: item => assert.equal(item, card) } };
+  const doc = {
+    getElementById: id => ({
+      'hero-download': primary, 'ios-downloads': card, 'app-store-download': { href }, 'download-detail': detail,
+    })[id],
+    querySelector: selector => selector === '[data-all-downloads]' ? all : null,
+  };
+  initDownload(doc, { platform: 'MacIntel', maxTouchPoints: 5 });
+  assert.equal(primary.href, 'https://apps.apple.com/app/id6844010636');
+  assert.match(label.textContent, /App Store/);
+  assert.match(detail.textContent, /\$3\.99.*Free IPA/);
+  assert.equal(all.hidden, false);
+  assert.match(suggestedDownload({ platform: 'Win32' })[2], /Unsigned.*Unknown publisher/);
 });
 
 test('the suggested package distinguishes phone, tablet, desktop and Linux CPU types', () => {

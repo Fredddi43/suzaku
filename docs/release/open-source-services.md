@@ -32,28 +32,13 @@ The release also dispatches GitHub Pages on `main`. The read-only build checks t
 
 The Windows release job installs and removes the Chocolatey package on a fresh runner. The package embeds the verified MSI and checks its SHA-256 before installation. Download the `.nupkg` from the GitHub release and use it as a local package source.
 
-## 1. SignPath Foundation for Windows
+## 1. Windows packages
 
-Suzaku ships an x64 MSI and a portable ZIP. Both packages are unsigned pending approval. The public [code signing policy](code-signing-policy.md) describes what the project will sign, who can approve requests and how to verify each download.
-
-### Apply for free signing
-
-1. Review the [Foundation conditions](https://signpath.org/terms) and the repository's [AGPL-3.0-only license](../../LICENSE). The project must have a public release of the package formats it wants to sign.
-2. Use the [SignPath Foundation application](https://signpath.org/apply). Link to the published MSI, ZIP, source repository, project website and code signing policy. Disclose the optional paid iOS App Store distribution.
-3. Use multi-factor authentication on GitHub and SignPath for all team members. Update the policy when approved.
-
-### Configure the project after approval
-
-1. Add GitHub.com as a trusted build system and link `Fredddi43/suzaku`.
-2. Set [signpath.xml](../../scripts/windows/signpath.xml) as the default artifact configuration. One GitHub artifact contains the MSI and portable ZIP. SignPath signs the three nested executables in each package and the outer MSI. The required `version` parameter matches the Windows file version, such as `0.1.0.0`.
-3. Create a signing policy using the Foundation certificate with manual maintainer approval. Grant a CI user the Submitter role and generate an API token for it.
-4. Create a GitHub environment named `windows-signing` restricted to `v*` tags and store `SIGNPATH_API_TOKEN` as an environment secret there. Set the three repository Actions variables `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG` and `SIGNPATH_SIGNING_POLICY_SLUG`. Dry runs use `package-rehearsal` and never receive `SIGNPATH_API_TOKEN`.
-
-> **One-time migration:** Before tagging a release, create both `v*`-restricted environments (`windows-signing` and `android-signing`), copy `SIGNPATH_API_TOKEN` into `windows-signing` and the four `ANDROID_KEYSTORE_*` secrets into `android-signing`, and then delete the old repository-level secrets. Deleting repository-level secrets before populating the environments causes `sign-windows` to fail with a partial-configuration error (when `SIGNPATH_*` variables exist) and causes `sign-android` to fall back to an unsigned APK; leaving them in place defeats environment isolation.
+Suzaku will continue to ship the x64 MSI and portable executables without Authenticode signatures. SignPath Foundation declined the application. Leave the optional SignPath integration unconfigured. The [code signing policy](code-signing-policy.md) explains the Windows warning and how to verify each download.
 
 ### Release behavior
 
-Only pushed release tags can send packages to SignPath. With no configuration, the workflow clearly labels both Windows packages as unsigned. A partial configuration blocks publication. With all four settings in place, the job waits up to 75 minutes for approval. Manual dry runs always use unsigned packages.
+Only pushed release tags can send packages to SignPath, and the `sign-windows` job binds to the `v*`-restricted `windows-signing` GitHub environment (falling back to `package-rehearsal` on manual dry runs) so `SIGNPATH_API_TOKEN` is only read as an environment secret if the optional integration is ever configured. With no configuration, the workflow clearly labels both Windows packages as unsigned. A partial configuration blocks publication. With all four settings in place, the job waits up to 75 minutes for approval. Manual dry runs always use unsigned packages.
 
 A separate GitHub-hosted Windows machine checks both packages before publication. It verifies all three executable names and versions, exercises installation and upgrade in both scopes, checks the Start menu shortcut and verifies that uninstall preserves unrelated files. For signed releases it also checks Windows trust and the publisher of the MSI and each executable. The release workflow computes checksums after these checks pass.
 
@@ -175,6 +160,8 @@ A ready-to-import template is committed at [`docs/release/obtainium-config.json`
 3. On a pushed `v*` tag, the `sign-android` job signs the finished APK with `apksigner`, verifies it and attaches `Suzaku-<version>.apk`. Gradle and npm code never run in the job that has the key.
 4. Raise `versionCode` in `mobile/android/app/build.gradle.kts` for every release. From the second release on, the version check fails when it is not higher than at the previous tag.
 5. Users import `obtainium-config.json` in Obtainium via **Import/Export → Obtainium Import**, or manually add `https://github.com/Fredddi43/suzaku`. Both need the repository to be public.
+
+> **One-time migration:** Before tagging a release, create the `v*`-restricted `android-signing` environment, copy the four `ANDROID_KEYSTORE_*` secrets into it, and then delete the old repository-level secrets (do the same with `windows-signing` and `SIGNPATH_API_TOKEN` if optional SignPath signing is ever enabled). Deleting repository-level secrets before populating the environment causes `sign-android` to fall back to an unsigned APK; leaving them in place defeats environment isolation.
 
 ### 4.3 IzzyOnDroid (Android F-Droid-Compatible Repo) — *Planned*
 
