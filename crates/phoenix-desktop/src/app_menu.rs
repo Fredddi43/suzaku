@@ -504,13 +504,20 @@ pub fn section_entries(state: &DesktopState, section: MenuSection) -> Vec<MenuEn
 
 /// The rows below the section list: Preferences…, Lock Now, About, Quit.
 pub fn footer_entries(state: &DesktopState) -> Vec<MenuEntry> {
+    let quit_label = match (!state.is_locked())
+        .then(|| state.updates.ready_version())
+        .flatten()
+    {
+        Some(version) => format!("Quit & Install Suzaku {version}"),
+        None => state.tr("menu.quit").to_string(),
+    };
     vec![
         MenuEntry::item(state.tr("menu.preferences"), MenuAction::Preferences)
             .hint(shortcut_hint(state, ShortcutAction::OpenSettings)),
         MenuEntry::item(state.tr("lock.lock_now"), MenuAction::LockNow)
             .hint(shortcut_hint(state, ShortcutAction::LockNow)),
         MenuEntry::item(state.tr("settings.about_suzaku"), MenuAction::About),
-        MenuEntry::item(state.tr("menu.quit"), MenuAction::Quit).hint(primary_hint("Q", false)),
+        MenuEntry::item(quit_label, MenuAction::Quit).hint(primary_hint("Q", false)),
     ]
 }
 
@@ -715,6 +722,7 @@ pub fn run_menu_action(state: &mut DesktopState, action: MenuAction, tx: &mut Tx
         MenuAction::Preferences => state.open_settings(SettingsTab::General),
         MenuAction::LockNow => state.lock_now(),
         MenuAction::Quit => {
+            state.flush_dirty_boards_save();
             phoenix_ai::llama_runtime::kill_all_servers();
             crate::plugin_jobs::global().shutdown();
             tx.quit()

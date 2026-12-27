@@ -1116,3 +1116,39 @@ fn language_selector_switches_ui_locale_live_and_persists() {
     assert!(crate::on_key(&mut rt.state, &esc, &mut tx));
     assert!(!rt.state.settings_open);
 }
+
+#[test]
+fn ai_settings_ocr_card_toggles_and_shows_platform_status() {
+    let mut state = demo();
+    state.open_settings(SettingsTab::AiModels);
+    state.set_ai_section(crate::ai_settings::AiSection::Local);
+    let mut rt = runtime(state);
+
+    assert!(
+        live(&rt, "settings-ai-ocr"),
+        "OCR card renders in Local AI settings"
+    );
+    assert!(
+        rt.state.prefs.ai_models.ocr.enabled,
+        "OCR is enabled by default"
+    );
+
+    click(&mut rt, "set-ai-ocr-enabled");
+    assert!(
+        !rt.state.prefs.ai_models.ocr.enabled,
+        "toggle disables automatic OCR"
+    );
+
+    click(&mut rt, "set-ai-ocr-enabled");
+    assert!(
+        rt.state.prefs.ai_models.ocr.enabled,
+        "toggle re-enables automatic OCR"
+    );
+
+    if !rt.state.ocr_backfill_status().available {
+        assert!(
+            live(&rt, "set-ai-ocr-setup-hint"),
+            "unavailable OCR engine surfaces a setup hint"
+        );
+    }
+}

@@ -357,6 +357,17 @@ impl DesktopState {
     /// with a toast saying why; `None` then.
     fn drop_if_history_conflicts(&mut self, entry: UndoEntry, undo: bool) -> Option<UndoEntry> {
         let edit = if undo { &entry.undo } else { &entry.redo };
+        if let Edit::BoardItems { board_id, .. } = edit {
+            let expected = if undo { &entry.redo } else { &entry.undo };
+            let current = self.board.boards.iter().find(|b| &b.id == board_id);
+            if !matches!((current, expected),
+                (Some(board), Edit::BoardItems {board_id: prior, items})
+                if prior == board_id && board.items == items.0)
+            {
+                self.drop_history_step(entry, undo, "that moodboard changed or was removed");
+                return None;
+            }
+        }
         // A sync can recreate the preset after a delete. Treat a collision as stale:
         // a no-op restore would otherwise give Redo permission to delete the new preset.
         if let Edit::RestoreSmartFolder { preset, .. } = edit
@@ -457,6 +468,15 @@ impl DesktopState {
         check: &crate::undo::StepCheck,
     ) -> bool {
         match (edit, previous) {
+            (
+                Edit::BoardItems { board_id, items },
+                Edit::BoardItems {
+                    board_id: prior_id,
+                    items: expected,
+                },
+            ) if board_id == prior_id => {
+                self.apply_board_items_snapshot(board_id, &expected.0, &items.0)
+            }
             (Edit::Names(pairs), Edit::Names(expected)) => {
                 self.exec_names(pairs, |lib| lib.rename_history(pairs, expected, check))
                     == EditOutcome::Done
@@ -926,6 +946,8 @@ impl DesktopState {
                     return EditOutcome::Failed;
                 }
             }
+            // Board snapshots require the matching prior state from exec_history_edit.
+            Edit::BoardItems { .. } => return EditOutcome::Failed,
             Edit::Many(edits) => {
                 // Each step is its own idempotent database transaction (folder deletion itself
                 // is one transaction in `delete_folder`). Stop at the first failure instead of
@@ -2828,6 +2850,9 @@ impl DesktopState {
         self.progress_banner = None;
         self.store_pasted_sources(&report);
         let imported = report.imported.len();
+        if imported > 0 {
+            self.spawn_ocr_backfill_if_allowed();
+        }
         // A manual import is one Undo step (its items go to the Trash, the folders it created
         // go when nothing else is in them). Watched-folder imports run in the background and
         // are not part of the history.

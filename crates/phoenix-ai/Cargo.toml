@@ -19,6 +19,8 @@ tracing.workspace = true
 [target.'cfg(windows)'.dependencies]
 # The job object that kills a llama-server when Suzaku ends (process_guard.rs).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+# Native Windows.Media.Ocr engine (ocr.rs).
+windows = { version = "0.62", features = ["Media_Ocr", "Graphics_Imaging", "Storage", "Storage_Streams", "Foundation", "Foundation_Collections", "Win32_System_Com"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # PR_SET_PDEATHSIG (Linux) and the kqueue watchdog (macOS) for the same purpose.

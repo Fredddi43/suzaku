@@ -3,11 +3,14 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, Response, Url, redirect::Policy};
 use ring::signature::{ED25519, UnparsedPublicKey};
+use rune::Waker;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -15,9 +18,90 @@ const RELEASES: &str = "https://github.com/Fredddi43/suzaku/releases";
 const KEY: &str = include_str!("../../../../scripts/desktop-update-public.key");
 const MAX_FEED: usize = 32 * 1024;
 const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
+const PROGRESS_WAKE_INTERVAL: Duration = Duration::from_millis(250);
+const PROGRESS_WAKE_PERCENT_STEP: u8 = 2;
 const NETWORK: &str = "Could not reach GitHub. Check your connection and try again.";
 const INVALID: &str = "Could not verify this update. Your installed version is unchanged.";
 const DISK: &str = "Could not save the update. Check disk space and permissions.";
+
+/// Shared atomic byte counters for an in-flight update package download.
+#[derive(Default)]
+pub(super) struct DownloadProgress {
+    downloaded: AtomicU64,
+    total: AtomicU64,
+}
+
+impl DownloadProgress {
+    pub(super) fn snapshot(&self) -> Option<(u64, u64)> {
+        let total = self.total.load(Ordering::Relaxed);
+        if total == 0 {
+            return None;
+        }
+        let downloaded = self.downloaded.load(Ordering::Relaxed).min(total);
+        Some((downloaded, total))
+    }
+
+    fn set(&self, downloaded: u64, total: u64) {
+        self.downloaded.store(downloaded, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
+}
+
+/// Reports download progress to the UI at bounded intervals (at least 250 ms or 2% change).
+pub(super) struct ProgressReporter {
+    progress: Arc<DownloadProgress>,
+    waker: Option<Waker>,
+    last_wake: Option<Instant>,
+    last_pct: u8,
+}
+
+impl ProgressReporter {
+    pub(super) fn new(progress: Arc<DownloadProgress>, waker: Option<Waker>) -> Self {
+        Self {
+            progress,
+            waker,
+            last_wake: None,
+            last_pct: 0,
+        }
+    }
+
+    pub(super) fn start(&mut self, total: u64) {
+        self.start_at(total, Instant::now());
+    }
+
+    pub(super) fn start_at(&mut self, total: u64, now: Instant) {
+        self.progress.set(0, total);
+        self.last_wake = Some(now);
+        self.last_pct = 0;
+        self.wake();
+    }
+
+    pub(super) fn advance(&mut self, downloaded: u64, total: u64) {
+        self.advance_at(downloaded, total, Instant::now());
+    }
+
+    pub(super) fn advance_at(&mut self, downloaded: u64, total: u64, now: Instant) {
+        let clamped = downloaded.min(total);
+        self.progress.set(clamped, total);
+        let pct = clamped.saturating_mul(100).checked_div(total).unwrap_or(0) as u8;
+        let done = total > 0 && clamped >= total;
+        let time_due = self
+            .last_wake
+            .is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_WAKE_INTERVAL);
+        let pct_due = pct >= self.last_pct.saturating_add(PROGRESS_WAKE_PERCENT_STEP);
+        if done || time_due || pct_due {
+            self.last_wake = Some(now);
+            self.last_pct = pct;
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = &self.waker {
+            wake();
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct Envelope {
@@ -159,6 +243,7 @@ pub(super) async fn download(
     manifest: &Manifest,
     name: &str,
     path: &Path,
+    progress: &mut ProgressReporter,
 ) -> Result<(), &'static str> {
     let package = manifest.packages.get(name).ok_or(INVALID)?;
     let url = format!("{RELEASES}/download/v{}/{name}", manifest.version);
@@ -172,6 +257,7 @@ pub(super) async fn download(
     let mut file = File::create_new(path).map_err(|_| DISK)?;
     let mut hasher = Sha256::new();
     let mut written = 0_u64;
+    progress.start(package.size);
     while let Some(chunk) = response.chunk().await.map_err(|_| NETWORK)? {
         written += chunk.len() as u64;
         if written > package.size {
@@ -179,6 +265,7 @@ pub(super) async fn download(
         }
         file.write_all(&chunk).map_err(|_| DISK)?;
         hasher.update(&chunk);
+        progress.advance(written, package.size);
     }
     package.check(written, hasher)?;
     file.sync_all().map_err(|_| DISK)
@@ -307,5 +394,43 @@ mod tests {
         assert!(github(
             &Url::parse("https://release-assets.githubusercontent.com/a").unwrap()
         ));
+    }
+
+    #[test]
+    fn progress_reporter_throttles_wakeups_by_interval_percent_and_completion() {
+        use std::sync::atomic::AtomicUsize;
+
+        let progress = Arc::new(DownloadProgress::default());
+        assert_eq!(progress.snapshot(), None);
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = wakes.clone();
+        let waker: Waker = Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut reporter = ProgressReporter::new(progress.clone(), Some(waker));
+        let t0 = Instant::now();
+
+        reporter.start_at(100_000_000, t0);
+        assert_eq!(progress.snapshot(), Some((0, 100_000_000)));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+        // 1% after 10 ms: counters update, but wakeup is throttled.
+        reporter.advance_at(1_000_000, 100_000_000, t0 + Duration::from_millis(10));
+        assert_eq!(progress.snapshot(), Some((1_000_000, 100_000_000)));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+        // >= 2% jump wakes immediately even within 250 ms.
+        reporter.advance_at(2_000_000, 100_000_000, t0 + Duration::from_millis(20));
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+
+        // Sub-2% jump after >= 250 ms wakes on the time threshold.
+        reporter.advance_at(2_500_000, 100_000_000, t0 + Duration::from_millis(270));
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+
+        // Completion always wakes even within 250 ms.
+        reporter.advance_at(100_000_000, 100_000_000, t0 + Duration::from_millis(280));
+        assert_eq!(progress.snapshot(), Some((100_000_000, 100_000_000)));
+        assert_eq!(wakes.load(Ordering::Relaxed), 4);
     }
 }

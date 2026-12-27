@@ -1,7 +1,7 @@
 use phoenix_core::{PhoenixError, Result};
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: u32 = 22;
+pub const SCHEMA_VERSION: u32 = 23;
 pub const MIGRATION_0001_INIT: &str = include_str!("../migrations/0001_init.sql");
 pub const MIGRATION_0002_SORT_INDEXES: &str = include_str!("../migrations/0002_sort_indexes.sql");
 pub const MIGRATION_0003_DELETED_ITEMS: &str = include_str!("../migrations/0003_deleted_items.sql");
@@ -35,6 +35,7 @@ const MIGRATION_0020_SECONDARY_INDEXES: &str =
 const MIGRATION_0021_FOLDERS_COVER_ITEM_INDEX: &str =
     include_str!("../migrations/0021_folders_cover_item_index.sql");
 const MIGRATION_0022_ITEM_EXIF: &str = include_str!("../migrations/0022_item_exif.sql");
+const MIGRATION_0023_ITEM_OCR: &str = include_str!("../migrations/0023_item_ocr.sql");
 pub const ITEMS_FTS_TRIGGERS: &str = include_str!("items_fts_triggers.sql");
 
 /// A failed or interrupted cache import can leave a partial catalog with
@@ -494,6 +495,11 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
     if current < 22 {
         tx.execute_batch(MIGRATION_0022_ITEM_EXIF)
             .map_err(|e| PhoenixError::Storage(format!("apply migration 0022_item_exif: {e}")))?;
+    }
+
+    if current < 23 {
+        tx.execute_batch(MIGRATION_0023_ITEM_OCR)
+            .map_err(|e| PhoenixError::Storage(format!("apply migration 0023_item_ocr: {e}")))?;
     }
 
     tx.execute(
@@ -2184,7 +2190,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .expect("version");
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 22);
+        const { assert!(SCHEMA_VERSION >= 22) };
 
         // Seed 200 items: 40 with rich camera EXIF, 160 without EXIF (negative-cached).
         for i in 1..=200i64 {
@@ -2338,5 +2344,92 @@ mod tests {
         .expect("insert upgraded exif");
         conn.execute_batch("ANALYZE;").expect("analyze upgraded");
         assert_exif_plans(&conn, "upgraded");
+    }
+
+    #[test]
+    fn migration_v23_item_ocr_preserves_items_fts_and_syncs_triggers() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        configure_connection(&conn).expect("configure");
+        run_migrations(&mut conn).expect("migrate");
+
+        let version: u32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("version");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 23);
+
+        // Seed an item and simulate a v22 database (no item_ocr / item_ocr_fts).
+        conn.execute(
+            "INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms)
+             VALUES (1, 'OCR01', 'sunset_photo', 'png', 'image', 4096, 1, 1)",
+            [],
+        )
+        .expect("insert item");
+        conn.execute_batch(
+            "DROP TRIGGER item_ocr_fts_ai;
+             DROP TRIGGER item_ocr_fts_ad;
+             DROP TRIGGER item_ocr_fts_au;
+             DROP TABLE item_ocr_fts;
+             DROP TABLE item_ocr;
+             UPDATE schema_meta SET value = '22' WHERE key = 'schema_version';
+             PRAGMA user_version = 22;",
+        )
+        .expect("simulate v22");
+
+        let read_items_fts_data = |c: &Connection| -> Vec<(i64, Vec<u8>)> {
+            let mut stmt = c
+                .prepare("SELECT id, block FROM items_fts_data ORDER BY id")
+                .expect("prepare items_fts_data");
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .expect("query items_fts_data")
+                .map(|r| r.expect("row"))
+                .collect()
+        };
+        let fts_data_before = read_items_fts_data(&conn);
+        run_migrations(&mut conn).expect("upgrade v22 -> v23");
+        // Migration v23 must NOT rebuild or modify items_fts rows.
+        assert_eq!(
+            read_items_fts_data(&conn),
+            fts_data_before,
+            "v23 migration must not rewrite items_fts_data"
+        );
+
+        let fts_name_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM items_fts WHERE items_fts MATCH '\"sunset\"'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("items_fts intact");
+        assert_eq!(fts_name_hits, 1);
+
+        // Verify insert, update, and delete sync triggers on item_ocr -> item_ocr_fts.
+        conn.execute(
+            "INSERT INTO item_ocr (item_id, file_mtime_ns, file_size, catalog_size, has_text, ocr_text, engine, indexed_at_ms)
+             VALUES (1, 100, 4096, 4096, 1, 'NullPointerException in login', 'apple-vision', 1000)",
+            [],
+        )
+        .expect("insert ocr");
+        let hits = |term: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM item_ocr_fts WHERE item_ocr_fts MATCH ?1",
+                [format!("\"{term}\"")],
+                |r| r.get(0),
+            )
+            .expect("query item_ocr_fts")
+        };
+        assert_eq!(hits("NullPointer"), 1);
+
+        conn.execute(
+            "UPDATE item_ocr SET ocr_text = 'Connection reset by peer' WHERE item_id = 1",
+            [],
+        )
+        .expect("update ocr");
+        assert_eq!(hits("NullPointer"), 0);
+        assert_eq!(hits("Connection"), 1);
+
+        conn.execute("DELETE FROM item_ocr WHERE item_id = 1", [])
+            .expect("delete ocr");
+        assert_eq!(hits("Connection"), 0);
     }
 }

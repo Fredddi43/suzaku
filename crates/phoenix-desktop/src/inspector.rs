@@ -35,6 +35,7 @@ use rune_kit::{ScrollBar, ScrollBarStyle};
 use crate::assets;
 use crate::dialogs::Dialog;
 use crate::panel_dock::{DockHeader, DockPanel};
+use crate::sidebar::format_count;
 use crate::state::{ActiveView, DesktopState, HistogramChannel, InspectorExtraMeta, SettingsTab};
 use crate::tag_suggest::TagFieldTarget;
 use crate::theme as ui;
@@ -1411,6 +1412,9 @@ fn item_panel(
     sections.push(tags_section(item, extra, state, theme, catalog, inner_w));
     sections.push(editor_section(item, state, theme));
     sections.push(crate::comments_ui::inspector_section(item, state, theme));
+    if crate::library::LiveLibrary::is_ocr_eligible_item(item.kind, &item.ext) {
+        sections.push(ocr_section(item, extra, state, theme));
+    }
     sections.push(details_section(item, extra, state, theme));
     if let Some(section) = histogram_section_bins(histogram.as_ref(), state, theme) {
         sections.push(section);
@@ -1515,6 +1519,181 @@ fn plugin_panel_section(
         }
     }
     Some(list)
+}
+
+/// Collapsible on-device OCR text section for still images: shows extracted text, a one-click
+/// copy button, and a manual re-run OCR button (honouring Read-Only Mode).
+fn ocr_section(
+    item: &Item,
+    extra: Option<&InspectorExtraMeta>,
+    state: &DesktopState,
+    theme: &PhoenixTheme,
+) -> El {
+    let item_id = item.id;
+    let collapsed = state.inspector_ocr_collapsed;
+    let running = state.ocr_running_item == Some(item_id);
+    let ocr_text = extra
+        .and_then(|e| e.ocr_text.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let indexed = extra.is_some_and(|e| e.ocr_indexed);
+    let status = (!running && !indexed && ocr_text.is_none()).then(|| state.ocr_backfill_status());
+    let status_badge = if running {
+        "Scanning…".to_string()
+    } else if let Some(ref txt) = ocr_text {
+        let chars = txt.chars().count();
+        format!("{chars} chars")
+    } else if indexed {
+        "No text".to_string()
+    } else if state.is_read_only() {
+        "Read-only".to_string()
+    } else if status.as_ref().is_some_and(|s| !s.available) {
+        "Unavailable".to_string()
+    } else if status.as_ref().is_some_and(|s| !s.enabled || s.paused) {
+        "Paused".to_string()
+    } else {
+        "Pending".to_string()
+    };
+
+    let caret = if collapsed {
+        &assets::CARET_RIGHT
+    } else {
+        &assets::CARET_DOWN
+    };
+    let head = row()
+        .key("inspector-ocr-toggle")
+        .w_full()
+        .h(22.0)
+        .gap(5.0)
+        .center_y()
+        .role("button")
+        .label("Toggle Image text (OCR) section")
+        .focusable(true)
+        .child(icon(caret, 11.0).color(theme.text_tertiary))
+        .child(
+            text("IMAGE TEXT (OCR)")
+                .font(TYPE_MICRO_SEMIBOLD)
+                .color(theme.text_tertiary),
+        )
+        .child(el().grow(1.0))
+        .child(
+            text(status_badge)
+                .key("inspector-ocr-status")
+                .font(TYPE_MICRO)
+                .color(theme.text_tertiary),
+        )
+        .on_press(|s: &mut DesktopState| {
+            s.inspector_ocr_collapsed = !s.inspector_ocr_collapsed;
+        });
+
+    let mut section = col().key("inspector-ocr").w_full().gap(6.0).child(head);
+
+    if collapsed {
+        return section;
+    }
+
+    let body = if let Some(ref txt) = ocr_text {
+        col()
+            .key("inspector-ocr-box")
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .radius(ui::RADIUS_SMALL)
+            .continuous_corners()
+            .fill(theme.surface)
+            .border(1.0, theme.border)
+            .child(
+                text(txt.clone())
+                    .key("inspector-ocr-text")
+                    .font(TYPE_META)
+                    .color(theme.text_primary)
+                    .w_full()
+                    .wrap(),
+            )
+    } else {
+        let empty_msg = if running {
+            "Extracting text on this device…"
+        } else if indexed {
+            "No visible text detected in this image."
+        } else if state.is_read_only() {
+            "Text recognition requires a writable library."
+        } else if status.as_ref().is_some_and(|s| !s.available) {
+            "Local OCR engine unavailable on this system."
+        } else if status.as_ref().is_some_and(|s| !s.enabled || s.paused) {
+            "Automatic text recognition is paused."
+        } else {
+            "Queued for background on-device OCR."
+        };
+        text(empty_msg)
+            .key("inspector-ocr-empty")
+            .font(TYPE_META)
+            .color(theme.text_tertiary)
+            .w_full()
+            .wrap()
+    };
+
+    let mut actions = row().key("inspector-ocr-actions").w_full().gap(6.0);
+    if let Some(copy_payload) = ocr_text {
+        actions = actions.child(
+            row()
+                .key("inspector-ocr-copy")
+                .h(26.0)
+                .px(8.0)
+                .gap(5.0)
+                .center_y()
+                .radius(ui::RADIUS_SMALL)
+                .continuous_corners()
+                .role("button")
+                .label("Copy image text")
+                .focusable(true)
+                .press_scale(0.97)
+                .fill(theme.surface)
+                .hover_fill(theme.hover)
+                .border(1.0, theme.border)
+                .child(icon(&assets::COPY, 12.0).color(theme.text_secondary))
+                .child(
+                    text("Copy text")
+                        .font(TYPE_MICRO_CONTROL)
+                        .color(theme.text_primary),
+                )
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    tx.copy(copy_payload.clone());
+                    s.status_toast = Some("Copied image text".to_string());
+                }),
+        );
+    }
+
+    let rerun_label = if running { "Scanning…" } else { "Re-run OCR" };
+    actions = actions.child(
+        row()
+            .key("inspector-ocr-rerun")
+            .h(26.0)
+            .px(8.0)
+            .gap(5.0)
+            .center_y()
+            .radius(ui::RADIUS_SMALL)
+            .continuous_corners()
+            .role("button")
+            .label("Re-run OCR")
+            .focusable(true)
+            .press_scale(0.97)
+            .fill(theme.surface)
+            .hover_fill(theme.hover)
+            .border(1.0, theme.border)
+            .child(icon(&assets::REFRESH, 12.0).color(theme.text_secondary))
+            .child(
+                text(rerun_label)
+                    .font(TYPE_MICRO_CONTROL)
+                    .color(theme.text_primary),
+            )
+            .on_press(move |s: &mut DesktopState| {
+                s.rerun_item_ocr(item_id);
+            }),
+    );
+
+    section = section.child(body).child(actions);
+    section
 }
 
 // ── Preview + proportional colour bar ───────────────────────────────────────────────────────
@@ -2132,19 +2311,6 @@ pub fn format_bytes(bytes: u64) -> String {
 fn format_duration(ms: u64) -> String {
     let seconds = ms / 1000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
-}
-
-/// Counts with thousands separators (`5,214`).
-fn format_count(count: u32) -> String {
-    let digits = count.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, ch) in digits.char_indices() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 /// Compact inline rating row: five crisp stars and the content-rating pill on the right.
@@ -4664,13 +4830,6 @@ mod tests {
         assert_eq!(format_duration(0), "0:00");
         assert_eq!(format_duration(34_000), "0:34");
         assert_eq!(format_duration(2 * 60_000 + 5_000), "2:05");
-    }
-
-    #[test]
-    fn formats_counts_with_thousands_separators() {
-        assert_eq!(format_count(0), "0");
-        assert_eq!(format_count(5214), "5,214");
-        assert_eq!(format_count(1_502_652), "1,502,652");
     }
 
     #[test]
@@ -7345,5 +7504,60 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         crate::bookmark_preview::clear_cache();
+    }
+
+    #[test]
+    fn ocr_section_displays_text_copies_collapses_and_honours_read_only() {
+        let mut state = state_with_item();
+        state.inspector_ocr_collapsed = false;
+        state.inspector_extra = Some(crate::state::InspectorExtraMeta {
+            ocr_text: Some("Invoice #4092 — Total $128.00".to_string()),
+            ocr_indexed: true,
+            ..Default::default()
+        });
+
+        let mut rt = Runtime::new(state, view, (420.0, 1400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        let ocr_node = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("inspector-ocr-text"))
+            .expect("inspector-ocr-text must be rendered");
+        assert_eq!(
+            ocr_node.text.as_deref(),
+            Some("Invoice #4092 — Total $128.00")
+        );
+
+        // One-click Copy copies extracted text and sets toast.
+        click(&mut rt, "inspector-ocr-copy");
+        assert_eq!(rt.state.status_toast.as_deref(), Some("Copied image text"));
+
+        // Collapse hides the body and actions; expanding brings them back.
+        click(&mut rt, "inspector-ocr-toggle");
+        assert!(rt.state.inspector_ocr_collapsed);
+        assert!(
+            rt.find("inspector-ocr-text").is_none(),
+            "collapsed OCR section must hide text body"
+        );
+        click(&mut rt, "inspector-ocr-toggle");
+        assert!(!rt.state.inspector_ocr_collapsed);
+        assert!(rt.find("inspector-ocr-text").is_some());
+
+        // Re-run OCR in Read-Only Mode refuses writes and surfaces a toast.
+        rt.state.prefs.read_only_mode = true;
+        rt.invalidate();
+        rt.frame(0.0);
+        click(&mut rt, "inspector-ocr-rerun");
+        assert!(
+            rt.state
+                .status_toast
+                .as_deref()
+                .unwrap_or("")
+                .contains("Read-only"),
+            "expected read-only toast, got {:?}",
+            rt.state.status_toast
+        );
     }
 }

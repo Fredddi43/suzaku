@@ -3653,8 +3653,12 @@ mod tests {
     #[test]
     fn formats_counts_with_thousands_separators() {
         assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_000), "1,000");
         assert_eq!(format_count(3_410), "3,410");
+        assert_eq!(format_count(5_214), "5,214");
         assert_eq!(format_count(1_502_652), "1,502,652");
+        assert_eq!(format_count(u32::MAX), "4,294,967,295");
     }
 
     fn sidebar_test_view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {

@@ -53,6 +53,7 @@ use crate::grid_layout::{
     split_scroll, width_bucket,
 };
 use crate::item_store::QuerySnapshot;
+use crate::sidebar::format_count;
 use crate::state::{
     ActiveView, DesktopState, DuplicateGroup, DuplicateMode, DuplicateReason, DuplicateSensitivity,
     LayoutMode, ListColumn, TagSection,
@@ -1823,19 +1824,6 @@ fn status_columns_label(state: &DesktopState) -> String {
             LayoutMode::Grid | LayoutMode::Masonry => format!("{} cols", active_columns(state)),
         },
     }
-}
-
-/// Thousands-separated count (`5,214`) matching the header's readouts.
-fn format_count(count: u32) -> String {
-    let digits = count.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
 }
 
 fn folder(state: &DesktopState, id: FolderId) -> Option<&Folder> {
@@ -3610,6 +3598,7 @@ fn attach_video_scrub(
                     } else if let Some(path) = state.item_original_path(id) {
                         state.scrub.hover_enter(id, path, duration_ms);
                     }
+                    state.flush_scrub_unavailable_toast();
                 } else {
                     state.scrub.leave(id);
                 }
@@ -4847,12 +4836,13 @@ fn context_menu_plugin_actions(state: &DesktopState) -> Vec<(String, String, Str
     actions
 }
 
-/// Largest image re-encoded for the clipboard on the spot (larger non-PNG files copy their
-/// file path instead, so a right-click never stalls the UI for seconds).
+/// Largest image prepared for the clipboard (larger images copy their file path instead).
 const COPY_IMAGE_MAX_PIXELS: u64 = 16_000_000;
+/// Largest PNG file read onto the clipboard, matching `rune::clipboard::MAX_IMAGE_BYTES`.
+const COPY_IMAGE_MAX_PNG_BYTES: u64 = rune::clipboard::MAX_IMAGE_BYTES as u64;
 
-/// PNG bytes of the item at `path` for the image clipboard: PNG files go through untouched,
-/// other still formats are decoded and re-encoded with fast PNG compression.
+/// PNG bytes of the item at `path` for the image clipboard: bounded PNG files go through
+/// untouched, other still formats are decoded and re-encoded with fast PNG compression.
 fn clipboard_png(path: &std::path::Path, pixels: u64) -> Option<Vec<u8>> {
     use image::ImageEncoder;
     let ext = path
@@ -4860,17 +4850,54 @@ fn clipboard_png(path: &std::path::Path, pixels: u64) -> Option<Vec<u8>> {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    if ext == "png" {
-        return std::fs::read(path).ok();
-    }
-    if !matches!(
-        ext.as_str(),
-        "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif" | "ico"
-    ) || pixels > COPY_IMAGE_MAX_PIXELS
+    let is_png = ext == "png";
+    if !is_png
+        && !matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif" | "ico"
+        )
     {
         return None;
     }
-    let rgba = image::open(path).ok()?.to_rgba8();
+    if pixels > COPY_IMAGE_MAX_PIXELS {
+        return None;
+    }
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    if is_png {
+        let file_len = file.metadata().ok()?.len();
+        if file_len == 0 || file_len > COPY_IMAGE_MAX_PNG_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(COPY_IMAGE_MAX_PNG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.is_empty() || bytes.len() as u64 > COPY_IMAGE_MAX_PNG_BYTES {
+            return None;
+        }
+        let (w, h) =
+            image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png)
+                .into_dimensions()
+                .ok()?;
+        return (1..=COPY_IMAGE_MAX_PIXELS)
+            .contains(&(u64::from(w) * u64::from(h)))
+            .then_some(bytes);
+    }
+    // The original may have been replaced since indexing. Check the actual decoder
+    // dimensions before allocating a full image, even for nonzero catalog dimensions.
+    use image::ImageDecoder;
+    let format = image::ImageFormat::from_extension(ext)?;
+    let decoder = image::ImageReader::with_format(std::io::BufReader::new(file), format)
+        .into_decoder()
+        .ok()?;
+    let (w, h) = decoder.dimensions();
+    if !(1..=COPY_IMAGE_MAX_PIXELS).contains(&(u64::from(w) * u64::from(h))) {
+        return None;
+    }
+    let rgba = image::DynamicImage::from_decoder(decoder)
+        .ok()?
+        .into_rgba8();
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new_with_quality(
         &mut png,
@@ -4887,28 +4914,110 @@ fn clipboard_png(path: &std::path::Path, pixels: u64) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// `Copy Image`: the picture itself on the OS clipboard when the format allows, otherwise the
-/// original's file path, with a toast saying which one landed.
-fn copy_item_image(state: &mut DesktopState, id: ItemId, tx: &mut Tx) {
-    let Some(path) = state.file_action_path(id) else {
-        state.status_toast = Some("The original file could not be found".to_string());
-        return;
+fn prepare_copy_image(
+    library: Option<&crate::library::LiveLibrary>,
+    demo_path: Option<std::path::PathBuf>,
+    id: ItemId,
+    pixels: u64,
+) -> crate::state::CopyImageOutcome {
+    let Some(path) = (match library {
+        Some(lib) => lib.original_asset(id),
+        None => demo_path,
+    }) else {
+        return crate::state::CopyImageOutcome::MissingOriginal;
     };
-    let pixels = state.store.get_by_id(id).map_or(u64::MAX, |item| {
-        u64::from(item.width) * u64::from(item.height)
-    });
-    let image = clipboard_png(&path, pixels).and_then(rune::ClipboardImage::from_png);
-    match image {
-        Some(image) => {
+    match clipboard_png(&path, pixels).and_then(rune::ClipboardImage::from_png) {
+        Some(image) => crate::state::CopyImageOutcome::Image(image),
+        None => crate::state::CopyImageOutcome::PathFallback(path),
+    }
+}
+
+fn apply_copy_image_outcome(
+    state: &mut DesktopState,
+    outcome: crate::state::CopyImageOutcome,
+    tx: &mut Tx,
+) {
+    match outcome {
+        crate::state::CopyImageOutcome::MissingOriginal => {
+            state.status_toast = Some("The original file could not be found".to_string());
+        }
+        crate::state::CopyImageOutcome::Image(image) => {
             tx.copy_rich(rune::ClipboardContent::default().with_image(image));
             state.status_toast = Some("Copied image".to_string());
         }
-        None => {
+        crate::state::CopyImageOutcome::PathFallback(path) => {
             tx.copy(path.to_string_lossy().into_owned());
             state.status_toast =
                 Some("Copied the file path (this format can't go on the clipboard)".to_string());
         }
     }
+}
+
+/// `Copy Image`: the picture itself on the OS clipboard when the format allows, otherwise the
+/// original's file path, with a toast saying which one landed. Runs off the UI thread via
+/// `copy_image_worker` when a waker is installed, or inline in headless unit tests.
+fn copy_item_image(state: &mut DesktopState, id: ItemId, tx: &mut Tx) {
+    cancel_copy_image(state);
+    let generation = state.copy_image_generation;
+    let library = state.live_library.clone();
+    let demo_path = state.item_media_paths.get(&id).map(|(p, _)| p.clone());
+    let pixels = state
+        .store
+        .get_by_id(id)
+        .map_or(0, |item| u64::from(item.width) * u64::from(item.height));
+    let Some(waker) = state.waker.clone() else {
+        let outcome = prepare_copy_image(library.as_deref(), demo_path, id, pixels);
+        apply_copy_image_outcome(state, outcome, tx);
+        return;
+    };
+    state.status_toast = Some("Copying image…".to_string());
+    let inbox = std::sync::Arc::clone(&state.copy_image_inbox);
+    state.copy_image_worker.submit(move || {
+        let outcome = prepare_copy_image(library.as_deref(), demo_path, id, pixels);
+        let delivery = crate::state::CopyImageDelivery {
+            generation,
+            library: library.as_ref().map(std::sync::Arc::downgrade),
+            outcome,
+        };
+        *inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(delivery);
+        waker();
+    });
+}
+
+/// Invalidate deliveries even if a worker finishes after the user unlocks again.
+pub(crate) fn cancel_copy_image(state: &mut DesktopState) {
+    state.copy_image_generation = state.copy_image_generation.wrapping_add(1);
+    *state
+        .copy_image_inbox
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Drains a completed off-thread Copy Image result onto the OS clipboard on the UI thread.
+pub(crate) fn drain_copy_image(state: &mut DesktopState, tx: &mut Tx) -> bool {
+    let Some(delivery) = state
+        .copy_image_inbox
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    else {
+        return false;
+    };
+    if state.lock.locked || delivery.generation != state.copy_image_generation {
+        return false;
+    }
+    let same_library = match (&delivery.library, &state.live_library) {
+        (None, None) => true,
+        (Some(prev), Some(current)) => prev
+            .upgrade()
+            .is_some_and(|prev| std::sync::Arc::ptr_eq(&prev, current)),
+        _ => false,
+    };
+    if !same_library {
+        return false;
+    }
+    apply_copy_image_outcome(state, delivery.outcome, tx);
+    true
 }
 
 /// `Set as Folder Cover`: pins `item` as the open folder's cover (`folders.cover_item_id`) and
@@ -10973,6 +11082,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn write_minimal_png_header(path: &std::path::Path, width: u32, height: u32) {
+        let mut bytes = Vec::with_capacity(33);
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        bytes.extend_from_slice(&[0u8; 4]); // placeholder CRC (image_dimensions only reads IHDR)
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn write_minimal_bmp_header(path: &std::path::Path, width: u32, height: u32) {
+        let mut bytes = vec![0u8; 54];
+        bytes[0..2].copy_from_slice(b"BM");
+        bytes[2..6].copy_from_slice(&54u32.to_le_bytes());
+        bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+        bytes[18..22].copy_from_slice(&width.to_le_bytes());
+        bytes[22..26].copy_from_slice(&height.to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes()); // planes
+        bytes[28..30].copy_from_slice(&24u16.to_le_bytes()); // bpp
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    type MockWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
+    type WakeSignal = std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>;
+
+    fn make_mock_waker() -> (MockWaker, WakeSignal) {
+        let signal = std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
+        let wake_signal = std::sync::Arc::clone(&signal);
+        let waker: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+            let (lock, cv) = &*wake_signal;
+            let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *count += 1;
+            cv.notify_all();
+        });
+        (waker, signal)
+    }
+
+    fn wait_for_wake(
+        signal: &(std::sync::Mutex<u64>, std::sync::Condvar),
+        target: u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let (lock, cv) = signal;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |count| *count < target)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard >= target
+    }
+
     #[test]
     fn copy_image_hands_png_bytes_through_and_skips_unknown_formats() {
         let dir = std::env::temp_dir().join(format!("suzaku-copy-image-{}", std::process::id()));
@@ -10983,6 +11145,35 @@ mod tests {
             .unwrap();
         let bytes = clipboard_png(&png, 4).expect("png bytes");
         assert!(rune::ClipboardImage::from_png(bytes).is_some());
+        assert!(
+            clipboard_png(&png, 0).is_some(),
+            "zero catalog pixels still checks PNG header dimensions"
+        );
+        assert!(
+            clipboard_png(&png, COPY_IMAGE_MAX_PIXELS + 1).is_none(),
+            "PNG with oversized catalog pixels copies a path"
+        );
+
+        let huge_png_dims = dir.join("huge_dims.png");
+        write_minimal_png_header(&huge_png_dims, 4001, 4001);
+        assert!(
+            clipboard_png(&huge_png_dims, 4).is_none(),
+            "PNG exceeding COPY_IMAGE_MAX_PIXELS is rejected via header dimensions"
+        );
+
+        let huge_png_bytes = dir.join("huge_bytes.png");
+        std::fs::copy(&png, &huge_png_bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&huge_png_bytes)
+            .unwrap()
+            .set_len(COPY_IMAGE_MAX_PNG_BYTES + 1)
+            .unwrap();
+        assert!(
+            clipboard_png(&huge_png_bytes, 4).is_none(),
+            "PNG exceeding COPY_IMAGE_MAX_PNG_BYTES is rejected before reading"
+        );
+
         let jpg = dir.join("dot.jpg");
         image::RgbImage::from_pixel(2, 2, image::Rgb([0, 0, 255]))
             .save(&jpg)
@@ -10990,10 +11181,261 @@ mod tests {
         let encoded = clipboard_png(&jpg, 4).expect("re-encoded");
         assert!(rune::ClipboardImage::from_png(encoded).is_some());
         assert!(
+            clipboard_png(&jpg, 0).is_some(),
+            "zero catalog pixels checks JPEG dimensions and succeeds when within limit"
+        );
+        assert!(
             clipboard_png(&jpg, COPY_IMAGE_MAX_PIXELS + 1).is_none(),
             "huge files copy a path"
         );
+
+        let huge_zero_dim_bmp = dir.join("huge_zero_dim.bmp");
+        write_minimal_bmp_header(&huge_zero_dim_bmp, 4001, 4001);
+        assert!(
+            clipboard_png(&huge_zero_dim_bmp, 0).is_none(),
+            "zero-dimension catalog metadata checks image_dimensions before full decode"
+        );
+
         assert!(clipboard_png(&dir.join("clip.mp4"), 4).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copy_item_image_with_waker_offloads_work_and_delivers_on_poll() {
+        let dir =
+            std::env::temp_dir().join(format!("suzaku-copy-image-async-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("dot.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]))
+            .save(&png)
+            .unwrap();
+        let video = dir.join("clip.mp4");
+        std::fs::write(&video, b"not an image").unwrap();
+
+        let mut state = item_state(3);
+        let (waker, signal) = make_mock_waker();
+        state.waker = Some(waker);
+        state.item_media_paths.insert(ItemId(100), (png.clone(), 0));
+        state
+            .item_media_paths
+            .insert(ItemId(101), (video.clone(), 0));
+
+        let mut tx = rune::Tx::default();
+        copy_item_image(&mut state, ItemId(100), &mut tx);
+        assert_eq!(state.status_toast.as_deref(), Some("Copying image…"));
+        assert!(
+            !state.task_busy,
+            "Copy Image must never acquire state.task_busy"
+        );
+        assert!(
+            wait_for_wake(&signal, 1, std::time::Duration::from_secs(5)),
+            "worker should wake UI thread"
+        );
+        assert!(drain_copy_image(&mut state, &mut tx));
+        assert_eq!(state.status_toast.as_deref(), Some("Copied image"));
+        assert!(!drain_copy_image(&mut state, &mut tx));
+
+        // Unsupported format falls back to file path off the UI thread.
+        copy_item_image(&mut state, ItemId(101), &mut tx);
+        assert_eq!(state.status_toast.as_deref(), Some("Copying image…"));
+        assert!(wait_for_wake(&signal, 2, std::time::Duration::from_secs(5)));
+        assert!(drain_copy_image(&mut state, &mut tx));
+        assert_eq!(
+            state.status_toast.as_deref(),
+            Some("Copied the file path (this format can't go on the clipboard)")
+        );
+
+        // Missing original file reports the exact toast message.
+        copy_item_image(&mut state, ItemId(102), &mut tx);
+        assert!(wait_for_wake(&signal, 3, std::time::Duration::from_secs(5)));
+        assert!(drain_copy_image(&mut state, &mut tx));
+        assert_eq!(
+            state.status_toast.as_deref(),
+            Some("The original file could not be found")
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copy_item_image_drops_stale_generation_locked_and_switched_library() {
+        let dir =
+            std::env::temp_dir().join(format!("suzaku-copy-image-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("dot.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 128, 0, 255]))
+            .save(&png)
+            .unwrap();
+
+        let mut state = item_state(2);
+        let (waker, signal) = make_mock_waker();
+        state.waker = Some(waker);
+        state.item_media_paths.insert(ItemId(100), (png.clone(), 0));
+
+        let mut tx = rune::Tx::default();
+        copy_item_image(&mut state, ItemId(100), &mut tx);
+        assert!(wait_for_wake(&signal, 1, std::time::Duration::from_secs(5)));
+
+        // A newer request generation invalidates the earlier completion.
+        state.copy_image_generation = state.copy_image_generation.wrapping_add(1);
+        assert!(
+            !drain_copy_image(&mut state, &mut tx),
+            "stale generation result must be dropped"
+        );
+        assert_eq!(state.status_toast.as_deref(), Some("Copying image…"));
+
+        // A completion arriving while the app is locked must be dropped.
+        let img = rune::ClipboardImage::from_rgba(1, 1, &[1, 2, 3, 255]).unwrap();
+        *state
+            .copy_image_inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(crate::state::CopyImageDelivery {
+            generation: state.copy_image_generation,
+            library: None,
+            outcome: crate::state::CopyImageOutcome::Image(img.clone()),
+        });
+        state.lock.locked = true;
+        assert!(
+            !drain_copy_image(&mut state, &mut tx),
+            "completion must be dropped while app is locked"
+        );
+        state.lock.locked = false;
+
+        // Even a worker that completes after unlock must not deliver an earlier request.
+        let generation = state.copy_image_generation;
+        state.engage_lock_for_tests();
+        state.submit_unlock();
+        *state.copy_image_inbox.lock().unwrap() = Some(crate::state::CopyImageDelivery {
+            generation,
+            library: None,
+            outcome: crate::state::CopyImageOutcome::Image(img.clone()),
+        });
+        assert!(!state.is_locked());
+        assert!(!drain_copy_image(&mut state, &mut tx));
+
+        // A completion from a different/switched library instance must be dropped.
+        *state
+            .copy_image_inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(crate::state::CopyImageDelivery {
+            generation: state.copy_image_generation,
+            library: Some(std::sync::Weak::new()),
+            outcome: crate::state::CopyImageOutcome::Image(img),
+        });
+        assert!(
+            !drain_copy_image(&mut state, &mut tx),
+            "completion from a mismatched library instance must be dropped"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copy_item_image_dispatch_latency_on_large_assets() {
+        let dir =
+            std::env::temp_dir().join(format!("suzaku-copy-image-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 4000x4000 JPEG (16 MP — right at COPY_IMAGE_MAX_PIXELS).
+        let big_jpg = dir.join("photo_4000x4000.jpg");
+        image::RgbImage::from_pixel(4000, 4000, image::Rgb([40, 120, 200]))
+            .save(&big_jpg)
+            .unwrap();
+
+        // 10 MB valid PNG (2x2 PNG with a 10 MB ancillary padding payload before IEND).
+        let big_png = dir.join("large_10mb.png");
+        let mut base_png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 50, 80, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut base_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let iend_len = 12usize; // 4 len + 4 "IEND" + 4 CRC
+        let pad_len = 10 * 1024 * 1024usize;
+        let mut padded_png = Vec::with_capacity(base_png.len() + pad_len + 12);
+        padded_png.extend_from_slice(&base_png[..base_png.len() - iend_len]);
+        padded_png.extend_from_slice(&(pad_len as u32).to_be_bytes());
+        padded_png.extend_from_slice(b"tEXt");
+        padded_png.resize(padded_png.len() + pad_len, b'a');
+        padded_png.extend_from_slice(&[0u8; 4]); // placeholder CRC (from_png checks header + size)
+        padded_png.extend_from_slice(&base_png[base_png.len() - iend_len..]);
+        std::fs::write(&big_png, &padded_png).unwrap();
+
+        // Baseline synchronous preparation time (what previously ran on the UI thread).
+        let sync_jpg_start = std::time::Instant::now();
+        assert!(matches!(
+            prepare_copy_image(None, Some(big_jpg.clone()), ItemId(200), 16_000_000),
+            crate::state::CopyImageOutcome::Image(_)
+        ));
+        let sync_jpg_elapsed = sync_jpg_start.elapsed();
+
+        let sync_png_start = std::time::Instant::now();
+        assert!(matches!(
+            prepare_copy_image(None, Some(big_png.clone()), ItemId(201), 4),
+            crate::state::CopyImageOutcome::Image(_)
+        ));
+        let sync_png_elapsed = sync_png_start.elapsed();
+
+        // Offloaded UI-thread dispatch time with a waker attached.
+        let mut state = item_state(2);
+        let (waker, signal) = make_mock_waker();
+        state.waker = Some(waker);
+        state.set_window_items(vec![
+            ItemSummary {
+                width: 4000,
+                height: 4000,
+                ..item_summary(200, "big.jpg", None)
+            },
+            ItemSummary {
+                width: 2,
+                height: 2,
+                ..item_summary(201, "big.png", None)
+            },
+        ]);
+        state
+            .item_media_paths
+            .insert(ItemId(200), (big_jpg.clone(), 0));
+        state
+            .item_media_paths
+            .insert(ItemId(201), (big_png.clone(), 0));
+
+        let mut tx = rune::Tx::default();
+        let jpg_dispatch_start = std::time::Instant::now();
+        copy_item_image(&mut state, ItemId(200), &mut tx);
+        let jpg_dispatch_elapsed = jpg_dispatch_start.elapsed();
+        assert!(wait_for_wake(
+            &signal,
+            1,
+            std::time::Duration::from_secs(30)
+        ));
+        assert!(drain_copy_image(&mut state, &mut tx));
+        assert_eq!(state.status_toast.as_deref(), Some("Copied image"));
+
+        let png_dispatch_start = std::time::Instant::now();
+        copy_item_image(&mut state, ItemId(201), &mut tx);
+        let png_dispatch_elapsed = png_dispatch_start.elapsed();
+        assert!(wait_for_wake(
+            &signal,
+            2,
+            std::time::Duration::from_secs(30)
+        ));
+        assert!(drain_copy_image(&mut state, &mut tx));
+        assert_eq!(state.status_toast.as_deref(), Some("Copied image"));
+
+        eprintln!(
+            "Copy Image timing — 4000x4000 JPEG: sync={:?}, offloaded_dispatch={:?}; 10MB PNG: sync={:?}, offloaded_dispatch={:?}",
+            sync_jpg_elapsed, jpg_dispatch_elapsed, sync_png_elapsed, png_dispatch_elapsed
+        );
+        assert!(
+            jpg_dispatch_elapsed < std::time::Duration::from_millis(50),
+            "JPEG UI dispatch took too long: {jpg_dispatch_elapsed:?}"
+        );
+        assert!(
+            png_dispatch_elapsed < std::time::Duration::from_millis(50),
+            "PNG UI dispatch took too long: {png_dispatch_elapsed:?}"
+        );
+
         let _ = std::fs::remove_dir_all(dir);
     }
 

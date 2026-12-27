@@ -853,97 +853,162 @@ fn is_model3d_ext(ext: &str) -> bool {
 }
 
 #[derive(Clone)]
-enum FontRenderState {
+enum PreviewRenderState {
     Loading,
     Ready(Pixels),
     Failed,
 }
 
-struct FontPreviewSession {
-    item_id: ItemId,
-    sample: String,
-    meta: Option<phoenix_media::font::FontMetadata>,
-    render: FontRenderState,
+struct BoundedFifoCache<K, V> {
+    entries: HashMap<K, V>,
+    order: std::collections::VecDeque<K>,
+    max_entries: usize,
 }
 
-const FONT_CACHE_MAX_ENTRIES: usize = 24;
-const FONT_META_MAX_ENTRIES: usize = 64;
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedFifoCache<K, V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            max_entries,
+        }
+    }
 
-struct FontSpecimenJob {
-    path: PathBuf,
-    sample: String,
-    need_meta: bool,
-    clear_gen: u64,
-    waker: rune::Waker,
-}
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key)
+    }
 
-#[derive(Default)]
-struct FontSpecimenState {
-    specimens: HashMap<(PathBuf, String), FontRenderState>,
-    order: std::collections::VecDeque<(PathBuf, String)>,
-    meta: HashMap<PathBuf, Option<phoenix_media::font::FontMetadata>>,
-    meta_order: std::collections::VecDeque<PathBuf>,
-    pending: Option<FontSpecimenJob>,
-    in_flight: Option<(PathBuf, String)>,
-    worker_started: bool,
-}
+    fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
 
-impl FontSpecimenState {
-    fn insert_specimen(&mut self, key: (PathBuf, String), value: FontRenderState) {
-        if self.specimens.contains_key(&key) {
+    fn insert(&mut self, key: K, value: V) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if self.entries.contains_key(&key) {
             self.order.retain(|k| k != &key);
         } else {
-            while self.specimens.len() >= FONT_CACHE_MAX_ENTRIES {
+            while self.entries.len() >= self.max_entries {
                 if let Some(old) = self.order.pop_front() {
-                    self.specimens.remove(&old);
+                    self.entries.remove(&old);
                 } else {
                     break;
                 }
             }
         }
         self.order.push_back(key.clone());
-        self.specimens.insert(key, value);
+        self.entries.insert(key, value);
     }
 
-    fn insert_meta(&mut self, path: PathBuf, meta: Option<phoenix_media::font::FontMetadata>) {
-        if self.meta.contains_key(&path) {
-            self.meta_order.retain(|p| p != &path);
-        } else {
-            while self.meta.len() >= FONT_META_MAX_ENTRIES {
-                if let Some(old) = self.meta_order.pop_front() {
-                    self.meta.remove(&old);
-                } else {
-                    break;
-                }
-            }
-        }
-        self.meta_order.push_back(path.clone());
-        self.meta.insert(path, meta);
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }
 
-struct FontSpecimenShared {
-    state: Mutex<FontSpecimenState>,
+enum MetaUpdate<M> {
+    Unchanged,
+    Replace(Option<M>),
+    InsertNoneIfMissing,
+}
+
+struct PreviewJobOutput<M> {
+    meta: MetaUpdate<M>,
+    render: Option<PreviewRenderState>,
+}
+
+trait PreviewWorkerSpec: 'static {
+    type Key: Eq + std::hash::Hash + Clone + Send + 'static;
+    type Meta: Clone + Send + 'static;
+    type Payload: Send + 'static;
+
+    const THREAD_NAME: &'static str;
+    const RENDER_CACHE_MAX_ENTRIES: usize;
+    const META_CACHE_MAX_ENTRIES: usize;
+
+    fn key_path(key: &Self::Key) -> &Path;
+
+    fn execute(
+        key: &Self::Key,
+        payload: Self::Payload,
+        need_meta: bool,
+        is_stale: &dyn Fn() -> bool,
+    ) -> PreviewJobOutput<Self::Meta>;
+}
+
+struct PreviewJob<S: PreviewWorkerSpec> {
+    key: S::Key,
+    payload: S::Payload,
+    need_meta: bool,
+    clear_gen: u64,
+    waker: rune::Waker,
+}
+
+struct PreviewState<S: PreviewWorkerSpec> {
+    renders: BoundedFifoCache<S::Key, PreviewRenderState>,
+    meta: BoundedFifoCache<PathBuf, Option<S::Meta>>,
+    pending: Option<PreviewJob<S>>,
+    in_flight: Option<S::Key>,
+    worker_started: bool,
+}
+
+impl<S: PreviewWorkerSpec> PreviewState<S> {
+    fn new() -> Self {
+        Self {
+            renders: BoundedFifoCache::new(S::RENDER_CACHE_MAX_ENTRIES),
+            meta: BoundedFifoCache::new(S::META_CACHE_MAX_ENTRIES),
+            pending: None,
+            in_flight: None,
+            worker_started: false,
+        }
+    }
+
+    fn apply_meta(&mut self, path: PathBuf, update: MetaUpdate<S::Meta>) {
+        match update {
+            MetaUpdate::Unchanged => {}
+            MetaUpdate::Replace(meta) => self.meta.insert(path, meta),
+            MetaUpdate::InsertNoneIfMissing => {
+                if !self.meta.contains_key(&path) {
+                    self.meta.insert(path, None);
+                }
+            }
+        }
+    }
+}
+
+struct PreviewShared<S: PreviewWorkerSpec> {
+    state: Mutex<PreviewState<S>>,
     condvar: std::sync::Condvar,
-    /// Bumped on every `clear_font_preview_cache()` so any in-flight worker job targeting a
+    /// Bumped on every `clear()` so any in-flight worker job targeting a
     /// cleared/locked library or closed viewer is discarded without touching the cache.
     clear_gen: std::sync::atomic::AtomicU64,
-    /// Bumped whenever a background specimen or metadata load finishes, polled by
+    /// Bumped whenever a background preview or metadata load finishes, polled by
     /// `main.rs::on_poll` and `viewer.rs::detached_viewer_poll`.
     completion_epoch: std::sync::atomic::AtomicU64,
     /// Lock-free hint indicating whether the cache or pending slot holds data.
     active: std::sync::atomic::AtomicBool,
 }
 
-struct FontSpecimenPipeline {
-    shared: Arc<FontSpecimenShared>,
+struct PreviewPipeline<S: PreviewWorkerSpec> {
+    shared: Arc<PreviewShared<S>>,
 }
 
-impl FontSpecimenPipeline {
+impl<S: PreviewWorkerSpec> PreviewPipeline<S> {
     fn new() -> Self {
         Self {
-            shared: Arc::new(FontSpecimenShared {
-                state: Mutex::new(FontSpecimenState::default()),
+            shared: Arc::new(PreviewShared {
+                state: Mutex::new(PreviewState::new()),
                 condvar: std::sync::Condvar::new(),
                 clear_gen: std::sync::atomic::AtomicU64::new(1),
                 completion_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -952,13 +1017,13 @@ impl FontSpecimenPipeline {
         }
     }
 
-    fn ensure_worker_started(&self, state: &mut FontSpecimenState) {
+    fn ensure_worker_started(&self, state: &mut PreviewState<S>) {
         if state.worker_started {
             return;
         }
         let shared = Arc::clone(&self.shared);
         if std::thread::Builder::new()
-            .name("suzaku-font-specimen".into())
+            .name(S::THREAD_NAME.into())
             .spawn(move || Self::worker_loop(shared))
             .is_ok()
         {
@@ -966,352 +1031,7 @@ impl FontSpecimenPipeline {
         }
     }
 
-    fn worker_loop(shared: Arc<FontSpecimenShared>) {
-        use std::sync::atomic::Ordering;
-        loop {
-            let job = {
-                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                while state.pending.is_none() {
-                    state = shared
-                        .condvar
-                        .wait(state)
-                        .unwrap_or_else(|e| e.into_inner());
-                }
-                let Some(job) = state.pending.take() else {
-                    continue;
-                };
-                state.in_flight = Some((job.path.clone(), job.sample.clone()));
-                job
-            };
-
-            let is_stale = || shared.clear_gen.load(Ordering::Acquire) != job.clear_gen;
-            if is_stale() {
-                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.in_flight = None;
-                continue;
-            }
-
-            let meta_out = if job.need_meta {
-                Some(phoenix_media::font::inspect_font_file(&job.path))
-            } else {
-                None
-            };
-            let render_out = if is_stale() {
-                None
-            } else {
-                Some(match render_font_specimen_pixels(&job.path, &job.sample) {
-                    Some(px) => FontRenderState::Ready(px),
-                    None => FontRenderState::Failed,
-                })
-            };
-
-            let landed = {
-                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.in_flight = None;
-                if shared.clear_gen.load(Ordering::Acquire) != job.clear_gen {
-                    false
-                } else {
-                    if let Some(meta) = meta_out {
-                        state.insert_meta(job.path.clone(), meta);
-                    }
-                    if let Some(render) = render_out {
-                        state.insert_specimen((job.path.clone(), job.sample.clone()), render);
-                    }
-                    shared.active.store(true, Ordering::Release);
-                    true
-                }
-            };
-
-            if landed {
-                shared.completion_epoch.fetch_add(1, Ordering::Release);
-                (job.waker)();
-            }
-        }
-    }
-}
-
-fn font_pipeline() -> &'static FontSpecimenPipeline {
-    static PIPELINE: OnceLock<FontSpecimenPipeline> = OnceLock::new();
-    PIPELINE.get_or_init(FontSpecimenPipeline::new)
-}
-
-/// Clears all cached font specimen bitmaps, font metadata, and pending background work, and
-/// bumps the invalidation generation so any in-flight render is discarded on completion.
-pub fn clear_font_preview_cache() {
-    use std::sync::atomic::Ordering;
-    let pipeline = font_pipeline();
-    pipeline.shared.clear_gen.fetch_add(1, Ordering::AcqRel);
-    let mut state = pipeline
-        .shared
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    state.specimens.clear();
-    state.order.clear();
-    state.meta.clear();
-    state.meta_order.clear();
-    state.pending = None;
-    state.in_flight = None;
-    pipeline.shared.active.store(false, Ordering::Release);
-    FONT_PREVIEW.with(|slot| *slot.borrow_mut() = None);
-}
-
-/// Lock-free fast path for periodic viewer-closed cleanup.
-pub(crate) fn clear_font_preview_cache_if_active() {
-    if font_pipeline()
-        .shared
-        .active
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        clear_font_preview_cache();
-    } else {
-        FONT_PREVIEW.with(|slot| {
-            if slot.borrow().is_some() {
-                *slot.borrow_mut() = None;
-            }
-        });
-    }
-}
-
-/// Returns `true` when at least one background font specimen render finished since `last_seen`.
-pub fn poll_font_preview_epoch(last_seen: &mut u64) -> bool {
-    let now = font_pipeline()
-        .shared
-        .completion_epoch
-        .load(std::sync::atomic::Ordering::Acquire);
-    if now != *last_seen {
-        *last_seen = now;
-        true
-    } else {
-        false
-    }
-}
-
-fn render_font_specimen_pixels(path: &Path, sample: &str) -> Option<Pixels> {
-    let sample_opt = (!sample.trim().is_empty()).then_some(sample);
-    let img = phoenix_media::font::render_font_specimen_file(
-        path,
-        phoenix_media::font::DEFAULT_FONT_MAX_EDGE,
-        sample_opt,
-    )?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    Some(Pixels::from_rgba(w, h, rgba.into_raw()))
-}
-
-fn sync_font_preview(state: &DesktopState, active: Option<&ItemSummary>) {
-    use std::sync::atomic::Ordering;
-    let Some(item) = active.filter(|it| is_font_ext(&it.ext)) else {
-        FONT_PREVIEW.with(|slot| *slot.borrow_mut() = None);
-        return;
-    };
-    let Some(path) = state.viewer_original_path(item.id) else {
-        FONT_PREVIEW.with(|slot| *slot.borrow_mut() = None);
-        return;
-    };
-    let sample = state.viewer_font_sample_edit.text.trim().to_string();
-    let key = (path.clone(), sample.clone());
-
-    let pipeline = font_pipeline();
-    let (meta, render_state) = if let Some(waker) = state.waker.clone() {
-        let mut guard = pipeline
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let cached_meta = guard.meta.get(&path).cloned();
-        let need_meta = cached_meta.is_none();
-        let meta = cached_meta.flatten();
-        let render = if let Some(existing) = guard.specimens.get(&key) {
-            existing.clone()
-        } else {
-            let already_in_flight = guard.in_flight.as_ref() == Some(&key);
-            let already_pending = guard
-                .pending
-                .as_ref()
-                .is_some_and(|j| j.path == path && j.sample == sample);
-            if !already_in_flight && !already_pending {
-                let clear_gen = pipeline.shared.clear_gen.load(Ordering::Acquire);
-                guard.pending = Some(FontSpecimenJob {
-                    path: path.clone(),
-                    sample: sample.clone(),
-                    need_meta,
-                    clear_gen,
-                    waker,
-                });
-                pipeline.shared.active.store(true, Ordering::Release);
-                pipeline.ensure_worker_started(&mut guard);
-                pipeline.shared.condvar.notify_one();
-            }
-            FontRenderState::Loading
-        };
-        (meta, render)
-    } else {
-        // Headless test mode (no waker): render synchronously and cache.
-        let mut guard = pipeline
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let meta = if let Some(cached) = guard.meta.get(&path) {
-            cached.clone()
-        } else {
-            let parsed = phoenix_media::font::inspect_font_file(&path);
-            guard.insert_meta(path.clone(), parsed.clone());
-            parsed
-        };
-        let render = if let Some(existing) = guard.specimens.get(&key) {
-            existing.clone()
-        } else {
-            let result = match render_font_specimen_pixels(&path, &sample) {
-                Some(px) => FontRenderState::Ready(px),
-                None => FontRenderState::Failed,
-            };
-            guard.insert_specimen(key, result.clone());
-            result
-        };
-        pipeline.shared.active.store(true, Ordering::Release);
-        (meta, render)
-    };
-
-    FONT_PREVIEW.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        // While new sample text renders, keep showing this font's last specimen.
-        let render = match (render_state, slot.take()) {
-            (FontRenderState::Loading, Some(previous)) if previous.item_id == item.id => {
-                previous.render
-            }
-            (render, _) => render,
-        };
-        *slot = Some(FontPreviewSession {
-            item_id: item.id,
-            sample,
-            meta,
-            render,
-        });
-    });
-}
-
-#[derive(Clone)]
-enum Model3dRenderState {
-    Loading,
-    Ready(Pixels),
-    Failed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Model3dRenderKey {
-    path: PathBuf,
-    azimuth_tenths: i32,
-    elevation_tenths: i32,
-    wireframe: bool,
-}
-
-struct Model3dPreviewSession {
-    item_id: ItemId,
-    meta: Option<phoenix_media::model3d::Model3dMetadata>,
-    render: Model3dRenderState,
-}
-
-const MODEL3D_CACHE_MAX_ENTRIES: usize = 24;
-const MODEL3D_META_MAX_ENTRIES: usize = 64;
-
-struct Model3dPreviewJob {
-    key: Model3dRenderKey,
-    camera: phoenix_media::model3d::CameraView,
-    clear_gen: u64,
-    waker: rune::Waker,
-}
-
-#[derive(Default)]
-struct Model3dPreviewState {
-    renders: HashMap<Model3dRenderKey, Model3dRenderState>,
-    order: std::collections::VecDeque<Model3dRenderKey>,
-    meta: HashMap<PathBuf, Option<phoenix_media::model3d::Model3dMetadata>>,
-    meta_order: std::collections::VecDeque<PathBuf>,
-    pending: Option<Model3dPreviewJob>,
-    in_flight: Option<Model3dRenderKey>,
-    worker_started: bool,
-}
-
-impl Model3dPreviewState {
-    fn insert_render(&mut self, key: Model3dRenderKey, value: Model3dRenderState) {
-        if self.renders.contains_key(&key) {
-            self.order.retain(|k| k != &key);
-        } else {
-            while self.renders.len() >= MODEL3D_CACHE_MAX_ENTRIES {
-                if let Some(old) = self.order.pop_front() {
-                    self.renders.remove(&old);
-                } else {
-                    break;
-                }
-            }
-        }
-        self.order.push_back(key.clone());
-        self.renders.insert(key, value);
-    }
-
-    fn insert_meta(
-        &mut self,
-        path: PathBuf,
-        meta: Option<phoenix_media::model3d::Model3dMetadata>,
-    ) {
-        if self.meta.contains_key(&path) {
-            self.meta_order.retain(|p| p != &path);
-        } else {
-            while self.meta.len() >= MODEL3D_META_MAX_ENTRIES {
-                if let Some(old) = self.meta_order.pop_front() {
-                    self.meta.remove(&old);
-                } else {
-                    break;
-                }
-            }
-        }
-        self.meta_order.push_back(path.clone());
-        self.meta.insert(path, meta);
-    }
-}
-
-struct Model3dPreviewShared {
-    state: Mutex<Model3dPreviewState>,
-    condvar: std::sync::Condvar,
-    clear_gen: std::sync::atomic::AtomicU64,
-    completion_epoch: std::sync::atomic::AtomicU64,
-    active: std::sync::atomic::AtomicBool,
-}
-
-struct Model3dPreviewPipeline {
-    shared: Arc<Model3dPreviewShared>,
-}
-
-impl Model3dPreviewPipeline {
-    fn new() -> Self {
-        Self {
-            shared: Arc::new(Model3dPreviewShared {
-                state: Mutex::new(Model3dPreviewState::default()),
-                condvar: std::sync::Condvar::new(),
-                clear_gen: std::sync::atomic::AtomicU64::new(1),
-                completion_epoch: std::sync::atomic::AtomicU64::new(0),
-                active: std::sync::atomic::AtomicBool::new(false),
-            }),
-        }
-    }
-
-    fn ensure_worker_started(&self, state: &mut Model3dPreviewState) {
-        if state.worker_started {
-            return;
-        }
-        let shared = Arc::clone(&self.shared);
-        if std::thread::Builder::new()
-            .name("suzaku-model3d-preview".into())
-            .spawn(move || Self::worker_loop(shared))
-            .is_ok()
-        {
-            state.worker_started = true;
-        }
-    }
-
-    fn worker_loop(shared: Arc<Model3dPreviewShared>) {
+    fn worker_loop(shared: Arc<PreviewShared<S>>) {
         use std::sync::atomic::Ordering;
         loop {
             let job = {
@@ -1336,24 +1056,18 @@ impl Model3dPreviewPipeline {
                 continue;
             }
 
-            let rendered = render_model3d_pixels(&job.key.path, job.camera);
+            let output = S::execute(&job.key, job.payload, job.need_meta, &is_stale);
+
             let landed = {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.in_flight = None;
                 if shared.clear_gen.load(Ordering::Acquire) != job.clear_gen {
                     false
                 } else {
-                    match rendered {
-                        Some((px, meta)) => {
-                            state.insert_meta(job.key.path.clone(), Some(meta));
-                            state.insert_render(job.key.clone(), Model3dRenderState::Ready(px));
-                        }
-                        None => {
-                            if !state.meta.contains_key(&job.key.path) {
-                                state.insert_meta(job.key.path.clone(), None);
-                            }
-                            state.insert_render(job.key.clone(), Model3dRenderState::Failed);
-                        }
+                    let path = S::key_path(&job.key).to_path_buf();
+                    state.apply_meta(path, output.meta);
+                    if let Some(render) = output.render {
+                        state.renders.insert(job.key, render);
                     }
                     shared.active.store(true, Ordering::Release);
                     true
@@ -1366,63 +1080,294 @@ impl Model3dPreviewPipeline {
             }
         }
     }
+
+    fn clear(&self, clear_slot: impl FnOnce()) {
+        use std::sync::atomic::Ordering;
+        self.shared.clear_gen.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.renders.clear();
+            state.meta.clear();
+            state.pending = None;
+            state.in_flight = None;
+            self.shared.active.store(false, Ordering::Release);
+        }
+        clear_slot();
+    }
+
+    fn clear_if_active(&self, clear_slot: impl FnOnce()) {
+        if self
+            .shared
+            .active
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.clear(clear_slot);
+        } else {
+            clear_slot();
+        }
+    }
+
+    fn poll_epoch(&self, last_seen: &mut u64) -> bool {
+        let now = self
+            .shared
+            .completion_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        if now != *last_seen {
+            *last_seen = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync(
+        &self,
+        key: S::Key,
+        payload: S::Payload,
+        waker: Option<rune::Waker>,
+    ) -> (Option<S::Meta>, PreviewRenderState) {
+        use std::sync::atomic::Ordering;
+        let path = S::key_path(&key).to_path_buf();
+        if let Some(waker) = waker {
+            let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cached_meta = guard.meta.get(&path).cloned();
+            let need_meta = cached_meta.is_none();
+            let meta = cached_meta.flatten();
+            let render = if let Some(existing) = guard.renders.get(&key) {
+                existing.clone()
+            } else {
+                let already_in_flight = guard.in_flight.as_ref() == Some(&key);
+                let already_pending = guard.pending.as_ref().is_some_and(|j| j.key == key);
+                if !already_in_flight && !already_pending {
+                    let clear_gen = self.shared.clear_gen.load(Ordering::Acquire);
+                    guard.pending = Some(PreviewJob {
+                        key,
+                        payload,
+                        need_meta,
+                        clear_gen,
+                        waker,
+                    });
+                    self.shared.active.store(true, Ordering::Release);
+                    self.ensure_worker_started(&mut guard);
+                    self.shared.condvar.notify_one();
+                }
+                PreviewRenderState::Loading
+            };
+            (meta, render)
+        } else {
+            // Headless test mode (no waker): render synchronously and cache.
+            let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let need_meta = !guard.meta.contains_key(&path);
+            let render = if let Some(existing) = guard.renders.get(&key) {
+                existing.clone()
+            } else {
+                let output = S::execute(&key, payload, need_meta, &|| false);
+                guard.apply_meta(path.clone(), output.meta);
+                let result = output.render.unwrap_or(PreviewRenderState::Failed);
+                guard.renders.insert(key, result.clone());
+                result
+            };
+            let meta = guard.meta.get(&path).cloned().flatten();
+            self.shared.active.store(true, Ordering::Release);
+            (meta, render)
+        }
+    }
 }
 
-fn model3d_pipeline() -> &'static Model3dPreviewPipeline {
-    static PIPELINE: OnceLock<Model3dPreviewPipeline> = OnceLock::new();
-    PIPELINE.get_or_init(Model3dPreviewPipeline::new)
+struct FontPreviewSession {
+    item_id: ItemId,
+    sample: String,
+    meta: Option<phoenix_media::font::FontMetadata>,
+    render: PreviewRenderState,
+}
+
+const FONT_CACHE_MAX_ENTRIES: usize = 24;
+const FONT_META_MAX_ENTRIES: usize = 64;
+
+struct FontPreviewSpec;
+
+impl PreviewWorkerSpec for FontPreviewSpec {
+    type Key = (PathBuf, String);
+    type Meta = phoenix_media::font::FontMetadata;
+    type Payload = ();
+
+    const THREAD_NAME: &'static str = "suzaku-font-specimen";
+    const RENDER_CACHE_MAX_ENTRIES: usize = FONT_CACHE_MAX_ENTRIES;
+    const META_CACHE_MAX_ENTRIES: usize = FONT_META_MAX_ENTRIES;
+
+    fn key_path(key: &Self::Key) -> &Path {
+        &key.0
+    }
+
+    fn execute(
+        key: &Self::Key,
+        _payload: Self::Payload,
+        need_meta: bool,
+        is_stale: &dyn Fn() -> bool,
+    ) -> PreviewJobOutput<Self::Meta> {
+        let meta = if need_meta {
+            MetaUpdate::Replace(phoenix_media::font::inspect_font_file(&key.0))
+        } else {
+            MetaUpdate::Unchanged
+        };
+        let render = if is_stale() {
+            None
+        } else {
+            Some(match render_font_specimen_pixels(&key.0, &key.1) {
+                Some(px) => PreviewRenderState::Ready(px),
+                None => PreviewRenderState::Failed,
+            })
+        };
+        PreviewJobOutput { meta, render }
+    }
+}
+
+fn font_pipeline() -> &'static PreviewPipeline<FontPreviewSpec> {
+    static PIPELINE: OnceLock<PreviewPipeline<FontPreviewSpec>> = OnceLock::new();
+    PIPELINE.get_or_init(PreviewPipeline::new)
+}
+
+/// Clears all cached font specimen bitmaps, font metadata, and pending background work, and
+/// bumps the invalidation generation so any in-flight render is discarded on completion.
+pub fn clear_font_preview_cache() {
+    font_pipeline().clear(|| FONT_PREVIEW.with(|slot| *slot.borrow_mut() = None));
+}
+
+/// Lock-free fast path for periodic viewer-closed cleanup.
+pub(crate) fn clear_font_preview_cache_if_active() {
+    font_pipeline().clear_if_active(|| {
+        FONT_PREVIEW.with(|slot| {
+            if slot.borrow().is_some() {
+                *slot.borrow_mut() = None;
+            }
+        });
+    });
+}
+
+/// Returns `true` when at least one background font specimen render finished since `last_seen`.
+pub fn poll_font_preview_epoch(last_seen: &mut u64) -> bool {
+    font_pipeline().poll_epoch(last_seen)
+}
+
+fn render_font_specimen_pixels(path: &Path, sample: &str) -> Option<Pixels> {
+    let sample_opt = (!sample.trim().is_empty()).then_some(sample);
+    let img = phoenix_media::font::render_font_specimen_file(
+        path,
+        phoenix_media::font::DEFAULT_FONT_MAX_EDGE,
+        sample_opt,
+    )?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some(Pixels::from_rgba(w, h, rgba.into_raw()))
+}
+
+fn sync_font_preview(state: &DesktopState, active: Option<&ItemSummary>) {
+    let Some(item) = active.filter(|it| is_font_ext(&it.ext)) else {
+        FONT_PREVIEW.with(|slot| *slot.borrow_mut() = None);
+        return;
+    };
+    let Some(path) = state.viewer_original_path(item.id) else {
+        FONT_PREVIEW.with(|slot| *slot.borrow_mut() = None);
+        return;
+    };
+    let sample = state.viewer_font_sample_edit.text.trim().to_string();
+    let key = (path, sample.clone());
+    let (meta, render_state) = font_pipeline().sync(key, (), state.waker.clone());
+
+    FONT_PREVIEW.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        // While new sample text renders, keep showing this font's last specimen.
+        let render = match (render_state, slot.take()) {
+            (PreviewRenderState::Loading, Some(previous)) if previous.item_id == item.id => {
+                previous.render
+            }
+            (render, _) => render,
+        };
+        *slot = Some(FontPreviewSession {
+            item_id: item.id,
+            sample,
+            meta,
+            render,
+        });
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Model3dRenderKey {
+    path: PathBuf,
+    azimuth_tenths: i32,
+    elevation_tenths: i32,
+    wireframe: bool,
+}
+
+struct Model3dPreviewSession {
+    item_id: ItemId,
+    meta: Option<phoenix_media::model3d::Model3dMetadata>,
+    render: PreviewRenderState,
+}
+
+const MODEL3D_CACHE_MAX_ENTRIES: usize = 24;
+const MODEL3D_META_MAX_ENTRIES: usize = 64;
+
+struct Model3dPreviewSpec;
+
+impl PreviewWorkerSpec for Model3dPreviewSpec {
+    type Key = Model3dRenderKey;
+    type Meta = phoenix_media::model3d::Model3dMetadata;
+    type Payload = phoenix_media::model3d::CameraView;
+
+    const THREAD_NAME: &'static str = "suzaku-model3d-preview";
+    const RENDER_CACHE_MAX_ENTRIES: usize = MODEL3D_CACHE_MAX_ENTRIES;
+    const META_CACHE_MAX_ENTRIES: usize = MODEL3D_META_MAX_ENTRIES;
+
+    fn key_path(key: &Self::Key) -> &Path {
+        &key.path
+    }
+
+    fn execute(
+        key: &Self::Key,
+        camera: Self::Payload,
+        _need_meta: bool,
+        _is_stale: &dyn Fn() -> bool,
+    ) -> PreviewJobOutput<Self::Meta> {
+        match render_model3d_pixels(&key.path, camera) {
+            Some((px, meta)) => PreviewJobOutput {
+                meta: MetaUpdate::Replace(Some(meta)),
+                render: Some(PreviewRenderState::Ready(px)),
+            },
+            None => PreviewJobOutput {
+                meta: MetaUpdate::InsertNoneIfMissing,
+                render: Some(PreviewRenderState::Failed),
+            },
+        }
+    }
+}
+
+fn model3d_pipeline() -> &'static PreviewPipeline<Model3dPreviewSpec> {
+    static PIPELINE: OnceLock<PreviewPipeline<Model3dPreviewSpec>> = OnceLock::new();
+    PIPELINE.get_or_init(PreviewPipeline::new)
 }
 
 /// Clears all cached 3D model preview bitmaps, mesh metadata, and pending background work, and
 /// bumps the invalidation generation so any in-flight render is discarded on completion.
 pub fn clear_model3d_preview_cache() {
-    use std::sync::atomic::Ordering;
-    let pipeline = model3d_pipeline();
-    pipeline.shared.clear_gen.fetch_add(1, Ordering::AcqRel);
-    let mut state = pipeline
-        .shared
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    state.renders.clear();
-    state.order.clear();
-    state.meta.clear();
-    state.meta_order.clear();
-    state.pending = None;
-    state.in_flight = None;
-    pipeline.shared.active.store(false, Ordering::Release);
-    MODEL3D_PREVIEW.with(|slot| *slot.borrow_mut() = None);
+    model3d_pipeline().clear(|| MODEL3D_PREVIEW.with(|slot| *slot.borrow_mut() = None));
 }
 
 /// Lock-free fast path for periodic viewer-closed cleanup.
 pub(crate) fn clear_model3d_preview_cache_if_active() {
-    if model3d_pipeline()
-        .shared
-        .active
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        clear_model3d_preview_cache();
-    } else {
+    model3d_pipeline().clear_if_active(|| {
         MODEL3D_PREVIEW.with(|slot| {
             if slot.borrow().is_some() {
                 *slot.borrow_mut() = None;
             }
         });
-    }
+    });
 }
 
 /// Returns `true` when at least one background 3D preview render finished since `last_seen`.
 pub fn poll_model3d_preview_epoch(last_seen: &mut u64) -> bool {
-    let now = model3d_pipeline()
-        .shared
-        .completion_epoch
-        .load(std::sync::atomic::Ordering::Acquire);
-    if now != *last_seen {
-        *last_seen = now;
-        true
-    } else {
-        false
-    }
+    model3d_pipeline().poll_epoch(last_seen)
 }
 
 fn render_model3d_pixels(
@@ -1440,7 +1385,6 @@ fn render_model3d_pixels(
 }
 
 fn sync_model3d_preview(state: &DesktopState, active: Option<&ItemSummary>) {
-    use std::sync::atomic::Ordering;
     let Some(item) = active.filter(|it| is_model3d_ext(&it.ext)) else {
         MODEL3D_PREVIEW.with(|slot| *slot.borrow_mut() = None);
         return;
@@ -1456,74 +1400,18 @@ fn sync_model3d_preview(state: &DesktopState, active: Option<&ItemSummary>) {
         show_grid: true,
     };
     let key = Model3dRenderKey {
-        path: path.clone(),
+        path,
         azimuth_tenths: (camera.azimuth_deg * 10.0).round() as i32,
         elevation_tenths: (camera.elevation_deg * 10.0).round() as i32,
         wireframe: camera.wireframe,
     };
-
-    let pipeline = model3d_pipeline();
-    let (meta, render_state) = if let Some(waker) = state.waker.clone() {
-        let mut guard = pipeline
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let meta = guard.meta.get(&path).cloned().flatten();
-        let render = if let Some(existing) = guard.renders.get(&key) {
-            existing.clone()
-        } else {
-            let already_in_flight = guard.in_flight.as_ref() == Some(&key);
-            let already_pending = guard.pending.as_ref().is_some_and(|j| j.key == key);
-            if !already_in_flight && !already_pending {
-                let clear_gen = pipeline.shared.clear_gen.load(Ordering::Acquire);
-                guard.pending = Some(Model3dPreviewJob {
-                    key: key.clone(),
-                    camera,
-                    clear_gen,
-                    waker,
-                });
-                pipeline.shared.active.store(true, Ordering::Release);
-                pipeline.ensure_worker_started(&mut guard);
-                pipeline.shared.condvar.notify_one();
-            }
-            Model3dRenderState::Loading
-        };
-        (meta, render)
-    } else {
-        // Headless test mode (no waker): render synchronously and cache.
-        let mut guard = pipeline
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let render = if let Some(existing) = guard.renders.get(&key) {
-            existing.clone()
-        } else {
-            match render_model3d_pixels(&path, camera) {
-                Some((px, parsed_meta)) => {
-                    guard.insert_meta(path.clone(), Some(parsed_meta));
-                    let ready = Model3dRenderState::Ready(px);
-                    guard.insert_render(key, ready.clone());
-                    ready
-                }
-                None => {
-                    guard.insert_meta(path.clone(), None);
-                    guard.insert_render(key, Model3dRenderState::Failed);
-                    Model3dRenderState::Failed
-                }
-            }
-        };
-        let meta = guard.meta.get(&path).cloned().flatten();
-        pipeline.shared.active.store(true, Ordering::Release);
-        (meta, render)
-    };
+    let (meta, render_state) = model3d_pipeline().sync(key, camera, state.waker.clone());
 
     MODEL3D_PREVIEW.with(|slot| {
         let mut slot = slot.borrow_mut();
         // While orbiting to a new angle, keep showing this model's previous rendered frame.
         let render = match (render_state, slot.take()) {
-            (Model3dRenderState::Loading, Some(previous)) if previous.item_id == item.id => {
+            (PreviewRenderState::Loading, Some(previous)) if previous.item_id == item.id => {
                 previous.render
             }
             (render, _) => render,
@@ -2900,8 +2788,17 @@ fn detached_viewer_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bo
     let font_done = state.poll_detached_font_preview_epoch();
     let model3d_done = state.poll_detached_model3d_preview_epoch();
     let bookmark_done = state.poll_detached_bookmark_preview_epoch();
-    let scrubbed = state.scrub.take_dirty(&mut state.last_scrub_epoch);
-    playing || decoded || grayscale_done || font_done || model3d_done || bookmark_done || scrubbed
+    let scrubbed =
+        state.scrub.take_dirty(&mut state.last_scrub_epoch) | state.flush_scrub_unavailable_toast();
+    let copy_image_done = crate::grid::drain_copy_image(state, tx);
+    playing
+        || decoded
+        || grayscale_done
+        || font_done
+        || model3d_done
+        || bookmark_done
+        || scrubbed
+        || copy_image_done
 }
 
 fn detached_viewer_on_key(state: &mut DesktopState, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
@@ -5045,7 +4942,7 @@ fn file_card(
         let img_h = (preview_stage.1 - sample_bar_h).max(96.0);
         let img_stage = (preview_stage.0, img_h);
         let specimen_box = match font_info {
-            Some((_, FontRenderState::Ready(ref px))) => el()
+            Some((_, PreviewRenderState::Ready(ref px))) => el()
                 .key("viewer-font-specimen")
                 .w(img_stage.0)
                 .h(img_stage.1)
@@ -5146,7 +5043,7 @@ fn file_card(
             .h(img_stage.1)
             .center();
         match model_info {
-            Some((_, Model3dRenderState::Ready(ref px))) => {
+            Some((_, PreviewRenderState::Ready(ref px))) => {
                 stage_box = stage_box.child(
                     el().key("viewer-model3d-preview")
                         .w(img_stage.0)
@@ -12569,6 +12466,49 @@ mod tests {
     }
 
     #[test]
+    fn seek_preview_shows_hint_and_one_time_toast_when_decoder_is_unavailable() {
+        let mut s = video_state();
+        let id = active_summary(&s)
+            .expect("video_state has active viewer item")
+            .id;
+        s.scrub = crate::video_scrub::ScrubHub::with_extractor(Arc::new(|_| {
+            Err(crate::video_scrub::ExtractError::Unavailable)
+        }));
+        let mut rt = runtime(s);
+        player_ui::set_hover(id, 100.0, 200.0);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            rt.presented("viewer-seek-preview").is_some(),
+            "seek-bar hover bubble renders"
+        );
+        assert!(
+            rt.presented("viewer-seek-preview-hint").is_none(),
+            "no hint before decoder is marked unavailable"
+        );
+
+        rt.state
+            .scrub
+            .viewer_open(id, Some(std::path::Path::new("clip.mp4")), 60_000);
+        wait_until(|| rt.state.scrub.is_unavailable());
+        assert!(rt.state.flush_scrub_unavailable_toast());
+        assert_eq!(
+            rt.state.status_toast.as_deref(),
+            Some(crate::video_scrub::MISSING_FFMPEG_TOAST)
+        );
+        // Second flush does not re-fire the toast.
+        assert!(!rt.state.flush_scrub_unavailable_toast());
+
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            rt.presented("viewer-seek-preview-hint").is_some(),
+            "seek-bar bubble shows missing-ffmpeg hint when scrub decoder is unavailable"
+        );
+        player_ui::reset();
+    }
+
+    #[test]
     fn the_funscript_panel_heatmap_graph_and_offset_controls_work() {
         let mut s = video_state();
         let _guard = crate::plugins::TestPluginsGuard::install_and_enable(
@@ -13314,7 +13254,7 @@ mod tests {
             FONT_PREVIEW.with(|slot| {
                 matches!(
                     slot.borrow().as_ref().map(|s| &s.render),
-                    Some(FontRenderState::Ready(_))
+                    Some(PreviewRenderState::Ready(_))
                 )
             })
         };
@@ -13673,20 +13613,101 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 6 7 3\nf 4 3 7 8\nf 1 5 8 4\n";
                 < 0.01
         );
 
-        // Failed 3D renders respect `MODEL3D_META_MAX_ENTRIES` cap via `insert_meta`.
+        // Failed 3D renders respect `MODEL3D_META_MAX_ENTRIES` cap via `apply_meta`.
         {
             let mut state = model3d_pipeline().shared.state.lock().unwrap();
             for i in 0..(MODEL3D_META_MAX_ENTRIES + 12) {
                 let p = dir.path().join(format!("bad_{i}.obj"));
-                if !state.meta.contains_key(&p) {
-                    state.insert_meta(p, None);
-                }
+                state.apply_meta(p, MetaUpdate::InsertNoneIfMissing);
             }
             assert!(
                 state.meta.len() <= MODEL3D_META_MAX_ENTRIES,
                 "failed 3D metadata entries must respect MODEL3D_META_MAX_ENTRIES"
             );
         }
+        clear_model3d_preview_cache();
+    }
+
+    #[test]
+    fn bounded_fifo_cache_evicts_oldest_and_refreshes_on_reinsert() {
+        let mut cache = BoundedFifoCache::<&str, usize>::new(2);
+        assert!(cache.is_empty());
+
+        cache.insert("a", 1);
+        cache.insert("b", 2);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&"a"), Some(&1));
+        assert_eq!(cache.get(&"b"), Some(&2));
+
+        // Re-inserting an existing key refreshes its position so the other entry is evicted first.
+        cache.insert("a", 10);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&"a"), Some(&10));
+
+        cache.insert("c", 3);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key(&"b"));
+        assert_eq!(cache.get(&"a"), Some(&10));
+        assert_eq!(cache.get(&"c"), Some(&3));
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn headless_3d_preview_failure_preserves_cached_metadata() {
+        clear_model3d_preview_cache();
+        let dir = tempfile::tempdir().expect("dir");
+        let obj_path = dir.path().join("cube.obj");
+        let obj =
+            b"v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\nv -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\n\
+f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 6 7 3\nf 4 3 7 8\nf 1 5 8 4\n";
+        std::fs::write(&obj_path, obj).expect("write obj");
+
+        let mut state = file_state(MediaKind::Other, "obj", &obj_path);
+        assert!(state.waker.is_none(), "test expects headless mode");
+        let active = active_summary(&state).cloned();
+
+        // First headless render succeeds and caches mesh metadata.
+        sync_model3d_preview(&state, active.as_ref());
+        MODEL3D_PREVIEW.with(|slot| {
+            let session = slot.borrow();
+            let session = session.as_ref().expect("3D preview session");
+            assert!(matches!(session.render, PreviewRenderState::Ready(_)));
+            let meta = session.meta.as_ref().expect("cached 3D metadata");
+            assert_eq!(meta.vertex_count, 8);
+            assert_eq!(meta.triangle_count, 12);
+        });
+
+        // Corrupt the file and orbit to an uncached camera angle so the headless render fails.
+        std::fs::write(&obj_path, b"").expect("corrupt obj");
+        state.orbit_viewer_model3d(30.0, 15.0);
+        sync_model3d_preview(&state, active.as_ref());
+        MODEL3D_PREVIEW.with(|slot| {
+            let session = slot.borrow();
+            let session = session.as_ref().expect("3D preview session");
+            assert!(matches!(session.render, PreviewRenderState::Failed));
+            let meta = session
+                .meta
+                .as_ref()
+                .expect("failed headless render must preserve previously cached metadata");
+            assert_eq!(meta.vertex_count, 8);
+            assert_eq!(meta.triangle_count, 12);
+        });
+
+        // When no metadata was previously cached, a failed headless render records `None`.
+        let missing_path = dir.path().join("missing.obj");
+        let missing_state = file_state(MediaKind::Other, "obj", &missing_path);
+        let missing_active = active_summary(&missing_state).cloned();
+        sync_model3d_preview(&missing_state, missing_active.as_ref());
+        MODEL3D_PREVIEW.with(|slot| {
+            let session = slot.borrow();
+            let session = session.as_ref().expect("missing 3D preview session");
+            assert!(matches!(session.render, PreviewRenderState::Failed));
+            assert!(session.meta.is_none());
+        });
+
         clear_model3d_preview_cache();
     }
 }

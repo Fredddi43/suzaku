@@ -52,7 +52,7 @@ LINUX_PACKAGES = (
     "suzaku-cli-linux-x86_64.tar.gz", "suzaku-cli-linux-aarch64.tar.gz",
     "suzaku-linux-amd64.deb", "suzaku-linux-arm64.deb",
     "suzaku-linux-x86_64.flatpak", "suzaku-linux-aarch64.flatpak",
-    "suzaku-linux-repositories.tar.gz",
+    "suzaku-linux-repositories.tar.gz", "suzaku-ffmpeg-source.tar.gz",
 )
 WINDOWS_ARCHIVE = "suzaku-windows-x86_64.zip"
 WINDOWS_INSTALLER = "suzaku-windows-x86_64.msi"
@@ -374,7 +374,8 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
             "- **Linux** (x64 and ARM64) · [Install via Flatpak](https://fredddi43.github.io/suzaku/suzaku.flatpakref) "
             "or [set up APT](https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md#linux). "
             "The AppImage, Debian packages, desktop archives and CLI downloads require glibc 2.35 or newer. "
-            "Choose x86_64 / amd64 for Intel and AMD, or aarch64 / arm64 for ARM."
+            "Choose x86_64 / amd64 for Intel and AMD, or aarch64 / arm64 for ARM. "
+            "Sources and build instructions for the bundled FFmpeg tools are in `suzaku-ffmpeg-source.tar.gz`."
         )
     if "ios" in targets:
         lines.append(

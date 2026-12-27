@@ -1046,7 +1046,10 @@ mod tests {
         state.begin_library_open();
         drain_until(&mut state, |s| s.live_library.is_some());
         assert!(state.lock.locked, "still locked");
-        assert_eq!(state.lock.pending_notice.as_deref(), Some("launch notice"));
+        assert_eq!(
+            state.lock.pending_notices.front().map(String::as_str),
+            Some("launch notice")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

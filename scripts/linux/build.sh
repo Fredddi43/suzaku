@@ -4,7 +4,7 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends build-essential ca-certificates git pkg-config \
-  cmake nasm libxkbcommon-dev libwayland-dev libfontconfig1-dev curl bison meson libxcb-xkb-dev xkb-data
+  cmake nasm xz-utils zlib1g-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev curl bison meson libxcb-xkb-dev xkb-data
 export PATH="/opt/rust/bin:$PATH"
 
 # Some desktops lack the X11 adapter. Jammy's 1.4 parser rejects newer Compose
@@ -27,8 +27,9 @@ mkdir -p target/appimage-libs
   cp -L /usr/share/doc/libxcb-xkb1/copyright appimage-libs/libxcb-xkb1.copyright
 )
 
+bash scripts/linux/ffmpeg.sh
 cargo build --release --locked -p phoenixd -p phoenix-cli -p phoenix-desktop
-for program in target/release/{suzaku,suzakud,suzaku-cli} target/appimage-libs/*.so.*; do
+for program in target/release/{suzaku,suzakud,suzaku-cli} target/media-tools/{ffmpeg,ffprobe} target/appimage-libs/*.so.*; do
   required="$(LC_ALL=C readelf -W --version-info "$program" |
     awk '/Name: GLIBC_[0-9]/ { print substr($3, 7) }' | sort -V | tail -1)"
   echo "$program requires glibc $required"

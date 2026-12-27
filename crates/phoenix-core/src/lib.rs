@@ -21,9 +21,9 @@ pub mod plugin_store_fetch;
 pub mod query;
 
 pub use auto_filing::{
-    AUTO_FILING_ACTOR, AUTO_FILING_RULES_FILENAME, AutoFilingRule, FilingPlan, ItemInput,
-    MatchMode, Orientation, RuleAction, RuleCondition, evaluate_rules, load_rules, save_rules,
-    validate_rule, validate_ruleset,
+    AUTO_FILING_ACTOR, AUTO_FILING_RULES_FILENAME, AutoFilingRule, AutoFilingScratch,
+    CompiledRuleset, FilingPlan, InspectedFields, ItemInput, MatchMode, Orientation, RuleAction,
+    RuleCondition, evaluate_rules, load_rules, save_rules, validate_rule, validate_ruleset,
 };
 pub use board::{BoardItem, Moodboard, MoodboardStore};
 pub use change_set::{AutonomyMode, ChangeOp, ChangeSet, ChangeSetId, ChangeSetState, OpLogEntry};

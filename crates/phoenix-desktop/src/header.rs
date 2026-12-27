@@ -35,6 +35,7 @@ use rune::{
 };
 
 use crate::assets;
+use crate::sidebar::format_count;
 use crate::state::{
     ActiveView, ColorFilterBucket, DesktopState, LayoutMode, OrientationFilter, SearchSuggestion,
     SearchSuggestionKind, SettingsTab,
@@ -3375,19 +3376,6 @@ fn shadow_color(theme: &PhoenixTheme) -> Color {
             a: 0.12,
         }
     }
-}
-
-/// Formats a count with thousands separators (`1,502,652`).
-fn format_count(n: u32) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, ch) in digits.char_indices() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 #[cfg(test)]

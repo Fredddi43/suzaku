@@ -452,6 +452,7 @@ pub fn settings_matching_tabs(query: &str) -> Vec<SettingsTab> {
 
 fn select_settings_tab(state: &mut DesktopState, tab: SettingsTab) {
     state.paired_device_confirm_revoke = None;
+    state.auto_import.confirm_remove = None;
     state.settings_language_open = false;
     state.settings_tab = tab;
     if tab == SettingsTab::AutoTagging {
@@ -953,6 +954,32 @@ pub(crate) fn small_button(
         .border(1.0, theme.border)
         .child(icon(glyph, 13.0).color(theme.text_secondary))
         .child(text(label).font(TYPE_META_MEDIUM).color(theme.text_primary))
+}
+
+/// A compact primary accent button for prominent Settings actions such as Quit & Install.
+pub(crate) fn primary_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static rune::Icon,
+    theme: &PhoenixTheme,
+) -> El {
+    let label = label.into();
+    row()
+        .key(key.into())
+        .h(28.0)
+        .px(11.0)
+        .gap(ui::GAP_INLINE)
+        .center_y()
+        .radius(7.0)
+        .continuous_corners()
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .press_scale(0.96)
+        .fill(theme.accent_fill)
+        .hover_brightness(1.08)
+        .child(icon(glyph, 13.0).color(theme.on_accent))
+        .child(text(label).font(TYPE_META_MEDIUM).color(theme.on_accent))
 }
 
 /// General → Library storage: where the library's data lives, the database location (with a
@@ -4318,5 +4345,74 @@ mod tests {
             rt.state.status_toast.as_deref(),
             Some("Uninstalled plugin “Local URL Helper”")
         );
+    }
+
+    #[test]
+    fn auto_import_tab_requires_inline_confirmation_and_renders_pending_watch() {
+        let lib = crate::state::test_adopted_eagle_library("auto-import-ui");
+        let data_dir = lib.db_path.parent().unwrap().to_path_buf();
+        let mut state = DesktopState {
+            live_library: Some(lib),
+            settings_open: true,
+            settings_tab: SettingsTab::AutoImport,
+            ..DesktopState::default()
+        };
+        let folder_a = std::env::temp_dir().join("suzaku-ui-watch-a");
+        let folder_b = std::env::temp_dir().join("suzaku-ui-watch-b");
+        let folder_c = std::env::temp_dir().join("suzaku-ui-watch-c");
+        assert!(state.add_watched_folder(&folder_a));
+        assert!(state.add_watched_folder(&folder_b));
+        let path_a = folder_a.to_str().unwrap().to_owned();
+        let path_b = folder_b.to_str().unwrap().to_owned();
+
+        let mut rt = modal_at(state, (1440.0, 900.0));
+        let _ = reveal(&mut rt, "set-watch-row-0");
+        let _ = reveal(&mut rt, "set-watch-row-1");
+
+        // Clicking remove asks for inline confirmation without deleting immediately.
+        let [x, y, w, h] = reveal(&mut rt, "set-watch-remove-0");
+        click_at(&mut rt, x + w * 0.5, y + h * 0.5);
+        assert_eq!(
+            rt.state.auto_import.confirm_remove.as_deref(),
+            Some(path_a.as_str())
+        );
+        assert_eq!(rt.state.prefs.auto_import.folders.len(), 2);
+
+        // Clicking Cancel aborts removal cleanly.
+        let [cx, cy, cw, ch] = reveal(&mut rt, "set-watch-remove-cancel-0");
+        click_at(&mut rt, cx + cw * 0.5, cy + ch * 0.5);
+        assert!(rt.state.auto_import.confirm_remove.is_none());
+        assert_eq!(rt.state.prefs.auto_import.folders.len(), 2);
+
+        // Clicking remove -> Remove deletes the confirmed folder.
+        let [x, y, w, h] = reveal(&mut rt, "set-watch-remove-0");
+        click_at(&mut rt, x + w * 0.5, y + h * 0.5);
+        let [rx, ry, rw, rh] = reveal(&mut rt, "set-watch-remove-confirm-0");
+        click_at(&mut rt, rx + rw * 0.5, ry + rh * 0.5);
+        assert!(rt.state.auto_import.confirm_remove.is_none());
+        assert_eq!(rt.state.prefs.auto_import.folders.len(), 1);
+        assert_eq!(rt.state.prefs.auto_import.folders[0].path, path_b);
+
+        // Staging a new watch renders the pending header + editor without persisting it.
+        rt.state.configure_new_watch(&folder_c);
+        assert!(
+            rt.state.auto_import.editor.enable,
+            "configure_new_watch failed: {:?}",
+            rt.state.status_toast
+        );
+        rt.invalidate();
+        rt.frame(0.0);
+        let _ = reveal(&mut rt, "set-watch-pending");
+        let _ = reveal(&mut rt, "watch-editor");
+        assert_eq!(rt.state.prefs.auto_import.folders.len(), 1);
+
+        // Clicking Cancel discards the staged watch with no paused row left behind.
+        let [kx, ky, kw, kh] = reveal(&mut rt, "watch-cancel");
+        click_at(&mut rt, kx + kw * 0.5, ky + kh * 0.5);
+        rt.frame(0.0);
+        assert!(rt.presented("set-watch-pending").is_none());
+        assert_eq!(rt.state.prefs.auto_import.folders.len(), 1);
+
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }

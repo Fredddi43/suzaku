@@ -10,6 +10,7 @@
 //! Hashing and verifying run on a worker thread (argon2 is deliberately slow, especially in
 //! debug builds) and are delivered through [`LockRuntime::job`], drained from `on_poll`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -136,8 +137,9 @@ pub struct LockRuntime {
     job: Arc<Mutex<Option<LockJobResult>>>,
     /// Cost used for new hashes; tests lower it so they stay fast.
     pub params_override: Option<(u32, u32)>,
-    /// A notice from launch that the lock screen covered; shown once the window is unlocked.
-    pub pending_notice: Option<String>,
+    /// Notices from launch or background events that the lock screen (or an earlier notice)
+    /// covered; replayed in FIFO order once the window is unlocked and the current toast clears.
+    pub pending_notices: VecDeque<String>,
     /// The settings file the password is stored in, when it is not the default one (tests).
     pub settings_path_override: Option<std::path::PathBuf>,
 }
@@ -218,11 +220,12 @@ impl DesktopState {
         }
     }
 
-    /// Shows a launch notice (a settings file that could not be read in full), or queues it
-    /// behind the lock screen so unlocking shows it instead of the lock hiding it.
+    /// Shows a launch or update notice immediately when unlocked and idle, or queues it in FIFO
+    /// order behind the lock screen (or an already-visible toast) so earlier alerts are never
+    /// overwritten.
     pub fn show_launch_notice(&mut self, notice: String) {
-        if self.lock.locked {
-            self.lock.pending_notice = Some(notice);
+        if self.lock.locked || self.status_toast.is_some() {
+            self.lock.pending_notices.push_back(notice);
         } else {
             if let Some(p) = self.library_preparing.as_mut() {
                 // The only toast that survives the library's install.
@@ -231,6 +234,22 @@ impl DesktopState {
             self.status_toast_filter = None;
             self.status_toast = Some(notice);
         }
+    }
+
+    /// Shows the next queued notice when unlocked and no toast is currently displayed.
+    pub(crate) fn show_next_pending_notice(&mut self) -> bool {
+        if self.lock.locked || self.status_toast.is_some() {
+            return false;
+        }
+        let Some(notice) = self.lock.pending_notices.pop_front() else {
+            return false;
+        };
+        if let Some(p) = self.library_preparing.as_mut() {
+            p.notice = Some(notice.clone());
+        }
+        self.status_toast_filter = None;
+        self.status_toast = Some(notice);
+        true
     }
 
     /// `Lock Now`: locks when a password is set, otherwise sends the user to Preferences →
@@ -251,6 +270,10 @@ impl DesktopState {
     }
 
     fn engage_lock(&mut self) {
+        crate::grid::cancel_copy_image(self);
+        self.cancel_active_board_drag();
+        self.board.clear_selection();
+        self.board.arrange_menu_open = false;
         self.lock.locked = true;
         self.popup = None;
         self.detached_popup = None;
@@ -355,6 +378,7 @@ impl DesktopState {
             if self.active_view == crate::state::ActiveView::Board {
                 self.ensure_active_board_cache();
             }
+            self.show_next_pending_notice();
             return;
         };
         let attempt = self.lock.entry.text.clone();
@@ -445,11 +469,8 @@ impl DesktopState {
                 if self.active_view == crate::state::ActiveView::Board {
                     self.ensure_active_board_cache();
                 }
-                // Something the launch had to say (an unreadable settings file) waited for this.
-                if let Some(notice) = self.lock.pending_notice.take() {
-                    self.status_toast_filter = None;
-                    self.status_toast = Some(notice);
-                }
+                // Launch or background notices (unreadable settings, update alerts) waited for this.
+                self.show_next_pending_notice();
             }
             LockJobResult::Unusable => {
                 self.lock.entry = TextEdit::default();
@@ -1013,6 +1034,10 @@ impl DesktopState {
     /// Clears viewer, selection, inspector, compare, moodboard cache, and hover/preview state so
     /// no locked metadata or pixels linger on screen after a folder relock or password rotation.
     fn clear_locked_folder_ui_state(&mut self) {
+        crate::grid::cancel_copy_image(self);
+        self.cancel_active_board_drag();
+        self.board.clear_selection();
+        self.board.arrange_menu_open = false;
         self.clear_selection();
         self.inspector_extra = None;
         self.invalidate_multi_meta();
@@ -1053,7 +1078,6 @@ impl DesktopState {
             self.close_dialog();
         }
         self.active_subfolders.clear();
-        self.board.selected_item_id = None;
         self.invalidate_board_item_cache();
         self.hovered_set = None;
         self.hovered_island_star = None;
@@ -1590,6 +1614,43 @@ mod tests {
     }
 
     #[test]
+    fn multiple_launch_notices_queue_fifo_across_lock_and_dismissal() {
+        let mut s = DesktopState::default();
+        s.engage_lock_for_tests();
+        s.show_launch_notice("Settings file could not be read".to_string());
+        s.show_launch_notice("The last update could not be installed.".to_string());
+        assert!(s.status_toast.is_none());
+        assert_eq!(s.lock.pending_notices.len(), 2);
+
+        s.submit_unlock();
+        assert!(!s.is_locked());
+        assert_eq!(
+            s.status_toast.as_deref(),
+            Some("Settings file could not be read")
+        );
+
+        s.dismiss_status_toast();
+        assert_eq!(
+            s.status_toast.as_deref(),
+            Some("The last update could not be installed.")
+        );
+
+        // Unlocked launch notice while another toast is active also queues instead of clobbering.
+        s.show_launch_notice("Suzaku 0.10.0 will install when you quit.".to_string());
+        assert_eq!(
+            s.status_toast.as_deref(),
+            Some("The last update could not be installed.")
+        );
+        // Auto-dismissing advances to the next queued notice.
+        assert!(!s.tick_status_toast(1.0));
+        assert!(s.tick_status_toast(60.0));
+        assert_eq!(
+            s.status_toast.as_deref(),
+            Some("Suzaku 0.10.0 will install when you quit.")
+        );
+    }
+
+    #[test]
     fn sha256_folder_verifier_rejects_raw_digest_as_plaintext_password() {
         use sha2::Digest as _;
         let digest = sha2::Sha256::digest(b"real-secret");
@@ -1987,7 +2048,7 @@ mod tests {
         // Populate active viewer, compare, selection, inspector, hover/preview, dialogs, and popovers.
         s.active_folder = Some(FolderId(2));
         s.active_subfolders = vec![FolderId(3)];
-        s.board.selected_item_id = Some("42".into());
+        s.board.select_single("42".into());
         s.selected_item = Some(ItemId(42));
         s.multi_selection.insert(ItemId(42));
         s.multi_selection.insert(ItemId(43));
@@ -2057,7 +2118,7 @@ mod tests {
         assert!(!s.crumb_popover_open);
         assert!(s.dialog.is_none());
         assert!(s.active_subfolders.is_empty());
-        assert!(s.board.selected_item_id.is_none());
+        assert!(!s.board.has_selection());
         assert!(s.hovered_set.is_none());
         assert!(s.hovered_island_star.is_none());
         assert!(!s.island_tag_popover_open);

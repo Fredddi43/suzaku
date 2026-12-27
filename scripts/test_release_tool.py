@@ -444,7 +444,7 @@ class AssembleTests(TempCase):
                      "suzaku-cli-linux-x86_64.tar.gz", "suzaku-cli-linux-aarch64.tar.gz",
                      "suzaku-linux-amd64.deb", "suzaku-linux-arm64.deb",
                      "suzaku-linux-x86_64.flatpak", "suzaku-linux-aarch64.flatpak",
-                     "suzaku-linux-repositories.tar.gz"):
+                     "suzaku-linux-repositories.tar.gz", "suzaku-ffmpeg-source.tar.gz"):
             with self.subTest(name=name):
                 (source / name).unlink()
                 self.assertIn("missing: " + name, self.run_tool()[1])
