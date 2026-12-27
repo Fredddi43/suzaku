@@ -904,6 +904,20 @@ pub const SERVER_STATUS_EVERY: std::time::Duration = std::time::Duration::from_s
 const SERVER_STATUS_STARTUP_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 const SERVER_STATUS_STARTUP_ATTEMPTS: u8 = 5;
 
+/// Outcome of off-thread Copy Image preparation, applied on the UI thread when polled.
+pub enum CopyImageOutcome {
+    MissingOriginal,
+    Image(rune::ClipboardImage),
+    PathFallback(PathBuf),
+}
+
+/// Completed off-thread Copy Image preparation waiting to be written to the OS clipboard.
+pub struct CopyImageDelivery {
+    pub generation: u64,
+    pub library: Option<std::sync::Weak<LiveLibrary>>,
+    pub outcome: CopyImageOutcome,
+}
+
 /// Result of a small off-thread library lookup, applied by [`DesktopState::drain_aux`].
 pub enum AuxDelivery {
     Originals(Box<crate::dialogs::originals::Delivery>),
@@ -1688,6 +1702,12 @@ pub struct DesktopState {
     /// Each comparison pane can replace its own pending lookup on rapid navigation.
     pub viewer_path_workers: [Arc<CoalescingWorker>; 2],
     pub viewer_path_requests: [Cell<Option<(ItemId, std::time::Instant)>>; 2],
+    /// Offloads Copy Image path resolution, validation, decoding, and PNG encoding off the UI thread.
+    pub copy_image_worker: Arc<CoalescingWorker>,
+    /// Monotonic id of the newest Copy Image request; older completions are dropped.
+    pub copy_image_generation: u64,
+    /// Latest completed Copy Image result waiting for `on_poll` / `detached_viewer_poll`.
+    pub copy_image_inbox: Arc<Mutex<Option<CopyImageDelivery>>>,
     pub counts_worker: Arc<CoalescingWorker>,
     /// Folder-tree reloads (54k folders) and tag-catalog reloads after a sync.
     pub tree_worker: Arc<CoalescingWorker>,
@@ -3658,6 +3678,9 @@ impl Default for DesktopState {
                 CoalescingWorker::new("suzaku-viewer-path")
             }),
             viewer_path_requests: Default::default(),
+            copy_image_worker: CoalescingWorker::new("suzaku-copy-image"),
+            copy_image_generation: 0,
+            copy_image_inbox: Arc::new(Mutex::new(None)),
             counts_worker: CoalescingWorker::new("suzaku-counts"),
             smart_counts_worker: CoalescingWorker::new("suzaku-smart-counts"),
             smart_folder_counts: HashMap::new(),

@@ -4278,7 +4278,8 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
         | plugin_store_ui::drain_job(state)
         | auto_filing_ui::drain_job(state)
         | runner_ui::drain(state, tx)
-        | open_link::show_pending(state);
+        | open_link::show_pending(state)
+        | crate::grid::drain_copy_image(state, tx);
     // Transient toasts and the zoom badge dismiss themselves; keep waking until they have.
     let toast_ticked = state.tick_status_toast(now_s);
     if state.has_pending_auto_dismiss() {

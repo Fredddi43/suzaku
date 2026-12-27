@@ -2901,7 +2901,15 @@ fn detached_viewer_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bo
     let model3d_done = state.poll_detached_model3d_preview_epoch();
     let bookmark_done = state.poll_detached_bookmark_preview_epoch();
     let scrubbed = state.scrub.take_dirty(&mut state.last_scrub_epoch);
-    playing || decoded || grayscale_done || font_done || model3d_done || bookmark_done || scrubbed
+    let copy_image_done = crate::grid::drain_copy_image(state, tx);
+    playing
+        || decoded
+        || grayscale_done
+        || font_done
+        || model3d_done
+        || bookmark_done
+        || scrubbed
+        || copy_image_done
 }
 
 fn detached_viewer_on_key(state: &mut DesktopState, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
