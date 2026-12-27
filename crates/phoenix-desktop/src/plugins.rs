@@ -3076,6 +3076,20 @@ mod tests {
 
     #[test]
     fn runtime_enforces_command_hook_capability_and_confirmation_gating_with_invalidation() {
+        fn expect_greeting(state: &mut DesktopState) {
+            // Let the worker report its own timeout or failure to the UI.
+            let deadline = Instant::now() + EXTERNAL_HOOK_TIMEOUT + Duration::from_secs(2);
+            while !drain_plugin_completions(state) {
+                assert!(
+                    Instant::now() < deadline,
+                    "no plugin completion, last toast: {:?}",
+                    state.status_toast
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(state.status_toast.as_deref(), Some("hello-hook"));
+        }
+
         let approval_dir = tempfile::tempdir().unwrap();
         TEST_COMMAND_APPROVAL_DIR
             .with(|slot| *slot.borrow_mut() = Some(approval_dir.path().to_path_buf()));
@@ -3105,6 +3119,14 @@ mod tests {
             root_dir: None,
         };
 
+        // Read the same JSON on both platforms without shell quote escaping
+        // or loading a scripting runtime on a busy Windows runner.
+        let plugin_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            plugin_dir.path().join("reply.json"),
+            r#"{"toast":"hello-hook"}"#,
+        )
+        .unwrap();
         let mut with_cap = PluginManifest {
             id: "approved-plugin".into(),
             name: "Approved Plugin".into(),
@@ -3122,23 +3144,18 @@ mod tests {
                 wasm: None,
                 command: if cfg!(windows) {
                     vec![
-                        // cmd /C echo prints the Rust argv escaping literally.
-                        "powershell.exe".into(),
-                        "-NoProfile".into(),
-                        "-NonInteractive".into(),
-                        "-Command".into(),
-                        "@{toast='hello-hook'} | ConvertTo-Json -Compress".into(),
+                        "cmd.exe".into(),
+                        "/D".into(),
+                        "/C".into(),
+                        "type".into(),
+                        "reply.json".into(),
                     ]
                 } else {
-                    vec![
-                        "sh".into(),
-                        "-c".into(),
-                        r#"printf '{"toast":"hello-hook"}'"#.into(),
-                    ]
+                    vec!["cat".into(), "reply.json".into()]
                 },
             }],
             builtin: false,
-            root_dir: None,
+            root_dir: Some(plugin_dir.path().to_path_buf()),
         };
 
         TEST_PLUGINS.with(|t| *t.borrow_mut() = Some(vec![no_cap, with_cap.clone()]));
@@ -3172,19 +3189,12 @@ mod tests {
         assert!(state.plugin_store_ui.pending_command_confirm.is_none());
         assert!(is_command_approved(&with_cap, &with_cap.actions[0]));
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !drain_plugin_completions(&mut state) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(state.status_toast.as_deref(), Some("hello-hook"));
+        expect_greeting(&mut state);
 
         // 5. Subsequent run with unchanged manifest executes without re-prompting.
         let started = run_plugin_action(&mut state, "approved-plugin", "greet").unwrap();
         assert!(started.contains("Running Approved Plugin"));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !drain_plugin_completions(&mut state) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        expect_greeting(&mut state);
 
         // 6. Changing the command invalidates persisted approval and re-gates execution!
         with_cap.actions[0].command = vec!["sh".into(), "-c".into(), "echo mutated".into()];
