@@ -11,7 +11,9 @@ use phoenix_core::{
 };
 use rusqlite::OptionalExtension;
 
-use super::{LiveLibrary, find_or_insert_tag_preserving_group, now_ms, storage_err};
+use super::{
+    LiveLibrary, find_or_insert_tag_preserving_group, now_ms, open_read_only, storage_err,
+};
 
 /// One item matched by a desktop Smart Auto-Filing preview/apply scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,8 +109,11 @@ pub(crate) fn unlocked_folders_map_in_conn(
 
 impl LiveLibrary {
     /// Returns every password-protected folder and descendant directly from SQLite.
+    ///
+    /// Opens a dedicated read-only WAL connection so background auto-filing worker jobs
+    /// never block foreground UI/detail reads on `self.aux_conn`.
     pub fn locked_folder_ids(&self) -> phoenix_core::Result<HashSet<FolderId>> {
-        let conn = self.aux_conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = open_read_only(&self.db_path)?;
         locked_folder_ids_in_conn(&conn)
     }
 
@@ -163,11 +168,14 @@ impl LiveLibrary {
 
     /// Dry-runs `rules` against all non-trashed unprotected items in the library using the
     /// shared streaming SQLite scanner in `phoenix-db`.
+    ///
+    /// Opens a dedicated read-only WAL connection so foreground UI/detail reads on
+    /// `self.aux_conn` are never blocked behind full-library scans.
     pub fn preview_auto_filing_rules(
         &self,
         rules: &[AutoFilingRule],
     ) -> phoenix_core::Result<AutoFilingPreviewReport> {
-        let conn = self.aux_conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = open_read_only(&self.db_path)?;
         let mut matches = Vec::new();
         let stats = phoenix_db::auto_filing::stream_auto_filing_in_conn(&conn, rules, |item| {
             matches.push(AutoFilingPreviewItem::from(item));
@@ -181,13 +189,16 @@ impl LiveLibrary {
 
     /// Check the approved set against the current library before creating even a single tag.
     /// The scanner visits items in ID order, so checking the preview takes constant extra space.
+    ///
+    /// Opens a dedicated read-only WAL connection for the verification scan so foreground
+    /// UI/detail reads on `self.aux_conn` are never blocked before the write transaction begins.
     pub fn apply_auto_filing_rules(
         &self,
         rules: &[AutoFilingRule],
         preview: &AutoFilingPreviewReport,
     ) -> phoenix_core::Result<AutoFilingApplyReport> {
         {
-            let conn = self.aux_conn.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = open_read_only(&self.db_path)?;
             let mut approved = preview.matches.iter();
             let mut unchanged = true;
             let stats =
@@ -339,4 +350,110 @@ pub(crate) fn filter_desktop_ops_against_locked_folders(
         ops,
         skipped_locked_folders,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use phoenix_core::auto_filing::{AutoFilingRule, MatchMode, RuleAction, RuleCondition};
+
+    use super::super::tests::seeded_library;
+    use super::*;
+
+    fn sample_rule() -> Vec<AutoFilingRule> {
+        vec![AutoFilingRule {
+            id: "r-png-tag".into(),
+            name: "Tag PNGs".into(),
+            enabled: true,
+            priority: 1,
+            match_mode: MatchMode::All,
+            conditions: vec![RuleCondition::ExtensionIn(vec!["png".into()])],
+            actions: vec![RuleAction::AddTags {
+                tags: vec!["auto-png".into()],
+            }],
+            stop_on_match: false,
+        }]
+    }
+
+    #[test]
+    fn preview_auto_filing_rules_never_locks_aux_conn() {
+        let (lib, dir) = seeded_library("auto-filing-preview-no-aux-lock");
+        let lib = Arc::new(lib);
+        let rules = sample_rule();
+
+        // Hold `aux_conn` for the entire duration of `preview_auto_filing_rules` on another thread.
+        let _aux_guard = lib.aux_conn.lock().unwrap();
+        let worker_lib = Arc::clone(&lib);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let report = worker_lib.preview_auto_filing_rules(&rules);
+            let _ = tx.send(report);
+        });
+        let report = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("preview_auto_filing_rules must never deadlock on aux_conn")
+            .expect("preview ok");
+        assert_eq!(report.scanned_count, 7);
+        assert_eq!(report.matches.len(), 2);
+        handle.join().unwrap();
+        drop(_aux_guard);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn apply_auto_filing_rules_never_locks_aux_conn() {
+        let (lib, dir) = seeded_library("auto-filing-apply-no-aux-lock");
+        let lib = Arc::new(lib);
+        let rules = sample_rule();
+        let preview = lib.preview_auto_filing_rules(&rules).expect("preview ok");
+        assert_eq!(preview.matches.len(), 2);
+
+        // Hold `aux_conn` for the entire duration of `apply_auto_filing_rules` on another thread.
+        let _aux_guard = lib.aux_conn.lock().unwrap();
+        let worker_lib = Arc::clone(&lib);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let applied = worker_lib.apply_auto_filing_rules(&rules, &preview);
+            let _ = tx.send(applied);
+        });
+        let applied = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("apply_auto_filing_rules must never deadlock on aux_conn")
+            .expect("apply ok");
+        assert_eq!(applied.matched_items, 2);
+        assert_eq!(applied.applied_ops, 2);
+        assert!(applied.change_set.is_some());
+        handle.join().unwrap();
+        drop(_aux_guard);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn locked_folder_ids_never_locks_aux_conn() {
+        let (lib, dir) = seeded_library("auto-filing-locked-folders-no-aux-lock");
+        lib.exec_sql_for_test(
+            r#"UPDATE folders SET eagle_extra_json = '{"password":"secret"}' WHERE id = 2;"#,
+        );
+        let lib = Arc::new(lib);
+
+        let _aux_guard = lib.aux_conn.lock().unwrap();
+        let worker_lib = Arc::clone(&lib);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let locked = worker_lib.locked_folder_ids();
+            let _ = tx.send(locked);
+        });
+        let locked = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("locked_folder_ids must never deadlock on aux_conn")
+            .expect("locked_folder_ids ok");
+        assert!(locked.contains(&FolderId(2)));
+        assert!(locked.contains(&FolderId(3)));
+        assert!(!locked.contains(&FolderId(1)));
+        handle.join().unwrap();
+        drop(_aux_guard);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
