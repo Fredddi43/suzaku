@@ -108,7 +108,7 @@ Suzaku verifies the release signature and checks the package against its signed 
 
 ## 2. Create a Library or Adopt an Existing Eagle `.library`
 
-- **New library:** Launch Suzaku and choose **New Library**, or drag folders straight onto the window.
+- **New library:** A fresh desktop installation opens the default local library. Drag files or folders into the window to import them. If an older build starts in **Demo library (not saved)**, quit Suzaku and reopen it after its background server starts.
 - **Adopt an Eagle library (non-destructive):** Choose **Import from Another App… → Eagle** and select your `.library` directory. Suzaku leaves all existing originals and Eagle files untouched and writes its own data under `<library>/suzaku/`.
 - **Import folders:** Open any destination folder and drag directories onto the grid. Nested folder hierarchies and empty folders are preserved, and matching sibling folders are reused. Batch imports up to 20,000 files can be undone in one step.
 

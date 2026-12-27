@@ -873,7 +873,7 @@ html[data-page-theme="light"] .hero-ambient {
   color: var(--ink);
 }
 
-.platform-icon.windows, .platform-icon.app-store { color: var(--accent-sky); }
+.platform-icon.windows { color: var(--accent-sky); }
 .platform-icon.ios { color: var(--accent-violet); }
 .platform-icon.android { color: var(--accent-jade); }
 
@@ -889,13 +889,16 @@ html[data-page-theme="light"] .hero-ambient {
   color: var(--ink-2);
 }
 
-.hero-platforms small {
-  display: block;
-  text-align: center;
-  font-size: .72rem;
-  font-weight: 500;
-  line-height: 1.25;
-  color: var(--ink-3);
+.hero-platforms #hero-app-store img {
+  width: 120px;
+}
+
+.hero-ctas #hero-app-store img {
+  width: 178px;
+}
+
+#app-store-download {
+  align-self: flex-start;
 }
 
 .hero-platforms a:hover {
@@ -4114,10 +4117,15 @@ html[data-motion-paused="true"] *::after {
 @media (max-width: 800px) {
   .hero-platforms {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: minmax(122px, 1fr) repeat(2, minmax(0, 1fr));
     width: min(100%, 400px);
     margin: 12px auto 4px;
     gap: 8px 2px;
+  }
+
+  .hero-ctas:has(#hero-app-store) ~ .hero-platforms {
+    display: flex;
+    justify-content: space-evenly;
   }
 
   .hero-platforms a {

@@ -1428,16 +1428,19 @@ test('brand icons avoid duplicate eager theme fetches and sync on applyPageTheme
   assert.equal(mockBrandIcon.getAttribute('src'), './assets/suzaku-icon-light-64.png');
 });
 
-test('all 17 below-the-fold install badges use lazy loading, async decoding, and explicit dimensions', () => {
+test('all 18 below-the-fold install badges use lazy loading, async decoding, and explicit dimensions', () => {
   const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
-  const badgeImgs = [...indexHtml.matchAll(/<img\b[^>]*src="\.\/assets\/install\/[^"]+\.svg"[^>]*>/gi)].map((m) => m[0]);
-  assert.equal(badgeImgs.length, 17, `expected 17 install badge <img> elements, found ${badgeImgs.length}`);
+  const downloadsSection = indexHtml.match(/<section id="downloads"[\s\S]*?<\/section>\s*<\/div>|<section id="downloads"[\s\S]*?<section id="contribute"/)?.[0] ?? '';
+  assert.ok(downloadsSection.length > 0, 'downloads section not found');
+  const badgeImgs = [...downloadsSection.matchAll(/<img\b[^>]*src="\.\/assets\/install\/[^"]+\.svg"[^>]*>/gi)].map((m) => m[0]);
+  assert.equal(badgeImgs.length, 18, `expected 18 below-the-fold install badge <img> elements, found ${badgeImgs.length}`);
 
   for (const tag of badgeImgs) {
     assert.match(tag, /\bloading="lazy"/, `install badge missing loading="lazy": ${tag}`);
     assert.match(tag, /\bdecoding="async"/, `install badge missing decoding="async": ${tag}`);
     assert.match(tag, /\bwidth="(?:164|184)"/, `install badge missing explicit width: ${tag}`);
-    assert.match(tag, /\bheight="56"/, `install badge missing height="56": ${tag}`);
+    const expectedHeight = tag.includes('download-app-store.svg') ? /\bheight="55"/ : /\bheight="56"/;
+    assert.match(tag, expectedHeight, `install badge missing expected explicit height: ${tag}`);
   }
 
   const packageNav = indexHtml.match(/<nav class="package-nav"[\s\S]*?<\/nav>/)?.[0] ?? '';

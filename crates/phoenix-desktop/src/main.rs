@@ -28,6 +28,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
+/// Only the dedicated MSIX build delegates updates and registration to Windows.
+const MICROSOFT_STORE: bool = cfg!(all(windows, feature = "microsoft-store"));
+
 mod actions;
 mod actions_ui;
 mod ai_keys;
@@ -3792,9 +3795,19 @@ impl LaunchMode {
     }
 }
 
-/// Open the explicit or known default library, including a moved or disconnected one.
+/// Use the same default catalog the daemon would create on first launch. Otherwise the
+/// window stays in an unsaved demo that cannot import files until the next launch.
+fn default_launch_db(mode: LaunchMode, path: PathBuf) -> Option<PathBuf> {
+    match mode {
+        LaunchMode::Desktop => Some(path),
+        LaunchMode::Offscreen if phoenix_db::layout::database_known(&path) => Some(path),
+        _ => None,
+    }
+}
+
+/// Open the explicit or default library, including a moved or disconnected one.
 /// A failed desktop open shows the recovery screen. Only offscreen runs fall back to
-/// a demo with an error. Explicit demos, scenes and first launches use the generic fixture.
+/// a demo with an error. Explicit demos and scenes use the generic fixture.
 fn initial_state() -> DesktopState {
     let args: Vec<String> = std::env::args().collect();
     let mode = LaunchMode::current();
@@ -3807,7 +3820,7 @@ fn initial_state() -> DesktopState {
         None
     } else {
         explicit_db.or_else(|| {
-            LiveLibrary::default_db_path().filter(|p| phoenix_db::layout::database_known(p))
+            LiveLibrary::default_db_path().and_then(|path| default_launch_db(mode, path))
         })
     };
     // Offscreen runs have no event loop to deliver an off-thread open to.
@@ -4406,7 +4419,9 @@ fn main() {
         return;
     }
     if !headless {
-        open_link::register_scheme();
+        if !MICROSOFT_STORE {
+            open_link::register_scheme();
+        }
         // Runs before any local model can start, so it never races a new pid entry. What makes
         // it safe is the reaper's own check (only orphaned `llama-server`s, parent pid 1), not
         // the instance check above: from a macOS app bundle `single_instance` always succeeds,

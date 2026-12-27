@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import { initDownload, suggestedDownload } from '../src/landing.mjs';
@@ -37,13 +38,14 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
     const file = 'assets/install/download-' + name + '.svg';
     const badge = read('../' + file);
     assert.doesNotMatch(badge, /<script|<image|<foreignObject|href=/i);
-    assert.match(badge, /id="mark"/);
-    const icon = '<use href="./' + file + '#mark"/>';
+    const image = 'src="./' + file + '"';
+    const icon = name === 'app-store' ? image : '<use href="./' + file + '#mark"/>';
+    if (name !== 'app-store') assert.match(badge, /id="mark"/);
     const platform = name === 'linux' ? 'linux-appimage' : name;
     const target = name === 'app-store'
       ? 'href="' + direct[name] + '"'
       : 'data-release="' + platform + '" href="' + repo + '/releases"';
-    for (const [section, mark] of [[hero, icon], [cards, icon], [more, 'src="./' + file + '"']]) {
+    for (const [section, mark] of [[hero, icon], [cards, icon], [more, image]]) {
       const anchors = section.match(/<a [^>]+>[\s\S]*?<\/a>/g).filter(link => link.includes(mark));
       assert.equal(anchors.length, 1, name);
       assert.ok(anchors[0].includes(target), anchors[0]);
@@ -58,11 +60,14 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
 test('store availability and Windows signing guidance stay current across download surfaces', () => {
   const storeBadge = read('../assets/install/download-app-store.svg');
   const windowsBadge = read('../assets/install/download-windows.svg');
-  assert.match(storeBadge, /iPhone &amp; iPad/);
+  // Unmodified https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg
+  assert.equal(createHash('sha256').update(storeBadge).digest('hex'),
+    'a26fc5b38380272c92e9019a2eb8b45542a66814b3e2b203772db8904b9fb99f');
   assert.doesNotMatch(storeBadge + html, /in review|opens after approval|seeking code signing/i);
-  assert.match(windowsBadge, /Unsigned MSI/);
+  assert.doesNotMatch(windowsBadge, /unsigned/i);
   for (const page of [html, readme]) {
     assert.doesNotMatch(page, /App Store[^<\n]*in review/i);
+    assert.equal(page.match(/unsigned/gi)?.length, 1);
     assert.match(page, /MSI and portable EXEs will remain unsigned/);
     assert.match(page, /SmartScreen/);
     assert.ok(page.includes('code-signing-policy.md#verify-a-download'));
@@ -71,24 +76,27 @@ test('store availability and Windows signing guidance stay current across downlo
 });
 
 test('iOS recommends the App Store independently of the sideloaded IPA release', () => {
-  const href = html.match(/id="app-store-download"[^>]*href="([^"]+)"/)[1];
-  const label = {};
-  const primary = { href: '#downloads', querySelector: () => label };
+  const listing = {
+    href: html.match(/id="hero-app-store"[^>]*href="([^"]+)"/)[1],
+    setAttribute(name, value) { this[name] = value; },
+  };
+  const primary = { replaceWith(item) { this.replacement = item; } };
   const all = { hidden: true };
   const detail = {};
   const card = { parentElement: { prepend: item => assert.equal(item, card) } };
   const doc = {
     getElementById: id => ({
-      'hero-download': primary, 'ios-downloads': card, 'app-store-download': { href }, 'download-detail': detail,
+      'hero-download': primary, 'ios-downloads': card, 'hero-app-store': listing, 'download-detail': detail,
     })[id],
     querySelector: selector => selector === '[data-all-downloads]' ? all : null,
   };
   initDownload(doc, { platform: 'MacIntel', maxTouchPoints: 5 });
-  assert.equal(primary.href, 'https://apps.apple.com/app/id6844010636');
-  assert.match(label.textContent, /App Store/);
+  assert.equal(primary.replacement, listing);
+  assert.equal(listing.href, 'https://apps.apple.com/app/id6844010636');
+  assert.equal(listing['aria-describedby'], 'download-detail');
   assert.match(detail.textContent, /\$3\.99.*Free IPA/);
   assert.equal(all.hidden, false);
-  assert.match(suggestedDownload({ platform: 'Win32' })[2], /Unsigned.*Unknown publisher/);
+  assert.doesNotMatch(suggestedDownload({ platform: 'Win32' })[2], /unsigned|unknown publisher/i);
 });
 
 test('the suggested package distinguishes phone, tablet, desktop and Linux CPU types', () => {
