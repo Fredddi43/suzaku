@@ -17,7 +17,7 @@ This runbook tracks App Store Connect identifiers, the release-readiness audit, 
 | **App Group** | `group.com.lipphardt.suzaku` | `NitroUI.entitlements`, `SuzakuShare/SharedStorage.entitlements` (not needed on `SuzakuSafari`) |
 | **Pricing** | **`$3.99` USD** one-time purchase | Default in `scripts/asc_appstore_prep.py` (`--price 3.99 --base-territory US`; supports `--free` when needed). Zero IAP, zero subscriptions. |
 | **SKU** | `suzaku-ios` | Live ASC audit (`2026-12-26`) |
-| **App Store Version ID** | `f663a953-b63f-460f-8bbd-a3ff0495be13` | Submitted for review with build 40 |
+| **App Store Version ID** | `f663a953-b63f-460f-8bbd-a3ff0495be13` | Build 40 approved · [App Store listing](https://apps.apple.com/app/id6844010636) |
 | **Version String Alignment** | `0.1.0` | Matches `MARKETING_VERSION` in `project.pbxproj` |
 | **Release Type** | `AFTER_APPROVAL` | The manual preparation tool accepts `--release-type AFTER_APPROVAL` |
 | **AppInfo ID** | `551c6b7c-5a8b-42b5-bc19-33765256229b` | Live ASC audit (`2026-12-26`) |
@@ -286,5 +286,5 @@ python3 -B scripts/release_submit_stores.py --target macos-safari --version 0.1.
 
 | Date | Version (Build) | App | Release Type | Status | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `2026-12-26` | `0.1.0` (40) | Suzaku for iOS and iPadOS | `AFTER_APPROVAL` | Submitted for review | Nine screenshots and Demo Library instructions for reviewers. US price $3.99. |
+| `2026-12-26` | `0.1.0` (40) | Suzaku for iOS and iPadOS | `AFTER_APPROVAL` | [Available on the App Store](https://apps.apple.com/app/id6844010636) | US price $3.99. |
 | `2026-12-26` | `0.1.0` (3) | Suzaku Clipper for Safari on macOS | `AFTER_APPROVAL` | Submitted for review | Free standalone app with three screenshots. |
