@@ -32,22 +32,9 @@ The release also dispatches GitHub Pages on `main`. The read-only build checks t
 
 The Windows release job installs and removes the Chocolatey package on a fresh runner. The package embeds the verified MSI and checks its SHA-256 before installation. Download the `.nupkg` from the GitHub release and use it as a local package source.
 
-## 1. SignPath Foundation for Windows
+## 1. Windows packages
 
-Suzaku ships an x64 MSI and a portable ZIP. Both packages are unsigned pending approval. The public [code signing policy](code-signing-policy.md) describes what the project will sign, who can approve requests and how to verify each download.
-
-### Apply for free signing
-
-1. Review the [Foundation conditions](https://signpath.org/terms) and the repository's [AGPL-3.0-only license](../../LICENSE). The project must have a public release of the package formats it wants to sign.
-2. Use the [SignPath Foundation application](https://signpath.org/apply). Link to the published MSI, ZIP, source repository, project website and code signing policy. Disclose the optional paid iOS App Store distribution.
-3. Use multi-factor authentication on GitHub and SignPath for all team members. Update the policy when approved.
-
-### Configure the project after approval
-
-1. Add GitHub.com as a trusted build system and link `Fredddi43/suzaku`.
-2. Set [signpath.xml](../../scripts/windows/signpath.xml) as the default artifact configuration. One GitHub artifact contains the MSI and portable ZIP. SignPath signs the three nested executables in each package and the outer MSI. The required `version` parameter matches the Windows file version, such as `0.1.0.0`.
-3. Create a signing policy using the Foundation certificate with manual maintainer approval. Grant a CI user the Submitter role and generate an API token for it.
-4. Set the Actions secret `SIGNPATH_API_TOKEN` and the three variables `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG` and `SIGNPATH_SIGNING_POLICY_SLUG`.
+Suzaku will continue to ship the x64 MSI and portable executables without Authenticode signatures. SignPath Foundation declined the application. Leave the optional SignPath integration unconfigured. The [code signing policy](code-signing-policy.md) explains the Windows warning and how to verify each download.
 
 ### Release behavior
 

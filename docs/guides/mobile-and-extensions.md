@@ -12,11 +12,15 @@ Suzaku Mobile connects directly to your own Suzaku Desktop library over your loc
 
 ### Install on iPhone or iPad
 
+[Get Suzaku on the App Store](https://apps.apple.com/app/id6844010636) for iPhone and iPad. The $3.99 one-time US purchase includes Safari Clipper.
+
+#### Sideload the free IPA
+
 1. Open the [install options](https://fredddi43.github.io/suzaku/#installers) on the device with your preferred installer.
 2. Choose [Feather](https://fredddi43.github.io/suzaku/#feather), [SideStore](https://fredddi43.github.io/suzaku/#sidestore) or [AltStore Classic](https://fredddi43.github.io/suzaku/#altstore). Confirm the new source in that app, then install Suzaku. You need a working signing setup in your installer.
 3. If the app doesn’t open, paste `https://fredddi43.github.io/suzaku/altstore-source.json` into its source list. You can also [download the IPA](https://fredddi43.github.io/suzaku/#ios-downloads) to sign it yourself.
 
-The free sideloaded build may lose access to shared storage when an installer renames the app group. See the [app group limitation](../release/open-source-services.md#release-ipa) if importing through the Share extension fails. The $3.99 one-time App Store edition includes the Safari extension and is awaiting review.
+The free sideloaded build may lose access to shared storage when an installer renames the app group. See the [app group limitation](../release/open-source-services.md#release-ipa) if importing through the Share extension fails.
 
 ### Install on Android
 

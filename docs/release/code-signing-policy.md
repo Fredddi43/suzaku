@@ -1,30 +1,10 @@
 # Code signing policy
 
-> **Status:** Suzaku has not been approved by SignPath Foundation yet, and Windows releases currently ship without an Authenticode signature. This page is the policy that will apply from the first signed release. Until then, Windows shows an unknown publisher, and [checksums](#verify-a-download) are the way to check a download.
+The Windows MSI and the executables in both the installer and portable ZIP will remain **unsigned**. Windows may display “Unknown publisher” or a Microsoft Defender SmartScreen warning. Suzaku has no plans to purchase a Windows code signing certificate.
 
-Once the project is approved, signed releases will carry this notice:
+Download Windows packages from the [official Suzaku repository](https://github.com/Fredddi43/suzaku/releases/latest) and [verify the checksum](#verify-a-download) before opening them. A matching checksum confirms the file matches the release. It does not establish the publisher’s identity.
 
-> Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org)
-
-## What will be signed
-
-- The Windows installer `suzaku-windows-x86_64.msi` and all three executables in both the installer and the portable `suzaku-windows-x86_64.zip`. These are `suzaku.exe`, `suzakud.exe` and `suzaku-cli.exe`.
-- Only release builds that GitHub Actions makes from this repository's source, from a version tag (`v*`) on a commit in `main`. Local builds, pull request builds and builds of other branches are never signed.
-- Only the project's own executables. Third-party binaries are not signed with this certificate.
-
-WinGet downloads that MSI, and Chocolatey bundles the same file. Scoop downloads the portable ZIP. Both manifests pin the corresponding package by its SHA-256 checksum.
-
-The macOS, Linux, iOS and Android builds are outside this policy.
-
-## Team roles
-
-| Role | What they do | Members |
-| --- | --- | --- |
-| Committers | Change the source code in this repository | [Friedemann Lipphardt](https://github.com/Fredddi43) (maintainer) |
-| Reviewers | Review every change proposed by someone who is not a committer before it is merged | [Friedemann Lipphardt](https://github.com/Fredddi43) |
-| Approvers | Approve each signing request by hand after checking its tag and build | [Friedemann Lipphardt](https://github.com/Fredddi43) |
-
-Everyone with a role must use multi-factor authentication on both GitHub and SignPath. This page is updated before a role changes hands.
+WinGet downloads the same MSI, and Chocolatey bundles it. Scoop downloads the portable ZIP. The WinGet and Scoop manifests pin the corresponding package by its SHA-256 checksum.
 
 ## Privacy policy
 
@@ -32,7 +12,7 @@ Suzaku requires no account and has no usage analytics. The [privacy policy](http
 
 Official desktop downloads check GitHub daily for newer releases and download available updates by default. You can switch off **Automatic updates** under **Settings → General → Software updates** and check manually. [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) receives the IP address, a common updater user agent and the requested file path, which can identify the package and version. Checks send no library data or unique device ID.
 
-Suzaku checks the update manifest's Ed25519 signature and verifies the selected package's size and SHA-256 digest before installing on quit. Windows Authenticode separately identifies the publisher to Windows. Until SignPath approves the project, Windows may show an unknown publisher warning even for an update verified by Suzaku.
+Suzaku checks the update manifest's Ed25519 signature and verifies the selected package's size and SHA-256 digest before installing on quit. Windows Authenticode separately identifies the publisher to Windows. Windows may still show an unknown publisher warning for an update that Suzaku has verified.
 
 The desktop app and its background server talk to each other on your computer. Other connections depend on the features you use.
 
@@ -59,13 +39,8 @@ Those services handle what they receive under their own privacy policies. Plugin
    Get-FileHash .\suzaku-windows-x86_64.zip -Algorithm SHA256
    ```
 
-3. For a signed release, verify the installer before opening it. For the portable ZIP, check each extracted executable. `Status` must be `Valid` and the signer must be SignPath Foundation.
-
-   ```powershell
-   Get-AuthenticodeSignature .\suzaku-windows-x86_64.msi | Format-List Status, SignerCertificate
-   Get-AuthenticodeSignature .\suzaku.exe, .\suzakud.exe, .\suzaku-cli.exe | Format-List Status, SignerCertificate
-   ```
+3. If the hashes differ, do not open the download. Delete it and download a fresh copy from the same release.
 
 ## Report a problem
 
-If a file claims to be a signed Suzaku release but the signature or checksum does not match, or a signed file behaves like malware, don't run it. Report it privately through [GitHub Security Advisories](https://github.com/Fredddi43/suzaku/security/advisories/new). Include the download address, the file's SHA-256 and what you saw. See the [security policy](../../SECURITY.md) for how reports are handled. For signed files you can also contact SignPath Foundation through [signpath.org](https://signpath.org).
+If a checksum still differs or a file behaves unexpectedly, report it privately through [GitHub Security Advisories](https://github.com/Fredddi43/suzaku/security/advisories/new). Include the download address, the file’s SHA-256 and what you saw. See the [security policy](../../SECURITY.md) for how reports are handled.

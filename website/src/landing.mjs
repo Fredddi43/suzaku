@@ -25,13 +25,13 @@ export function suggestedDownload({ platform = '', userAgent = '', maxTouchPoint
   const device = `${platform} ${userAgent}`;
   if (/CrOS|Windows Phone/i.test(device)) return null;
   if (/iPhone|iPad|iPod/i.test(device) || (/Mac/i.test(platform) && maxTouchPoints > 1)) {
-    return ['ios', 'iPhone & iPad', 'iOS 16+ · IPA for sideloading'];
+    return ['ios', 'iPhone & iPad', 'iOS 16+ · $3.99 in the US · Free IPA below'];
   }
   if (/Android/i.test(device)) {
     return ['android', 'Android', 'Android 8.0+ · ARM64 APK'];
   }
   if (/Windows|Win32|Win64/i.test(device)) {
-    return ['windows', 'Windows', 'x64 MSI · Install for everyone or just you'];
+    return ['windows', 'Windows', 'Unsigned x64 MSI · Windows may show “Unknown publisher”'];
   }
   if (/Macintosh|MacIntel|Mac OS X/i.test(device)) {
     return ['macos', 'macOS', 'Apple Silicon · macOS 13+ · DMG'];
@@ -53,6 +53,16 @@ export function initDownload(doc, device) {
     const card = doc.getElementById(`${key}-downloads`);
     card.parentElement.prepend(card);
   }
+  // The App Store has its own release cycle. Keep the GitHub version off this button.
+  if (key === 'ios') {
+    const listing = doc.getElementById('app-store-download');
+    if (!listing) return;
+    button.href = listing.href;
+    button.querySelector('[data-download-label]').textContent = 'View on the App Store';
+    doc.getElementById('download-detail').textContent = requirements;
+    doc.querySelector('[data-all-downloads]').hidden = false;
+    return;
+  }
   // Reuse the exact link checked by the Pages build. Until it resolves to a
   // published package, the primary action stays on the platform chooser.
   const url = doc.querySelector(`[data-release="${key}"]`)?.getAttribute('href');
@@ -73,7 +83,7 @@ export function initDownload(doc, device) {
   version.hidden = false;
   version.parentElement.href = `https://github.com/Fredddi43/suzaku/releases/tag/${release[1]}`;
   button.href = url;
-  button.querySelector('[data-download-label]').textContent = key === 'ios' ? 'Download IPA' : `Download for ${name}`;
+  button.querySelector('[data-download-label]').textContent = `Download for ${name}`;
   const imageLabel = url.endsWith('-unnotarized.dmg') ? 'Unnotarized DMG' : 'Notarized DMG';
   doc.getElementById('download-detail').textContent = key === 'macos'
     ? requirements.replace('DMG', imageLabel) : requirements;
