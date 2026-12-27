@@ -195,6 +195,9 @@ pub enum ExtractError {
     Failed(String),
 }
 
+/// Status toast shown once when video scrubbing cannot run because `ffmpeg` is missing.
+pub const MISSING_FFMPEG_TOAST: &str = "Video preview scrubbing needs ffmpeg on the PATH";
+
 /// Produces a strip for a request. Runs on a worker thread.
 pub type Extractor = Arc<dyn Fn(&ExtractRequest) -> Result<ScrubStrip, ExtractError> + Send + Sync>;
 
@@ -358,8 +361,12 @@ struct Inner {
     /// The viewer preview's extraction in flight.
     viewer_job: Option<Job>,
     last_wheel: Option<Instant>,
-    /// No decoder at all (no `ffmpeg` and no native backend): stop trying.
+    /// No decoder at all (no `ffmpeg` and no native backend): stop trying until one appears.
     unavailable: bool,
+    /// Whether the UI has already been notified for the current unavailable transition.
+    unavailable_notified: bool,
+    /// Pending one-time notification waiting for the UI to surface a status toast.
+    pending_unavailable_notice: bool,
     /// Items whose file could not be decoded: not retried this session.
     failed: HashSet<ItemId>,
     viewer_item: Option<ItemId>,
@@ -537,6 +544,7 @@ impl SlotWorker {
 pub struct ScrubHub {
     inner: Arc<Mutex<Inner>>,
     extractor: Extractor,
+    decoder_available: Arc<dyn Fn() -> bool + Send + Sync>,
     grid_worker: Arc<SlotWorker>,
     viewer_worker: Arc<SlotWorker>,
     waker: Arc<Mutex<Option<Waker>>>,
@@ -567,12 +575,22 @@ impl std::fmt::Debug for ScrubHub {
 
 impl Default for ScrubHub {
     fn default() -> Self {
-        Self::with_extractor(default_extractor())
+        Self::with_extractor_and_probe(
+            default_extractor(),
+            Arc::new(phoenix_media::video::ffmpeg_available),
+        )
     }
 }
 
 impl ScrubHub {
     pub fn with_extractor(extractor: Extractor) -> Self {
+        Self::with_extractor_and_probe(extractor, Arc::new(|| false))
+    }
+
+    pub fn with_extractor_and_probe(
+        extractor: Extractor,
+        decoder_available: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 cache: StripCache::default(),
@@ -583,12 +601,15 @@ impl ScrubHub {
                 viewer_job: None,
                 last_wheel: None,
                 unavailable: false,
+                unavailable_notified: false,
+                pending_unavailable_notice: false,
                 failed: HashSet::new(),
                 viewer_item: None,
                 viewer_fraction: 0.0,
                 viewer_shown: None,
             })),
             extractor,
+            decoder_available,
             grid_worker: SlotWorker::new(),
             viewer_worker: SlotWorker::new(),
             waker: Arc::new(Mutex::new(None)),
@@ -681,12 +702,43 @@ impl ScrubHub {
         inner.job.is_some() || inner.viewer_job.is_some()
     }
 
+    /// Whether video scrubbing is currently unavailable because no decoder (`ffmpeg`) was found.
+    pub fn is_unavailable(&self) -> bool {
+        self.lock().unavailable
+    }
+
+    /// Consumes the one-time missing-decoder notification flag so the UI can show a single toast
+    /// per unavailable transition.
+    pub fn take_unavailable_notice(&self) -> bool {
+        let mut inner = self.lock();
+        std::mem::take(&mut inner.pending_unavailable_notice)
+    }
+
+    /// If scrubbing was marked unavailable, re-probes decoder availability outside the lock so
+    /// installing `ffmpeg` mid-session restores scrubbing without restarting the app.
+    fn ensure_available(&self) -> bool {
+        if !self.lock().unavailable {
+            return true;
+        }
+        if !(self.decoder_available)() {
+            return false;
+        }
+        let mut inner = self.lock();
+        inner.unavailable = false;
+        inner.unavailable_notified = false;
+        inner.pending_unavailable_notice = false;
+        true
+    }
+
     // ── grid cards ──────────────────────────────────────────────────────────────────────
 
     /// The pointer has rested on video card `id` for the dwell. Ignored while the wheel is
     /// scrolling the grid and for clips without a known duration. Starts the (single) extraction
     /// unless the strip is cached.
     pub fn hover_enter(&self, id: ItemId, path: PathBuf, duration_ms: u64) {
+        if !self.ensure_available() {
+            return;
+        }
         let mut inner = self.lock();
         if inner.unavailable
             || duration_ms == 0
@@ -782,6 +834,9 @@ impl ScrubHub {
         duration_ms: u64,
         resolve_path: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
     ) {
+        if !self.ensure_available() {
+            return;
+        }
         let mut inner = self.lock();
         if inner
             .last_wheel
@@ -895,6 +950,9 @@ impl ScrubHub {
         }
         match result {
             Ok(strip) if !strip.is_empty() => {
+                inner.unavailable = false;
+                inner.unavailable_notified = false;
+                inner.pending_unavailable_notice = false;
                 inner.cache.insert(id, strip);
                 if inner.hovered == Some(id) {
                     self.show_hover_frame(&mut inner);
@@ -913,15 +971,20 @@ impl ScrubHub {
             Err(ExtractError::Cancelled) => {}
             Err(ExtractError::Unavailable) => {
                 // No decoder at all is a fact about the machine, whichever job found it out.
+                let newly_unavailable = !inner.unavailable;
                 inner.unavailable = true;
+                if !inner.unavailable_notified {
+                    inner.unavailable_notified = true;
+                    inner.pending_unavailable_notice = true;
+                }
                 // But a late answer of a superseded job must not clear a newer hover.
                 let was_hovered = still_current && inner.hovered == Some(id);
                 if was_hovered {
                     self.clear_hover(&mut inner);
                 }
                 drop(inner);
-                if was_hovered {
-                    self.wake(); // repaint without the (empty) overlay
+                if was_hovered || newly_unavailable {
+                    self.wake(); // repaint without the (empty) overlay and surface toast/hint
                 }
             }
             Err(ExtractError::Failed(reason)) => {
@@ -959,8 +1022,18 @@ impl ScrubHub {
             self.show_viewer_frame(&mut inner);
             return;
         }
-        if inner.unavailable || duration_ms == 0 {
+        if duration_ms == 0 {
             return;
+        }
+        if inner.unavailable {
+            drop(inner);
+            if !self.ensure_available() {
+                return;
+            }
+            inner = self.lock();
+            if inner.unavailable {
+                return;
+            }
         }
         if let Some(path) = path {
             self.start_job(
@@ -1610,5 +1683,56 @@ mod tests {
         hub.viewer_close();
         wait_for(|| cancelled.load(Ordering::SeqCst));
         assert!(!hub.job_running());
+    }
+
+    #[test]
+    fn unavailable_state_and_one_time_notice_fire_once_per_transition() {
+        let hub = ScrubHub::with_extractor(Arc::new(|_| Err(ExtractError::Unavailable)));
+        assert!(!hub.is_unavailable());
+        assert!(!hub.take_unavailable_notice());
+
+        hub.hover_enter(ItemId(1), PathBuf::from("a.mp4"), 1_000);
+        wait_for(|| hub.is_unavailable());
+        assert!(
+            hub.take_unavailable_notice(),
+            "first unavailable transition must emit a one-time notice"
+        );
+        assert!(
+            !hub.take_unavailable_notice(),
+            "notice must be consumed after the first read"
+        );
+
+        // Hovering additional videos while still unavailable must not re-fire the notice.
+        hub.hover_enter(ItemId(2), PathBuf::from("b.mp4"), 1_000);
+        assert!(hub.is_unavailable());
+        assert!(!hub.take_unavailable_notice());
+    }
+
+    #[test]
+    fn installing_decoder_mid_session_recovers_from_unavailable() {
+        let available = Arc::new(AtomicBool::new(false));
+        let avail_extract = Arc::clone(&available);
+        let avail_probe = Arc::clone(&available);
+        let hub = ScrubHub::with_extractor_and_probe(
+            Arc::new(move |_| {
+                if avail_extract.load(Ordering::Acquire) {
+                    Ok(strip_of(SCRUB_FRAMES, 20))
+                } else {
+                    Err(ExtractError::Unavailable)
+                }
+            }),
+            Arc::new(move || avail_probe.load(Ordering::Acquire)),
+        );
+
+        hub.hover_enter(ItemId(1), PathBuf::from("a.mp4"), 5_000);
+        wait_for(|| hub.is_unavailable());
+        assert!(hub.take_unavailable_notice());
+
+        // Simulate installing ffmpeg while the app is running.
+        available.store(true, Ordering::Release);
+        hub.hover_enter(ItemId(2), PathBuf::from("b.mp4"), 5_000);
+        wait_for(|| hub.has_strip(ItemId(2)));
+        assert!(!hub.is_unavailable());
+        assert!(!hub.take_unavailable_notice());
     }
 }

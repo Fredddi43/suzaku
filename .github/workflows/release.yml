@@ -161,7 +161,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y desktop-file-utils
+          sudo apt-get install --no-install-recommends -y desktop-file-utils xz-utils binutils
           bash scripts/linux/package.sh "$VERSION" target/release target/appimage-libs dist
 
       - name: Upload Linux release files

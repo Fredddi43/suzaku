@@ -2900,7 +2900,8 @@ fn detached_viewer_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bo
     let font_done = state.poll_detached_font_preview_epoch();
     let model3d_done = state.poll_detached_model3d_preview_epoch();
     let bookmark_done = state.poll_detached_bookmark_preview_epoch();
-    let scrubbed = state.scrub.take_dirty(&mut state.last_scrub_epoch);
+    let scrubbed =
+        state.scrub.take_dirty(&mut state.last_scrub_epoch) | state.flush_scrub_unavailable_toast();
     playing || decoded || grayscale_done || font_done || model3d_done || bookmark_done || scrubbed
 }
 
@@ -12564,6 +12565,49 @@ mod tests {
         assert!(
             rt.presented("viewer-player-menu").is_none(),
             "the menu closes after a choice"
+        );
+        player_ui::reset();
+    }
+
+    #[test]
+    fn seek_preview_shows_hint_and_one_time_toast_when_decoder_is_unavailable() {
+        let mut s = video_state();
+        let id = active_summary(&s)
+            .expect("video_state has active viewer item")
+            .id;
+        s.scrub = crate::video_scrub::ScrubHub::with_extractor(Arc::new(|_| {
+            Err(crate::video_scrub::ExtractError::Unavailable)
+        }));
+        let mut rt = runtime(s);
+        player_ui::set_hover(id, 100.0, 200.0);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            rt.presented("viewer-seek-preview").is_some(),
+            "seek-bar hover bubble renders"
+        );
+        assert!(
+            rt.presented("viewer-seek-preview-hint").is_none(),
+            "no hint before decoder is marked unavailable"
+        );
+
+        rt.state
+            .scrub
+            .viewer_open(id, Some(std::path::Path::new("clip.mp4")), 60_000);
+        wait_until(|| rt.state.scrub.is_unavailable());
+        assert!(rt.state.flush_scrub_unavailable_toast());
+        assert_eq!(
+            rt.state.status_toast.as_deref(),
+            Some(crate::video_scrub::MISSING_FFMPEG_TOAST)
+        );
+        // Second flush does not re-fire the toast.
+        assert!(!rt.state.flush_scrub_unavailable_toast());
+
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            rt.presented("viewer-seek-preview-hint").is_some(),
+            "seek-bar bubble shows missing-ffmpeg hint when scrub decoder is unavailable"
         );
         player_ui::reset();
     }

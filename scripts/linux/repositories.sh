@@ -78,6 +78,14 @@ for arch in x86_64 aarch64; do
   build="$work/$arch"
   dpkg-deb -x "$apt/$deb" "$build"
   mv "$build/usr" "$build/files"
+  # Bundle the pinned static ffmpeg binary and license from the portable archive so the
+  # Flatpak sandbox has a decoder even when the runtime omits the ffmpeg CLI.
+  tar -xzf "$packages/suzaku-linux-$arch.tar.gz" -C "$build/files/bin" --strip-components=1 \
+    "suzaku-linux-$arch/ffmpeg"
+  tar -xzf "$packages/suzaku-linux-$arch.tar.gz" -C "$build/files/share/doc/suzaku" --strip-components=1 \
+    "suzaku-linux-$arch/ffmpeg.LICENSE"
+  test -x "$build/files/bin/ffmpeg"
+  test -f "$build/files/share/doc/suzaku/ffmpeg.LICENSE"
   cat > "$build/metadata" <<EOF
 [Application]
 name=$id

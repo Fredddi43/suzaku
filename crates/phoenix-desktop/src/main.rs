@@ -4243,7 +4243,8 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     // Hydrated item chunks (rows for cards that were drawn as skeletons).
     let hydrated = state.drain_hydration();
     // A finished video scrub strip repaints the hovered card or the viewer preview.
-    let scrubbed = state.scrub.take_dirty(&mut state.last_scrub_epoch);
+    let scrubbed =
+        state.scrub.take_dirty(&mut state.last_scrub_epoch) | state.flush_scrub_unavailable_toast();
     // Newly decoded thumbnails and covers paint at once, without waiting for a scroll, click
     // or hover (one repaint per poll however many images finished).
     let decoded = state.poll_decode_epoch();

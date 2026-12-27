@@ -1064,6 +1064,13 @@ pub fn hover_preview(
                 .fill(rgba(0, 0, 0, 1.0))
                 .pixels_fit(&state.scrub.hover_display, SurfaceFit::Fit),
         );
+    } else if state.scrub.is_unavailable() {
+        bubble = bubble.child(
+            text("Needs ffmpeg for previews")
+                .key("viewer-seek-preview-hint")
+                .font(TYPE_MICRO)
+                .color(theme.glass_text_secondary),
+        );
     }
     if let Some(chapter) = chapter {
         bubble = bubble.child(

@@ -3610,6 +3610,7 @@ fn attach_video_scrub(
                     } else if let Some(path) = state.item_original_path(id) {
                         state.scrub.hover_enter(id, path, duration_ms);
                     }
+                    state.flush_scrub_unavailable_toast();
                 } else {
                     state.scrub.leave(id);
                 }

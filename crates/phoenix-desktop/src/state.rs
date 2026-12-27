@@ -5554,6 +5554,16 @@ impl DesktopState {
         rebuild_pairing_uri_with_url(base, custom)
     }
 
+    /// Surfaces a one-time status toast when video scrubbing discovers `ffmpeg` is missing.
+    pub fn flush_scrub_unavailable_toast(&mut self) -> bool {
+        if self.scrub.take_unavailable_notice() {
+            self.status_toast = Some(crate::video_scrub::MISSING_FFMPEG_TOAST.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
     /// Dismisses the top-center toast AND clears any filter linked to it (e.g. tag or color toast).
     pub fn dismiss_status_toast(&mut self) {
         self.status_toast = None;
