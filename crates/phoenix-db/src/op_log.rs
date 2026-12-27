@@ -1,6 +1,8 @@
 //! ChangeSet execution, 90-day rolling `op_log` + orphan `change_sets` pruning, and atomic undo
 //! (D3, D12, D16, D17).
 
+use std::collections::{HashMap, HashSet};
+
 use phoenix_core::{
     ChangeOp, ChangeSet, ChangeSetId, ContentRating, FolderId, ItemId, OpLogEntry, PhoenixError,
     Provenance, Result, TagId, clamp_rating,
@@ -72,8 +74,8 @@ impl OpLogRepository for PhoenixDb {
         })
         .map_err(|e| PhoenixError::Storage(format!("persist change set: {e}")))?;
 
-        if can_batch_trash_ops(&change_set.ops) {
-            apply_trash_ops_batch(
+        if can_batch_ops(&change_set.ops) {
+            apply_ops_batch(
                 &tx,
                 change_set_id,
                 change_set.created_at_ms,
@@ -128,13 +130,14 @@ impl OpLogRepository for PhoenixDb {
         let tx = begin(self.conn_mut())?;
 
         let record: Option<(String, Option<String>)> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT state, CASE WHEN actor IN ('assistant','mobile-assistant') THEN ops_json END
                  FROM change_sets WHERE id = ?1",
-                [change_set_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()
+            .and_then(|mut s| {
+                s.query_row([change_set_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()
+            })
             .map_err(|e| PhoenixError::Storage(format!("read change set state: {e}")))?;
         let (state, receipt) =
             record.ok_or_else(|| PhoenixError::NotFound(format!("change set {}", id.0)))?;
@@ -160,24 +163,26 @@ impl OpLogRepository for PhoenixDb {
             .transpose()
             .map_err(|e| PhoenixError::Storage(format!("decode assistant receipt: {e}")))?;
         let entries = read_inverse_entries(&tx, change_set_id, expected.as_deref())?;
-        if let Some(ops) = expected {
-            preflight_assistant(&tx, ops, &entries)?;
-        }
-        for entry in &entries {
-            apply_op(
-                &tx,
-                &entry.inverse.op,
-                Some(&entry.inverse.restore),
-                entry.timestamp_ms,
-                Direction::Undo,
-            )?;
+        if can_batch_undo(&entries) {
+            undo_ops_batch(&tx, expected, &entries)?;
+        } else {
+            if let Some(ops) = expected {
+                preflight_assistant(&tx, ops, &entries)?;
+            }
+            for entry in &entries {
+                apply_op(
+                    &tx,
+                    &entry.inverse.op,
+                    Some(&entry.inverse.restore),
+                    entry.timestamp_ms,
+                    Direction::Undo,
+                )?;
+            }
         }
 
-        tx.execute(
-            "UPDATE change_sets SET state = 'undone' WHERE id = ?1",
-            [change_set_id],
-        )
-        .map_err(|e| PhoenixError::Storage(format!("mark change set undone: {e}")))?;
+        tx.prepare_cached("UPDATE change_sets SET state = 'undone' WHERE id = ?1")
+            .and_then(|mut s| s.execute([change_set_id]))
+            .map_err(|e| PhoenixError::Storage(format!("mark change set undone: {e}")))?;
 
         let outcome = finish_ops(&tx, entries.iter().map(|entry| &entry.inverse.op))?;
         tx.commit()
@@ -191,7 +196,7 @@ impl OpLogRepository for PhoenixDb {
 
         let mut stmt = self
             .conn()
-            .prepare(
+            .prepare_cached(
                 "SELECT seq, change_set_id, timestamp_ms, device_id, forward_json, inverse_json
                  FROM op_log WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
             )
@@ -218,13 +223,14 @@ impl OpLogRepository for PhoenixDb {
     fn prune_op_log_before(&mut self, cutoff_ms: i64) -> Result<u64> {
         let tx = begin(self.conn_mut())?;
         let deleted = tx
-            .execute("DELETE FROM op_log WHERE timestamp_ms < ?1", [cutoff_ms])
+            .prepare_cached("DELETE FROM op_log WHERE timestamp_ms < ?1")
+            .and_then(|mut s| s.execute([cutoff_ms]))
             .map_err(|e| PhoenixError::Storage(format!("prune op_log: {e}")))?;
-        tx.execute(
+        tx.prepare_cached(
             "DELETE FROM change_sets
              WHERE NOT EXISTS (SELECT 1 FROM op_log WHERE op_log.change_set_id = change_sets.id)",
-            [],
         )
+        .and_then(|mut s| s.execute([]))
         .map_err(|e| PhoenixError::Storage(format!("prune orphaned change sets: {e}")))?;
         tx.commit()
             .map_err(|e| PhoenixError::Storage(format!("commit prune: {e}")))?;
@@ -305,7 +311,7 @@ fn read_inverse_entries(
     expected: Option<&[ChangeOp]>,
 ) -> Result<Vec<StoredEntry>> {
     let mut stmt = tx
-        .prepare(
+        .prepare_cached(
             "SELECT timestamp_ms, inverse_json, CASE WHEN ?2 THEN forward_json END
              FROM op_log WHERE change_set_id = ?1 ORDER BY seq DESC",
         )
@@ -371,10 +377,18 @@ fn preflight_assistant(
     ops: Vec<ChangeOp>,
     entries: &[StoredEntry],
 ) -> Result<()> {
+    preflight_assistant_with(ops, entries, |written| check_assistant_write(tx, written))
+}
+
+fn preflight_assistant_with(
+    ops: Vec<ChangeOp>,
+    entries: &[StoredEntry],
+    mut check_write: impl FnMut(&ChangeOp) -> Result<()>,
+) -> Result<()> {
     if ops.len() != entries.len() {
         return Err(invalid_history());
     }
-    let mut restored = std::collections::HashMap::new();
+    let mut restored = HashMap::new();
     for (op, entry) in ops.into_iter().rev().zip(entries) {
         let inverse = &entry.inverse.op;
         // Express the forward write in the same form as the next inverse.
@@ -408,7 +422,7 @@ fn preflight_assistant(
             }
             continue;
         }
-        check_assistant_write(tx, &written)?;
+        check_write(&written)?;
     }
     Ok(())
 }
@@ -418,7 +432,7 @@ fn check_assistant_write(tx: &Transaction<'_>, op: &ChangeOp) -> Result<()> {
     let unchanged = match op {
         ChangeOp::SetRating { item_id, rating } => item_rating(tx, *item_id)? == *rating,
         ChangeOp::SetFavourite { item_id, favourite } => {
-            item_flag(tx, *item_id, "favourite")? == *favourite
+            item_favourite(tx, *item_id)? == *favourite
         }
         ChangeOp::AddTag {
             item_id,
@@ -505,7 +519,7 @@ fn apply_op(
                     tag_id: *tag_id,
                 },
             };
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms, confidence_bps)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(item_id, tag_id) DO UPDATE SET
@@ -513,15 +527,17 @@ fn apply_op(
                      source = excluded.source,
                      updated_at_ms = excluded.updated_at_ms,
                      confidence_bps = excluded.confidence_bps",
-                params![
+            )
+            .and_then(|mut s| {
+                s.execute(params![
                     item_id.0,
                     tag_id.0,
                     *suggested as i64,
                     provenance.source,
                     provenance.updated_at_ms,
                     provenance.confidence_bps,
-                ],
-            )
+                ])
+            })
             .map_err(|e| PhoenixError::Storage(format!("add tag assignment: {e}")))?;
             Ok(inverse)
         }
@@ -541,11 +557,9 @@ fn apply_op(
                     tag_id: *tag_id,
                 },
             };
-            tx.execute(
-                "DELETE FROM item_tags WHERE item_id = ?1 AND tag_id = ?2",
-                params![item_id.0, tag_id.0],
-            )
-            .map_err(|e| PhoenixError::Storage(format!("remove tag assignment: {e}")))?;
+            tx.prepare_cached("DELETE FROM item_tags WHERE item_id = ?1 AND tag_id = ?2")
+                .and_then(|mut s| s.execute(params![item_id.0, tag_id.0]))
+                .map_err(|e| PhoenixError::Storage(format!("remove tag assignment: {e}")))?;
             Ok(inverse)
         }
         ChangeOp::AcceptSuggestedTag { item_id, tag_id } => {
@@ -557,10 +571,10 @@ fn apply_op(
                     tag_id.0, item_id.0
                 ))
             })?;
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE item_tags SET suggested = 0 WHERE item_id = ?1 AND tag_id = ?2",
-                params![item_id.0, tag_id.0],
             )
+            .and_then(|mut s| s.execute(params![item_id.0, tag_id.0]))
             .map_err(|e| PhoenixError::Storage(format!("accept suggested tag: {e}")))?;
             Ok(ChangeOp::AddTag {
                 item_id: *item_id,
@@ -587,25 +601,30 @@ fn apply_op(
             let position = match restore.and_then(|meta| meta.folder_position) {
                 Some(position) => position,
                 None => tx
-                    .query_row(
+                    .prepare_cached(
                         "SELECT COALESCE(MAX(position) + 1, 0) FROM item_folders WHERE folder_id = ?1",
-                        [folder_id.0],
-                        |row| row.get(0),
                     )
+                    .and_then(|mut s| s.query_row([folder_id.0], |row| row.get(0)))
                     .map_err(|e| PhoenixError::Storage(format!("next folder position: {e}")))?,
             };
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO item_folders (item_id, folder_id, position) VALUES (?1, ?2, ?3)
                  ON CONFLICT(item_id, folder_id) DO NOTHING",
-                params![item_id.0, folder_id.0, position],
             )
+            .and_then(|mut s| s.execute(params![item_id.0, folder_id.0, position]))
             .map_err(|e| PhoenixError::Storage(format!("add item to folder: {e}")))?;
             Ok(inverse)
         }
         ChangeOp::RemoveFromFolder { item_id, folder_id } => {
-            ensure_item(tx, *item_id)?;
-            ensure_folder(tx, *folder_id)?;
-            let previous_position = folder_membership_position(tx, *item_id, *folder_id)?;
+            let previous_position = if direction == Direction::Forward
+                && let Some(meta) = restore
+            {
+                meta.folder_position
+            } else {
+                ensure_item(tx, *item_id)?;
+                ensure_folder(tx, *folder_id)?;
+                folder_membership_position(tx, *item_id, *folder_id)?
+            };
             let inverse = if previous_position.is_some() {
                 ChangeOp::AddToFolder {
                     item_id: *item_id,
@@ -617,21 +636,17 @@ fn apply_op(
                     folder_id: *folder_id,
                 }
             };
-            tx.execute(
-                "DELETE FROM item_folders WHERE item_id = ?1 AND folder_id = ?2",
-                params![item_id.0, folder_id.0],
-            )
-            .map_err(|e| PhoenixError::Storage(format!("remove item from folder: {e}")))?;
+            tx.prepare_cached("DELETE FROM item_folders WHERE item_id = ?1 AND folder_id = ?2")
+                .and_then(|mut s| s.execute(params![item_id.0, folder_id.0]))
+                .map_err(|e| PhoenixError::Storage(format!("remove item from folder: {e}")))?;
             Ok(inverse)
         }
         ChangeOp::SetRating { item_id, rating } => {
             ensure_item(tx, *item_id)?;
             let previous = item_rating(tx, *item_id)?;
-            tx.execute(
-                "UPDATE items SET rating = ?1 WHERE id = ?2",
-                params![clamp_rating(*rating), item_id.0],
-            )
-            .map_err(|e| PhoenixError::Storage(format!("set item rating: {e}")))?;
+            tx.prepare_cached("UPDATE items SET rating = ?1 WHERE id = ?2")
+                .and_then(|mut s| s.execute(params![clamp_rating(*rating), item_id.0]))
+                .map_err(|e| PhoenixError::Storage(format!("set item rating: {e}")))?;
             Ok(ChangeOp::SetRating {
                 item_id: *item_id,
                 rating: previous,
@@ -640,11 +655,9 @@ fn apply_op(
         ChangeOp::SetContentRating { item_id, rating } => {
             ensure_item(tx, *item_id)?;
             let previous = item_content_rating(tx, *item_id)?;
-            tx.execute(
-                "UPDATE items SET content_rating = ?1 WHERE id = ?2",
-                params![rating.as_str(), item_id.0],
-            )
-            .map_err(|e| PhoenixError::Storage(format!("set item content rating: {e}")))?;
+            tx.prepare_cached("UPDATE items SET content_rating = ?1 WHERE id = ?2")
+                .and_then(|mut s| s.execute(params![rating.as_str(), item_id.0]))
+                .map_err(|e| PhoenixError::Storage(format!("set item content rating: {e}")))?;
             Ok(ChangeOp::SetContentRating {
                 item_id: *item_id,
                 rating: previous,
@@ -652,12 +665,10 @@ fn apply_op(
         }
         ChangeOp::SetFavourite { item_id, favourite } => {
             ensure_item(tx, *item_id)?;
-            let previous = item_flag(tx, *item_id, "favourite")?;
-            tx.execute(
-                "UPDATE items SET favourite = ?1 WHERE id = ?2",
-                params![*favourite as i64, item_id.0],
-            )
-            .map_err(|e| PhoenixError::Storage(format!("set item favourite: {e}")))?;
+            let previous = item_favourite(tx, *item_id)?;
+            tx.prepare_cached("UPDATE items SET favourite = ?1 WHERE id = ?2")
+                .and_then(|mut s| s.execute(params![*favourite as i64, item_id.0]))
+                .map_err(|e| PhoenixError::Storage(format!("set item favourite: {e}")))?;
             Ok(ChangeOp::SetFavourite {
                 item_id: *item_id,
                 favourite: previous,
@@ -665,12 +676,10 @@ fn apply_op(
         }
         ChangeOp::SetSeen { item_id, seen } => {
             ensure_item(tx, *item_id)?;
-            let previous = item_flag(tx, *item_id, "seen")?;
-            tx.execute(
-                "UPDATE items SET seen = ?1 WHERE id = ?2",
-                params![*seen as i64, item_id.0],
-            )
-            .map_err(|e| PhoenixError::Storage(format!("set item seen: {e}")))?;
+            let previous = item_seen(tx, *item_id)?;
+            tx.prepare_cached("UPDATE items SET seen = ?1 WHERE id = ?2")
+                .and_then(|mut s| s.execute(params![*seen as i64, item_id.0]))
+                .map_err(|e| PhoenixError::Storage(format!("set item seen: {e}")))?;
             Ok(ChangeOp::SetSeen {
                 item_id: *item_id,
                 seen: previous,
@@ -682,11 +691,9 @@ fn apply_op(
         } => {
             ensure_item(tx, *item_id)?;
             let previous = item_annotation(tx, *item_id)?;
-            tx.execute(
-                "UPDATE items SET annotation = ?1 WHERE id = ?2",
-                params![annotation.as_deref(), item_id.0],
-            )
-            .map_err(|e| PhoenixError::Storage(format!("set item annotation: {e}")))?;
+            tx.prepare_cached("UPDATE items SET annotation = ?1 WHERE id = ?2")
+                .and_then(|mut s| s.execute(params![annotation.as_deref(), item_id.0]))
+                .map_err(|e| PhoenixError::Storage(format!("set item annotation: {e}")))?;
             Ok(ChangeOp::SetAnnotation {
                 item_id: *item_id,
                 annotation: previous,
@@ -695,11 +702,9 @@ fn apply_op(
         ChangeOp::RenameItem { item_id, name } => {
             ensure_item(tx, *item_id)?;
             let previous = item_name(tx, *item_id)?;
-            tx.execute(
-                "UPDATE items SET name = ?1 WHERE id = ?2",
-                params![name, item_id.0],
-            )
-            .map_err(|e| PhoenixError::Storage(format!("rename item: {e}")))?;
+            tx.prepare_cached("UPDATE items SET name = ?1 WHERE id = ?2")
+                .and_then(|mut s| s.execute(params![name, item_id.0]))
+                .map_err(|e| PhoenixError::Storage(format!("rename item: {e}")))?;
             Ok(ChangeOp::RenameItem {
                 item_id: *item_id,
                 name: previous,
@@ -773,6 +778,7 @@ fn apply_op(
     }
 }
 
+#[derive(Clone)]
 struct PreviousTagAssignment {
     suggested: bool,
     provenance: Provenance,
@@ -797,130 +803,1009 @@ fn id_to_i64(value: u64) -> Result<i64> {
         .map_err(|_| PhoenixError::InvalidInput(format!("identifier {value} exceeds i64")))
 }
 
-fn can_batch_trash_ops(ops: &[ChangeOp]) -> bool {
-    if ops.len() <= 1 {
-        return false;
-    }
-    let mut seen = std::collections::HashSet::with_capacity(ops.len());
-    for op in ops {
-        match op {
-            ChangeOp::MoveToTrash { item_id } | ChangeOp::RestoreFromTrash { item_id } => {
-                if !seen.insert(item_id.0) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
+fn is_comment_op(op: &ChangeOp) -> bool {
+    matches!(
+        op,
+        ChangeOp::UpsertComment { .. } | ChangeOp::DeleteComment { .. }
+    )
 }
 
-fn apply_trash_ops_batch(
+fn can_batch_ops(ops: &[ChangeOp]) -> bool {
+    ops.len() > 1 && !ops.iter().all(is_comment_op)
+}
+
+fn can_batch_undo(entries: &[StoredEntry]) -> bool {
+    entries.len() > 1 && !entries.iter().all(|entry| is_comment_op(&entry.inverse.op))
+}
+
+const DIRTY_RATING: u8 = 1 << 0;
+const DIRTY_CONTENT_RATING: u8 = 1 << 1;
+const DIRTY_FAVOURITE: u8 = 1 << 2;
+const DIRTY_SEEN: u8 = 1 << 3;
+const DIRTY_ANNOTATION: u8 = 1 << 4;
+const DIRTY_NAME: u8 = 1 << 5;
+const DIRTY_TRASHED_AT: u8 = 1 << 6;
+
+struct ItemState {
+    rating_raw: i64,
+    content_rating_raw: String,
+    favourite: bool,
+    seen: bool,
+    annotation: Option<String>,
+    name: String,
+    trashed_at_ms: Option<i64>,
+    dirty: u8,
+}
+
+impl ItemState {
+    fn rating(&self, item_id: ItemId) -> Result<u8> {
+        u8::try_from(self.rating_raw).map_err(|_| {
+            PhoenixError::Storage(format!(
+                "item {} has invalid rating {}",
+                item_id.0, self.rating_raw
+            ))
+        })
+    }
+
+    fn content_rating(&self) -> Result<ContentRating> {
+        ContentRating::from_canonical_str(&self.content_rating_raw).ok_or_else(|| {
+            PhoenixError::Storage(format!(
+                "unknown content_rating `{}`",
+                self.content_rating_raw.to_ascii_lowercase()
+            ))
+        })
+    }
+}
+
+struct TagState {
+    assignment: Option<PreviousTagAssignment>,
+    dirty: bool,
+}
+
+struct FolderState {
+    position: Option<i64>,
+    dirty: bool,
+}
+
+struct BatchState {
+    items: HashMap<u32, ItemState>,
+    tags: HashSet<u32>,
+    folders: HashSet<u32>,
+    item_tags: HashMap<(u32, u32), TagState>,
+    item_folders: HashMap<(u32, u32), FolderState>,
+    folder_max_pos: HashMap<u32, Option<i64>>,
+    mixed_folder_unreferenced_max: HashMap<u32, Option<i64>>,
+    mixed_folder_items: HashMap<u32, Vec<u32>>,
+}
+
+impl BatchState {
+    fn load<'a>(tx: &Transaction<'_>, ops: impl Iterator<Item = &'a ChangeOp>) -> Result<Self> {
+        let mut item_ids: HashSet<u32> = HashSet::new();
+        let mut tag_ids: HashSet<u32> = HashSet::new();
+        let mut folder_ids: HashSet<u32> = HashSet::new();
+        let mut tag_pairs: HashSet<(u32, u32)> = HashSet::new();
+        let mut folder_pairs: HashSet<(u32, u32)> = HashSet::new();
+        let mut add_folder_ids: HashSet<u32> = HashSet::new();
+        let mut remove_folder_ids: HashSet<u32> = HashSet::new();
+
+        for op in ops {
+            if is_comment_op(op) {
+                continue;
+            }
+            item_ids.insert(op.item_id().0);
+            match op {
+                ChangeOp::AddTag {
+                    item_id, tag_id, ..
+                }
+                | ChangeOp::RemoveTag { item_id, tag_id }
+                | ChangeOp::AcceptSuggestedTag { item_id, tag_id } => {
+                    tag_ids.insert(tag_id.0);
+                    tag_pairs.insert((item_id.0, tag_id.0));
+                }
+                ChangeOp::AddToFolder { item_id, folder_id } => {
+                    folder_ids.insert(folder_id.0);
+                    folder_pairs.insert((item_id.0, folder_id.0));
+                    add_folder_ids.insert(folder_id.0);
+                }
+                ChangeOp::RemoveFromFolder { item_id, folder_id } => {
+                    folder_ids.insert(folder_id.0);
+                    folder_pairs.insert((item_id.0, folder_id.0));
+                    remove_folder_ids.insert(folder_id.0);
+                }
+                _ => {}
+            }
+        }
+
+        let mut items = HashMap::with_capacity(item_ids.len());
+        if !item_ids.is_empty() {
+            let ids: Vec<u32> = item_ids.into_iter().collect();
+            let ids_json = serde_json::to_string(&ids)
+                .map_err(|e| PhoenixError::Storage(format!("encode batch item ids: {e}")))?;
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT id, rating, content_rating, favourite, seen, annotation, name, trashed_at_ms
+                     FROM items WHERE id IN (SELECT value FROM json_each(?1))",
+                )
+                .map_err(|e| PhoenixError::Storage(format!("prepare batch item lookup: {e}")))?;
+            let rows = stmt
+                .query_map([&ids_json], |row| {
+                    Ok((
+                        row.get::<_, u32>(0)?,
+                        ItemState {
+                            rating_raw: row.get(1)?,
+                            content_rating_raw: row.get(2)?,
+                            favourite: row.get::<_, i64>(3)? != 0,
+                            seen: row.get::<_, i64>(4)? != 0,
+                            annotation: row.get(5)?,
+                            name: row.get(6)?,
+                            trashed_at_ms: row.get(7)?,
+                            dirty: 0,
+                        },
+                    ))
+                })
+                .map_err(|e| PhoenixError::Storage(format!("read batch item lookup: {e}")))?;
+            for row in rows {
+                let (id, state) =
+                    row.map_err(|e| PhoenixError::Storage(format!("read batch item row: {e}")))?;
+                items.insert(id, state);
+            }
+        }
+
+        let mut tags = HashSet::with_capacity(tag_ids.len());
+        if !tag_ids.is_empty() {
+            let ids: Vec<u32> = tag_ids.into_iter().collect();
+            let ids_json = serde_json::to_string(&ids)
+                .map_err(|e| PhoenixError::Storage(format!("encode batch tag ids: {e}")))?;
+            let mut stmt = tx
+                .prepare_cached("SELECT id FROM tags WHERE id IN (SELECT value FROM json_each(?1))")
+                .map_err(|e| PhoenixError::Storage(format!("prepare batch tag lookup: {e}")))?;
+            let rows = stmt
+                .query_map([&ids_json], |row| row.get::<_, u32>(0))
+                .map_err(|e| PhoenixError::Storage(format!("read batch tag lookup: {e}")))?;
+            for row in rows {
+                tags.insert(
+                    row.map_err(|e| PhoenixError::Storage(format!("read batch tag row: {e}")))?,
+                );
+            }
+        }
+
+        let mut item_tags = HashMap::with_capacity(tag_pairs.len());
+        if !tag_pairs.is_empty() {
+            let pairs: Vec<[u32; 2]> = tag_pairs.into_iter().map(|(i, t)| [i, t]).collect();
+            let pairs_json = serde_json::to_string(&pairs)
+                .map_err(|e| PhoenixError::Storage(format!("encode batch tag pairs: {e}")))?;
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT item_id, tag_id, suggested, source, updated_at_ms, confidence_bps
+                     FROM item_tags
+                     WHERE (item_id, tag_id) IN (
+                         SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                         FROM json_each(?1)
+                     )",
+                )
+                .map_err(|e| {
+                    PhoenixError::Storage(format!("prepare batch item_tags lookup: {e}"))
+                })?;
+            let rows = stmt
+                .query_map([&pairs_json], |row| {
+                    let item_id: u32 = row.get(0)?;
+                    let tag_id: u32 = row.get(1)?;
+                    let suggested: i64 = row.get(2)?;
+                    let source: String = row.get(3)?;
+                    let updated_at_ms: i64 = row.get(4)?;
+                    let confidence_bps: Option<i64> = row.get(5)?;
+                    Ok((
+                        (item_id, tag_id),
+                        PreviousTagAssignment {
+                            suggested: suggested != 0,
+                            provenance: Provenance {
+                                source,
+                                updated_at_ms,
+                                confidence_bps: confidence_bps
+                                    .map(|value| value.clamp(0, i64::from(u16::MAX)) as u16),
+                            },
+                        },
+                    ))
+                })
+                .map_err(|e| PhoenixError::Storage(format!("read batch item_tags lookup: {e}")))?;
+            for row in rows {
+                let (key, assignment) = row
+                    .map_err(|e| PhoenixError::Storage(format!("read batch item_tags row: {e}")))?;
+                item_tags.insert(
+                    key,
+                    TagState {
+                        assignment: Some(assignment),
+                        dirty: false,
+                    },
+                );
+            }
+        }
+
+        let mut folders = HashSet::with_capacity(folder_ids.len());
+        if !folder_ids.is_empty() {
+            let ids: Vec<u32> = folder_ids.into_iter().collect();
+            let ids_json = serde_json::to_string(&ids)
+                .map_err(|e| PhoenixError::Storage(format!("encode batch folder ids: {e}")))?;
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT id FROM folders WHERE id IN (SELECT value FROM json_each(?1))",
+                )
+                .map_err(|e| PhoenixError::Storage(format!("prepare batch folder lookup: {e}")))?;
+            let rows = stmt
+                .query_map([&ids_json], |row| row.get::<_, u32>(0))
+                .map_err(|e| PhoenixError::Storage(format!("read batch folder lookup: {e}")))?;
+            for row in rows {
+                folders.insert(
+                    row.map_err(|e| PhoenixError::Storage(format!("read batch folder row: {e}")))?,
+                );
+            }
+        }
+
+        let mut item_folders = HashMap::with_capacity(folder_pairs.len());
+        if !folder_pairs.is_empty() {
+            let pairs: Vec<[u32; 2]> = folder_pairs.iter().map(|&(i, f)| [i, f]).collect();
+            let pairs_json = serde_json::to_string(&pairs)
+                .map_err(|e| PhoenixError::Storage(format!("encode batch folder pairs: {e}")))?;
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT item_id, folder_id, position
+                     FROM item_folders
+                     WHERE (item_id, folder_id) IN (
+                         SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                         FROM json_each(?1)
+                     )",
+                )
+                .map_err(|e| {
+                    PhoenixError::Storage(format!("prepare batch item_folders lookup: {e}"))
+                })?;
+            let rows = stmt
+                .query_map([&pairs_json], |row| {
+                    Ok((
+                        (row.get::<_, u32>(0)?, row.get::<_, u32>(1)?),
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(|e| {
+                    PhoenixError::Storage(format!("read batch item_folders lookup: {e}"))
+                })?;
+            for row in rows {
+                let (key, position) = row.map_err(|e| {
+                    PhoenixError::Storage(format!("read batch item_folders row: {e}"))
+                })?;
+                item_folders.insert(
+                    key,
+                    FolderState {
+                        position: Some(position),
+                        dirty: false,
+                    },
+                );
+            }
+        }
+
+        let mut folder_max_pos = HashMap::new();
+        let mut mixed_folder_unreferenced_max = HashMap::new();
+        let mut mixed_folder_items: HashMap<u32, Vec<u32>> = HashMap::new();
+
+        if !add_folder_ids.is_empty() {
+            let mut simple_add_folders = Vec::new();
+            let mut mixed_add_folders = Vec::new();
+            for folder_id in add_folder_ids {
+                if remove_folder_ids.contains(&folder_id) {
+                    mixed_add_folders.push(folder_id);
+                    mixed_folder_items.entry(folder_id).or_default();
+                } else {
+                    simple_add_folders.push(folder_id);
+                }
+            }
+
+            if !simple_add_folders.is_empty() {
+                let ids_json = serde_json::to_string(&simple_add_folders)
+                    .map_err(|e| PhoenixError::Storage(format!("encode folder max ids: {e}")))?;
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT folder_id, MAX(position)
+                         FROM item_folders
+                         WHERE folder_id IN (SELECT value FROM json_each(?1))
+                         GROUP BY folder_id",
+                    )
+                    .map_err(|e| {
+                        PhoenixError::Storage(format!("prepare folder max position lookup: {e}"))
+                    })?;
+                let rows = stmt
+                    .query_map([&ids_json], |row| {
+                        Ok((row.get::<_, u32>(0)?, row.get::<_, Option<i64>>(1)?))
+                    })
+                    .map_err(|e| {
+                        PhoenixError::Storage(format!("read folder max position lookup: {e}"))
+                    })?;
+                for row in rows {
+                    let (folder_id, max_pos) = row.map_err(|e| {
+                        PhoenixError::Storage(format!("read folder max position row: {e}"))
+                    })?;
+                    folder_max_pos.insert(folder_id, max_pos);
+                }
+            }
+
+            if !mixed_add_folders.is_empty() {
+                let mut mixed_pairs = Vec::new();
+                for &(item_id, folder_id) in &folder_pairs {
+                    if let Some(items_vec) = mixed_folder_items.get_mut(&folder_id) {
+                        items_vec.push(item_id);
+                        mixed_pairs.push([item_id, folder_id]);
+                    }
+                }
+                let ids_json = serde_json::to_string(&mixed_add_folders).map_err(|e| {
+                    PhoenixError::Storage(format!("encode mixed folder max ids: {e}"))
+                })?;
+                let pairs_json = serde_json::to_string(&mixed_pairs).map_err(|e| {
+                    PhoenixError::Storage(format!("encode mixed folder pairs: {e}"))
+                })?;
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT folder_id, MAX(position)
+                         FROM item_folders
+                         WHERE folder_id IN (SELECT value FROM json_each(?1))
+                           AND (item_id, folder_id) NOT IN (
+                               SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                               FROM json_each(?2)
+                           )
+                         GROUP BY folder_id",
+                    )
+                    .map_err(|e| {
+                        PhoenixError::Storage(format!(
+                            "prepare mixed folder max position lookup: {e}"
+                        ))
+                    })?;
+                let rows = stmt
+                    .query_map(params![&ids_json, &pairs_json], |row| {
+                        Ok((row.get::<_, u32>(0)?, row.get::<_, Option<i64>>(1)?))
+                    })
+                    .map_err(|e| {
+                        PhoenixError::Storage(format!("read mixed folder max position lookup: {e}"))
+                    })?;
+                for row in rows {
+                    let (folder_id, max_pos) = row.map_err(|e| {
+                        PhoenixError::Storage(format!("read mixed folder max position row: {e}"))
+                    })?;
+                    mixed_folder_unreferenced_max.insert(folder_id, max_pos);
+                }
+            }
+        }
+
+        Ok(Self {
+            items,
+            tags,
+            folders,
+            item_tags,
+            item_folders,
+            folder_max_pos,
+            mixed_folder_unreferenced_max,
+            mixed_folder_items,
+        })
+    }
+
+    fn ensure_item(&self, item_id: ItemId) -> Result<&ItemState> {
+        self.items
+            .get(&item_id.0)
+            .ok_or_else(|| PhoenixError::NotFound(format!("item {}", item_id.0)))
+    }
+
+    fn ensure_item_mut(&mut self, item_id: ItemId) -> Result<&mut ItemState> {
+        self.items
+            .get_mut(&item_id.0)
+            .ok_or_else(|| PhoenixError::NotFound(format!("item {}", item_id.0)))
+    }
+
+    fn ensure_tag(&self, tag_id: TagId) -> Result<()> {
+        if self.tags.contains(&tag_id.0) {
+            Ok(())
+        } else {
+            Err(PhoenixError::NotFound(format!("tag {}", tag_id.0)))
+        }
+    }
+
+    fn ensure_folder(&self, folder_id: FolderId) -> Result<()> {
+        if self.folders.contains(&folder_id.0) {
+            Ok(())
+        } else {
+            Err(PhoenixError::NotFound(format!("folder {}", folder_id.0)))
+        }
+    }
+
+    fn next_folder_position(&self, folder_id: FolderId) -> i64 {
+        if let Some(items) = self.mixed_folder_items.get(&folder_id.0) {
+            let mut max_pos = self
+                .mixed_folder_unreferenced_max
+                .get(&folder_id.0)
+                .copied()
+                .flatten();
+            for &item_id in items {
+                if let Some(pos) = self
+                    .item_folders
+                    .get(&(item_id, folder_id.0))
+                    .and_then(|s| s.position)
+                {
+                    max_pos = Some(max_pos.map_or(pos, |m| m.max(pos)));
+                }
+            }
+            max_pos.map_or(0, |p| p + 1)
+        } else {
+            self.folder_max_pos
+                .get(&folder_id.0)
+                .copied()
+                .flatten()
+                .map_or(0, |p| p + 1)
+        }
+    }
+
+    fn check_assistant_write(&self, op: &ChangeOp) -> Result<()> {
+        let item = self.ensure_item(op.item_id())?;
+        let unchanged = match op {
+            ChangeOp::SetRating { item_id, rating } => item.rating(*item_id)? == *rating,
+            ChangeOp::SetFavourite { favourite, .. } => item.favourite == *favourite,
+            ChangeOp::AddTag {
+                item_id,
+                tag_id,
+                suggested,
+                provenance,
+            } => self
+                .item_tags
+                .get(&(item_id.0, tag_id.0))
+                .and_then(|s| s.assignment.as_ref())
+                .is_some_and(|t| t.suggested == *suggested && t.provenance == *provenance),
+            ChangeOp::RemoveTag { item_id, tag_id } => {
+                self.ensure_tag(*tag_id)?;
+                self.item_tags
+                    .get(&(item_id.0, tag_id.0))
+                    .and_then(|s| s.assignment.as_ref())
+                    .is_none()
+            }
+            ChangeOp::AddToFolder { item_id, folder_id } => self
+                .item_folders
+                .get(&(item_id.0, folder_id.0))
+                .and_then(|s| s.position)
+                .is_some(),
+            ChangeOp::RemoveFromFolder { item_id, folder_id } => {
+                self.ensure_folder(*folder_id)?;
+                self.item_folders
+                    .get(&(item_id.0, folder_id.0))
+                    .and_then(|s| s.position)
+                    .is_none()
+            }
+            _ => return Err(invalid_history()),
+        };
+        if !unchanged {
+            return Err(PhoenixError::InvalidInput(
+                "An item changed after this assistant edit. The newer edit was kept.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn replay_op(
+        &mut self,
+        tx: &Transaction<'_>,
+        op: &ChangeOp,
+        restore: Option<&RestoreMeta>,
+        timestamp_ms: i64,
+        direction: Direction,
+    ) -> Result<StoredInverse> {
+        match op {
+            ChangeOp::AddTag {
+                item_id,
+                tag_id,
+                suggested,
+                provenance,
+            } => {
+                self.ensure_item(*item_id)?;
+                self.ensure_tag(*tag_id)?;
+                let previous = self
+                    .item_tags
+                    .get(&(item_id.0, tag_id.0))
+                    .and_then(|s| s.assignment.clone());
+                let inverse = match previous {
+                    Some(previous) => ChangeOp::AddTag {
+                        item_id: *item_id,
+                        tag_id: *tag_id,
+                        suggested: previous.suggested,
+                        provenance: previous.provenance,
+                    },
+                    None => ChangeOp::RemoveTag {
+                        item_id: *item_id,
+                        tag_id: *tag_id,
+                    },
+                };
+                self.item_tags.insert(
+                    (item_id.0, tag_id.0),
+                    TagState {
+                        assignment: Some(PreviousTagAssignment {
+                            suggested: *suggested,
+                            provenance: provenance.clone(),
+                        }),
+                        dirty: true,
+                    },
+                );
+                Ok(StoredInverse::plain(inverse))
+            }
+            ChangeOp::RemoveTag { item_id, tag_id } => {
+                self.ensure_item(*item_id)?;
+                self.ensure_tag(*tag_id)?;
+                let previous = self
+                    .item_tags
+                    .get(&(item_id.0, tag_id.0))
+                    .and_then(|s| s.assignment.clone());
+                let inverse = match previous {
+                    Some(previous) => {
+                        self.item_tags.insert(
+                            (item_id.0, tag_id.0),
+                            TagState {
+                                assignment: None,
+                                dirty: true,
+                            },
+                        );
+                        ChangeOp::AddTag {
+                            item_id: *item_id,
+                            tag_id: *tag_id,
+                            suggested: previous.suggested,
+                            provenance: previous.provenance,
+                        }
+                    }
+                    None => ChangeOp::RemoveTag {
+                        item_id: *item_id,
+                        tag_id: *tag_id,
+                    },
+                };
+                Ok(StoredInverse::plain(inverse))
+            }
+            ChangeOp::AcceptSuggestedTag { item_id, tag_id } => {
+                self.ensure_item(*item_id)?;
+                self.ensure_tag(*tag_id)?;
+                let entry = self
+                    .item_tags
+                    .get_mut(&(item_id.0, tag_id.0))
+                    .and_then(|s| s.assignment.as_mut().map(|a| (a, &mut s.dirty)));
+                let Some((assignment, dirty)) = entry else {
+                    return Err(PhoenixError::NotFound(format!(
+                        "tag {} is not assigned to item {}",
+                        tag_id.0, item_id.0
+                    )));
+                };
+                let inverse = ChangeOp::AddTag {
+                    item_id: *item_id,
+                    tag_id: *tag_id,
+                    suggested: assignment.suggested,
+                    provenance: assignment.provenance.clone(),
+                };
+                assignment.suggested = false;
+                *dirty = true;
+                Ok(StoredInverse::plain(inverse))
+            }
+            ChangeOp::AddToFolder { item_id, folder_id } => {
+                self.ensure_item(*item_id)?;
+                self.ensure_folder(*folder_id)?;
+                let already_present = self
+                    .item_folders
+                    .get(&(item_id.0, folder_id.0))
+                    .and_then(|s| s.position)
+                    .is_some();
+                let inverse = if already_present {
+                    ChangeOp::AddToFolder {
+                        item_id: *item_id,
+                        folder_id: *folder_id,
+                    }
+                } else {
+                    let position = match restore.and_then(|meta| meta.folder_position) {
+                        Some(position) => position,
+                        None => self.next_folder_position(*folder_id),
+                    };
+                    self.item_folders.insert(
+                        (item_id.0, folder_id.0),
+                        FolderState {
+                            position: Some(position),
+                            dirty: true,
+                        },
+                    );
+                    if !self.mixed_folder_items.contains_key(&folder_id.0) {
+                        let entry = self.folder_max_pos.entry(folder_id.0).or_insert(None);
+                        *entry = Some(entry.map_or(position, |m| m.max(position)));
+                    }
+                    ChangeOp::RemoveFromFolder {
+                        item_id: *item_id,
+                        folder_id: *folder_id,
+                    }
+                };
+                Ok(StoredInverse::plain(inverse))
+            }
+            ChangeOp::RemoveFromFolder { item_id, folder_id } => {
+                self.ensure_item(*item_id)?;
+                self.ensure_folder(*folder_id)?;
+                let previous_position = self
+                    .item_folders
+                    .get(&(item_id.0, folder_id.0))
+                    .and_then(|s| s.position);
+                let inverse = if previous_position.is_some() {
+                    self.item_folders.insert(
+                        (item_id.0, folder_id.0),
+                        FolderState {
+                            position: None,
+                            dirty: true,
+                        },
+                    );
+                    ChangeOp::AddToFolder {
+                        item_id: *item_id,
+                        folder_id: *folder_id,
+                    }
+                } else {
+                    ChangeOp::RemoveFromFolder {
+                        item_id: *item_id,
+                        folder_id: *folder_id,
+                    }
+                };
+                Ok(StoredInverse {
+                    op: inverse,
+                    restore: RestoreMeta {
+                        folder_position: previous_position,
+                        trashed_at_ms: None,
+                    },
+                })
+            }
+            ChangeOp::SetRating { item_id, rating } => {
+                let item = self.ensure_item_mut(*item_id)?;
+                let previous = item.rating(*item_id)?;
+                item.rating_raw = i64::from(clamp_rating(*rating));
+                item.dirty |= DIRTY_RATING;
+                Ok(StoredInverse::plain(ChangeOp::SetRating {
+                    item_id: *item_id,
+                    rating: previous,
+                }))
+            }
+            ChangeOp::SetContentRating { item_id, rating } => {
+                let item = self.ensure_item_mut(*item_id)?;
+                let previous = item.content_rating()?;
+                item.content_rating_raw = rating.as_str().to_owned();
+                item.dirty |= DIRTY_CONTENT_RATING;
+                Ok(StoredInverse::plain(ChangeOp::SetContentRating {
+                    item_id: *item_id,
+                    rating: previous,
+                }))
+            }
+            ChangeOp::SetFavourite { item_id, favourite } => {
+                let item = self.ensure_item_mut(*item_id)?;
+                let previous = item.favourite;
+                item.favourite = *favourite;
+                item.dirty |= DIRTY_FAVOURITE;
+                Ok(StoredInverse::plain(ChangeOp::SetFavourite {
+                    item_id: *item_id,
+                    favourite: previous,
+                }))
+            }
+            ChangeOp::SetSeen { item_id, seen } => {
+                let item = self.ensure_item_mut(*item_id)?;
+                let previous = item.seen;
+                item.seen = *seen;
+                item.dirty |= DIRTY_SEEN;
+                Ok(StoredInverse::plain(ChangeOp::SetSeen {
+                    item_id: *item_id,
+                    seen: previous,
+                }))
+            }
+            ChangeOp::SetAnnotation {
+                item_id,
+                annotation,
+            } => {
+                let item = self.ensure_item_mut(*item_id)?;
+                let previous = item.annotation.clone();
+                item.annotation = annotation.clone();
+                item.dirty |= DIRTY_ANNOTATION;
+                Ok(StoredInverse::plain(ChangeOp::SetAnnotation {
+                    item_id: *item_id,
+                    annotation: previous,
+                }))
+            }
+            ChangeOp::RenameItem { item_id, name } => {
+                let item = self.ensure_item_mut(*item_id)?;
+                let previous = item.name.clone();
+                item.name = name.clone();
+                item.dirty |= DIRTY_NAME;
+                Ok(StoredInverse::plain(ChangeOp::RenameItem {
+                    item_id: *item_id,
+                    name: previous,
+                }))
+            }
+            ChangeOp::MoveToTrash { item_id } => {
+                let item = self.ensure_item_mut(*item_id)?;
+                if item.trashed_at_ms.is_some() {
+                    return Err(PhoenixError::InvalidInput(format!(
+                        "item {} is already in the trash",
+                        item_id.0
+                    )));
+                }
+                let trashed_at_ms = restore
+                    .and_then(|meta| meta.trashed_at_ms)
+                    .unwrap_or(timestamp_ms);
+                item.trashed_at_ms = Some(trashed_at_ms);
+                item.dirty |= DIRTY_TRASHED_AT;
+                Ok(StoredInverse::plain(ChangeOp::RestoreFromTrash {
+                    item_id: *item_id,
+                }))
+            }
+            ChangeOp::RestoreFromTrash { item_id } => {
+                let item = self.ensure_item_mut(*item_id)?;
+                let Some(prev_ms) = item.trashed_at_ms else {
+                    return Err(PhoenixError::InvalidInput(format!(
+                        "item {} is not in the trash",
+                        item_id.0
+                    )));
+                };
+                item.trashed_at_ms = None;
+                item.dirty |= DIRTY_TRASHED_AT;
+                Ok(StoredInverse {
+                    op: ChangeOp::MoveToTrash { item_id: *item_id },
+                    restore: RestoreMeta {
+                        folder_position: None,
+                        trashed_at_ms: Some(prev_ms),
+                    },
+                })
+            }
+            ChangeOp::UpsertComment { .. } | ChangeOp::DeleteComment { .. } => {
+                let inverse = apply_op(tx, op, restore, timestamp_ms, direction)?;
+                Ok(StoredInverse::plain(inverse))
+            }
+        }
+    }
+
+    fn flush(&self, tx: &Transaction<'_>) -> Result<()> {
+        let mut rating_updates: Vec<(u32, i64)> = Vec::new();
+        let mut content_rating_updates: Vec<(u32, &str)> = Vec::new();
+        let mut favourite_updates: Vec<(u32, i64)> = Vec::new();
+        let mut seen_updates: Vec<(u32, i64)> = Vec::new();
+        let mut annotation_updates: Vec<(u32, Option<&str>)> = Vec::new();
+        let mut name_updates: Vec<(u32, &str)> = Vec::new();
+        let mut trashed_updates: Vec<(u32, Option<i64>)> = Vec::new();
+
+        for (&id, item) in &self.items {
+            if item.dirty == 0 {
+                continue;
+            }
+            if item.dirty & DIRTY_RATING != 0 {
+                rating_updates.push((id, item.rating_raw));
+            }
+            if item.dirty & DIRTY_CONTENT_RATING != 0 {
+                content_rating_updates.push((id, item.content_rating_raw.as_str()));
+            }
+            if item.dirty & DIRTY_FAVOURITE != 0 {
+                favourite_updates.push((id, item.favourite as i64));
+            }
+            if item.dirty & DIRTY_SEEN != 0 {
+                seen_updates.push((id, item.seen as i64));
+            }
+            if item.dirty & DIRTY_ANNOTATION != 0 {
+                annotation_updates.push((id, item.annotation.as_deref()));
+            }
+            if item.dirty & DIRTY_NAME != 0 {
+                name_updates.push((id, item.name.as_str()));
+            }
+            if item.dirty & DIRTY_TRASHED_AT != 0 {
+                trashed_updates.push((id, item.trashed_at_ms));
+            }
+        }
+
+        if !rating_updates.is_empty() {
+            rating_updates.sort_unstable_by_key(|(id, _)| *id);
+            let json = serde_json::to_string(&rating_updates)
+                .map_err(|e| PhoenixError::Storage(format!("encode rating updates: {e}")))?;
+            tx.prepare_cached(
+                "UPDATE items
+                 SET rating = json_extract(j.value, '$[1]')
+                 FROM json_each(?1) AS j
+                 WHERE items.id = json_extract(j.value, '$[0]')",
+            )
+            .and_then(|mut s| s.execute([&json]))
+            .map_err(|e| PhoenixError::Storage(format!("set item rating: {e}")))?;
+        }
+        if !content_rating_updates.is_empty() {
+            content_rating_updates.sort_unstable_by_key(|(id, _)| *id);
+            let json = serde_json::to_string(&content_rating_updates).map_err(|e| {
+                PhoenixError::Storage(format!("encode content_rating updates: {e}"))
+            })?;
+            tx.prepare_cached(
+                "UPDATE items
+                 SET content_rating = json_extract(j.value, '$[1]')
+                 FROM json_each(?1) AS j
+                 WHERE items.id = json_extract(j.value, '$[0]')",
+            )
+            .and_then(|mut s| s.execute([&json]))
+            .map_err(|e| PhoenixError::Storage(format!("set item content rating: {e}")))?;
+        }
+        if !favourite_updates.is_empty() {
+            favourite_updates.sort_unstable_by_key(|(id, _)| *id);
+            let json = serde_json::to_string(&favourite_updates)
+                .map_err(|e| PhoenixError::Storage(format!("encode favourite updates: {e}")))?;
+            tx.prepare_cached(
+                "UPDATE items
+                 SET favourite = json_extract(j.value, '$[1]')
+                 FROM json_each(?1) AS j
+                 WHERE items.id = json_extract(j.value, '$[0]')",
+            )
+            .and_then(|mut s| s.execute([&json]))
+            .map_err(|e| PhoenixError::Storage(format!("set item favourite: {e}")))?;
+        }
+        if !seen_updates.is_empty() {
+            seen_updates.sort_unstable_by_key(|(id, _)| *id);
+            let json = serde_json::to_string(&seen_updates)
+                .map_err(|e| PhoenixError::Storage(format!("encode seen updates: {e}")))?;
+            tx.prepare_cached(
+                "UPDATE items
+                 SET seen = json_extract(j.value, '$[1]')
+                 FROM json_each(?1) AS j
+                 WHERE items.id = json_extract(j.value, '$[0]')",
+            )
+            .and_then(|mut s| s.execute([&json]))
+            .map_err(|e| PhoenixError::Storage(format!("set item seen: {e}")))?;
+        }
+        if !annotation_updates.is_empty() {
+            annotation_updates.sort_unstable_by_key(|(id, _)| *id);
+            let json = serde_json::to_string(&annotation_updates)
+                .map_err(|e| PhoenixError::Storage(format!("encode annotation updates: {e}")))?;
+            tx.prepare_cached(
+                "UPDATE items
+                 SET annotation = json_extract(j.value, '$[1]')
+                 FROM json_each(?1) AS j
+                 WHERE items.id = json_extract(j.value, '$[0]')",
+            )
+            .and_then(|mut s| s.execute([&json]))
+            .map_err(|e| PhoenixError::Storage(format!("set item annotation: {e}")))?;
+        }
+        if !name_updates.is_empty() {
+            name_updates.sort_unstable_by_key(|(id, _)| *id);
+            let json = serde_json::to_string(&name_updates)
+                .map_err(|e| PhoenixError::Storage(format!("encode name updates: {e}")))?;
+            tx.prepare_cached(
+                "UPDATE items
+                 SET name = json_extract(j.value, '$[1]')
+                 FROM json_each(?1) AS j
+                 WHERE items.id = json_extract(j.value, '$[0]')",
+            )
+            .and_then(|mut s| s.execute([&json]))
+            .map_err(|e| PhoenixError::Storage(format!("rename item: {e}")))?;
+        }
+        if !trashed_updates.is_empty() {
+            trashed_updates.sort_unstable_by_key(|(id, _)| *id);
+            let json = serde_json::to_string(&trashed_updates)
+                .map_err(|e| PhoenixError::Storage(format!("encode trashed_at_ms updates: {e}")))?;
+            tx.prepare_cached(
+                "UPDATE items
+                 SET trashed_at_ms = json_extract(j.value, '$[1]')
+                 FROM json_each(?1) AS j
+                 WHERE items.id = json_extract(j.value, '$[0]')",
+            )
+            .and_then(|mut s| s.execute([&json]))
+            .map_err(|e| PhoenixError::Storage(format!("update item trash state: {e}")))?;
+        }
+
+        type TagUpsertRow<'a> = (u32, u32, i64, &'a str, i64, Option<u16>);
+        let mut tag_deletes: Vec<[u32; 2]> = Vec::new();
+        let mut tag_upserts: Vec<TagUpsertRow<'_>> = Vec::new();
+        for (&(item_id, tag_id), state) in &self.item_tags {
+            if !state.dirty {
+                continue;
+            }
+            match &state.assignment {
+                Some(a) => tag_upserts.push((
+                    item_id,
+                    tag_id,
+                    a.suggested as i64,
+                    a.provenance.source.as_str(),
+                    a.provenance.updated_at_ms,
+                    a.provenance.confidence_bps,
+                )),
+                None => tag_deletes.push([item_id, tag_id]),
+            }
+        }
+        if !tag_deletes.is_empty() {
+            tag_deletes.sort_unstable();
+            let json = serde_json::to_string(&tag_deletes)
+                .map_err(|e| PhoenixError::Storage(format!("encode tag deletes: {e}")))?;
+            tx.prepare_cached(
+                "DELETE FROM item_tags
+                 WHERE (item_id, tag_id) IN (
+                     SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                     FROM json_each(?1)
+                 )",
+            )
+            .and_then(|mut s| s.execute([&json]))
+            .map_err(|e| PhoenixError::Storage(format!("remove tag assignments: {e}")))?;
+        }
+        if !tag_upserts.is_empty() {
+            tag_upserts.sort_unstable_by_key(|(item_id, tag_id, ..)| (*item_id, *tag_id));
+            let json = serde_json::to_string(&tag_upserts)
+                .map_err(|e| PhoenixError::Storage(format!("encode tag upserts: {e}")))?;
+            tx.prepare_cached(
+                "INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms, confidence_bps)
+                 SELECT
+                     json_extract(value, '$[0]'),
+                     json_extract(value, '$[1]'),
+                     json_extract(value, '$[2]'),
+                     json_extract(value, '$[3]'),
+                     json_extract(value, '$[4]'),
+                     json_extract(value, '$[5]')
+                 FROM json_each(?1)
+                 WHERE true
+                 ON CONFLICT(item_id, tag_id) DO UPDATE SET
+                     suggested = excluded.suggested,
+                     source = excluded.source,
+                     updated_at_ms = excluded.updated_at_ms,
+                     confidence_bps = excluded.confidence_bps",
+            )
+            .and_then(|mut s| s.execute([&json]))
+            .map_err(|e| PhoenixError::Storage(format!("upsert tag assignments: {e}")))?;
+        }
+
+        let mut folder_deletes: Vec<[u32; 2]> = Vec::new();
+        let mut folder_upserts: Vec<(u32, u32, i64)> = Vec::new();
+        for (&(item_id, folder_id), state) in &self.item_folders {
+            if !state.dirty {
+                continue;
+            }
+            match state.position {
+                Some(pos) => folder_upserts.push((item_id, folder_id, pos)),
+                None => folder_deletes.push([item_id, folder_id]),
+            }
+        }
+        if !folder_deletes.is_empty() {
+            folder_deletes.sort_unstable();
+            let json = serde_json::to_string(&folder_deletes)
+                .map_err(|e| PhoenixError::Storage(format!("encode folder deletes: {e}")))?;
+            tx.prepare_cached(
+                "DELETE FROM item_folders
+                 WHERE (item_id, folder_id) IN (
+                     SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                     FROM json_each(?1)
+                 )",
+            )
+            .and_then(|mut s| s.execute([&json]))
+            .map_err(|e| PhoenixError::Storage(format!("remove folder memberships: {e}")))?;
+        }
+        if !folder_upserts.is_empty() {
+            folder_upserts.sort_unstable_by_key(|(item_id, folder_id, _)| (*item_id, *folder_id));
+            let json = serde_json::to_string(&folder_upserts)
+                .map_err(|e| PhoenixError::Storage(format!("encode folder upserts: {e}")))?;
+            tx.prepare_cached(
+                "INSERT INTO item_folders (item_id, folder_id, position)
+                 SELECT
+                     json_extract(value, '$[0]'),
+                     json_extract(value, '$[1]'),
+                     json_extract(value, '$[2]')
+                 FROM json_each(?1)
+                 WHERE true
+                 ON CONFLICT(item_id, folder_id) DO UPDATE SET position = excluded.position",
+            )
+            .and_then(|mut s| s.execute([&json]))
+            .map_err(|e| PhoenixError::Storage(format!("upsert folder memberships: {e}")))?;
+        }
+
+        Ok(())
+    }
+}
+
+fn apply_ops_batch(
     tx: &Transaction<'_>,
     change_set_id: i64,
     timestamp_ms: i64,
     device_id: &str,
     ops: &[ChangeOp],
 ) -> Result<()> {
-    let ids: Vec<u32> = ops
-        .iter()
-        .map(|op| match op {
-            ChangeOp::MoveToTrash { item_id } | ChangeOp::RestoreFromTrash { item_id } => item_id.0,
-            _ => unreachable!(),
-        })
-        .collect();
-    let ids_json = serde_json::to_string(&ids)
-        .map_err(|e| PhoenixError::Storage(format!("encode trash batch ids: {e}")))?;
-    let mut state_map: std::collections::HashMap<u32, Option<i64>> =
-        std::collections::HashMap::with_capacity(ids.len());
-    {
-        let mut stmt = tx
-            .prepare_cached(
-                "SELECT id, trashed_at_ms FROM items WHERE id IN (SELECT value FROM json_each(?1))",
-            )
-            .map_err(|e| PhoenixError::Storage(format!("prepare trash batch lookup: {e}")))?;
-        let rows = stmt
-            .query_map([&ids_json], |row| {
-                Ok((row.get::<_, u32>(0)?, row.get::<_, Option<i64>>(1)?))
-            })
-            .map_err(|e| PhoenixError::Storage(format!("read trash batch lookup: {e}")))?;
-        for row in rows {
-            let (id, trashed_at) =
-                row.map_err(|e| PhoenixError::Storage(format!("read trash batch row: {e}")))?;
-            state_map.insert(id, trashed_at);
-        }
-    }
-
-    let mut to_trash = Vec::new();
-    let mut to_restore = Vec::new();
+    let mut state = BatchState::load(tx, ops.iter())?;
     let mut log_pairs: Vec<[String; 2]> = Vec::with_capacity(ops.len());
     for op in ops {
-        match op {
-            ChangeOp::MoveToTrash { item_id } => {
-                let Some(previous) = state_map.get(&item_id.0).copied() else {
-                    return Err(PhoenixError::NotFound(format!("item {}", item_id.0)));
-                };
-                if previous.is_some() {
-                    return Err(PhoenixError::InvalidInput(format!(
-                        "item {} is already in the trash",
-                        item_id.0
-                    )));
-                }
-                to_trash.push(item_id.0);
-                let stored_inverse =
-                    StoredInverse::plain(ChangeOp::RestoreFromTrash { item_id: *item_id });
-                let fwd = serde_json::to_string(op)
-                    .map_err(|e| PhoenixError::Storage(format!("serialize forward op: {e}")))?;
-                let inv = serde_json::to_string(&stored_inverse)
-                    .map_err(|e| PhoenixError::Storage(format!("serialize inverse op: {e}")))?;
-                log_pairs.push([fwd, inv]);
-            }
-            ChangeOp::RestoreFromTrash { item_id } => {
-                let Some(previous) = state_map.get(&item_id.0).copied() else {
-                    return Err(PhoenixError::NotFound(format!("item {}", item_id.0)));
-                };
-                let Some(prev_ms) = previous else {
-                    return Err(PhoenixError::InvalidInput(format!(
-                        "item {} is not in the trash",
-                        item_id.0
-                    )));
-                };
-                to_restore.push(item_id.0);
-                let stored_inverse = StoredInverse {
-                    op: ChangeOp::MoveToTrash { item_id: *item_id },
-                    restore: RestoreMeta {
-                        folder_position: None,
-                        trashed_at_ms: Some(prev_ms),
-                    },
-                };
-                let fwd = serde_json::to_string(op)
-                    .map_err(|e| PhoenixError::Storage(format!("serialize forward op: {e}")))?;
-                let inv = serde_json::to_string(&stored_inverse)
-                    .map_err(|e| PhoenixError::Storage(format!("serialize inverse op: {e}")))?;
-                log_pairs.push([fwd, inv]);
-            }
-            _ => unreachable!(),
-        }
+        let stored_inverse = state.replay_op(tx, op, None, timestamp_ms, Direction::Forward)?;
+        let fwd = serde_json::to_string(op)
+            .map_err(|e| PhoenixError::Storage(format!("serialize forward op: {e}")))?;
+        let inv = serde_json::to_string(&stored_inverse)
+            .map_err(|e| PhoenixError::Storage(format!("serialize inverse op: {e}")))?;
+        log_pairs.push([fwd, inv]);
     }
-
-    if !to_trash.is_empty() {
-        let json = serde_json::to_string(&to_trash)
-            .map_err(|e| PhoenixError::Storage(format!("encode to_trash ids: {e}")))?;
-        tx.prepare_cached(
-            "UPDATE items SET trashed_at_ms = ?1 WHERE id IN (SELECT value FROM json_each(?2))",
-        )
-        .and_then(|mut s| s.execute(params![timestamp_ms, json]))
-        .map_err(|e| PhoenixError::Storage(format!("move items to trash: {e}")))?;
-    }
-    if !to_restore.is_empty() {
-        let json = serde_json::to_string(&to_restore)
-            .map_err(|e| PhoenixError::Storage(format!("encode to_restore ids: {e}")))?;
-        tx.prepare_cached(
-            "UPDATE items SET trashed_at_ms = NULL WHERE id IN (SELECT value FROM json_each(?1))",
-        )
-        .and_then(|mut s| s.execute([json]))
-        .map_err(|e| PhoenixError::Storage(format!("restore items from trash: {e}")))?;
-    }
+    state.flush(tx)?;
     let log_json = serde_json::to_string(&log_pairs)
         .map_err(|e| PhoenixError::Storage(format!("encode op_log batch: {e}")))?;
     tx.prepare_cached(
@@ -930,6 +1815,39 @@ fn apply_trash_ops_batch(
     )
     .and_then(|mut s| s.execute(params![change_set_id, timestamp_ms, device_id, log_json]))
     .map_err(|e| PhoenixError::Storage(format!("append op_log batch: {e}")))?;
+    Ok(())
+}
+
+fn undo_ops_batch(
+    tx: &Transaction<'_>,
+    expected: Option<Vec<ChangeOp>>,
+    entries: &[StoredEntry],
+) -> Result<()> {
+    if let Some(ref ops) = expected
+        && ops.len() != entries.len()
+    {
+        return Err(invalid_history());
+    }
+    let mut state = BatchState::load(
+        tx,
+        entries
+            .iter()
+            .map(|entry| &entry.inverse.op)
+            .chain(expected.iter().flat_map(|ops| ops.iter())),
+    )?;
+    if let Some(ops) = expected {
+        preflight_assistant_with(ops, entries, |written| state.check_assistant_write(written))?;
+    }
+    for entry in entries {
+        state.replay_op(
+            tx,
+            &entry.inverse.op,
+            Some(&entry.inverse.restore),
+            entry.timestamp_ms,
+            Direction::Undo,
+        )?;
+    }
+    state.flush(tx)?;
     Ok(())
 }
 
@@ -959,11 +1877,8 @@ fn ensure_tag(tx: &Transaction<'_>, tag_id: TagId) -> Result<()> {
 
 fn ensure_folder(tx: &Transaction<'_>, folder_id: FolderId) -> Result<()> {
     let exists: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1)",
-            [folder_id.0],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1)")
+        .and_then(|mut s| s.query_row([folder_id.0], |row| row.get(0)))
         .map_err(|e| PhoenixError::Storage(format!("check folder existence: {e}")))?;
     if exists {
         Ok(())
@@ -977,11 +1892,12 @@ fn tag_assignment(
     item_id: ItemId,
     tag_id: TagId,
 ) -> Result<Option<PreviousTagAssignment>> {
-    tx.query_row(
+    tx.prepare_cached(
         "SELECT suggested, source, updated_at_ms, confidence_bps
          FROM item_tags WHERE item_id = ?1 AND tag_id = ?2",
-        params![item_id.0, tag_id.0],
-        |row| {
+    )
+    .and_then(|mut s| {
+        s.query_row(params![item_id.0, tag_id.0], |row| {
             let suggested: i64 = row.get(0)?;
             let source: String = row.get(1)?;
             let updated_at_ms: i64 = row.get(2)?;
@@ -995,9 +1911,9 @@ fn tag_assignment(
                         .map(|value| value.clamp(0, i64::from(u16::MAX)) as u16),
                 },
             })
-        },
-    )
-    .optional()
+        })
+        .optional()
+    })
     .map_err(|e| PhoenixError::Storage(format!("read tag assignment: {e}")))
 }
 
@@ -1006,13 +1922,12 @@ fn folder_membership_position(
     item_id: ItemId,
     folder_id: FolderId,
 ) -> Result<Option<i64>> {
-    tx.query_row(
-        "SELECT position FROM item_folders WHERE item_id = ?1 AND folder_id = ?2",
-        params![item_id.0, folder_id.0],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(|e| PhoenixError::Storage(format!("read folder membership position: {e}")))
+    tx.prepare_cached("SELECT position FROM item_folders WHERE item_id = ?1 AND folder_id = ?2")
+        .and_then(|mut s| {
+            s.query_row(params![item_id.0, folder_id.0], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|e| PhoenixError::Storage(format!("read folder membership position: {e}")))
 }
 
 fn finish_ops<'a>(
@@ -1035,11 +1950,8 @@ fn finish_ops<'a>(
 
 fn item_rating(tx: &Transaction<'_>, item_id: ItemId) -> Result<u8> {
     let rating: i64 = tx
-        .query_row(
-            "SELECT rating FROM items WHERE id = ?1",
-            [item_id.0],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT rating FROM items WHERE id = ?1")
+        .and_then(|mut s| s.query_row([item_id.0], |row| row.get(0)))
         .map_err(|e| PhoenixError::Storage(format!("read item rating: {e}")))?;
     u8::try_from(rating).map_err(|_| {
         PhoenixError::Storage(format!("item {} has invalid rating {rating}", item_id.0))
@@ -1048,11 +1960,8 @@ fn item_rating(tx: &Transaction<'_>, item_id: ItemId) -> Result<u8> {
 
 fn item_content_rating(tx: &Transaction<'_>, item_id: ItemId) -> Result<ContentRating> {
     let raw: String = tx
-        .query_row(
-            "SELECT content_rating FROM items WHERE id = ?1",
-            [item_id.0],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT content_rating FROM items WHERE id = ?1")
+        .and_then(|mut s| s.query_row([item_id.0], |row| row.get(0)))
         .map_err(|e| PhoenixError::Storage(format!("read item content_rating: {e}")))?;
     ContentRating::from_canonical_str(&raw).ok_or_else(|| {
         PhoenixError::Storage(format!(
@@ -1062,28 +1971,32 @@ fn item_content_rating(tx: &Transaction<'_>, item_id: ItemId) -> Result<ContentR
     })
 }
 
-fn item_flag(tx: &Transaction<'_>, item_id: ItemId, column: &str) -> Result<bool> {
-    let sql = format!("SELECT {column} FROM items WHERE id = ?1");
+fn item_favourite(tx: &Transaction<'_>, item_id: ItemId) -> Result<bool> {
     let value: i64 = tx
-        .query_row(&sql, [item_id.0], |row| row.get(0))
-        .map_err(|e| PhoenixError::Storage(format!("read item {column}: {e}")))?;
+        .prepare_cached("SELECT favourite FROM items WHERE id = ?1")
+        .and_then(|mut s| s.query_row([item_id.0], |row| row.get(0)))
+        .map_err(|e| PhoenixError::Storage(format!("read item favourite: {e}")))?;
+    Ok(value != 0)
+}
+
+fn item_seen(tx: &Transaction<'_>, item_id: ItemId) -> Result<bool> {
+    let value: i64 = tx
+        .prepare_cached("SELECT seen FROM items WHERE id = ?1")
+        .and_then(|mut s| s.query_row([item_id.0], |row| row.get(0)))
+        .map_err(|e| PhoenixError::Storage(format!("read item seen: {e}")))?;
     Ok(value != 0)
 }
 
 fn item_annotation(tx: &Transaction<'_>, item_id: ItemId) -> Result<Option<String>> {
-    tx.query_row(
-        "SELECT annotation FROM items WHERE id = ?1",
-        [item_id.0],
-        |row| row.get(0),
-    )
-    .map_err(|e| PhoenixError::Storage(format!("read item annotation: {e}")))
+    tx.prepare_cached("SELECT annotation FROM items WHERE id = ?1")
+        .and_then(|mut s| s.query_row([item_id.0], |row| row.get(0)))
+        .map_err(|e| PhoenixError::Storage(format!("read item annotation: {e}")))
 }
 
 fn item_name(tx: &Transaction<'_>, item_id: ItemId) -> Result<String> {
-    tx.query_row("SELECT name FROM items WHERE id = ?1", [item_id.0], |row| {
-        row.get(0)
-    })
-    .map_err(|e| PhoenixError::Storage(format!("read item name: {e}")))
+    tx.prepare_cached("SELECT name FROM items WHERE id = ?1")
+        .and_then(|mut s| s.query_row([item_id.0], |row| row.get(0)))
+        .map_err(|e| PhoenixError::Storage(format!("read item name: {e}")))
 }
 
 fn item_trashed_at(tx: &Transaction<'_>, item_id: ItemId) -> Result<Option<i64>> {
@@ -2535,5 +3448,701 @@ mod tests {
 
         db.undo_change_set(ChangeSetId(53), "device-a").unwrap();
         assert_eq!(folder_links(&db), before);
+    }
+
+    fn seed_bulk_db(num_items: u32, num_tags: u32, num_folders: u32) -> PhoenixDb {
+        let db = PhoenixDb::open_in_memory().expect("open in-memory db");
+        let conn = db.conn();
+        conn.execute_batch("BEGIN").unwrap();
+        {
+            let mut item_stmt = conn
+                .prepare(
+                    "INSERT INTO items
+                         (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms,
+                          rating, content_rating, favourite, seen, annotation, tags_text)
+                     VALUES (?1, ?2, ?3, 'jpg', 'image', 1000, 1000, 0, 'unrated', 0, 0, NULL, '')",
+                )
+                .unwrap();
+            for i in 1..=num_items {
+                item_stmt
+                    .execute(params![i, format!("EAGLE{i:08}"), format!("item_{i}")])
+                    .unwrap();
+            }
+            let mut tag_stmt = conn
+                .prepare("INSERT INTO tags (id, name, group_id) VALUES (?1, ?2, NULL)")
+                .unwrap();
+            for t in 1..=num_tags {
+                tag_stmt.execute(params![t, format!("tag_{t}")]).unwrap();
+            }
+            let mut folder_stmt = conn
+                .prepare(
+                    "INSERT INTO folders (id, eagle_id, parent_id, name, modified_at_ms, sort_order)
+                     VALUES (?1, ?2, NULL, ?3, 0, 0)",
+                )
+                .unwrap();
+            for f in 1..=num_folders {
+                folder_stmt
+                    .execute(params![f, format!("FOLD{f:08}"), format!("folder_{f}")])
+                    .unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        db
+    }
+
+    /// Counts SQLite statement executions (`SQLITE_TRACE_STMT`) during `f(db)`.
+    fn count_sql_statements<R>(
+        db: &mut PhoenixDb,
+        f: impl FnOnce(&mut PhoenixDb) -> R,
+    ) -> (R, usize) {
+        use std::ffi::{c_int, c_void};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        unsafe extern "C" fn trace_cb(
+            _mask: std::ffi::c_uint,
+            ctx: *mut c_void,
+            _p: *mut c_void,
+            x: *mut c_void,
+        ) -> c_int {
+            // SQLite prefixes trigger sub-statements with "-- "; only count top-level SQL statements.
+            if !x.is_null() {
+                let sql = unsafe { std::ffi::CStr::from_ptr(x as *const std::ffi::c_char) };
+                if sql.to_bytes().starts_with(b"-- ") {
+                    return 0;
+                }
+            }
+            let counter = unsafe { &*(ctx as *const AtomicUsize) };
+            counter.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        let counter = Box::new(AtomicUsize::new(0));
+        let ctx_ptr = &*counter as *const AtomicUsize as *mut c_void;
+        unsafe {
+            let handle = db.conn_mut().handle();
+            rusqlite::ffi::sqlite3_trace_v2(
+                handle,
+                rusqlite::ffi::SQLITE_TRACE_STMT,
+                Some(trace_cb),
+                ctx_ptr,
+            );
+        }
+        let result = f(db);
+        unsafe {
+            let handle = db.conn_mut().handle();
+            rusqlite::ffi::sqlite3_trace_v2(handle, 0, None, std::ptr::null_mut());
+        }
+        (result, counter.load(Ordering::Relaxed))
+    }
+
+    /// Sequential per-op baseline used for equivalence and benchmark comparisons.
+    fn apply_sequential_baseline(
+        db: &mut PhoenixDb,
+        change_set: &ChangeSet,
+        device_id: &str,
+    ) -> Result<OpOutcome> {
+        validate_device_id(device_id)?;
+        let change_set_id = id_to_i64(change_set.id.0)?;
+        let ops_json = serde_json::to_string(&change_set.ops)
+            .map_err(|e| PhoenixError::Storage(format!("serialize change set ops: {e}")))?;
+        let tx = begin(db.conn_mut())?;
+        tx.execute(
+            "INSERT INTO change_sets (id, summary, actor, created_at_ms, state, ops_json)
+             VALUES (?1, ?2, ?3, ?4, 'applied', ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                 summary = excluded.summary,
+                 actor = excluded.actor,
+                 created_at_ms = excluded.created_at_ms,
+                 state = excluded.state,
+                 ops_json = excluded.ops_json",
+            params![
+                change_set_id,
+                change_set.summary,
+                change_set.actor,
+                change_set.created_at_ms,
+                ops_json,
+            ],
+        )
+        .map_err(|e| PhoenixError::Storage(format!("persist change set: {e}")))?;
+        for op in &change_set.ops {
+            let restore = capture_restore_meta(&tx, op)?;
+            let inverse = apply_op(
+                &tx,
+                op,
+                Some(&restore),
+                change_set.created_at_ms,
+                Direction::Forward,
+            )?;
+            let stored_inverse = StoredInverse {
+                op: inverse,
+                restore,
+            };
+            let forward_json = serde_json::to_string(op).unwrap();
+            let inverse_json = serde_json::to_string(&stored_inverse).unwrap();
+            tx.execute(
+                "INSERT INTO op_log (change_set_id, timestamp_ms, device_id, forward_json, inverse_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    change_set_id,
+                    change_set.created_at_ms,
+                    device_id,
+                    forward_json,
+                    inverse_json,
+                ],
+            )
+            .map_err(|e| PhoenixError::Storage(format!("append op_log entry: {e}")))?;
+        }
+        let outcome = finish_ops(&tx, change_set.ops.iter())?;
+        tx.commit()
+            .map_err(|e| PhoenixError::Storage(format!("commit change set: {e}")))?;
+        Ok(outcome)
+    }
+
+    fn undo_sequential_baseline(
+        db: &mut PhoenixDb,
+        id: ChangeSetId,
+        device_id: &str,
+    ) -> Result<OpOutcome> {
+        validate_device_id(device_id)?;
+        let change_set_id = id_to_i64(id.0)?;
+        let tx = begin(db.conn_mut())?;
+        let entries = read_inverse_entries(&tx, change_set_id, None)?;
+        for entry in &entries {
+            apply_op(
+                &tx,
+                &entry.inverse.op,
+                Some(&entry.inverse.restore),
+                entry.timestamp_ms,
+                Direction::Undo,
+            )?;
+        }
+        tx.execute(
+            "UPDATE change_sets SET state = 'undone' WHERE id = ?1",
+            [change_set_id],
+        )
+        .map_err(|e| PhoenixError::Storage(format!("mark change set undone: {e}")))?;
+        let outcome = finish_ops(&tx, entries.iter().map(|entry| &entry.inverse.op))?;
+        tx.commit()
+            .map_err(|e| PhoenixError::Storage(format!("commit undo: {e}")))?;
+        Ok(outcome)
+    }
+
+    fn raw_op_log_payloads(db: &PhoenixDb) -> Vec<(String, String)> {
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT forward_json, inverse_json FROM op_log ORDER BY seq ASC")
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    fn fts_search_ids(db: &PhoenixDb, query: &str) -> Vec<i64> {
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT rowid FROM items_fts WHERE items_fts MATCH ?1 ORDER BY rowid")
+            .unwrap();
+        stmt.query_map([query], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn bulk_duplicate_targets_match_sequential_execution_and_fts() {
+        use phoenix_core::comment::{CommentAnchor, ItemComment};
+
+        let build_db = || {
+            let db = seed_bulk_db(4, 3, 2);
+            seed_assignment(&db, 1, 1, true, "seed", 10, Some(5000));
+            seed_folder_membership(&db, 1, 1, 0);
+            seed_folder_membership(&db, 2, 1, 5);
+            db.conn()
+                .execute("UPDATE items SET tags_text = 'tag_1' WHERE id = 1", [])
+                .unwrap();
+            db
+        };
+
+        let comment = ItemComment {
+            id: "CMT001".into(),
+            item_id: ItemId(1),
+            anchor: CommentAnchor::Item,
+            text: "batch comment".into(),
+            created_at_ms: 100,
+            modified_at_ms: 100,
+            eagle_extra_json: None,
+        };
+
+        let ops = vec![
+            // Add then remove a new tag on same item
+            ChangeOp::AddTag {
+                item_id: ItemId(1),
+                tag_id: TagId(2),
+                suggested: true,
+                provenance: provenance("auto", 100, Some(8000)),
+            },
+            ChangeOp::RemoveTag {
+                item_id: ItemId(1),
+                tag_id: TagId(2),
+            },
+            // Remove then re-add an existing tag on same item
+            ChangeOp::RemoveTag {
+                item_id: ItemId(1),
+                tag_id: TagId(1),
+            },
+            ChangeOp::AddTag {
+                item_id: ItemId(1),
+                tag_id: TagId(1),
+                suggested: false,
+                provenance: provenance("user", 200, None),
+            },
+            // Add suggested tag then accept it in same batch
+            ChangeOp::AddTag {
+                item_id: ItemId(2),
+                tag_id: TagId(3),
+                suggested: true,
+                provenance: provenance("ai", 300, Some(9100)),
+            },
+            ChangeOp::AcceptSuggestedTag {
+                item_id: ItemId(2),
+                tag_id: TagId(3),
+            },
+            // Remove max-position item (2, pos=5) from folder 1, then add item 3 and item 4
+            // (next positions must be 1 and 2, NOT 6 and 7!)
+            ChangeOp::RemoveFromFolder {
+                item_id: ItemId(2),
+                folder_id: FolderId(1),
+            },
+            ChangeOp::AddToFolder {
+                item_id: ItemId(3),
+                folder_id: FolderId(1),
+            },
+            ChangeOp::AddToFolder {
+                item_id: ItemId(4),
+                folder_id: FolderId(1),
+            },
+            // Remove and re-add same item to folder 1 (gets position 3)
+            ChangeOp::RemoveFromFolder {
+                item_id: ItemId(1),
+                folder_id: FolderId(1),
+            },
+            ChangeOp::AddToFolder {
+                item_id: ItemId(1),
+                folder_id: FolderId(1),
+            },
+            // Multiple adds to empty folder 2 (positions 0 and 1)
+            ChangeOp::AddToFolder {
+                item_id: ItemId(1),
+                folder_id: FolderId(2),
+            },
+            ChangeOp::AddToFolder {
+                item_id: ItemId(2),
+                folder_id: FolderId(2),
+            },
+            // Duplicate AddToFolder on already-present item (no-op)
+            ChangeOp::AddToFolder {
+                item_id: ItemId(1),
+                folder_id: FolderId(2),
+            },
+            // Repeated scalar updates on same item
+            ChangeOp::SetRating {
+                item_id: ItemId(1),
+                rating: 9,
+            },
+            ChangeOp::SetRating {
+                item_id: ItemId(1),
+                rating: 3,
+            },
+            ChangeOp::SetContentRating {
+                item_id: ItemId(1),
+                rating: ContentRating::Safe,
+            },
+            ChangeOp::SetFavourite {
+                item_id: ItemId(1),
+                favourite: true,
+            },
+            ChangeOp::SetSeen {
+                item_id: ItemId(1),
+                seen: true,
+            },
+            ChangeOp::SetAnnotation {
+                item_id: ItemId(1),
+                annotation: Some("alpha note".into()),
+            },
+            ChangeOp::SetAnnotation {
+                item_id: ItemId(1),
+                annotation: Some("nebula_annotation".into()),
+            },
+            ChangeOp::RenameItem {
+                item_id: ItemId(1),
+                name: "zephyr_renamed".into(),
+            },
+            // Trash then restore on same item
+            ChangeOp::MoveToTrash { item_id: ItemId(3) },
+            ChangeOp::RestoreFromTrash { item_id: ItemId(3) },
+            // Mixed comment op inside batch
+            ChangeOp::UpsertComment {
+                comment: comment.clone(),
+            },
+        ];
+
+        let cs = change_set(500, 50_000, ops);
+        let mut batched_db = build_db();
+        let mut seq_db = build_db();
+
+        let batched_out = batched_db.apply_and_stamp(&cs, "dev-1").unwrap();
+        let seq_out = apply_sequential_baseline(&mut seq_db, &cs, "dev-1").unwrap();
+
+        assert_eq!(batched_out.count, seq_out.count);
+        assert_eq!(snapshot(&batched_db), snapshot(&seq_db));
+        assert_eq!(
+            raw_op_log_payloads(&batched_db),
+            raw_op_log_payloads(&seq_db)
+        );
+        assert_eq!(
+            crate::comments::list_comments(batched_db.conn(), ItemId(1)).unwrap(),
+            vec![comment]
+        );
+        // Verify FTS5 trigger stayed in sync for rename, annotation, and tags_text
+        assert_eq!(fts_search_ids(&batched_db, "zephyr_renamed"), vec![1]);
+        assert_eq!(fts_search_ids(&batched_db, "nebula_annotation"), vec![1]);
+        assert_eq!(fts_search_ids(&batched_db, "tag_3"), vec![2]);
+
+        // Undo both and verify identical restored state
+        let batched_undo = batched_db
+            .undo_and_stamp(ChangeSetId(500), "dev-1")
+            .unwrap();
+        let seq_undo = undo_sequential_baseline(&mut seq_db, ChangeSetId(500), "dev-1").unwrap();
+
+        assert_eq!(batched_undo.count, seq_undo.count);
+        assert_eq!(snapshot(&batched_db), snapshot(&seq_db));
+        assert!(
+            crate::comments::list_comments(batched_db.conn(), ItemId(1))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(fts_search_ids(&batched_db, "zephyr_renamed").is_empty());
+        assert!(fts_search_ids(&batched_db, "nebula_annotation").is_empty());
+        assert!(fts_search_ids(&batched_db, "tag_3").is_empty());
+    }
+
+    fn build_mixed_ops(
+        count: usize,
+        num_items: u32,
+        num_tags: u32,
+        num_folders: u32,
+    ) -> Vec<ChangeOp> {
+        let mut ops = Vec::with_capacity(count);
+        for i in 0..count {
+            let item_id = ItemId((i as u32 % num_items) + 1);
+            let tag_id = TagId((i as u32 % num_tags) + 1);
+            let folder_id = FolderId((i as u32 % num_folders) + 1);
+            let op = match i % 10 {
+                0 => ChangeOp::AddTag {
+                    item_id,
+                    tag_id,
+                    suggested: false,
+                    provenance: provenance("auto-filing", 1000 + i as i64, None),
+                },
+                1 => ChangeOp::AddToFolder { item_id, folder_id },
+                2 => ChangeOp::SetRating {
+                    item_id,
+                    rating: ((i % 5) + 1) as u8,
+                },
+                3 => ChangeOp::SetContentRating {
+                    item_id,
+                    rating: ContentRating::Safe,
+                },
+                4 => ChangeOp::SetFavourite {
+                    item_id,
+                    favourite: true,
+                },
+                5 => ChangeOp::SetSeen {
+                    item_id,
+                    seen: true,
+                },
+                6 => ChangeOp::SetAnnotation {
+                    item_id,
+                    annotation: Some(format!("note_{i}")),
+                },
+                7 => ChangeOp::RenameItem {
+                    item_id,
+                    name: format!("renamed_{i}"),
+                },
+                8 => ChangeOp::AddTag {
+                    item_id,
+                    tag_id: TagId(((i as u32 + 1) % num_tags) + 1),
+                    suggested: true,
+                    provenance: provenance("ai:v1", 2000 + i as i64, Some(8500)),
+                },
+                _ => ChangeOp::MoveToTrash { item_id },
+            };
+            ops.push(op);
+        }
+        ops
+    }
+
+    #[test]
+    fn bulk_apply_and_undo_query_count_is_constant_independent_of_k() {
+        let mut db = seed_bulk_db(250, 5, 3);
+
+        // Warm up the prepared statement cache
+        let warm_cs = change_set(1, 10_000, build_mixed_ops(10, 250, 5, 3));
+        db.apply_and_stamp(&warm_cs, "dev").unwrap();
+        db.undo_and_stamp(ChangeSetId(1), "dev").unwrap();
+
+        let cs_20 = change_set(2, 20_000, build_mixed_ops(20, 250, 5, 3));
+        let (res_20, apply_stmts_20) =
+            count_sql_statements(&mut db, |db| db.apply_and_stamp(&cs_20, "dev"));
+        res_20.unwrap();
+        let (undo_res_20, undo_stmts_20) =
+            count_sql_statements(&mut db, |db| db.undo_and_stamp(ChangeSetId(2), "dev"));
+        undo_res_20.unwrap();
+
+        let cs_200 = change_set(3, 30_000, build_mixed_ops(200, 250, 5, 3));
+        let (res_200, apply_stmts_200) =
+            count_sql_statements(&mut db, |db| db.apply_and_stamp(&cs_200, "dev"));
+        res_200.unwrap();
+        let (undo_res_200, undo_stmts_200) =
+            count_sql_statements(&mut db, |db| db.undo_and_stamp(ChangeSetId(3), "dev"));
+        undo_res_200.unwrap();
+
+        assert_eq!(
+            apply_stmts_200, apply_stmts_20,
+            "bulk apply statement count must be independent of K"
+        );
+        assert_eq!(
+            undo_stmts_200, undo_stmts_20,
+            "bulk undo statement count must be independent of K"
+        );
+        assert!(
+            apply_stmts_200 <= 30,
+            "expected bounded apply statements <= 30, got {apply_stmts_200}"
+        );
+        assert!(
+            undo_stmts_200 <= 30,
+            "expected bounded undo statements <= 30, got {undo_stmts_200}"
+        );
+
+        // Verify zero unprepared statements are compiled inside the op loop on a warm cache:
+        // authorizer fires only during SQL compilation (e.g. BEGIN/COMMIT/next_item_stamp),
+        // so compilation actions must be identical for K=20 and K=200.
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let compiles = Arc::new(AtomicUsize::new(0));
+        let compiles_clone = Arc::clone(&compiles);
+        db.conn_mut()
+            .authorizer(Some(move |_ctx: rusqlite::hooks::AuthContext<'_>| {
+                compiles_clone.fetch_add(1, Ordering::Relaxed);
+                rusqlite::hooks::Authorization::Allow
+            }))
+            .unwrap();
+
+        // Warm up after attaching authorizer (SQLite re-validates cached statements once on
+        // authorizer change).
+        let cs_warm_notags = change_set(
+            4,
+            40_000,
+            (1..=20)
+                .map(|id| ChangeOp::SetRating {
+                    item_id: ItemId(id),
+                    rating: 4,
+                })
+                .collect(),
+        );
+        db.apply_and_stamp(&cs_warm_notags, "dev").unwrap();
+        db.undo_and_stamp(ChangeSetId(4), "dev").unwrap();
+        compiles.store(0, Ordering::Relaxed);
+
+        let cs_notags_20 = change_set(
+            5,
+            50_000,
+            (1..=20)
+                .map(|id| ChangeOp::SetRating {
+                    item_id: ItemId(id),
+                    rating: 5,
+                })
+                .collect(),
+        );
+        db.apply_and_stamp(&cs_notags_20, "dev").unwrap();
+        db.undo_and_stamp(ChangeSetId(5), "dev").unwrap();
+        let compiles_20 = compiles.swap(0, Ordering::Relaxed);
+
+        let cs_notags_200 = change_set(
+            6,
+            60_000,
+            (1..=200)
+                .map(|id| ChangeOp::SetRating {
+                    item_id: ItemId(id),
+                    rating: 5,
+                })
+                .collect(),
+        );
+        db.apply_and_stamp(&cs_notags_200, "dev").unwrap();
+        db.undo_and_stamp(ChangeSetId(6), "dev").unwrap();
+        let compiles_200 = compiles.load(Ordering::Relaxed);
+
+        db.conn_mut()
+            .authorizer(
+                None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+            )
+            .unwrap();
+        assert_eq!(
+            compiles_200, compiles_20,
+            "warm bulk apply+undo should compile zero unprepared SQLite statements per op"
+        );
+    }
+
+    #[test]
+    fn assistant_bulk_undo_preflight_rejects_modified_item_in_constant_queries() {
+        let mut db = seed_bulk_db(100, 2, 2);
+        let ops: Vec<ChangeOp> = (1..=100)
+            .map(|id| match id % 4 {
+                0 => ChangeOp::SetRating {
+                    item_id: ItemId(id),
+                    rating: 4,
+                },
+                1 => ChangeOp::SetFavourite {
+                    item_id: ItemId(id),
+                    favourite: true,
+                },
+                2 => ChangeOp::AddTag {
+                    item_id: ItemId(id),
+                    tag_id: TagId(1),
+                    suggested: false,
+                    provenance: provenance("assistant", 100, None),
+                },
+                _ => ChangeOp::AddToFolder {
+                    item_id: ItemId(id),
+                    folder_id: FolderId(1),
+                },
+            })
+            .collect();
+        let id = apply_as(&mut db, 77, "assistant", ops);
+        let before = snapshot(&db);
+
+        // Externally modify one item after the assistant edit
+        execute_sql(&db, "UPDATE items SET rating = 1 WHERE id = 52");
+        let after_edit = snapshot(&db);
+
+        let (result, stmts) = count_sql_statements(&mut db, |db| db.undo_change_set(id, "dev"));
+        match result {
+            Err(PhoenixError::InvalidInput(msg)) => {
+                assert_eq!(
+                    msg,
+                    "An item changed after this assistant edit. The newer edit was kept."
+                );
+            }
+            other => panic!("expected assistant conflict InvalidInput, got {other:?}"),
+        }
+        assert_eq!(snapshot(&db), after_edit);
+        assert_ne!(snapshot(&db), before);
+        assert!(
+            stmts <= 15,
+            "assistant bulk undo preflight must not issue per-op lookups (got {stmts} statements)"
+        );
+    }
+
+    #[test]
+    fn bulk_queries_use_indexes_in_query_plan() {
+        let db = seed_bulk_db(10, 2, 2);
+        let plan = |sql: &str| -> String {
+            let mut stmt = db
+                .conn()
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let update_plan = plan(
+            "UPDATE items SET rating = json_extract(j.value, '$[1]')
+             FROM json_each('[[1,5]]') AS j
+             WHERE items.id = json_extract(j.value, '$[0]')",
+        );
+        assert!(
+            update_plan.contains("SEARCH items USING INTEGER PRIMARY KEY"),
+            "expected PK search for bulk items update, got: {update_plan}"
+        );
+
+        let tag_delete_plan = plan(
+            "DELETE FROM item_tags
+             WHERE (item_id, tag_id) IN (
+                 SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                 FROM json_each('[[1,1]]')
+             )",
+        );
+        assert!(
+            tag_delete_plan.contains("SEARCH item_tags USING PRIMARY KEY"),
+            "expected PK search for bulk item_tags delete, got: {tag_delete_plan}"
+        );
+    }
+
+    #[test]
+    fn benchmark_1000_op_mixed_bulk_apply_and_undo() {
+        use std::time::Instant;
+
+        let ops = build_mixed_ops(1_000, 1_000, 10, 5);
+        let cs = change_set(900, 900_000, ops);
+
+        let mut baseline_db = seed_bulk_db(1_000, 10, 5);
+        let mut batched_db = seed_bulk_db(1_000, 10, 5);
+
+        // Baseline sequential apply + undo
+        let t0 = Instant::now();
+        let (base_apply_res, base_apply_stmts) = count_sql_statements(&mut baseline_db, |db| {
+            apply_sequential_baseline(db, &cs, "bench")
+        });
+        let base_apply_dur = t0.elapsed();
+        base_apply_res.unwrap();
+
+        let t1 = Instant::now();
+        let (base_undo_res, base_undo_stmts) = count_sql_statements(&mut baseline_db, |db| {
+            undo_sequential_baseline(db, ChangeSetId(900), "bench")
+        });
+        let base_undo_dur = t1.elapsed();
+        base_undo_res.unwrap();
+
+        // Batched apply + undo
+        let t2 = Instant::now();
+        let (batch_apply_res, batch_apply_stmts) =
+            count_sql_statements(&mut batched_db, |db| db.apply_and_stamp(&cs, "bench"));
+        let batch_apply_dur = t2.elapsed();
+        batch_apply_res.unwrap();
+
+        let t3 = Instant::now();
+        let (batch_undo_res, batch_undo_stmts) = count_sql_statements(&mut batched_db, |db| {
+            db.undo_and_stamp(ChangeSetId(900), "bench")
+        });
+        let batch_undo_dur = t3.elapsed();
+        batch_undo_res.unwrap();
+
+        eprintln!(
+            "1000-op mixed bulk benchmark:\n  apply: baseline={:?} ({} stmts) vs batched={:?} ({} stmts)\n  undo:  baseline={:?} ({} stmts) vs batched={:?} ({} stmts)",
+            base_apply_dur,
+            base_apply_stmts,
+            batch_apply_dur,
+            batch_apply_stmts,
+            base_undo_dur,
+            base_undo_stmts,
+            batch_undo_dur,
+            batch_undo_stmts,
+        );
+
+        assert_eq!(snapshot(&batched_db), snapshot(&baseline_db));
+        assert!(
+            base_apply_stmts > 3_000 && batch_apply_stmts < 35,
+            "expected massive statement reduction on apply: baseline={base_apply_stmts}, batched={batch_apply_stmts}"
+        );
+        assert!(
+            base_undo_stmts > 3_000 && batch_undo_stmts < 35,
+            "expected massive statement reduction on undo: baseline={base_undo_stmts}, batched={batch_undo_stmts}"
+        );
     }
 }
