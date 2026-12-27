@@ -221,42 +221,59 @@ function initHeroAmbient() {
   return controller;
 }
 
-function initHeroStageSwitcher() {
-  const wrap = document.getElementById('hero-stage-img-wrap');
-  const label = document.getElementById('hero-stage-label');
-  const buttons = Array.from(document.querySelectorAll('[data-hero-shot]'));
-  if (!wrap || buttons.length === 0) return;
+export function initHeroStageSwitcher({
+  doc = typeof document !== 'undefined' ? document : null,
+  win = typeof window !== 'undefined' ? window : null,
+} = {}) {
+  const wrap = doc?.getElementById?.('hero-stage-img-wrap');
+  const label = doc?.getElementById?.('hero-stage-label');
+  const buttons = Array.from(doc?.querySelectorAll?.('[data-hero-shot]') || []);
+  if (!wrap || buttons.length === 0) return null;
 
-  const darkImg = wrap.querySelector('.theme-shot-dark');
-  const lightImg = wrap.querySelector('.theme-shot-light');
+  const activeImg = wrap.querySelector('.hero-shot-active');
   const viewerImg = wrap.querySelector('.hero-shot-override');
+  let currentMode = wrap.dataset?.shotMode || 'auto';
 
-  function applyMode(mode) {
+  function setHeroShotVariant(variant) {
+    if (!activeImg) return;
+    const isLight = variant === 'light';
+    const nextSrc = isLight ? activeImg.dataset?.srcLight : activeImg.dataset?.srcDark;
+    const nextAlt = isLight ? activeImg.dataset?.altLight : activeImg.dataset?.altDark;
+    if (nextSrc && activeImg.getAttribute?.('src') !== nextSrc) {
+      activeImg.setAttribute('src', nextSrc);
+    }
+    if (nextAlt && activeImg.getAttribute?.('alt') !== nextAlt) {
+      activeImg.setAttribute('alt', nextAlt);
+    }
+    activeImg.hidden = false;
+  }
+
+  function applyMode(mode, { updateLabel = true } = {}) {
+    currentMode = mode;
     wrap.dataset.shotMode = mode;
     buttons.forEach((b) => {
       const active = b.getAttribute('data-hero-shot') === mode;
-      b.classList.toggle('is-active', active);
+      b.classList?.toggle?.('is-active', active);
       b.setAttribute('aria-pressed', String(active));
     });
-    if (darkImg) darkImg.style.display = '';
-    if (lightImg) lightImg.style.display = '';
-    if (viewerImg) viewerImg.hidden = true;
 
     if (mode === 'dark') {
-      if (darkImg) darkImg.style.display = 'block';
-      if (lightImg) lightImg.style.display = 'none';
-      if (label) label.textContent = 'Real Suzaku Desktop · Obsidian Studio Dark';
+      if (viewerImg) viewerImg.hidden = true;
+      setHeroShotVariant('dark');
+      if (updateLabel && label) label.textContent = 'Real Suzaku Desktop · Obsidian Studio Dark';
     } else if (mode === 'light') {
-      if (darkImg) darkImg.style.display = 'none';
-      if (lightImg) lightImg.style.display = 'block';
-      if (label) label.textContent = 'Real Suzaku Desktop · Museum Alabaster Light';
+      if (viewerImg) viewerImg.hidden = true;
+      setHeroShotVariant('light');
+      if (updateLabel && label) label.textContent = 'Real Suzaku Desktop · Museum Alabaster Light';
     } else if (mode === 'viewer') {
-      if (darkImg) darkImg.style.display = 'none';
-      if (lightImg) lightImg.style.display = 'none';
+      if (activeImg) activeImg.hidden = true;
       if (viewerImg) viewerImg.hidden = false;
-      if (label) label.textContent = 'Real Suzaku Desktop · Lightbox Viewer + Bottom Filmstrip';
-    } else if (label) {
-      label.textContent = 'Real Suzaku Desktop · Studio.library (Auto-matched to theme)';
+      if (updateLabel && label) label.textContent = 'Real Suzaku Desktop · Lightbox Viewer + Bottom Filmstrip';
+    } else {
+      if (viewerImg) viewerImg.hidden = true;
+      const pageTheme = doc.documentElement?.dataset?.pageTheme === 'light' ? 'light' : 'dark';
+      setHeroShotVariant(pageTheme);
+      if (updateLabel && label) label.textContent = 'Real Suzaku Desktop · Studio.library (Auto-matched to theme)';
     }
   }
 
@@ -265,6 +282,17 @@ function initHeroStageSwitcher() {
       applyMode(btn.getAttribute('data-hero-shot') || 'auto');
     });
   });
+
+  if (win && typeof win.addEventListener === 'function') {
+    win.addEventListener('suzaku:themechange', (ev) => {
+      if (currentMode !== 'auto') return;
+      const theme = ev?.detail?.theme === 'light' ? 'light' : 'dark';
+      setHeroShotVariant(theme);
+    });
+  }
+
+  applyMode(currentMode, { updateLabel: false });
+  return { applyMode, getMode: () => currentMode };
 }
 
 function initScreenshotShowcase() {
