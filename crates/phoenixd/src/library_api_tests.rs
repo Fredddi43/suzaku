@@ -6937,3 +6937,46 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 6 7 3\nf 4 3 7 8\nf 1 5 8 4\n";
         assert_eq!(relocked.status(), StatusCode::FORBIDDEN, "{path}");
     }
 }
+
+#[tokio::test]
+async fn item_list_keyword_search_matches_ocr_text_for_short_and_long_queries() {
+    let state = DaemonState::open_in_memory().expect("open state");
+    seed_item(&state, 1, "OCR000000001", "scan_01", "png", &[], &[]);
+    seed_item(&state, 2, "OCR000000002", "scan_02", "jpg", &[], &[]);
+    {
+        let db = state.db.lock().expect("lock db");
+        let row1 = phoenix_db::ocr::ItemOcrRow::from_extracted(
+            phoenix_core::ItemId(1),
+            100,
+            200,
+            "Invoice #4092 Tokyo Station AI",
+            "test-ocr",
+            1_000,
+        );
+        let row2 = phoenix_db::ocr::ItemOcrRow::empty_probe(
+            phoenix_core::ItemId(2),
+            100,
+            200,
+            "test-ocr",
+            1_000,
+        );
+        phoenix_db::ocr::upsert_item_ocr(db.conn(), &row1).expect("upsert row1");
+        phoenix_db::ocr::upsert_item_ocr(db.conn(), &row2).expect("upsert row2");
+    }
+
+    let addr = spawn_daemon_with(state).await;
+
+    // >= 3 chars (trigram FTS5 path)
+    let (status, body) = get_json(addr, "/api/item/list?keyword=Invoice").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["data"].as_array().expect("data array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "OCR000000001");
+
+    // < 3 chars (LIKE path)
+    let (status, body) = get_json(addr, "/api/item/list?keyword=AI").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["data"].as_array().expect("data array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "OCR000000001");
+}

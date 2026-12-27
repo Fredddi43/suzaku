@@ -13,6 +13,7 @@ pub mod items;
 pub mod layout;
 pub mod maintenance;
 pub mod manage;
+pub mod ocr;
 pub mod op_log;
 pub mod schema;
 pub mod sync_tracking;

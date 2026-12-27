@@ -2499,14 +2499,15 @@ fn plan_item_filter_in(
                 .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
                 .collect::<Vec<_>>()
                 .join(" ");
-            // The item's own fields, or its comments (their own trigram index).
+            // The item's own fields, its comments, or its extracted OCR text (each with its own trigram index).
             let index = args.len() + 1;
             let items = format!("SELECT rowid FROM items_fts WHERE items_fts MATCH ?{index}");
             let comments = phoenix_db::comments::search_subquery(index, false);
+            let ocr = phoenix_db::ocr::search_subquery(index, false);
             args.push(SqlValue::Text(expr));
-            let candidates = format!("{items} UNION ALL {comments}");
+            let candidates = format!("{items} UNION ALL {comments} UNION ALL {ocr}");
             // Only a page probes text. A count with a selective tag reads fewer rows through
-            // the two separate lists than through one combined list of every text match.
+            // the separate lists than through one combined list of every text match.
             if probe
                 && !drive_by_id
                 && matches!(usage, FilterUse::Page(_))
@@ -2517,7 +2518,9 @@ fn plan_item_filter_in(
             } else {
                 // Separate membership tests let SQLite walk the active sort index and
                 // stop at the page limit instead of sorting every broad text match.
-                sql.push_str(&format!(" AND (i.id IN ({items}) OR i.id IN ({comments}))"));
+                sql.push_str(&format!(
+                    " AND (i.id IN ({items}) OR i.id IN ({comments}) OR i.id IN ({ocr}))"
+                ));
             }
         }
         for token in like_tokens {
@@ -2527,8 +2530,10 @@ fn plan_item_filter_in(
                    OR COALESCE(i.annotation, '') LIKE ?{index} ESCAPE '\\' \
                    OR COALESCE(i.url, '') LIKE ?{index} ESCAPE '\\' \
                    OR i.tags_text LIKE ?{index} ESCAPE '\\' \
+                   OR i.id IN ({}) \
                    OR i.id IN ({}))",
-                phoenix_db::comments::search_subquery(index, true)
+                phoenix_db::comments::search_subquery(index, true),
+                phoenix_db::ocr::search_subquery(index, true),
             ));
             args.push(SqlValue::Text(like_pattern(token)));
         }

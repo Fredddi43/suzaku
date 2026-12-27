@@ -1341,6 +1341,7 @@ impl LiveLibrary {
         .map_err(|e| e.to_string())?;
         for id in updated_ids {
             let _ = phoenix_db::exif::delete_item_exif(&tx, id);
+            let _ = phoenix_db::ocr::delete_item_ocr(&tx, id);
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(out)

@@ -226,6 +226,10 @@ pub struct InspectorExtraMeta {
     pub camera_exif: Option<phoenix_media::exif_meta::CameraExif>,
     /// The item's comments (regions, timestamps, notes), in order; edits update them in place.
     pub comments: Vec<phoenix_core::ItemComment>,
+    /// Extracted on-device OCR text for still images (`None` if not indexed or no text found).
+    pub ocr_text: Option<String>,
+    /// `true` when `item_ocr` has a persisted record (positive or negative marker) for this item.
+    pub ocr_indexed: bool,
 }
 
 /// One library's quick tags (the right-click Tag menu): pinned names first, then the most
@@ -974,6 +978,12 @@ pub enum AuxDelivery {
     PhashBackfillDone,
     /// Background camera-EXIF backfill indexed new EXIF metadata; refresh active EXIF view.
     ExifBackfillDone,
+    /// Background or manual OCR finished for an item (or a backfill batch settled).
+    OcrUpdated {
+        item_id: Option<ItemId>,
+        text: Option<String>,
+        error: Option<String>,
+    },
     /// Local daemon mobile-pairing status probe / toggle result (off the UI thread).
     Pairing(crate::library::DaemonPairingInfo),
     /// The tray's periodic Suzaku Server status probe (see [`DesktopState::poll_server_status`]).
@@ -1904,6 +1914,10 @@ pub struct DesktopState {
     /// Tag Group currently filtering the grid (from the sidebar or All Tags view).
     pub active_tag_group: Option<TagGroupId>,
     pub inspector_extra: Option<InspectorExtraMeta>,
+    /// Whether the collapsible "Image text (OCR)" section in the docked inspector is collapsed.
+    pub inspector_ocr_collapsed: bool,
+    /// Item currently running a manual "Re-run OCR" job on a background worker.
+    pub ocr_running_item: Option<ItemId>,
 
     // ── Live library & Eagle/Muse feature parity state ──────────────────────────────────
     /// Optional live local Phoenix SQLite library (100% read-only on source Eagle `.library`).
@@ -3792,6 +3806,8 @@ impl Default for DesktopState {
             collapsed_tag_groups: HashSet::new(),
             active_tag_group: None,
             inspector_extra: None,
+            inspector_ocr_collapsed: false,
+            ocr_running_item: None,
             live_library: None,
             library_name: "Suzaku".to_string(),
             waker: None,
@@ -4555,6 +4571,29 @@ impl DesktopState {
                         self.refresh_live_query();
                         changed = true;
                     }
+                }
+                AuxDelivery::OcrUpdated {
+                    item_id,
+                    text,
+                    error,
+                } => {
+                    if let Some(id) = item_id {
+                        if self.ocr_running_item == Some(id) {
+                            self.ocr_running_item = None;
+                        }
+                        if self.selected_item == Some(id)
+                            && let Some(extra) = self.inspector_extra.as_mut()
+                        {
+                            extra.ocr_indexed = true;
+                            extra.ocr_text = text.filter(|t| !t.trim().is_empty());
+                        }
+                    }
+                    if let Some(err) = error {
+                        self.status_toast = Some(err);
+                    } else if !self.search_query.trim().is_empty() && self.extra.scope.ocr_text {
+                        self.refresh_live_query();
+                    }
+                    changed = true;
                 }
                 AuxDelivery::Pairing(info) => {
                     self.apply_pairing_info(info);
@@ -5791,6 +5830,7 @@ impl DesktopState {
             if let Some(lib) = &self.live_library {
                 LiveLibrary::spawn_exif_backfill(lib);
             }
+            self.spawn_ocr_backfill_if_allowed();
         }
         self.status_toast_filter = None;
         self.status_toast = Some(if self.prefs.read_only_mode {
@@ -8862,11 +8902,151 @@ impl DesktopState {
         self.prefs = prefs;
         if let Some(lib) = &self.live_library {
             lib.set_read_only_mode(self.prefs.read_only_mode);
+            lib.set_ocr_enabled(self.prefs.ai_models.ocr.enabled);
             #[cfg(not(test))]
             if !self.prefs.read_only_mode {
                 LiveLibrary::spawn_exif_backfill(lib);
             }
         }
+        self.spawn_ocr_backfill_if_allowed();
+    }
+
+    /// Starts background OCR backfill when the library is writable and automatic OCR is enabled.
+    pub fn spawn_ocr_backfill_if_allowed(&self) {
+        #[cfg(not(test))]
+        if !self.is_read_only()
+            && self.prefs.ai_models.ocr.enabled
+            && let Some(lib) = &self.live_library
+        {
+            lib.set_ocr_enabled(true);
+            let inbox = Arc::clone(&self.aux_inbox);
+            let waker = self.waker.clone();
+            LiveLibrary::spawn_ocr_backfill(lib, move |updated| {
+                let (item_id, text) = match updated {
+                    Some((id, text)) => (Some(id), Some(text)),
+                    None => (None, None),
+                };
+                inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(AuxDelivery::OcrUpdated {
+                        item_id,
+                        text,
+                        error: None,
+                    });
+                if let Some(waker) = &waker {
+                    waker();
+                }
+            });
+        }
+    }
+
+    /// Current OCR engine status and backfill progress for AI Settings.
+    pub fn ocr_backfill_status(&self) -> crate::library::OcrBackfillStatus {
+        if let Some(lib) = &self.live_library {
+            lib.ocr_status()
+        } else {
+            crate::library::OcrBackfillStatus {
+                enabled: self.prefs.ai_models.ocr.enabled,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Enables or disables automatic background OCR indexing and persists the preference.
+    pub fn set_ocr_enabled(&mut self, enabled: bool) {
+        self.prefs.ai_models.ocr.enabled = enabled;
+        self.save_prefs();
+        if let Some(lib) = &self.live_library {
+            lib.set_ocr_enabled(enabled);
+        }
+        if enabled {
+            self.spawn_ocr_backfill_if_allowed();
+        }
+    }
+
+    /// Pauses or resumes background OCR indexing while keeping the preference enabled.
+    pub fn toggle_ocr_paused(&mut self) {
+        let Some(lib) = &self.live_library else {
+            return;
+        };
+        let paused = !lib.ocr_status().paused;
+        lib.set_ocr_paused(paused);
+        if !paused {
+            self.spawn_ocr_backfill_if_allowed();
+        }
+    }
+
+    /// Forces a fresh on-device OCR extraction for `item_id` off the UI thread.
+    /// Honours Read-Only Mode (`reject_if_read_only`).
+    pub fn rerun_item_ocr(&mut self, item_id: ItemId) {
+        if self.reject_if_read_only("re-run OCR") {
+            return;
+        }
+        let Some(lib) = self.live_library.clone() else {
+            self.status_toast = Some("No library is open".to_string());
+            return;
+        };
+        if !lib.ocr_availability().is_available() {
+            self.status_toast = Some(
+                lib.ocr_availability()
+                    .setup_hint()
+                    .unwrap_or("Local OCR engine is not available")
+                    .to_string(),
+            );
+            return;
+        }
+        self.ocr_running_item = Some(item_id);
+        let Some(waker) = self.waker.clone() else {
+            // Headless tests run inline for determinism.
+            let outcome = lib.run_ocr_for_item_now(item_id, true);
+            self.ocr_running_item = None;
+            match outcome {
+                Ok(crate::library::ocr_backfill::OcrJobOutcome::Indexed { text, .. }) => {
+                    if self.selected_item == Some(item_id)
+                        && let Some(extra) = self.inspector_extra.as_mut()
+                    {
+                        extra.ocr_indexed = true;
+                        extra.ocr_text = (!text.trim().is_empty()).then_some(text);
+                    }
+                    self.status_toast = Some("OCR extraction updated".to_string());
+                }
+                Ok(_) => {
+                    self.status_toast = Some("OCR skipped for this item".to_string());
+                }
+                Err(e) => {
+                    self.status_toast = Some(format!("OCR failed: {e}"));
+                }
+            }
+            return;
+        };
+        let inbox = Arc::clone(&self.aux_inbox);
+        let _ = std::thread::Builder::new()
+            .name("suzaku-ocr-rerun".into())
+            .spawn(move || {
+                let (text, error) = match lib.run_ocr_for_item_now(item_id, true) {
+                    Ok(crate::library::ocr_backfill::OcrJobOutcome::Indexed { text, .. }) => {
+                        (Some(text), None)
+                    }
+                    Ok(crate::library::ocr_backfill::OcrJobOutcome::EngineUnavailable(msg)) => {
+                        (None, Some(msg))
+                    }
+                    Ok(crate::library::ocr_backfill::OcrJobOutcome::FailedTransient(msg)) => {
+                        (None, Some(format!("OCR failed: {msg}")))
+                    }
+                    Ok(crate::library::ocr_backfill::OcrJobOutcome::Skipped) => (None, None),
+                    Err(e) => (None, Some(format!("OCR failed: {e}"))),
+                };
+                inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(AuxDelivery::OcrUpdated {
+                        item_id: Some(item_id),
+                        text,
+                        error,
+                    });
+                waker();
+            });
     }
 
     /// Returns the full folder ancestry chain `(Option<FolderId>, name, item_count)` from

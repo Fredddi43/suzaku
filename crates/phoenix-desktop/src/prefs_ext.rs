@@ -426,6 +426,25 @@ impl Default for LocalModelPrefs {
     }
 }
 
+fn default_ocr_enabled() -> bool {
+    true
+}
+
+/// On-device image text (OCR) indexing preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrPrefs {
+    /// Run background native OS OCR on still images automatically.
+    #[serde(default = "default_ocr_enabled")]
+    pub enabled: bool,
+}
+
+impl Default for OcrPrefs {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiModelPrefs {
@@ -438,6 +457,8 @@ pub struct AiModelPrefs {
     /// The embeddings model.
     pub default_embeddings: Option<ModelRef>,
     pub local: LocalModelPrefs,
+    /// On-device OCR indexing settings.
+    pub ocr: OcrPrefs,
 }
 
 #[cfg(test)]

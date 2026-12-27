@@ -8,6 +8,7 @@ pub mod embeddings;
 pub mod llama_runtime;
 pub mod llm;
 pub mod local_models;
+pub mod ocr;
 pub mod planner;
 pub mod process_guard;
 pub mod providers;
