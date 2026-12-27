@@ -83,11 +83,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use phoenix_core::{EagleId, Folder, FolderId, ItemId, TagGroup, TagId};
+use phoenix_core::{EagleId, Folder, FolderId, ItemId, TagId};
 use phoenix_db::PhoenixDb;
 use phoenix_db::folders::upsert_folders_in_tx;
 use phoenix_db::items::adoption::write_adopted_chunk_in_tx;
-use phoenix_db::tags::TagRepository;
 use phoenix_eagle::parser::{EagleItemMetadata, parse_item_metadata_bytes, to_phoenix_item};
 use phoenix_eagle::root_meta::{
     FlattenedEagleRoot, flatten_root_metadata, read_root_with_digest, remember_root,
@@ -994,8 +993,8 @@ impl LiveLibrary {
     /// written plus the flattened root (its tag → group map seeds new tags). Unless `force`,
     /// an unchanged file (same size and mtime as the last pass that synced it) is not read.
     ///
-    /// The file is parsed and the stored folders are read on a private read-only connection;
-    /// only the resulting writes take the shared database lock.
+    /// The file is parsed and the stored folders and tag groups are read on a private read-only
+    /// connection; only the resulting writes take the shared database lock.
     fn sync_root_meta(
         &self,
         root: &Path,
@@ -1021,8 +1020,11 @@ impl LiveLibrary {
         let seen = read_seen_folders(&conn);
         let watermark = read_meta_i64(&conn, META_WATERMARK).unwrap_or(0);
         let stored = load_stored_folders(&conn)?;
+        let existing_tag_groups = tag_group_ids_by_name(&conn)?;
+        let grouped_tags = load_grouped_tags(&conn)?;
         drop(conn);
         let plan = plan_folders(&stored, &flat, seen.as_ref(), watermark);
+        let tag_group_plan = plan_tag_groups(&existing_tag_groups, &grouped_tags, &flat);
 
         if cancel.load(Ordering::Acquire) {
             return Ok(RootSync::default());
@@ -1038,7 +1040,7 @@ impl LiveLibrary {
         if cancel.load(Ordering::Acquire) {
             return Ok(RootSync::default());
         }
-        let mut written = sync_tag_groups(&mut db, &flat)?;
+        let mut written = apply_tag_group_plan(&mut db, tag_group_plan)?;
         written += apply_folder_plan(&mut db, plan, seen_changed.then_some(&now_seen))?;
         // After the folder rows: `folders` rules resolve against them. A failure here must
         // not undo the folder sync, so it is logged and the next re-read retries.
@@ -2318,52 +2320,154 @@ fn tag_group_ids_by_name(conn: &rusqlite::Connection) -> Result<HashMap<String, 
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
+fn load_grouped_tags(conn: &rusqlite::Connection) -> Result<HashSet<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM tags WHERE group_id IS NOT NULL")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
 // ── Root metadata writers ───────────────────────────────────────────────────────────────
 
-/// Inserts tag groups Eagle added and tags newly placed in a group. A group's colour is only
-/// filled when Suzaku has none, and a tag Suzaku already grouped keeps its group.
-fn sync_tag_groups(db: &mut PhoenixDb, flat: &FlattenedEagleRoot) -> Result<usize, String> {
-    let mut written = 0;
-    let existing = tag_group_ids_by_name(db.conn())?;
+struct NewTagGroup {
+    name: String,
+    color_hex: String,
+}
+
+#[derive(Clone, Copy)]
+enum PlannedGroupRef {
+    Existing(u32),
+    New(usize),
+}
+
+struct TagGroupSyncPlan {
+    new_groups: Vec<NewTagGroup>,
+    tag_assignments: Vec<(String, PlannedGroupRef)>,
+}
+
+impl TagGroupSyncPlan {
+    fn is_empty(&self) -> bool {
+        self.new_groups.is_empty() && self.tag_assignments.is_empty()
+    }
+}
+
+/// Plans new tag groups Eagle added and tags newly placed in a group, computed off-lock from a
+/// read-only snapshot. Existing Suzaku tag groups keep their colour and collapsed flag, and tags
+/// Suzaku already grouped keep their group.
+fn plan_tag_groups(
+    existing_groups: &HashMap<String, u32>,
+    grouped_tags: &HashSet<String>,
+    flat: &FlattenedEagleRoot,
+) -> TagGroupSyncPlan {
+    let mut new_groups: Vec<NewTagGroup> = Vec::new();
+    let mut new_group_idx: HashMap<&str, usize> = HashMap::new();
     for group in &flat.tag_groups {
-        if !existing.contains_key(&group.name) {
-            db.upsert_tag_group(&TagGroup {
-                collapsed_by_default: false,
-                ..group.clone()
-            })
-            .map_err(|e| e.to_string())?;
-            written += 1;
+        if !existing_groups.contains_key(&group.name)
+            && !new_group_idx.contains_key(group.name.as_str())
+        {
+            let idx = new_groups.len();
+            new_group_idx.insert(group.name.as_str(), idx);
+            new_groups.push(NewTagGroup {
+                name: group.name.clone(),
+                color_hex: group.color_hex.clone(),
+            });
         }
     }
-    let ids = tag_group_ids_by_name(db.conn())?;
-    let mut changes: Vec<(&str, u32)> = Vec::new();
+
+    let mut tag_assignments: Vec<(String, PlannedGroupRef)> = Vec::new();
     for (tag, flat_gid) in &flat.tag_to_group {
-        let Some(group_id) = f_group_name(Some(flat), *flat_gid).and_then(|n| ids.get(n)) else {
+        if grouped_tags.contains(tag) {
+            continue;
+        }
+        let Some(group_name) = f_group_name(Some(flat), *flat_gid) else {
             continue;
         };
-        let current: Option<Option<u32>> = db
-            .conn()
-            .prepare_cached("SELECT group_id FROM tags WHERE name = ?1")
-            .and_then(|mut s| s.query_row([tag], |r| r.get(0)).optional())
+        let target = if let Some(&id) = existing_groups.get(group_name) {
+            PlannedGroupRef::Existing(id)
+        } else if let Some(&idx) = new_group_idx.get(group_name) {
+            PlannedGroupRef::New(idx)
+        } else {
+            continue;
+        };
+        tag_assignments.push((tag.clone(), target));
+    }
+
+    TagGroupSyncPlan {
+        new_groups,
+        tag_assignments,
+    }
+}
+
+/// Applies a [`TagGroupSyncPlan`] in one `BEGIN IMMEDIATE` transaction with prepared statements.
+/// Performs zero SQLite work when the plan is empty.
+fn apply_tag_group_plan(db: &mut PhoenixDb, plan: TagGroupSyncPlan) -> Result<usize, String> {
+    if plan.is_empty() {
+        return Ok(0);
+    }
+
+    let tx = db
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let mut written = 0;
+
+    let mut new_group_ids: Vec<u32> = Vec::with_capacity(plan.new_groups.len());
+    if !plan.new_groups.is_empty() {
+        let mut insert_group = tx
+            .prepare(
+                "INSERT INTO tag_groups (name, color_hex, collapsed_by_default)
+                 VALUES (?1, ?2, 0)
+                 ON CONFLICT(name) DO NOTHING
+                 RETURNING id",
+            )
             .map_err(|e| e.to_string())?;
-        if matches!(current, None | Some(None)) {
-            changes.push((tag.as_str(), *group_id));
+        let mut select_group_id = tx
+            .prepare("SELECT id FROM tag_groups WHERE name = ?1")
+            .map_err(|e| e.to_string())?;
+
+        for group in &plan.new_groups {
+            let inserted_id: Option<u32> = insert_group
+                .query_row(params![group.name, group.color_hex], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let id = match inserted_id {
+                Some(id) => {
+                    written += 1;
+                    id
+                }
+                None => select_group_id
+                    .query_row([group.name.as_str()], |r| r.get(0))
+                    .map_err(|e| e.to_string())?,
+            };
+            new_group_ids.push(id);
         }
     }
-    if !changes.is_empty() {
-        let tx = db.conn_mut().transaction().map_err(|e| e.to_string())?;
-        for (tag, group_id) in &changes {
-            tx.execute(
+
+    if !plan.tag_assignments.is_empty() {
+        let mut upsert_tag = tx
+            .prepare(
                 "INSERT INTO tags (name, group_id) VALUES (?1, ?2)
                  ON CONFLICT(name) DO UPDATE SET group_id = excluded.group_id
                  WHERE tags.group_id IS NULL",
-                params![tag, group_id],
             )
             .map_err(|e| e.to_string())?;
+
+        for (tag, target) in &plan.tag_assignments {
+            let group_id = match *target {
+                PlannedGroupRef::Existing(id) => id,
+                PlannedGroupRef::New(idx) => new_group_ids[idx],
+            };
+            let changed = upsert_tag
+                .execute(params![tag, group_id])
+                .map_err(|e| e.to_string())?;
+            written += changed;
         }
-        tx.commit().map_err(|e| e.to_string())?;
-        written += changes.len();
     }
+
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(written)
 }
 
