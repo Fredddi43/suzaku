@@ -128,6 +128,38 @@ class HostedWorkflows(unittest.TestCase):
         self.assertIn("startsWith(github.ref, 'refs/tags/v') && secrets.LINUX_REPOSITORY_SIGNING_KEY", signing)
         self.assertIn("needs.linux-repositories.result == 'success'", after)
 
+    def test_windows_signing_uses_a_dedicated_tag_environment(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        before, signing = release.split("\n  sign-windows:\n")
+        signing, after = signing.split("\n  verify-windows:\n")
+        self.assertNotIn("SIGNPATH_API_TOKEN", before + after)
+        self.assertEqual(signing.count("secrets.SIGNPATH_API_TOKEN"), 2)
+        self.assertIn("environment: ${{ github.event_name == 'push' && 'windows-signing' || 'package-rehearsal' }}", signing)
+        self.assertEqual(
+            signing.count("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN"),
+            2,
+        )
+        self.assertIn("needs.sign-windows.result == 'success'", after)
+
+    def test_android_signing_uses_a_dedicated_tag_environment(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        before, signing = release.split("\n  sign-android:\n")
+        signing, after = signing.split("\n  assemble:\n")
+        self.assertIn("environment: ${{ github.event_name == 'push' && 'android-signing' || 'package-rehearsal' }}", signing)
+        for name in (
+            "ANDROID_KEYSTORE_BASE64",
+            "ANDROID_KEYSTORE_PASSWORD",
+            "ANDROID_KEY_ALIAS",
+            "ANDROID_KEY_PASSWORD",
+        ):
+            self.assertNotIn(name, before + after)
+            self.assertEqual(signing.count("secrets." + name), 1)
+            self.assertEqual(
+                signing.count("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets." + name),
+                1,
+            )
+        self.assertIn("needs.sign-android.result == 'success'", after)
+
     def test_macos_verification_is_main_only_and_cannot_publish(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
         before, rest = release.split("\n  package-macos:\n")
