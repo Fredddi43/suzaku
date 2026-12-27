@@ -4,7 +4,8 @@
 //! strict validation and crash-safe atomic JSON persistence under
 //! `<data_dir>/auto_filing_rules.json`.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -289,12 +290,544 @@ pub fn scan_requirements(rules: &[AutoFilingRule]) -> RulesScanRequirements {
     req
 }
 
+/// Tracks which normalized item metadata fields are referenced by at least one active rule in
+/// a [`CompiledRuleset`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InspectedFields {
+    pub ext: bool,
+    pub url_host: bool,
+    pub url: bool,
+    pub name_lower: bool,
+    pub name_glob: bool,
+    pub tags: bool,
+}
+
+/// Reusable per-scan scratch buffers for [`CompiledRuleset::evaluate_with_scratch`].
+///
+/// Allocating one `AutoFilingScratch` per library scan or import batch avoids reallocating
+/// Unicode glob character vectors and tag lookup/deduplication sets across items.
+#[derive(Debug, Clone, Default)]
+pub struct AutoFilingScratch {
+    glob_text_chars: Vec<char>,
+    existing_tags_lower: HashSet<String>,
+    planned_tag_ids: HashSet<u32>,
+}
+
+/// Pre-compiled, priority-sorted Smart Auto-Filing ruleset.
+///
+/// Compiling once per scan or import batch eliminates per-item rule sorting and per-condition
+/// pattern/string allocations, while per-item evaluation lazily normalizes only the item
+/// metadata fields actually read by active rules.
+#[derive(Debug, Clone)]
+pub struct CompiledRuleset {
+    rules: Vec<CompiledRule>,
+    inspected_fields: InspectedFields,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRule {
+    id: String,
+    match_mode: MatchMode,
+    conditions: Vec<CompiledCondition>,
+    actions: Vec<CompiledAction>,
+    stop_on_match: bool,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledCondition {
+    DomainContains(String),
+    UrlContains(String),
+    ExtensionIn(HashSet<String>),
+    MediaKind(MediaKind),
+    NameContains(String),
+    NameMatchesGlob(Vec<char>),
+    MinWidth(u32),
+    MaxWidth(u32),
+    MinHeight(u32),
+    MaxHeight(u32),
+    Orientation(Orientation),
+    HasTag(String),
+    MissingTag(String),
+    Never,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledTag {
+    display: String,
+    lower: String,
+    lower_id: u32,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledAction {
+    AddTags { tags: Vec<CompiledTag> },
+    AddToFolder { folder_id: String },
+    SetStar { star: u8, only_if_unrated: bool },
+    SetFavourite { favourite: bool },
+}
+
+impl CompiledRuleset {
+    /// Filters enabled rules with conditions, sorts them once by `(priority, original_index)`,
+    /// pre-normalizes condition patterns and action values, and records which item fields are
+    /// inspected by active rules.
+    pub fn compile(rules: &[AutoFilingRule]) -> Self {
+        let mut order: Vec<usize> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.enabled && !rule.conditions.is_empty())
+            .map(|(idx, _)| idx)
+            .collect();
+        order.sort_by_key(|&idx| (rules[idx].priority, idx));
+
+        let mut inspected_fields = InspectedFields::default();
+        let mut tag_id_map: HashMap<String, u32> = HashMap::new();
+        let mut compiled_rules = Vec::with_capacity(order.len());
+
+        for idx in order {
+            let rule = &rules[idx];
+            let mut conditions = Vec::with_capacity(rule.conditions.len());
+            for cond in &rule.conditions {
+                conditions.push(compile_condition(cond, &mut inspected_fields));
+            }
+
+            let mut actions = Vec::with_capacity(rule.actions.len());
+            for action in &rule.actions {
+                if let Some(compiled) =
+                    compile_action(action, &mut inspected_fields, &mut tag_id_map)
+                {
+                    actions.push(compiled);
+                }
+            }
+
+            compiled_rules.push(CompiledRule {
+                id: rule.id.clone(),
+                match_mode: rule.match_mode,
+                conditions,
+                actions,
+                stop_on_match: rule.stop_on_match,
+            });
+        }
+
+        Self {
+            rules: compiled_rules,
+            inspected_fields,
+        }
+    }
+
+    /// Returns `true` when the compiled ruleset has no active rules.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Returns the number of active compiled rules.
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Returns which normalized item metadata fields are referenced by active rules.
+    pub fn inspected_fields(&self) -> InspectedFields {
+        self.inspected_fields
+    }
+
+    /// Evaluates the compiled ruleset against a single item using fresh scratch buffers.
+    pub fn evaluate(&self, input: &ItemInput) -> FilingPlan {
+        if self.rules.is_empty() {
+            return FilingPlan::default();
+        }
+        let mut scratch = AutoFilingScratch::default();
+        self.evaluate_with_scratch(input, &mut scratch)
+    }
+
+    /// Evaluates the compiled ruleset against `input`, reusing `scratch` buffers across items.
+    pub fn evaluate_with_scratch(
+        &self,
+        input: &ItemInput,
+        scratch: &mut AutoFilingScratch,
+    ) -> FilingPlan {
+        if self.rules.is_empty() {
+            return FilingPlan::default();
+        }
+        if !scratch.planned_tag_ids.is_empty() {
+            scratch.planned_tag_ids.clear();
+        }
+
+        let mut cache = ItemEvalCache::new(input);
+        let mut plan = FilingPlan::default();
+        let mut star_claimed = false;
+        let mut favourite_claimed = false;
+
+        for rule in &self.rules {
+            let matched = match rule.match_mode {
+                MatchMode::All => rule
+                    .conditions
+                    .iter()
+                    .all(|cond| compiled_condition_matches(cond, &mut cache, scratch)),
+                MatchMode::Any => rule
+                    .conditions
+                    .iter()
+                    .any(|cond| compiled_condition_matches(cond, &mut cache, scratch)),
+            };
+            if !matched {
+                continue;
+            }
+            plan.matched_rule_ids.push(rule.id.clone());
+
+            for action in &rule.actions {
+                match action {
+                    CompiledAction::AddTags { tags } => {
+                        for tag in tags {
+                            if !cache.has_existing_tag(scratch, &tag.lower)
+                                && scratch.planned_tag_ids.insert(tag.lower_id)
+                            {
+                                plan.add_tags.push(tag.display.clone());
+                            }
+                        }
+                    }
+                    CompiledAction::AddToFolder { folder_id } => {
+                        if !plan
+                            .add_folders
+                            .iter()
+                            .any(|existing| existing == folder_id)
+                        {
+                            plan.add_folders.push(folder_id.clone());
+                        }
+                    }
+                    CompiledAction::SetStar {
+                        star,
+                        only_if_unrated,
+                    } => {
+                        if *only_if_unrated && input.rating > 0 {
+                            continue;
+                        }
+                        if !star_claimed {
+                            star_claimed = true;
+                            if input.rating != *star {
+                                plan.set_star = Some(*star);
+                            }
+                        }
+                    }
+                    CompiledAction::SetFavourite { favourite } => {
+                        if !favourite_claimed {
+                            favourite_claimed = true;
+                            if input.favourite != *favourite {
+                                plan.set_favourite = Some(*favourite);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if rule.stop_on_match {
+                break;
+            }
+        }
+
+        plan
+    }
+}
+
+fn compile_condition(cond: &RuleCondition, fields: &mut InspectedFields) -> CompiledCondition {
+    match cond {
+        RuleCondition::DomainContains(needle) => {
+            let needle = needle.trim().to_lowercase();
+            if needle.is_empty() {
+                CompiledCondition::Never
+            } else {
+                fields.url_host = true;
+                CompiledCondition::DomainContains(needle)
+            }
+        }
+        RuleCondition::UrlContains(needle) => {
+            let needle = needle.trim().to_lowercase();
+            if needle.is_empty() {
+                CompiledCondition::Never
+            } else {
+                fields.url = true;
+                CompiledCondition::UrlContains(needle)
+            }
+        }
+        RuleCondition::ExtensionIn(exts) => {
+            let mut set = HashSet::with_capacity(exts.len());
+            for candidate in exts {
+                let norm = normalize_ext(candidate);
+                if !norm.is_empty() {
+                    set.insert(norm);
+                }
+            }
+            if set.is_empty() {
+                CompiledCondition::Never
+            } else {
+                fields.ext = true;
+                CompiledCondition::ExtensionIn(set)
+            }
+        }
+        RuleCondition::MediaKind(kind) => CompiledCondition::MediaKind(*kind),
+        RuleCondition::NameContains(needle) => {
+            let needle = needle.trim().to_lowercase();
+            if needle.is_empty() {
+                CompiledCondition::Never
+            } else {
+                fields.name_lower = true;
+                CompiledCondition::NameContains(needle)
+            }
+        }
+        RuleCondition::NameMatchesGlob(pattern) => {
+            let pattern = pattern.trim();
+            if pattern.is_empty() {
+                CompiledCondition::Never
+            } else {
+                let mut compiled = Vec::with_capacity(pattern.len());
+                for ch in pattern.chars().flat_map(char::to_lowercase) {
+                    if ch == '*' && compiled.last() == Some(&'*') {
+                        continue;
+                    }
+                    compiled.push(ch);
+                }
+                fields.name_glob = true;
+                CompiledCondition::NameMatchesGlob(compiled)
+            }
+        }
+        RuleCondition::MinWidth(min) => CompiledCondition::MinWidth(*min),
+        RuleCondition::MaxWidth(max) => CompiledCondition::MaxWidth(*max),
+        RuleCondition::MinHeight(min) => CompiledCondition::MinHeight(*min),
+        RuleCondition::MaxHeight(max) => CompiledCondition::MaxHeight(*max),
+        RuleCondition::Orientation(expected) => CompiledCondition::Orientation(*expected),
+        RuleCondition::HasTag(tag) => {
+            let needle = tag.trim().to_lowercase();
+            if needle.is_empty() {
+                CompiledCondition::Never
+            } else {
+                fields.tags = true;
+                CompiledCondition::HasTag(needle)
+            }
+        }
+        RuleCondition::MissingTag(tag) => {
+            let needle = tag.trim().to_lowercase();
+            if needle.is_empty() {
+                CompiledCondition::Never
+            } else {
+                fields.tags = true;
+                CompiledCondition::MissingTag(needle)
+            }
+        }
+    }
+}
+
+fn compile_action(
+    action: &RuleAction,
+    fields: &mut InspectedFields,
+    tag_id_map: &mut HashMap<String, u32>,
+) -> Option<CompiledAction> {
+    match action {
+        RuleAction::AddTags { tags } => {
+            let mut compiled_tags = Vec::with_capacity(tags.len());
+            let mut seen_in_action = HashSet::new();
+            for raw_tag in tags {
+                let trimmed = raw_tag.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let lower = trimmed.to_lowercase();
+                let next_id = tag_id_map.len() as u32;
+                let lower_id = *tag_id_map.entry(lower.clone()).or_insert(next_id);
+                if seen_in_action.insert(lower_id) {
+                    compiled_tags.push(CompiledTag {
+                        display: trimmed.to_string(),
+                        lower,
+                        lower_id,
+                    });
+                }
+            }
+            if compiled_tags.is_empty() {
+                None
+            } else {
+                fields.tags = true;
+                Some(CompiledAction::AddTags {
+                    tags: compiled_tags,
+                })
+            }
+        }
+        RuleAction::AddToFolder { folder_id } => {
+            let fid = folder_id.trim();
+            if fid.is_empty() {
+                None
+            } else {
+                Some(CompiledAction::AddToFolder {
+                    folder_id: fid.to_string(),
+                })
+            }
+        }
+        RuleAction::SetStar {
+            star,
+            only_if_unrated,
+        } => {
+            if !(1..=MAX_RATING).contains(star) {
+                None
+            } else {
+                Some(CompiledAction::SetStar {
+                    star: *star,
+                    only_if_unrated: *only_if_unrated,
+                })
+            }
+        }
+        RuleAction::SetFavourite { favourite } => Some(CompiledAction::SetFavourite {
+            favourite: *favourite,
+        }),
+    }
+}
+
+fn to_lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_lowercase())
+    }
+}
+
+fn normalize_ext_cow(ext: &str) -> Cow<'_, str> {
+    let trimmed = ext.trim().trim_start_matches('.');
+    if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    }
+}
+
+struct ItemEvalCache<'a> {
+    input: &'a ItemInput,
+    norm_ext: Option<Cow<'a, str>>,
+    name_lower: Option<Cow<'a, str>>,
+    url_host_lower: Option<Option<Cow<'a, str>>>,
+    url_lower: Option<Option<Cow<'a, str>>>,
+    glob_chars_ready: bool,
+    existing_tags_ready: bool,
+}
+
+impl<'a> ItemEvalCache<'a> {
+    fn new(input: &'a ItemInput) -> Self {
+        Self {
+            input,
+            norm_ext: None,
+            name_lower: None,
+            url_host_lower: None,
+            url_lower: None,
+            glob_chars_ready: false,
+            existing_tags_ready: false,
+        }
+    }
+
+    fn norm_ext(&mut self) -> &str {
+        self.norm_ext
+            .get_or_insert_with(|| normalize_ext_cow(&self.input.ext))
+    }
+
+    fn name_lower(&mut self) -> &str {
+        self.name_lower
+            .get_or_insert_with(|| to_lowercase_cow(&self.input.name))
+    }
+
+    fn url_host_lower(&mut self) -> Option<&str> {
+        self.url_host_lower
+            .get_or_insert_with(|| {
+                self.input
+                    .url
+                    .as_deref()
+                    .and_then(extract_url_host)
+                    .map(to_lowercase_cow)
+            })
+            .as_deref()
+    }
+
+    fn url_lower(&mut self) -> Option<&str> {
+        self.url_lower
+            .get_or_insert_with(|| self.input.url.as_deref().map(to_lowercase_cow))
+            .as_deref()
+    }
+
+    fn glob_text_chars<'b>(&mut self, scratch: &'b mut AutoFilingScratch) -> &'b [char] {
+        if !self.glob_chars_ready {
+            scratch.glob_text_chars.clear();
+            scratch
+                .glob_text_chars
+                .extend(self.input.name.chars().flat_map(char::to_lowercase));
+            self.glob_chars_ready = true;
+        }
+        &scratch.glob_text_chars
+    }
+
+    fn has_existing_tag(&mut self, scratch: &mut AutoFilingScratch, needle_lower: &str) -> bool {
+        if self.input.tags.is_empty() {
+            return false;
+        }
+        if !self.existing_tags_ready {
+            scratch.existing_tags_lower.clear();
+            for tag in &self.input.tags {
+                let trimmed = tag.trim();
+                if !trimmed.is_empty() {
+                    scratch.existing_tags_lower.insert(trimmed.to_lowercase());
+                }
+            }
+            self.existing_tags_ready = true;
+        }
+        scratch.existing_tags_lower.contains(needle_lower)
+    }
+}
+
+fn compiled_condition_matches(
+    condition: &CompiledCondition,
+    cache: &mut ItemEvalCache<'_>,
+    scratch: &mut AutoFilingScratch,
+) -> bool {
+    match condition {
+        CompiledCondition::DomainContains(needle) => cache
+            .url_host_lower()
+            .is_some_and(|host| host.contains(needle.as_str())),
+        CompiledCondition::UrlContains(needle) => cache
+            .url_lower()
+            .is_some_and(|url| url.contains(needle.as_str())),
+        CompiledCondition::ExtensionIn(exts) => {
+            let norm_ext = cache.norm_ext();
+            !norm_ext.is_empty() && exts.contains(norm_ext)
+        }
+        CompiledCondition::MediaKind(kind) => cache.input.kind == *kind,
+        CompiledCondition::NameContains(needle) => cache.name_lower().contains(needle.as_str()),
+        CompiledCondition::NameMatchesGlob(pat) => {
+            let txt = cache.glob_text_chars(scratch);
+            glob_match_chars(pat, txt)
+        }
+        CompiledCondition::MinWidth(min) => cache.input.width > 0 && cache.input.width >= *min,
+        CompiledCondition::MaxWidth(max) => cache.input.width > 0 && cache.input.width <= *max,
+        CompiledCondition::MinHeight(min) => cache.input.height > 0 && cache.input.height >= *min,
+        CompiledCondition::MaxHeight(max) => cache.input.height > 0 && cache.input.height <= *max,
+        CompiledCondition::Orientation(expected) => {
+            if cache.input.width == 0 || cache.input.height == 0 {
+                return false;
+            }
+            let actual = if cache.input.width > cache.input.height {
+                Orientation::Landscape
+            } else if cache.input.height > cache.input.width {
+                Orientation::Portrait
+            } else {
+                Orientation::Square
+            };
+            actual == *expected
+        }
+        CompiledCondition::HasTag(needle) => cache.has_existing_tag(scratch, needle),
+        CompiledCondition::MissingTag(needle) => !cache.has_existing_tag(scratch, needle),
+        CompiledCondition::Never => false,
+    }
+}
+
 /// Evaluates `rules` deterministically against `input`, returning the merged [`FilingPlan`].
 ///
 /// - Disabled rules and rules with no conditions are skipped.
 /// - Rules run in ascending `priority` order (stable tie-breaking by input slice position).
 /// - For scalar fields (`set_star`, `set_favourite`), the highest-priority matching rule wins.
 /// - When a matching rule has `stop_on_match == true`, subsequent rules are not evaluated.
+///
+/// For multi-item scans or batch imports, prefer [`CompiledRuleset::compile`] together with
+/// [`CompiledRuleset::evaluate_with_scratch`] to avoid re-sorting rules and re-normalizing
+/// condition patterns on every item.
 pub fn evaluate_rules(rules: &[AutoFilingRule], input: &ItemInput) -> FilingPlan {
     let mut order: Vec<usize> = rules
         .iter()
@@ -302,23 +835,13 @@ pub fn evaluate_rules(rules: &[AutoFilingRule], input: &ItemInput) -> FilingPlan
         .filter(|(_, rule)| rule.enabled && !rule.conditions.is_empty())
         .map(|(idx, _)| idx)
         .collect();
+    if order.is_empty() {
+        return FilingPlan::default();
+    }
     order.sort_by_key(|&idx| (rules[idx].priority, idx));
 
-    let norm_ext = normalize_ext(&input.ext);
-    let url_host_lower = input
-        .url
-        .as_deref()
-        .and_then(extract_url_host)
-        .map(str::to_lowercase);
-    let url_lower = input.url.as_deref().map(str::to_lowercase);
-    let name_lower = input.name.to_lowercase();
-    let existing_tags_lower: HashSet<String> = input
-        .tags
-        .iter()
-        .map(|t| t.trim().to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-
+    let mut cache = ItemEvalCache::new(input);
+    let mut scratch = AutoFilingScratch::default();
     let mut plan = FilingPlan::default();
     let mut planned_tags_lower: HashSet<String> = HashSet::new();
     let mut star_claimed = false;
@@ -327,28 +850,14 @@ pub fn evaluate_rules(rules: &[AutoFilingRule], input: &ItemInput) -> FilingPlan
     for idx in order {
         let rule = &rules[idx];
         let matched = match rule.match_mode {
-            MatchMode::All => rule.conditions.iter().all(|cond| {
-                condition_matches(
-                    cond,
-                    input,
-                    &norm_ext,
-                    &name_lower,
-                    url_host_lower.as_deref(),
-                    url_lower.as_deref(),
-                    &existing_tags_lower,
-                )
-            }),
-            MatchMode::Any => rule.conditions.iter().any(|cond| {
-                condition_matches(
-                    cond,
-                    input,
-                    &norm_ext,
-                    &name_lower,
-                    url_host_lower.as_deref(),
-                    url_lower.as_deref(),
-                    &existing_tags_lower,
-                )
-            }),
+            MatchMode::All => rule
+                .conditions
+                .iter()
+                .all(|cond| raw_condition_matches(cond, &mut cache, &mut scratch)),
+            MatchMode::Any => rule
+                .conditions
+                .iter()
+                .any(|cond| raw_condition_matches(cond, &mut cache, &mut scratch)),
         };
         if !matched {
             continue;
@@ -364,7 +873,8 @@ pub fn evaluate_rules(rules: &[AutoFilingRule], input: &ItemInput) -> FilingPlan
                             continue;
                         }
                         let lower = tag.to_lowercase();
-                        if !existing_tags_lower.contains(&lower) && planned_tags_lower.insert(lower)
+                        if !cache.has_existing_tag(&mut scratch, &lower)
+                            && planned_tags_lower.insert(lower)
                         {
                             plan.add_tags.push(tag.to_string());
                         }
@@ -412,51 +922,59 @@ pub fn evaluate_rules(rules: &[AutoFilingRule], input: &ItemInput) -> FilingPlan
     plan
 }
 
-fn condition_matches(
+fn raw_condition_matches(
     condition: &RuleCondition,
-    input: &ItemInput,
-    norm_ext: &str,
-    name_lower: &str,
-    url_host_lower: Option<&str>,
-    url_lower: Option<&str>,
-    existing_tags_lower: &HashSet<String>,
+    cache: &mut ItemEvalCache<'_>,
+    scratch: &mut AutoFilingScratch,
 ) -> bool {
     match condition {
         RuleCondition::DomainContains(needle) => {
-            let needle = needle.trim().to_lowercase();
-            !needle.is_empty() && url_host_lower.is_some_and(|host| host.contains(&needle))
+            let needle = to_lowercase_cow(needle.trim());
+            !needle.is_empty()
+                && cache
+                    .url_host_lower()
+                    .is_some_and(|host| host.contains(needle.as_ref()))
         }
         RuleCondition::UrlContains(needle) => {
-            let needle = needle.trim().to_lowercase();
-            !needle.is_empty() && url_lower.is_some_and(|url| url.contains(&needle))
+            let needle = to_lowercase_cow(needle.trim());
+            !needle.is_empty()
+                && cache
+                    .url_lower()
+                    .is_some_and(|url| url.contains(needle.as_ref()))
         }
         RuleCondition::ExtensionIn(exts) => {
+            let norm_ext = cache.norm_ext();
             !norm_ext.is_empty()
                 && exts.iter().any(|candidate| {
-                    let norm = normalize_ext(candidate);
-                    !norm.is_empty() && norm == norm_ext
+                    let norm = normalize_ext_cow(candidate);
+                    !norm.is_empty() && norm.as_ref() == norm_ext
                 })
         }
-        RuleCondition::MediaKind(kind) => input.kind == *kind,
+        RuleCondition::MediaKind(kind) => cache.input.kind == *kind,
         RuleCondition::NameContains(needle) => {
-            let needle = needle.trim().to_lowercase();
-            !needle.is_empty() && name_lower.contains(&needle)
+            let needle = to_lowercase_cow(needle.trim());
+            !needle.is_empty() && cache.name_lower().contains(needle.as_ref())
         }
         RuleCondition::NameMatchesGlob(pattern) => {
             let pattern = pattern.trim();
-            !pattern.is_empty() && glob_match_ci(pattern, &input.name)
-        }
-        RuleCondition::MinWidth(min) => input.width > 0 && input.width >= *min,
-        RuleCondition::MaxWidth(max) => input.width > 0 && input.width <= *max,
-        RuleCondition::MinHeight(min) => input.height > 0 && input.height >= *min,
-        RuleCondition::MaxHeight(max) => input.height > 0 && input.height <= *max,
-        RuleCondition::Orientation(expected) => {
-            if input.width == 0 || input.height == 0 {
+            if pattern.is_empty() {
                 return false;
             }
-            let actual = if input.width > input.height {
+            let pat: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
+            let txt = cache.glob_text_chars(scratch);
+            glob_match_chars(&pat, txt)
+        }
+        RuleCondition::MinWidth(min) => cache.input.width > 0 && cache.input.width >= *min,
+        RuleCondition::MaxWidth(max) => cache.input.width > 0 && cache.input.width <= *max,
+        RuleCondition::MinHeight(min) => cache.input.height > 0 && cache.input.height >= *min,
+        RuleCondition::MaxHeight(max) => cache.input.height > 0 && cache.input.height <= *max,
+        RuleCondition::Orientation(expected) => {
+            if cache.input.width == 0 || cache.input.height == 0 {
+                return false;
+            }
+            let actual = if cache.input.width > cache.input.height {
                 Orientation::Landscape
-            } else if input.height > input.width {
+            } else if cache.input.height > cache.input.width {
                 Orientation::Portrait
             } else {
                 Orientation::Square
@@ -464,12 +982,12 @@ fn condition_matches(
             actual == *expected
         }
         RuleCondition::HasTag(tag) => {
-            let needle = tag.trim().to_lowercase();
-            !needle.is_empty() && existing_tags_lower.contains(&needle)
+            let needle = to_lowercase_cow(tag.trim());
+            !needle.is_empty() && cache.has_existing_tag(scratch, needle.as_ref())
         }
         RuleCondition::MissingTag(tag) => {
-            let needle = tag.trim().to_lowercase();
-            !needle.is_empty() && !existing_tags_lower.contains(&needle)
+            let needle = to_lowercase_cow(tag.trim());
+            !needle.is_empty() && !cache.has_existing_tag(scratch, needle.as_ref())
         }
     }
 }
@@ -508,7 +1026,10 @@ pub fn extract_url_host(raw: &str) -> Option<&str> {
 pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
     let pat: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
     let txt: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+    glob_match_chars(&pat, &txt)
+}
 
+fn glob_match_chars(pat: &[char], txt: &[char]) -> bool {
     let mut pi = 0usize;
     let mut ti = 0usize;
     let mut star_pi: Option<usize> = None;
@@ -1453,5 +1974,422 @@ mod tests {
             serde_json::from_str(r#"{"type":"media_kind","value":"AnimatedImage"}"#).unwrap();
         assert_eq!(snake, RuleCondition::MediaKind(MediaKind::AnimatedImage));
         assert_eq!(pascal, RuleCondition::MediaKind(MediaKind::AnimatedImage));
+    }
+
+    #[test]
+    fn compiled_ruleset_tracks_inspected_fields_accurately() {
+        // Disabled rules, empty-condition rules, and whitespace-only patterns must not mark fields.
+        let inactive = vec![
+            AutoFilingRule {
+                enabled: false,
+                ..rule(
+                    "disabled",
+                    0,
+                    MatchMode::All,
+                    vec![
+                        RuleCondition::DomainContains("pixiv.net".into()),
+                        RuleCondition::UrlContains("artworks".into()),
+                        RuleCondition::ExtensionIn(vec!["png".into()]),
+                        RuleCondition::NameContains("ref".into()),
+                        RuleCondition::NameMatchesGlob("*".into()),
+                        RuleCondition::HasTag("anime".into()),
+                    ],
+                    vec![RuleAction::AddTags {
+                        tags: vec!["tag".into()],
+                    }],
+                )
+            },
+            rule(
+                "no-conds",
+                0,
+                MatchMode::All,
+                vec![],
+                vec![RuleAction::AddTags {
+                    tags: vec!["tag".into()],
+                }],
+            ),
+            rule(
+                "blank-needles",
+                0,
+                MatchMode::All,
+                vec![
+                    RuleCondition::DomainContains("   ".into()),
+                    RuleCondition::UrlContains("".into()),
+                    RuleCondition::ExtensionIn(vec!["...".into(), "  ".into()]),
+                    RuleCondition::NameContains(" ".into()),
+                    RuleCondition::NameMatchesGlob("  ".into()),
+                    RuleCondition::HasTag(" ".into()),
+                    RuleCondition::MissingTag("".into()),
+                ],
+                vec![RuleAction::AddTags {
+                    tags: vec!["   ".into()],
+                }],
+            ),
+        ];
+        let compiled_inactive = CompiledRuleset::compile(&inactive);
+        assert_eq!(compiled_inactive.len(), 1);
+        assert_eq!(
+            compiled_inactive.inspected_fields(),
+            InspectedFields::default()
+        );
+
+        // Pure numeric/enum conditions + folder/star/favourite actions inspect zero string/tag fields.
+        let dim_only = vec![rule(
+            "dims",
+            0,
+            MatchMode::All,
+            vec![
+                RuleCondition::MediaKind(MediaKind::Image),
+                RuleCondition::MinWidth(100),
+                RuleCondition::MaxWidth(4000),
+                RuleCondition::MinHeight(100),
+                RuleCondition::MaxHeight(4000),
+                RuleCondition::Orientation(Orientation::Landscape),
+            ],
+            vec![
+                RuleAction::AddToFolder {
+                    folder_id: "FOLD1".into(),
+                },
+                RuleAction::SetStar {
+                    star: 4,
+                    only_if_unrated: true,
+                },
+                RuleAction::SetFavourite { favourite: true },
+            ],
+        )];
+        assert_eq!(
+            CompiledRuleset::compile(&dim_only).inspected_fields(),
+            InspectedFields::default()
+        );
+
+        // Each field-reading condition/action sets only its corresponding flag.
+        let ext_only = CompiledRuleset::compile(&[rule(
+            "e",
+            0,
+            MatchMode::All,
+            vec![RuleCondition::ExtensionIn(vec![".PNG".into()])],
+            vec![RuleAction::SetFavourite { favourite: true }],
+        )]);
+        assert_eq!(
+            ext_only.inspected_fields(),
+            InspectedFields {
+                ext: true,
+                ..InspectedFields::default()
+            }
+        );
+
+        let host_only = CompiledRuleset::compile(&[rule(
+            "h",
+            0,
+            MatchMode::All,
+            vec![RuleCondition::DomainContains("example.com".into())],
+            vec![RuleAction::SetFavourite { favourite: true }],
+        )]);
+        assert_eq!(
+            host_only.inspected_fields(),
+            InspectedFields {
+                url_host: true,
+                ..InspectedFields::default()
+            }
+        );
+
+        let url_only = CompiledRuleset::compile(&[rule(
+            "u",
+            0,
+            MatchMode::All,
+            vec![RuleCondition::UrlContains("/gallery/".into())],
+            vec![RuleAction::SetFavourite { favourite: true }],
+        )]);
+        assert_eq!(
+            url_only.inspected_fields(),
+            InspectedFields {
+                url: true,
+                ..InspectedFields::default()
+            }
+        );
+
+        let name_only = CompiledRuleset::compile(&[rule(
+            "n",
+            0,
+            MatchMode::All,
+            vec![RuleCondition::NameContains("sketch".into())],
+            vec![RuleAction::SetFavourite { favourite: true }],
+        )]);
+        assert_eq!(
+            name_only.inspected_fields(),
+            InspectedFields {
+                name_lower: true,
+                ..InspectedFields::default()
+            }
+        );
+
+        let glob_only = CompiledRuleset::compile(&[rule(
+            "g",
+            0,
+            MatchMode::All,
+            vec![RuleCondition::NameMatchesGlob("sketch_***_??".into())],
+            vec![RuleAction::SetFavourite { favourite: true }],
+        )]);
+        assert_eq!(
+            glob_only.inspected_fields(),
+            InspectedFields {
+                name_glob: true,
+                ..InspectedFields::default()
+            }
+        );
+
+        // AddTags alone must mark tags as inspected for existing-tag deduplication.
+        let add_tags_only = CompiledRuleset::compile(&[rule(
+            "t",
+            0,
+            MatchMode::All,
+            vec![RuleCondition::MediaKind(MediaKind::Image)],
+            vec![RuleAction::AddTags {
+                tags: vec!["auto".into()],
+            }],
+        )]);
+        assert_eq!(
+            add_tags_only.inspected_fields(),
+            InspectedFields {
+                tags: true,
+                ..InspectedFields::default()
+            }
+        );
+    }
+
+    #[test]
+    fn compiled_ruleset_matches_evaluate_rules_across_all_conditions_and_actions() {
+        let mut stop_rule = rule(
+            "stop-video",
+            5,
+            MatchMode::All,
+            vec![
+                RuleCondition::MediaKind(MediaKind::Video),
+                RuleCondition::ExtensionIn(vec![".MP4".into(), "webm".into()]),
+            ],
+            vec![
+                RuleAction::AddTags {
+                    tags: vec![" Video ".into(), "video".into()],
+                },
+                RuleAction::AddToFolder {
+                    folder_id: " FOLD_VID ".into(),
+                },
+                RuleAction::SetStar {
+                    star: 5,
+                    only_if_unrated: false,
+                },
+                RuleAction::SetFavourite { favourite: true },
+            ],
+        );
+        stop_rule.stop_on_match = true;
+
+        let rules = vec![
+            // Deliberately unsorted priorities with ties to verify stable tie-breaking.
+            rule(
+                "tie-second-in-priority-20",
+                20,
+                MatchMode::Any,
+                vec![
+                    RuleCondition::NameMatchesGlob("  イラスト_***_?? ".into()),
+                    RuleCondition::NameMatchesGlob("CHARACTER_***_FINAL".into()),
+                    RuleCondition::MissingTag("reviewed".into()),
+                ],
+                vec![
+                    RuleAction::AddTags {
+                        tags: vec!["Needs-Review".into(), "pixiv".into()],
+                    },
+                    RuleAction::AddToFolder {
+                        folder_id: "FOLD_REVIEW".into(),
+                    },
+                    RuleAction::SetStar {
+                        star: 2,
+                        only_if_unrated: false,
+                    },
+                    RuleAction::SetFavourite { favourite: false },
+                ],
+            ),
+            rule(
+                "tie-first-in-priority-10",
+                10,
+                MatchMode::All,
+                vec![
+                    RuleCondition::DomainContains(" PIXIV.NET ".into()),
+                    RuleCondition::UrlContains("/ARTWORKS/".into()),
+                    RuleCondition::ExtensionIn(vec!["..png".into(), "JPG".into()]),
+                    RuleCondition::MinWidth(800),
+                    RuleCondition::MaxWidth(4000),
+                    RuleCondition::MinHeight(600),
+                    RuleCondition::MaxHeight(4000),
+                    RuleCondition::Orientation(Orientation::Landscape),
+                ],
+                vec![
+                    RuleAction::AddTags {
+                        tags: vec!["Pixiv".into(), "  ".into(), "PIXIV".into()],
+                    },
+                    RuleAction::AddToFolder {
+                        folder_id: " FOLD_PIXIV ".into(),
+                    },
+                    RuleAction::AddToFolder {
+                        folder_id: "FOLD_PIXIV".into(),
+                    },
+                    RuleAction::SetStar {
+                        star: 4,
+                        only_if_unrated: true,
+                    },
+                    RuleAction::SetStar {
+                        star: 0, // invalid, ignored
+                        only_if_unrated: false,
+                    },
+                ],
+            ),
+            rule(
+                "tie-second-in-priority-10",
+                10,
+                MatchMode::All,
+                vec![
+                    RuleCondition::HasTag(" ANIME ".into()),
+                    RuleCondition::NameContains("ref_".into()),
+                ],
+                vec![
+                    RuleAction::AddTags {
+                        tags: vec!["Character".into(), "Anime".into()],
+                    },
+                    RuleAction::SetStar {
+                        star: 3,
+                        only_if_unrated: false,
+                    },
+                    RuleAction::SetFavourite { favourite: true },
+                ],
+            ),
+            rule(
+                "portrait-unicode",
+                15,
+                MatchMode::All,
+                vec![
+                    RuleCondition::Orientation(Orientation::Portrait),
+                    RuleCondition::NameContains("straße".into()),
+                ],
+                vec![RuleAction::AddTags {
+                    tags: vec!["deutsch".into()],
+                }],
+            ),
+            rule(
+                "square-animated",
+                15,
+                MatchMode::All,
+                vec![
+                    RuleCondition::MediaKind(MediaKind::AnimatedImage),
+                    RuleCondition::Orientation(Orientation::Square),
+                ],
+                vec![RuleAction::AddToFolder {
+                    folder_id: "FOLD_GIF".into(),
+                }],
+            ),
+            stop_rule,
+            AutoFilingRule {
+                enabled: false,
+                ..rule(
+                    "disabled-high",
+                    -100,
+                    MatchMode::All,
+                    vec![RuleCondition::MediaKind(MediaKind::Image)],
+                    vec![RuleAction::SetStar {
+                        star: 1,
+                        only_if_unrated: false,
+                    }],
+                )
+            },
+            rule(
+                "empty-conds",
+                -50,
+                MatchMode::All,
+                vec![],
+                vec![RuleAction::SetFavourite { favourite: true }],
+            ),
+            rule(
+                "blank-condition",
+                1,
+                MatchMode::All,
+                vec![RuleCondition::MissingTag("   ".into())],
+                vec![RuleAction::SetFavourite { favourite: true }],
+            ),
+        ];
+
+        let items = vec![
+            sample_item(),
+            // Rated item triggers only_if_unrated skip on priority 10 rule, letting next SetStar win.
+            ItemInput {
+                rating: 4,
+                favourite: true,
+                ..sample_item()
+            },
+            // Video triggers stop_on_match before lower-priority rules run.
+            ItemInput {
+                name: "Character_01_final".into(),
+                ext: "mp4".into(),
+                kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                url: None,
+                tags: vec![],
+                rating: 0,
+                favourite: false,
+            },
+            // Unicode name & portrait orientation, no URL.
+            ItemInput {
+                name: "STRASSE_Straße_01".into(),
+                ext: "png".into(),
+                kind: MediaKind::Image,
+                width: 800,
+                height: 1200,
+                url: Some("not-a-valid-url".into()),
+                tags: vec!["  reviewed ".into()],
+                rating: 0,
+                favourite: false,
+            },
+            // Japanese glob match + square animated image.
+            ItemInput {
+                name: "イラスト_concept_09".into(),
+                ext: ".gif".into(),
+                kind: MediaKind::AnimatedImage,
+                width: 512,
+                height: 512,
+                url: Some("http://[::1]:8080/test".into()),
+                tags: vec![],
+                rating: 2,
+                favourite: false,
+            },
+            // Unknown 0x0 dimensions, empty tags, uppercase ASCII.
+            ItemInput {
+                name: "PLAIN".into(),
+                ext: "".into(),
+                kind: MediaKind::Other,
+                width: 0,
+                height: 0,
+                url: None,
+                tags: vec!["REVIEWED".into()],
+                rating: 0,
+                favourite: false,
+            },
+        ];
+
+        let compiled = CompiledRuleset::compile(&rules);
+        let mut scratch = AutoFilingScratch::default();
+
+        // Forward pass with reused scratch
+        for item in &items {
+            let expected = evaluate_rules(&rules, item);
+            assert_eq!(compiled.evaluate(item), expected);
+            assert_eq!(compiled.evaluate_with_scratch(item, &mut scratch), expected);
+        }
+        // Reverse pass with the same scratch to ensure no stale state leaks across items
+        for item in items.iter().rev() {
+            let expected = evaluate_rules(&rules, item);
+            assert_eq!(compiled.evaluate_with_scratch(item, &mut scratch), expected);
+        }
+        assert!(
+            scratch.glob_text_chars.capacity() > 0,
+            "glob scratch buffer should be reused across items"
+        );
     }
 }
