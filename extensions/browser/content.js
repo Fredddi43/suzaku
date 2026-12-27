@@ -32,6 +32,7 @@
     theme: "system",
     language: "auto",
     dragMode: "popup",
+    altRightClickSave: true,
     askWhereToSave: false,
     downloadViaBrowser: false,
     screenshotFormat: "png",
@@ -929,6 +930,37 @@
     return null;
   }
 
+  function isSuzakuHostTarget(target) {
+    if (!hostEl || !target) return false;
+    return target === hostEl || (target instanceof Node && hostEl.contains(target));
+  }
+
+  function extractMediaAtPoint(x, y, fallbackTarget = null) {
+    const seen = new Set();
+    if (
+      typeof document.elementsFromPoint === "function" &&
+      Number.isFinite(x) &&
+      Number.isFinite(y)
+    ) {
+      let hitElements = [];
+      try {
+        hitElements = document.elementsFromPoint(x, y) || [];
+      } catch {
+        hitElements = [];
+      }
+      for (const el of hitElements) {
+        if (!el || seen.has(el) || isSuzakuHostTarget(el)) continue;
+        seen.add(el);
+        const item = extractMediaFromElement(el);
+        if (item) return item;
+      }
+    }
+    if (fallbackTarget && !seen.has(fallbackTarget) && !isSuzakuHostTarget(fallbackTarget)) {
+      return extractMediaFromElement(fallbackTarget);
+    }
+    return null;
+  }
+
   async function extractMediaFromDropEvent(event) {
     if (activeDragItem) {
       return activeDragItem;
@@ -1315,6 +1347,26 @@
     "drop",
     () => {
       osFileDragDepth = 0;
+    },
+    true,
+  );
+
+  // Alt+Right-Click quick save (pierces transparent overlays via elementsFromPoint)
+  document.addEventListener(
+    "contextmenu",
+    (e) => {
+      if (!currentSettings.altRightClickSave) return;
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (isSuzakuHostTarget(e.target)) return;
+      const targetEl = e.target instanceof Element ? e.target : e.target?.parentElement || null;
+      if (isEditable(targetEl)) return;
+
+      const item = extractMediaAtPoint(e.clientX, e.clientY, targetEl);
+      if (!item) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      void saveCollectedItem(item);
     },
     true,
   );

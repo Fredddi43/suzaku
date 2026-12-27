@@ -77,6 +77,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   theme: "system",
   language: "auto",
   dragMode: "popup",
+  altRightClickSave: true,
   askWhereToSave: false,
   downloadViaBrowser: false,
   screenshotFormat: "png",
@@ -160,6 +161,10 @@ export function normalizeSettings(raw) {
       ? input.language
       : DEFAULT_SETTINGS.language,
     dragMode: DRAG_MODES.includes(input.dragMode) ? input.dragMode : DEFAULT_SETTINGS.dragMode,
+    altRightClickSave:
+      typeof input.altRightClickSave === "boolean"
+        ? input.altRightClickSave
+        : DEFAULT_SETTINGS.altRightClickSave,
     askWhereToSave: Boolean(input.askWhereToSave),
     downloadViaBrowser: Boolean(input.downloadViaBrowser),
     screenshotFormat: SCREENSHOT_FORMATS.includes(input.screenshotFormat)
@@ -187,6 +192,7 @@ export function pickContentSettings(settings) {
     theme: normalized.theme,
     language: normalized.language,
     dragMode: normalized.dragMode,
+    altRightClickSave: normalized.altRightClickSave,
     askWhereToSave: normalized.askWhereToSave,
     downloadViaBrowser: normalized.downloadViaBrowser,
     screenshotFormat: normalized.screenshotFormat,
@@ -1003,6 +1009,7 @@ export function buildDebugReport({
     theme: normalized.theme,
     language: normalized.language,
     dragMode: normalized.dragMode,
+    altRightClickSave: normalized.altRightClickSave,
     askWhereToSave: normalized.askWhereToSave,
     downloadViaBrowser: normalized.downloadViaBrowser,
     screenshotFormat: normalized.screenshotFormat,

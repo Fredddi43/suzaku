@@ -79,6 +79,7 @@ const els = {
   formatBtns: Array.from(document.querySelectorAll("[data-format-choice]")),
   connModeBtns: Array.from(document.querySelectorAll("[data-conn-mode]")),
   prefLanguage: document.getElementById("pref-language"),
+  prefAltRightClick: document.getElementById("pref-alt-right-click"),
   prefAskWhere: document.getElementById("pref-ask-where"),
   prefDownloadBrowser: document.getElementById("pref-download-browser"),
   prefRetina: document.getElementById("pref-retina"),
@@ -785,6 +786,7 @@ async function init() {
   applyConnectionModeUI(state.settings.connectionMode);
 
   els.prefLanguage.value = state.settings.language;
+  els.prefAltRightClick.checked = state.settings.altRightClickSave;
   els.prefAskWhere.checked = state.settings.askWhereToSave;
   els.prefDownloadBrowser.checked = state.settings.downloadViaBrowser;
   els.prefRetina.checked = state.settings.retinaCapture;
@@ -880,6 +882,10 @@ async function init() {
       void updatePreference({ dragMode });
     });
   }
+
+  els.prefAltRightClick.addEventListener("change", () => {
+    void updatePreference({ altRightClickSave: els.prefAltRightClick.checked });
+  });
 
   els.prefAskWhere.addEventListener("change", () => {
     void updatePreference({ askWhereToSave: els.prefAskWhere.checked });

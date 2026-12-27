@@ -30,6 +30,9 @@ const STRINGS = {
     "prefs.language.auto": "Browser Language",
     "prefs.collect": "Collect Settings",
     "prefs.dragMode": "Drag Mode",
+    "prefs.altRightClickSave": "Alt+Right-Click quick save",
+    "prefs.altRightClickSaveDesc":
+      "Hold Alt (Option on macOS) and right-click any image or video to save it in one step.",
     "prefs.askWhereToSave": "Ask where to save when saving images",
     "prefs.askWhereToSaveDesc": "Categorize, tag, and rate images immediately upon saving.",
     "prefs.downloadViaBrowser": "Download through the browser",
@@ -134,6 +137,9 @@ const STRINGS = {
     "prefs.language.auto": "ブラウザの言語",
     "prefs.collect": "収集設定",
     "prefs.dragMode": "ドラッグモード",
+    "prefs.altRightClickSave": "Alt+右クリックでクイック保存",
+    "prefs.altRightClickSaveDesc":
+      "Alt（macOSではOption）を押しながら画像や動画を右クリックしてワンステップで保存します。",
     "prefs.askWhereToSave": "画像保存時に保存先を確認する",
     "prefs.askWhereToSaveDesc": "保存時にフォルダ分類・タグ・評価をその場で設定します。",
     "prefs.downloadViaBrowser": "ブラウザ経由でダウンロード",
@@ -238,6 +244,8 @@ const STRINGS = {
     "prefs.language.auto": "浏览器语言",
     "prefs.collect": "收藏设置",
     "prefs.dragMode": "拖拽模式",
+    "prefs.altRightClickSave": "Alt+右键快速收藏",
+    "prefs.altRightClickSaveDesc": "按住 Alt（macOS 为 Option）并右键点击图片或视频即可一步保存。",
     "prefs.askWhereToSave": "收藏图片时询问保存位置",
     "prefs.askWhereToSaveDesc": "保存时立即选择文件夹、标签与评分。",
     "prefs.downloadViaBrowser": "通过浏览器下载",
@@ -341,6 +349,9 @@ const STRINGS = {
     "prefs.language.auto": "Browsersprache",
     "prefs.collect": "Sammeln",
     "prefs.dragMode": "Drag-Modus",
+    "prefs.altRightClickSave": "Alt+Rechtsklick Schnellspeichern",
+    "prefs.altRightClickSaveDesc":
+      "Alt (Option unter macOS) gedrückt halten und auf ein Bild oder Video rechtsklicken, um es in einem Schritt zu speichern.",
     "prefs.askWhereToSave": "Beim Speichern von Bildern nach Speicherort fragen",
     "prefs.askWhereToSaveDesc": "Bilder direkt beim Speichern kategorisieren, taggen und bewerten.",
     "prefs.downloadViaBrowser": "Über den Browser herunterladen",
