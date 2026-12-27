@@ -103,6 +103,66 @@ test('only a published package can replace the all-platform fallback', () => {
   assert.match(detail.textContent, /Apple Silicon.*Notarized DMG/);
 });
 
+test('iPhone and iPadOS hero CTA routes to #ios-downloads with updated copy', () => {
+  const ipaUrl = repo + '/releases/download/v1.2.3/Suzaku-1.2.3.ipa';
+  for (const device of [
+    { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X)' },
+    { platform: 'MacIntel', maxTouchPoints: 5 },
+  ]) {
+    const label = { textContent: 'Download Suzaku' };
+    const version = { hidden: true, parentElement: {} };
+    const all = { hidden: true };
+    const primary = { href: '#downloads', querySelector: () => label };
+    const detail = { textContent: 'Choose a desktop or mobile version below.' };
+    const prepended = [];
+    const iosCard = { id: 'ios-downloads', parentElement: { prepend: (el) => prepended.push(el) } };
+    const file = { getAttribute: () => repo + '/releases' };
+    const doc = {
+      getElementById: (id) => ({
+        'hero-download': primary,
+        'download-detail': detail,
+        'ios-downloads': iosCard,
+      })[id] ?? null,
+      querySelector: (selector) => ({
+        '[data-release="ios"]': file,
+        '[data-release-version]': version,
+        '[data-all-downloads]': all,
+      })[selector] ?? null,
+    };
+
+    // Unpublished release keeps #hero-download on #downloads and hides [data-all-downloads]
+    initDownload(doc, device);
+    assert.deepEqual(prepended, [iosCard]);
+    assert.equal(primary.href, '#downloads');
+    assert.equal(label.textContent, 'Download Suzaku');
+    assert.ok(all.hidden);
+    assert.ok(version.hidden);
+
+    // Published IPA routes #hero-download to #ios-downloads instead of the raw .ipa URL
+    prepended.length = 0;
+    file.getAttribute = () => ipaUrl;
+    initDownload(doc, device);
+    assert.deepEqual(prepended, [iosCard]);
+    assert.equal(primary.href, '#ios-downloads');
+    assert.equal(label.textContent, 'Install on iPhone & iPad');
+    assert.equal(detail.textContent, 'iOS 16+ · App Store, Feather, SideStore, AltStore or IPA');
+    assert.equal(version.textContent, 'v1.2.3');
+    assert.equal(version.parentElement.href, repo + '/releases/tag/v1.2.3');
+    assert.ok(!version.hidden);
+    assert.ok(!all.hidden);
+
+    // Missing #ios-downloads card does not throw
+    const docWithoutCard = {
+      ...doc,
+      getElementById: (id) => ({
+        'hero-download': primary,
+        'download-detail': detail,
+      })[id] ?? null,
+    };
+    assert.doesNotThrow(() => initDownload(docWithoutCard, device));
+  }
+});
+
 test('the Edge install links open the same published Clipper listing', () => {
   const listing = 'https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid';
   assert.ok(html.includes('href="' + listing + '"'));

@@ -25,7 +25,7 @@ export function suggestedDownload({ platform = '', userAgent = '', maxTouchPoint
   const device = `${platform} ${userAgent}`;
   if (/CrOS|Windows Phone/i.test(device)) return null;
   if (/iPhone|iPad|iPod/i.test(device) || (/Mac/i.test(platform) && maxTouchPoints > 1)) {
-    return ['ios', 'iPhone & iPad', 'iOS 16+ · IPA for sideloading'];
+    return ['ios', 'iPhone & iPad', 'iOS 16+ · App Store, Feather, SideStore, AltStore or IPA'];
   }
   if (/Android/i.test(device)) {
     return ['android', 'Android', 'Android 8.0+ · ARM64 APK'];
@@ -51,7 +51,7 @@ export function initDownload(doc, device) {
   if (key === 'ios' || key === 'android') {
     // Keep keyboard navigation in the same order as the mobile download cards.
     const card = doc.getElementById(`${key}-downloads`);
-    card.parentElement.prepend(card);
+    card?.parentElement?.prepend(card);
   }
   // Reuse the exact link checked by the Pages build. Until it resolves to a
   // published package, the primary action stays on the platform chooser.
@@ -72,8 +72,9 @@ export function initDownload(doc, device) {
   version.textContent = release[1];
   version.hidden = false;
   version.parentElement.href = `https://github.com/Fredddi43/suzaku/releases/tag/${release[1]}`;
-  button.href = url;
-  button.querySelector('[data-download-label]').textContent = key === 'ios' ? 'Download IPA' : `Download for ${name}`;
+  button.href = key === 'ios' ? '#ios-downloads' : url;
+  button.querySelector('[data-download-label]').textContent = key === 'ios'
+    ? 'Install on iPhone & iPad' : `Download for ${name}`;
   const imageLabel = url.endsWith('-unnotarized.dmg') ? 'Unnotarized DMG' : 'Notarized DMG';
   doc.getElementById('download-detail').textContent = key === 'macos'
     ? requirements.replace('DMG', imageLabel) : requirements;
