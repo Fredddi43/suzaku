@@ -43,11 +43,12 @@ pub enum ScopeField {
     Tags,
     Url,
     Notes,
+    OcrText,
 }
 
 impl ScopeField {
     /// Every field, in menu order.
-    pub const ALL: [ScopeField; 7] = [
+    pub const ALL: [ScopeField; 8] = [
         ScopeField::Name,
         ScopeField::FolderName,
         ScopeField::FolderDescription,
@@ -55,6 +56,7 @@ impl ScopeField {
         ScopeField::Tags,
         ScopeField::Url,
         ScopeField::Notes,
+        ScopeField::OcrText,
     ];
 
     pub fn label(self) -> &'static str {
@@ -66,6 +68,7 @@ impl ScopeField {
             ScopeField::Tags => "Tags",
             ScopeField::Url => "URL",
             ScopeField::Notes => "Notes & annotation",
+            ScopeField::OcrText => "Image text (OCR)",
         }
     }
 
@@ -78,13 +81,13 @@ impl ScopeField {
             ScopeField::Tags => "tags",
             ScopeField::Url => "url",
             ScopeField::Notes => "notes",
+            ScopeField::OcrText => "ocr",
         }
     }
 }
 
-/// Which fields the free text of the search box is matched against. The default is exactly what
-/// search did before scopes existed (name, tags, URL and notes), so an untouched scope takes the
-/// old code path unchanged.
+/// Which fields the free text of the search box is matched against. The default includes
+/// metadata fields plus extracted image text (OCR).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SearchScope {
@@ -95,6 +98,7 @@ pub struct SearchScope {
     pub tags: bool,
     pub url: bool,
     pub notes: bool,
+    pub ocr_text: bool,
 }
 
 impl Default for SearchScope {
@@ -107,6 +111,7 @@ impl Default for SearchScope {
             tags: true,
             url: true,
             notes: true,
+            ocr_text: true,
         }
     }
 }
@@ -121,6 +126,7 @@ impl SearchScope {
             ScopeField::Tags => self.tags,
             ScopeField::Url => self.url,
             ScopeField::Notes => self.notes,
+            ScopeField::OcrText => self.ocr_text,
         }
     }
 
@@ -133,6 +139,7 @@ impl SearchScope {
             ScopeField::Tags => self.tags = on,
             ScopeField::Url => self.url = on,
             ScopeField::Notes => self.notes = on,
+            ScopeField::OcrText => self.ocr_text = on,
         }
     }
 
@@ -174,9 +181,15 @@ impl SearchScope {
         cols
     }
 
-    /// Whether any FTS-indexed field is checked (otherwise only folders / extensions can match).
-    pub fn uses_fts(&self) -> bool {
+    /// Whether any `items_fts` metadata column (`name`, `annotation`, `url`, `tags_text`) is checked.
+    pub fn uses_items_fts(&self) -> bool {
         self.name || self.notes || self.url || self.tags
+    }
+
+    /// Whether any FTS-indexed field (including sidecar `item_ocr_fts`) is checked (otherwise only
+    /// folders / extensions can match).
+    pub fn uses_fts(&self) -> bool {
+        self.uses_items_fts() || self.ocr_text
     }
 
     /// The FTS5 `MATCH` expression for `text` restricted to this scope's columns. With all four
@@ -1300,6 +1313,7 @@ mod tests {
             ScopeField::Name,
             ScopeField::Notes,
             ScopeField::Tags,
+            ScopeField::OcrText,
             ScopeField::FolderName,
         ] {
             scope.toggle(f);
@@ -1318,16 +1332,21 @@ mod tests {
             tags: false,
             url: false,
             notes: false,
+            ocr_text: false,
             folder_name: true,
             ..SearchScope::default()
         };
         assert!(!folders.uses_fts());
-        folders.set(ScopeField::Name, true);
+        assert!(!folders.uses_items_fts());
+        folders.set(ScopeField::OcrText, true);
         assert!(folders.uses_fts());
+        assert!(!folders.uses_items_fts());
+        folders.set(ScopeField::Name, true);
+        assert!(folders.uses_items_fts());
         assert_eq!(scope.summary().matches(',').count(), 0);
         assert_eq!(
             SearchScope::default().summary(),
-            "Name, Tags, URL, Notes & annotation"
+            "Name, Tags, URL, Notes & annotation, Image text (OCR)"
         );
         let all = SearchScope {
             folder_name: true,

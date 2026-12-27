@@ -329,6 +329,7 @@ pub fn import_config(json: &str) -> Result<ImportOutcome, String> {
             default_embeddings: None,
             // Where models live is this computer's business, not a shared config's.
             local: Default::default(),
+            ocr: Default::default(),
         },
         dropped_keys,
         dropped_providers,

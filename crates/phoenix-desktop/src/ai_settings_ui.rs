@@ -1237,6 +1237,92 @@ pub fn local_models_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El
     card_el
 }
 
+/// On-device native OS OCR indexing controls, progress indicator, and Linux setup hint.
+pub fn ocr_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
+    let status = state.ocr_backfill_status();
+    let progress_text = if !status.available {
+        format!("Engine: {}", status.engine_label)
+    } else if status.total_eligible == 0 {
+        format!("Engine: {} · No still images to index", status.engine_label)
+    } else {
+        let state_word = if !status.enabled {
+            "Disabled"
+        } else if status.paused {
+            "Paused"
+        } else if status.running {
+            "Indexing…"
+        } else if status.indexed >= status.total_eligible {
+            "Up to date"
+        } else {
+            "Idle"
+        };
+        format!(
+            "Engine: {} · {}/{} images indexed ({} with text) · {}",
+            status.engine_label,
+            status.indexed,
+            status.total_eligible,
+            status.with_text,
+            state_word
+        )
+    };
+
+    let mut card_el = card(theme)
+        .key("settings-ai-ocr")
+        .child(card_title("Image Text (OCR)", theme))
+        .child(note(
+            "Extracts visible text from screenshots and still images locally on this device so they appear in search. Image data never leaves your computer.",
+            theme.text_tertiary,
+        ))
+        .child(setting_row(
+            "Automatic OCR indexing",
+            "Index visible text in the background using the native OS OCR engine.",
+            crate::settings::toggle_switch(
+                "set-ai-ocr-enabled",
+                "Automatic OCR indexing",
+                status.enabled,
+                theme,
+                |s: &mut DesktopState| {
+                    let next = !s.prefs.ai_models.ocr.enabled;
+                    s.set_ocr_enabled(next);
+                },
+            ),
+            theme,
+        ))
+        .child(divider(theme))
+        .child(setting_row(
+            "Backfill progress",
+            &progress_text,
+            if status.enabled && status.available && !state.is_read_only() {
+                let (label, glyph) = if status.paused {
+                    ("Resume", &assets::PLAY_FILLED)
+                } else {
+                    ("Pause", &assets::PAUSE_FILLED)
+                };
+                small_button("set-ai-ocr-pause-resume", label, glyph, theme)
+                    .on_press(|s: &mut DesktopState| s.toggle_ocr_paused())
+            } else {
+                badge(
+                    if state.is_read_only() {
+                        "Read-only"
+                    } else if !status.available {
+                        "Unavailable"
+                    } else {
+                        "Off"
+                    },
+                    theme,
+                )
+            },
+            theme,
+        ));
+
+    if let Some(hint) = status.setup_hint {
+        card_el = card_el
+            .child(divider(theme))
+            .child(note(hint, theme.text_secondary).key("set-ai-ocr-setup-hint"));
+    }
+    card_el
+}
+
 fn custom_model_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
     let ui_state = &state.ai_ui;
     let file_name = |p: &std::path::Path| {

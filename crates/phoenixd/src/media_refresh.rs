@@ -154,6 +154,9 @@ pub(crate) fn refresh(state: &DaemonState, raw: &str, thumbnail: bool) -> Result
     if let Some(exif_row) = refreshed_exif {
         phoenix_db::exif::upsert_item_exif(&tx, &exif_row).map_err(storage)?;
     }
+    // The original file may have been edited or replaced on disk: drop any cached OCR text so
+    // background OCR re-indexes the updated image.
+    phoenix_db::ocr::delete_item_ocr(&tx, media.id).map_err(storage)?;
     tx.commit().map_err(sql_err("commit palette refresh"))?;
     state.index_item_rewritten(&db, &item, None, None);
     drop(db);

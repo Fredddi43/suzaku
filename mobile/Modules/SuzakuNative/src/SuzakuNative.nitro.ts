@@ -247,4 +247,22 @@ export declare class SuzakuNative extends HybridObject {
    * `{"screenReader":bool,"reduceTransparency":bool,"reduceMotion":bool}`. Pass nothing to stop.
    */
   observeAccess(callback?: (json: string) => void): void
+
+  // ---- Background camera-roll backup & charging gate ----
+
+  /**
+   * Checks or requests photo-library read access. Returns
+   * `"authorized" | "limited" | "denied" | "not_determined"`.
+   */
+  cameraBackupPermission(request: boolean): Promise<string>
+  /**
+   * Enumerates device photo/video albums as JSON array
+   * `[{"id","title","count"}]`.
+   */
+  cameraBackupAlbums(): Promise<string>
+  /** Synchronously revoke the previous destination before any new work can start. */
+  configureCameraBackup(configJson: string, bearerToken: string): boolean
+  /** Run the same scoped scanner used by the OS scheduler. */
+  runCameraBackup(scope: string): Promise<boolean>
+  cameraBackupStatus(scope: string): Promise<string>
 }

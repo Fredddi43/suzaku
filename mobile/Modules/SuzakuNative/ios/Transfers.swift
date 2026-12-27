@@ -13,6 +13,10 @@ final class TransferPolicy: @unchecked Sendable {
     let path = monitor.currentPath
     return wifiOnly && path.status == .satisfied && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
   }
+  var backupWifiAvailable: Bool {
+    let path = monitor.currentPath
+    return path.status == .satisfied && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
+  }
   private var wifi = false
   var wifiOnly: Bool {
     get { lock.withLock { wifi } }
@@ -24,6 +28,7 @@ final class TransferPolicy: @unchecked Sendable {
 public func prepareUploads() {
   LaunchProbe.start = ProcessInfo.processInfo.systemUptime
   BackgroundUploads.shared.attach()
+  CameraBackup.shared.registerBackgroundTasks()
 }
 
 @MainActor

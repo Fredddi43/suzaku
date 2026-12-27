@@ -2,4 +2,6 @@
 set -eu
 # Keep libxkbcommon and its X11 adapter together, including in extract-and-run mode.
 export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Prefer the bundled ffmpeg over host binaries.
+export PATH="$APPDIR/usr/bin${PATH:+:$PATH}"
 exec "$APPDIR/usr/bin/suzaku" "$@"

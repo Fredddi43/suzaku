@@ -1,3 +1,4 @@
+import { activateCameraBackup, forgetCameraBackup, stopCameraBackup, type BackupDestination } from "./cameraBackup.ts";
 import { tr, useT, type TranslationKey } from "../i18n/index.ts";
 import { setPluginSession } from "../plugins/index.ts";
 import { ExifInfoCache } from "./exifCache.ts";
@@ -166,6 +167,7 @@ export interface PhoenixState {
   readonly sortSpec: CollectionSort;
   readonly profiles: readonly DesktopProfileSummary[];
   readonly smartPresets: readonly SmartFolderPreset[];
+  readonly backupDestination: BackupDestination | null;
   readonly libraryFingerprintChanged: { readonly previous: string; readonly current: string } | null;
   readonly orientation: Orientation | null;
   readonly colorFamily: ColorFamily | null;
@@ -456,6 +458,7 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
   const [studioPrefs, setStudioPrefsState] = useState<StudioPreferences>(initial.studio);
   const [sortSpec, setSortSpecState] = useState<CollectionSort>(initial.sortSpec);
   const [profiles, setProfiles] = useState<DesktopProfileSummary[]>(() => loadProfiles());
+  const [backupDestination, setBackupDestination] = useState<BackupDestination | null>(null);
   const [libraryFingerprintChanged, setLibraryFingerprintChanged] = useState<{ readonly previous: string; readonly current: string } | null>(null);
   const [presetRevision, bumpPresets] = useState(0);
   const sequencesRef = useRef<SequenceRegistry | null>(null);
@@ -726,6 +729,8 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
 
   const clearSelection = useCallback(() => { setSelectedIds(ids => ids.length ? [] : ids); setSelectionMode(false); }, []);
   const reset = useCallback((demo: boolean, library: string | null = null) => {
+    if (!library) stopCameraBackup();
+    setBackupDestination(null);
     seq.current++;
     clearDirectoryRetry(active.current);
     clearDirectoryRetry(connecting.current);
@@ -855,6 +860,8 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       // Replaying the same unauthorized edits every 15s cannot repair a pairing.
       s.online = false;
       s.needsAccessCode = true;
+      stopCameraBackup();
+      setBackupDestination(null);
       setStatus("error");
       setMessage(describe(e));
       return;
@@ -1089,6 +1096,8 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
     setStats(snap.stats);
     const fpCheck = checkLibraryFingerprint(url, snap.stats.libraryFingerprint);
     if (fpCheck.changed && snap.stats.libraryFingerprint && fpCheck.previous) {
+      stopCameraBackup();
+      setBackupDestination(null);
       purgeCachedBoards(url);
       boardsRef.current = [];
       setBoards([]);
@@ -1098,7 +1107,12 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       if (snap.stats.lockGeneration && snap.stats.lockGeneration !== session.index.lockGeneration) {
         purgeCachedBoards(url);
       }
-      if (!options.isReconnectPoll) {
+      const activateBackup = () => {
+        if (seq.current !== generation || active.current !== session || session.needsAccessCode) return;
+        setBackupDestination(activateCameraBackup(url, session.client.token, snap.stats.backupLibraryId));
+      };
+      if (options.isReconnectPoll) activateBackup();
+      else {
         void saveProfile({
           serverUrl: url,
           label: storage.getString("desktop/name/" + url) || snap.stats.discoveryName || snap.stats.name || url.replace(/^https?:\/\//, ""),
@@ -1106,7 +1120,12 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
           libraryFingerprint: snap.stats.libraryFingerprint ?? null,
           bearerToken: session.client.token,
           activate: true,
-        }).then(() => { if (seq.current === generation) setProfiles(loadProfiles()); }).catch(() => {});
+        }).then(() => {
+          if (seq.current === generation) setProfiles(loadProfiles());
+          activateBackup();
+        }).catch(() => {
+          if (seq.current === generation) { stopCameraBackup(); setBackupDestination(null); }
+        });
       }
     }
     if (options.isReconnectPoll) {
@@ -1326,6 +1345,7 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       const saved = { ...initial.settings, bearerToken: token };
       if (!saved.demoMode) void connectWith(saved, true);
       else {
+        stopCameraBackup();
         setRestoringSaved(false);
         setSettings(current => ({ ...current, bearerToken: token }));
       }
@@ -2282,12 +2302,20 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         const list = loadProfiles();
         const target = list.find((p) => p.id === profileId);
         if (!target) throw localizedError("error.profile_not_found");
+        if (active.current?.client.baseUrl !== target.serverUrl) {
+          stopCameraBackup();
+          setBackupDestination(null);
+        }
         const token = await loadProfileToken(profileId);
         await connectWith({ serverUrl: target.serverUrl, bearerToken: token, demoMode: false });
         setProfiles(loadProfiles());
       },
       removeProfile: async (profileId) => {
         const removed = loadProfiles().find((p) => p.id === profileId);
+        if (removed) {
+          forgetCameraBackup(removed.serverUrl);
+          if (active.current?.client.baseUrl === removed.serverUrl) setBackupDestination(null);
+        }
         const next = await removeStoredProfile(profileId);
         if (removed?.serverUrl) purgeCachedBoards(removed.serverUrl);
         setProfiles(next);
@@ -2305,6 +2333,8 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
           bearerToken: s.client.token,
           activate: true,
         });
+        if (active.current !== s || s.needsAccessCode) return;
+        setBackupDestination(activateCameraBackup(s.client.baseUrl, s.client.token, liveStats.backupLibraryId));
         setProfiles(loadProfiles());
         setLibraryFingerprintChanged(null);
         void refresh(s);
@@ -3204,6 +3234,7 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       sortSpec,
       profiles,
       smartPresets,
+      backupDestination,
       libraryFingerprintChanged,
       filter,
       sort,
@@ -3261,6 +3292,7 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       sortSpec,
       profiles,
       smartPresets,
+      backupDestination,
       libraryFingerprintChanged,
       filter,
       sort,

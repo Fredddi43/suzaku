@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import zipfile
 
 
 WRAPPER = Path(__file__).with_name("ci_sandbox.sh").resolve()
@@ -189,6 +190,138 @@ cp '{fixture_tar}' "$out"
             self.assertTrue(dir_at_bin.is_file() and not dir_at_bin.is_symlink())
             self.assertEqual(dir_at_bin.read_bytes(), fixture_bin.read_bytes())
             self.assertEqual(sentinel.read_text(), "intact")
+
+    def test_ensure_nextest_supports_windows_zip_and_portable_sha256(self):
+        script = REPO_ROOT / "scripts/ci_ensure_nextest.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fixture_src = home / "fixture-src"
+            fixture_src.mkdir()
+            fixture_bin = fixture_src / "cargo-nextest.exe"
+            fixture_bin.write_bytes(b"MZ\x90\x00\x03\x00\r\nverified-windows-nextest\r\n")
+            fixture_bin.chmod(0o755)
+            fixture_zip = home / "fixture-nextest.zip"
+            with zipfile.ZipFile(fixture_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.write(fixture_bin, arcname="cargo-nextest.exe")
+            bin_sha = hashlib.sha256(fixture_bin.read_bytes()).hexdigest()
+            zip_sha = hashlib.sha256(fixture_zip.read_bytes()).hexdigest()
+
+            patched_script = home / "ci_ensure_nextest_win.sh"
+            patched_src = re.sub(
+                r"(?m)^(\s*tar_sha256)=[0-9a-f]{64}$",
+                rf"\1={zip_sha}",
+                script.read_text(),
+            )
+            patched_src = re.sub(
+                r"(?m)^(\s*bin_sha256)=[0-9a-f]{64}$",
+                rf"\1={bin_sha}",
+                patched_src,
+            )
+            patched_script.write_text(patched_src)
+            patched_script.chmod(0o755)
+
+            stub_bin = home / "stub-bin"
+            stub_bin.mkdir()
+            uname_stub = stub_bin / "uname"
+            uname_stub.write_text(
+                """#!/bin/sh
+case "${1:-}" in
+  -s) echo MINGW64_NT-10.0-20348 ;;
+  -m) echo x86_64 ;;
+  -sm) echo "MINGW64_NT-10.0-20348 x86_64" ;;
+  *) echo MINGW64_NT-10.0-20348 ;;
+esac
+"""
+            )
+            uname_stub.chmod(0o755)
+
+            curl_log = home / "curl.log"
+            curl_stub = stub_bin / "curl"
+            curl_stub.write_text(
+                f"""#!/bin/sh
+set -eu
+echo "$@" >> '{curl_log}'
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+cp '{fixture_zip}' "$out"
+"""
+            )
+            curl_stub.chmod(0o755)
+
+            win_home = home / "win-home"
+            win_home.mkdir()
+            expected_dir = win_home / ".cache/phoenix-ci-pr/tools/nextest-0.9.154"
+            expected_bin = expected_dir / "cargo-nextest.exe"
+            path_env = f"{stub_bin}:/usr/bin:/bin"
+
+            res = subprocess.run(
+                ["bash", str(patched_script)],
+                env={"HOME": str(win_home), "PATH": path_env, "CI_TRUST": "pr"},
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(res.stdout.strip(), str(expected_dir))
+            self.assertTrue(expected_bin.is_file() and not expected_bin.is_symlink())
+            self.assertEqual(expected_bin.read_bytes(), fixture_bin.read_bytes())
+            logged = curl_log.read_text()
+            self.assertIn("cargo-nextest-0.9.154-x86_64-pc-windows-msvc.zip", logged)
+            self.assertRegex(
+                logged,
+                r"-o\s+" + re.escape(str(expected_dir)) + r"/\.install\.[^/\s]+/nextest\.zip",
+            )
+
+            # Second invocation hits the verified cache without calling curl.
+            curl_log.unlink()
+            res = subprocess.run(
+                ["bash", str(patched_script)],
+                env={"HOME": str(win_home), "PATH": path_env, "CI_TRUST": "pr"},
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(res.stdout.strip(), str(expected_dir))
+            self.assertFalse(curl_log.exists(), "verified cache hit must not invoke curl")
+
+            # Fallback to shasum when sha256sum is unavailable on PATH.
+            shasum_path = shutil.which("shasum")
+            bash_path = shutil.which("bash")
+            if shasum_path and bash_path:
+                no_sha256sum_bin = home / "no-sha256sum-bin"
+                no_sha256sum_bin.mkdir()
+                for tool in ("uname", "curl"):
+                    (no_sha256sum_bin / tool).symlink_to(stub_bin / tool)
+                for tool in ("cp", "dirname", "mkdir", "mktemp", "rm", "python3", "chmod", "mv", "shasum"):
+                    resolved = shutil.which(tool)
+                    if resolved:
+                        (no_sha256sum_bin / tool).symlink_to(resolved)
+                fallback_home = home / "fallback-home"
+                fallback_home.mkdir()
+                res = subprocess.run(
+                    [bash_path, str(patched_script)],
+                    env={
+                        "HOME": str(fallback_home),
+                        "PATH": str(no_sha256sum_bin),
+                        "CI_TRUST": "pr",
+                    },
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                fallback_bin = (
+                    fallback_home / ".cache/phoenix-ci-pr/tools/nextest-0.9.154/cargo-nextest.exe"
+                )
+                self.assertEqual(fallback_bin.read_bytes(), fixture_bin.read_bytes())
 
 
 @unittest.skipUnless(shutil.which("bwrap") or REQUIRE_SANDBOX, "requires Linux with bubblewrap")

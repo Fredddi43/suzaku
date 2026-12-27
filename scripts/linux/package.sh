@@ -22,11 +22,26 @@ esac
 mkdir -p "$dist" target
 work=$(mktemp -d -p "$PWD/target" linux-packaging.XXXXXX)
 trap 'rm -rf -- "$work"' EXIT
+fetch() {
+  curl --proto '=https' -fsSL --retry 3 "$1" -o "$2"
+  echo "$3  $2" | sha256sum --check --strict
+}
+
+# Both architectures use the same sources, publish one copy with the release.
+tools=target/media-tools
+if [[ "$arch" == x86_64 ]]; then
+  install -m644 "$tools/suzaku-ffmpeg-source.tar.gz" "$dist/"
+fi
+
 id=jp.lipphardt.suzaku
 folder="suzaku-linux-$arch"
 mkdir "$work/$folder"
 install -m755 "$programs"/{suzaku,suzaku-cli,suzakud} "$work/$folder/"
 install -m644 README.md LICENSE "$work/$folder/"
+for tool in ffmpeg ffprobe; do
+  install -m755 "$tools/$tool" "$work/$folder/suzaku-$tool"
+done
+install -m644 "$tools/ffmpeg.LICENSE" "$work/$folder/suzaku-ffmpeg.LICENSE"
 tar -C "$work" -czf "$dist/$folder.tar.gz" "$folder"
 cli="suzaku-cli-linux-$arch"
 mkdir "$work/$cli"
@@ -57,8 +72,8 @@ Priority: optional
 Maintainer: Friedemann Lipphardt <friedemann.lipphardt@gmail.com>
 Homepage: https://fredddi43.github.io/suzaku/
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
-Depends: libc6 (>= 2.35), libgcc-s1, libfontconfig1, libxkbcommon-x11-0, libwayland-client0, libx11-6, libxrandr2, libxi6, libxcursor1, libvulkan1
-Recommends: mesa-vulkan-drivers, ffmpeg, xdg-utils
+Depends: libc6 (>= 2.35), libgcc-s1, libfontconfig1, libxkbcommon-x11-0, libwayland-client0, libx11-6, libxrandr2, libxi6, libxcursor1, libvulkan1, ffmpeg
+Recommends: mesa-vulkan-drivers, xdg-utils
 Description: Local media organizer and viewer
  Organize large libraries of photos, illustrations and video on your own drives.
  Includes the desktop app, local server and command-line tools.
@@ -67,12 +82,9 @@ deb="$dist/suzaku-linux-$deb_arch.deb"
 dpkg-deb --root-owner-group -Zxz -z3 --build "$root" "$deb"
 test "$(dpkg-deb --field "$deb" Version)" = "$version"
 test "$(dpkg-deb --field "$deb" Architecture)" = "$deb_arch"
+grep -qw ffmpeg <<< "$(dpkg-deb --field "$deb" Depends)"
 
 # Pin both the packager and the runtime embedded in the resulting executable.
-fetch() {
-  curl --proto '=https' -fsSL --retry 3 "$1" -o "$2"
-  echo "$3  $2" | sha256sum --check --strict
-}
 fetch "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$arch.AppImage" \
   "$work/appimagetool" "$tool_sha"
 fetch "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$arch" \
@@ -82,8 +94,10 @@ app="$work/Suzaku.AppDir"
 mkdir -p "$app" "$root/usr/lib"
 mv "$root/usr" "$app/"
 install -m755 scripts/linux/AppRun "$app/"
+install -m755 "$tools"/{ffmpeg,ffprobe} "$app/usr/bin/"
 install -m644 "$libraries"/*.so.* "$app/usr/lib/"
 install -m644 "$libraries"/*.copyright scripts/linux/appimage-runtime.LICENSE "$app/usr/share/doc/suzaku/"
+install -m644 "$tools/ffmpeg.LICENSE" "$app/usr/share/doc/suzaku/ffmpeg.LICENSE"
 ln -s "usr/share/applications/$id.desktop" "$app/$id.desktop"
 ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "$app/$id.png"
 ln -s "$id.png" "$app/.DirIcon"
@@ -96,6 +110,11 @@ test -x "$work/squashfs-root/AppRun"
 for program in suzaku suzakud suzaku-cli; do
   cmp "$work/squashfs-root/usr/bin/$program" "$programs/$program"
 done
+for tool in ffmpeg ffprobe; do
+  cmp "$work/squashfs-root/usr/bin/$tool" "$tools/$tool"
+  "$work/squashfs-root/usr/bin/$tool" -version >/dev/null
+done
+cmp "$work/squashfs-root/usr/share/doc/suzaku/ffmpeg.LICENSE" "$tools/ffmpeg.LICENSE"
 for library in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
   cmp "$work/squashfs-root/usr/lib/$library" "$libraries/$library"
 done

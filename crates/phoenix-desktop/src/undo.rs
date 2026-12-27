@@ -237,6 +237,12 @@ pub enum Edit {
     /// Sets the filter of the Smart Folder with the snapshot's id to the snapshot's filter. The
     /// current name is kept (renames are not undo steps); a no-op when the id is gone.
     SmartFolderFilter(SmartFolderSnapshot),
+    /// Replaces the placed items of the moodboard with `board_id` with `items`.
+    /// A no-op when that moodboard no longer exists.
+    BoardItems {
+        board_id: String,
+        items: BoardItemsSnapshot,
+    },
     /// Several edits executed in order (e.g. a move = add to the target + remove from the source).
     Many(Vec<Edit>),
 }
@@ -295,6 +301,37 @@ impl<'de> Deserialize<'de> for SmartFolderSnapshot {
         SmartFolderPreset::from_json(&value)
             .map(Self::new)
             .ok_or_else(|| serde::de::Error::custom("invalid Smart Folder snapshot"))
+    }
+}
+
+/// Snapshot of a moodboard's placed items for single-step Undo/Redo. Compared by its persisted
+/// JSON representation so [`Edit`] implements `Eq` despite `f32` item geometry.
+#[derive(Debug, Clone)]
+pub struct BoardItemsSnapshot(pub Vec<phoenix_core::board::BoardItem>);
+
+impl BoardItemsSnapshot {
+    pub fn new(items: Vec<phoenix_core::board::BoardItem>) -> Self {
+        Self(items)
+    }
+}
+
+impl PartialEq for BoardItemsSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_value(&self.0).ok() == serde_json::to_value(&other.0).ok()
+    }
+}
+
+impl Eq for BoardItemsSnapshot {}
+
+impl Serialize for BoardItemsSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BoardItemsSnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<phoenix_core::board::BoardItem>::deserialize(deserializer).map(Self)
     }
 }
 
@@ -741,5 +778,30 @@ mod tests {
             err.to_string().contains("exceeds size limit"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn board_items_snapshot_round_trips_through_serde_and_equality() {
+        let item = phoenix_core::board::BoardItem {
+            id: "bi-1".into(),
+            item_id: "EAGLE001".into(),
+            x: 12.5,
+            y: -40.0,
+            width: 320.0,
+            height: 240.0,
+            z_index: 2,
+            flip_h: true,
+            grayscale: false,
+            rotation_deg: 90.0,
+            opacity: 1.0,
+            note: Some("pose".into()),
+        };
+        let edit = Edit::BoardItems {
+            board_id: "board-1".into(),
+            items: BoardItemsSnapshot::new(vec![item]),
+        };
+        let json = serde_json::to_string(&edit).expect("serialize BoardItems");
+        let back: Edit = serde_json::from_str(&json).expect("deserialize BoardItems");
+        assert_eq!(back, edit);
     }
 }

@@ -220,67 +220,67 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Suzaku importiert die von dir ausgewählten Fotos und Videos in die Mediathek auf deinem Computer."
+            "value" : "Suzaku importiert ausgewählte Fotos und Videos auf deinen Computer. Wenn du das automatische Backup aktivierst, werden auch neue Dateien in den gewählten Alben übertragen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Suzaku imports the photos and videos you pick into the library on your computer."
+            "value" : "Suzaku imports photos and videos to your computer. If you enable automatic backup, Suzaku also uploads new photos and videos from the albums you select."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Suzaku importa las fotos y los vídeos que elijas a la biblioteca de tu ordenador."
+            "value" : "Suzaku importa fotos y vídeos a tu ordenador. Si activas la copia de seguridad automática, también subirá las fotos y vídeos nuevos de los álbumes que elijas."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Suzaku importe les photos et vidéos que vous choisissez dans la bibliothèque de votre ordinateur."
+            "value" : "Suzaku importe des photos et vidéos sur votre ordinateur. Si vous activez la sauvegarde automatique, les nouvelles photos et vidéos des albums choisis seront aussi transférées."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Suzaku importa le foto e i video che scegli nella libreria sul tuo computer."
+            "value" : "Suzaku importa foto e video sul computer. Se attivi il backup automatico, carica anche le nuove foto e i nuovi video degli album che scegli."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "選択した写真や動画をコンピュータのライブラリに読み込みます。"
+            "value" : "写真や動画をコンピュータに読み込みます。自動バックアップを有効にすると、選択したアルバムの新しい写真や動画もアップロードします。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "선택한 사진과 동영상을 컴퓨터의 라이브러리로 가져옵니다."
+            "value" : "사진과 동영상을 컴퓨터로 가져옵니다. 자동 백업을 켜면 선택한 앨범의 새 사진과 동영상도 업로드합니다."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "O Suzaku importa as fotos e os vídeos que você escolher para a biblioteca no seu computador."
+            "value" : "O Suzaku importa fotos e vídeos para seu computador. Se você ativar o backup automático, também enviará novas fotos e vídeos dos álbuns selecionados."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Suzaku импортирует выбранные вами фото и видео в библиотеку на вашем компьютере."
+            "value" : "Suzaku импортирует фото и видео на компьютер. Если включить автоматическое резервное копирование, новые фото и видео из выбранных альбомов тоже будут загружаться."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Suzaku 会将你选取的照片和视频导入电脑上的资源库。"
+            "value" : "Suzaku 会将照片和视频导入电脑。启用自动备份后，还会上传所选相簿中的新照片和视频。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Suzaku 會將你選取的照片和影片匯入電腦上的資料庫。"
+            "value" : "Suzaku 會將照片和影片匯入電腦。啟用自動備份後，還會上傳所選相簿中的新照片和影片。"
           }
         }
       }

@@ -17,6 +17,11 @@ const BINARIES: [&str; 3] = ["suzakud.exe", "suzaku-cli.exe", "suzaku.exe"];
 #[cfg(not(windows))]
 const BINARIES: [&str; 3] = ["suzakud", "suzaku-cli", "suzaku"];
 
+#[cfg(target_os = "linux")]
+const MEDIA_FILES: &[&str] = &["suzaku-ffmpeg", "suzaku-ffprobe", "suzaku-ffmpeg.LICENSE"];
+#[cfg(not(target_os = "linux"))]
+const MEDIA_FILES: &[&str] = &[];
+
 const MSI: &str = "suzaku-windows-x86_64.msi";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -150,6 +155,21 @@ impl Pending {
 
     pub fn path(&self) -> PathBuf {
         self.folder.path().join(&self.name)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_ready(version: &str) -> Self {
+        let folder = tempfile::tempdir().expect("tempdir for test update");
+        Self {
+            version: version.to_owned(),
+            name: "test-update.bin".to_owned(),
+            package: Package {
+                size: 4,
+                sha256: "a".repeat(64),
+            },
+            target: Target::Portable(folder.path().to_path_buf()),
+            folder,
+        }
     }
 
     pub fn install(self) -> Result<(), &'static str> {
@@ -335,7 +355,12 @@ fn stage_file(input: impl Read, path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        out.set_permissions(fs::Permissions::from_mode(0o755))?;
+        let mode = if path.extension().is_some_and(|ext| ext == "LICENSE") {
+            0o644
+        } else {
+            0o755
+        };
+        out.set_permissions(fs::Permissions::from_mode(mode))?;
     }
     out.sync_all()
 }
@@ -348,7 +373,7 @@ fn unpack(path: &Path, name: &str, staging: &Path) -> io::Result<()> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(File::open(path)?));
     for entry in archive.entries()? {
         let entry = entry?;
-        for binary in BINARIES {
+        for binary in BINARIES.into_iter().chain(MEDIA_FILES.iter().copied()) {
             if entry.path()?.as_ref() == Path::new(prefix).join(binary) {
                 if !entry.header().entry_type().is_file() {
                     return Err(io::Error::other(INVALID));
@@ -386,7 +411,25 @@ fn install_portable(folder: &Path, package: &Path, name: &str) -> io::Result<()>
     validate_installed(folder)?;
     let staging = tempfile::tempdir_in(folder)?;
     unpack(package, name, staging.path())?;
-    replace(folder, staging.path(), &BINARIES)
+    let mut files = BINARIES.to_vec();
+    // Old archives have no helpers. New ones must carry the complete set.
+    if MEDIA_FILES
+        .iter()
+        .any(|name| staging.path().join(name).exists())
+    {
+        for &name in MEDIA_FILES {
+            if !staging.path().join(name).is_file() {
+                return Err(io::Error::other(INVALID));
+            }
+            match folder.join(name).symlink_metadata() {
+                Ok(meta) if meta.is_file() => (),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                _ => return Err(io::Error::other(INVALID)),
+            }
+            files.push(name);
+        }
+    }
+    replace(folder, staging.path(), &files)
 }
 
 /// Only replace the known programs. Keep backups on the same volume until every move succeeds.
@@ -396,17 +439,21 @@ fn replace(folder: &Path, staging: &Path, names: &[&str]) -> io::Result<()> {
         .tempdir_in(folder)?;
     for (i, name) in names.iter().enumerate() {
         let dest = folder.join(name);
-        let result = fs::rename(&dest, backup.path().join(name))
-            .and_then(|()| fs::rename(staging.join(name), &dest));
+        let result = match fs::rename(&dest, backup.path().join(name)) {
+            Ok(()) => fs::rename(staging.join(name), &dest),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && MEDIA_FILES.contains(name) => {
+                fs::rename(staging.join(name), &dest)
+            }
+            Err(err) => Err(err),
+        };
         if let Err(err) = result {
             for prior in names[..=i].iter().rev() {
                 let old = backup.path().join(prior);
-                if !old.exists() {
-                    continue;
-                }
+                // A successfully added helper has no previous copy. Move it
+                // back to staging too, without touching a failed destination.
                 let target = folder.join(prior);
-                if (target.exists() && fs::rename(&target, staging.join(prior)).is_err())
-                    || fs::rename(old, target).is_err()
+                if (*prior != *name && fs::rename(&target, staging.join(prior)).is_err())
+                    || (old.exists() && fs::rename(old, target).is_err())
                 {
                     // A failed rollback must never discard the last working copy.
                     let _ = backup.keep();
@@ -571,6 +618,61 @@ mod tests {
             assert_eq!(fs::read(root.path().join(name)).unwrap(), b"new");
         }
         assert_eq!(fs::read(root.path().join("notes")).unwrap(), b"keep");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portable_media_is_installed_as_a_set_and_rolls_back_on_failure() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        for binary in BINARIES {
+            fs::write(dir.join(binary), b"old").unwrap();
+        }
+        fs::write(dir.join("ffmpeg"), b"keep").unwrap();
+        let path = dir.join("app.tar.gz");
+        for count in [1, MEDIA_FILES.len()] {
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+                File::create(&path).unwrap(),
+                flate2::Compression::fast(),
+            ));
+            for name in BINARIES
+                .into_iter()
+                .chain(MEDIA_FILES.iter().take(count).copied())
+            {
+                let mut header = tar::Header::new_gnu();
+                header.set_mode(0o755);
+                header.set_size(3);
+                header.set_cksum();
+                tar.append_data(&mut header, format!("app/{name}"), b"new".as_slice())
+                    .unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+            if count == 1 {
+                assert!(install_portable(dir, &path, "app.tar.gz").is_err());
+                assert_eq!(fs::read(dir.join("suzaku")).unwrap(), b"old");
+            }
+        }
+        symlink("ffmpeg", dir.join(MEDIA_FILES[0])).unwrap();
+        assert!(install_portable(dir, &path, "app.tar.gz").is_err());
+        fs::remove_file(dir.join(MEDIA_FILES[0])).unwrap();
+        install_portable(dir, &path, "app.tar.gz").unwrap();
+        fs::write(dir.join(MEDIA_FILES[0]), b"old").unwrap();
+        install_portable(dir, &path, "app.tar.gz").unwrap();
+        for &name in MEDIA_FILES {
+            let file = dir.join(name);
+            assert_eq!(fs::read(&file).unwrap(), b"new");
+            assert_eq!(
+                file.metadata().unwrap().permissions().mode() & 0o111 != 0,
+                !name.ends_with(".LICENSE")
+            );
+        }
+        assert_eq!(fs::read(dir.join("ffmpeg")).unwrap(), b"keep");
+        let stage = tempfile::tempdir_in(dir).unwrap();
+        fs::rename(dir.join(MEDIA_FILES[0]), stage.path().join(MEDIA_FILES[0])).unwrap();
+        assert!(replace(dir, stage.path(), MEDIA_FILES).is_err());
+        assert!(!dir.join(MEDIA_FILES[0]).exists());
+        assert!(dir.join(MEDIA_FILES[1]).is_file());
     }
 
     #[cfg(unix)]

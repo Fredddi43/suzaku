@@ -226,6 +226,10 @@ pub struct InspectorExtraMeta {
     pub camera_exif: Option<phoenix_media::exif_meta::CameraExif>,
     /// The item's comments (regions, timestamps, notes), in order; edits update them in place.
     pub comments: Vec<phoenix_core::ItemComment>,
+    /// Extracted on-device OCR text for still images (`None` if not indexed or no text found).
+    pub ocr_text: Option<String>,
+    /// `true` when `item_ocr` has a persisted record (positive or negative marker) for this item.
+    pub ocr_indexed: bool,
 }
 
 /// One library's quick tags (the right-click Tag menu): pinned names first, then the most
@@ -904,6 +908,20 @@ pub const SERVER_STATUS_EVERY: std::time::Duration = std::time::Duration::from_s
 const SERVER_STATUS_STARTUP_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 const SERVER_STATUS_STARTUP_ATTEMPTS: u8 = 5;
 
+/// Outcome of off-thread Copy Image preparation, applied on the UI thread when polled.
+pub enum CopyImageOutcome {
+    MissingOriginal,
+    Image(rune::ClipboardImage),
+    PathFallback(PathBuf),
+}
+
+/// Completed off-thread Copy Image preparation waiting to be written to the OS clipboard.
+pub struct CopyImageDelivery {
+    pub generation: u64,
+    pub library: Option<std::sync::Weak<LiveLibrary>>,
+    pub outcome: CopyImageOutcome,
+}
+
 /// Result of a small off-thread library lookup, applied by [`DesktopState::drain_aux`].
 pub enum AuxDelivery {
     Originals(Box<crate::dialogs::originals::Delivery>),
@@ -974,6 +992,16 @@ pub enum AuxDelivery {
     PhashBackfillDone,
     /// Background camera-EXIF backfill indexed new EXIF metadata; refresh active EXIF view.
     ExifBackfillDone,
+    /// The selected image needs a fresh extraction, even if the previous scan has ended.
+    OcrQueued,
+    /// Background or manual OCR finished for an item (or a backfill batch settled).
+    OcrUpdated {
+        manual: bool,
+        refresh_search: bool,
+        item_id: Option<ItemId>,
+        text: Option<String>,
+        error: Option<String>,
+    },
     /// Local daemon mobile-pairing status probe / toggle result (off the UI thread).
     Pairing(crate::library::DaemonPairingInfo),
     /// The tray's periodic Suzaku Server status probe (see [`DesktopState::poll_server_status`]).
@@ -1688,6 +1716,12 @@ pub struct DesktopState {
     /// Each comparison pane can replace its own pending lookup on rapid navigation.
     pub viewer_path_workers: [Arc<CoalescingWorker>; 2],
     pub viewer_path_requests: [Cell<Option<(ItemId, std::time::Instant)>>; 2],
+    /// Offloads Copy Image path resolution, validation, decoding, and PNG encoding off the UI thread.
+    pub copy_image_worker: Arc<CoalescingWorker>,
+    /// Monotonic id of the newest Copy Image request; older completions are dropped.
+    pub copy_image_generation: u64,
+    /// Latest completed Copy Image result waiting for `on_poll` / `detached_viewer_poll`.
+    pub copy_image_inbox: Arc<Mutex<Option<CopyImageDelivery>>>,
     pub counts_worker: Arc<CoalescingWorker>,
     /// Folder-tree reloads (54k folders) and tag-catalog reloads after a sync.
     pub tree_worker: Arc<CoalescingWorker>,
@@ -1904,6 +1938,10 @@ pub struct DesktopState {
     /// Tag Group currently filtering the grid (from the sidebar or All Tags view).
     pub active_tag_group: Option<TagGroupId>,
     pub inspector_extra: Option<InspectorExtraMeta>,
+    /// Whether the collapsible "Image text (OCR)" section in the docked inspector is collapsed.
+    pub inspector_ocr_collapsed: bool,
+    /// Item currently running a manual "Re-run OCR" job on a background worker.
+    pub ocr_running_item: Option<ItemId>,
 
     // ── Live library & Eagle/Muse feature parity state ──────────────────────────────────
     /// Optional live local Phoenix SQLite library (100% read-only on source Eagle `.library`).
@@ -3658,6 +3696,9 @@ impl Default for DesktopState {
                 CoalescingWorker::new("suzaku-viewer-path")
             }),
             viewer_path_requests: Default::default(),
+            copy_image_worker: CoalescingWorker::new("suzaku-copy-image"),
+            copy_image_generation: 0,
+            copy_image_inbox: Arc::new(Mutex::new(None)),
             counts_worker: CoalescingWorker::new("suzaku-counts"),
             smart_counts_worker: CoalescingWorker::new("suzaku-smart-counts"),
             smart_folder_counts: HashMap::new(),
@@ -3792,6 +3833,8 @@ impl Default for DesktopState {
             collapsed_tag_groups: HashSet::new(),
             active_tag_group: None,
             inspector_extra: None,
+            inspector_ocr_collapsed: false,
+            ocr_running_item: None,
             live_library: None,
             library_name: "Suzaku".to_string(),
             waker: None,
@@ -4262,6 +4305,14 @@ impl DesktopState {
                     if current.load(Ordering::SeqCst) != generation {
                         return;
                     }
+                    let ocr_source = match &result {
+                        Ok(Some((item, extra)))
+                            if LiveLibrary::is_ocr_eligible_item(item.kind, &item.ext) =>
+                        {
+                            extra.original_path.clone()
+                        }
+                        _ => None,
+                    };
                     let exif_source = match &result {
                         Ok(Some((item, extra)))
                             if item.kind == MediaKind::Image
@@ -4289,6 +4340,16 @@ impl DesktopState {
                         if let Some(np) = lib.resolve_original_for_item(nid) {
                             assets::prefetch_full_pixels_with_priority(&np, high_priority);
                         }
+                    }
+                    if let Some(path) = ocr_source
+                        && current.load(Ordering::SeqCst) == generation
+                        && lib.queue_selected_ocr_if_stale(id, &path).unwrap_or(false)
+                    {
+                        inbox
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(AuxDelivery::OcrQueued);
+                        waker();
                     }
                     // The user is looking at this file: bring its EXIF index row up to date if it
                     // was edited in place, which leaves the catalog size as it was. Last, because
@@ -4556,6 +4617,36 @@ impl DesktopState {
                         changed = true;
                     }
                 }
+                AuxDelivery::OcrQueued => self.start_ocr_worker(false),
+                AuxDelivery::OcrUpdated {
+                    manual,
+                    refresh_search,
+                    item_id,
+                    text,
+                    error,
+                } => {
+                    if let Some(id) = item_id {
+                        if manual && self.ocr_running_item == Some(id) {
+                            self.ocr_running_item = None;
+                        }
+                        if self.selected_item == Some(id)
+                            && text.is_some()
+                            && let Some(extra) = self.inspector_extra.as_mut()
+                        {
+                            extra.ocr_indexed = true;
+                            extra.ocr_text = text.filter(|t| !t.trim().is_empty());
+                        }
+                    }
+                    if let Some(err) = error {
+                        self.status_toast = Some(err);
+                    } else if refresh_search
+                        && !self.search_query.trim().is_empty()
+                        && self.extra.scope.ocr_text
+                    {
+                        self.refresh_live_query();
+                    }
+                    changed = true;
+                }
                 AuxDelivery::Pairing(info) => {
                     self.apply_pairing_info(info);
                     changed = true;
@@ -4789,7 +4880,9 @@ impl DesktopState {
         // Before any early return: a view without a query (Board) must pass a relock on as well.
         self.prune_stale_folder_unlocks();
         let valid_unlocked = self.valid_unlocked_folders();
-        lib.set_exif_unlocked_folders(&valid_unlocked);
+        if lib.set_exif_unlocked_folders(&valid_unlocked) {
+            self.spawn_ocr_backfill_if_allowed();
+        }
         // A new view is being requested: decodes queued for the old one are stale.
         assets::bump_decode_generation();
         self.refresh_subfolder_bar();
@@ -5554,6 +5647,16 @@ impl DesktopState {
         rebuild_pairing_uri_with_url(base, custom)
     }
 
+    /// Surfaces a one-time status toast when video scrubbing discovers `ffmpeg` is missing.
+    pub fn flush_scrub_unavailable_toast(&mut self) -> bool {
+        if self.scrub.take_unavailable_notice() {
+            self.status_toast = Some(crate::video_scrub::MISSING_FFMPEG_TOAST.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
     /// Dismisses the top-center toast AND clears any filter linked to it (e.g. tag or color toast).
     pub fn dismiss_status_toast(&mut self) {
         self.status_toast = None;
@@ -5585,6 +5688,7 @@ impl DesktopState {
                 }
             }
         }
+        self.show_next_pending_notice();
     }
 
     /// Advances the auto-dismiss timer for transient (non-filter-linked) status toasts and the
@@ -5628,6 +5732,7 @@ impl DesktopState {
             self.status_toast_seen = None;
             self.status_toast_at_s = None;
             self.status_toast_undoable = None;
+            self.show_next_pending_notice();
             return true;
         }
         changed
@@ -5791,6 +5896,7 @@ impl DesktopState {
             if let Some(lib) = &self.live_library {
                 LiveLibrary::spawn_exif_backfill(lib);
             }
+            self.spawn_ocr_backfill_if_allowed();
         }
         self.status_toast_filter = None;
         self.status_toast = Some(if self.prefs.read_only_mode {
@@ -5983,6 +6089,12 @@ impl DesktopState {
     /// catalog reloads once; item-only changes just fold the fresh direct counts of the folders
     /// they touched into the sidebar, then the grid and counters refresh.
     fn apply_eagle_deliveries(&mut self, deliveries: &[EagleSyncSummary]) {
+        if deliveries
+            .iter()
+            .any(|d| d.added > 0 || d.updated > 0 || d.structure_changed)
+        {
+            self.spawn_ocr_backfill_if_allowed();
+        }
         // Eagle may have edited notes: the tiles' cached ones are stale.
         self.annotations.clear();
         // The sync wrote new or updated presets: read the list again before anything saves
@@ -6123,7 +6235,15 @@ impl DesktopState {
             &self.prefs,
             self.has_adopted_eagle_library(),
             self.tray_server_status(),
+            self.tray_ready_update(),
         );
+    }
+
+    /// Staged update version exposed to the tray menu, hidden while password-locked.
+    pub fn tray_ready_update(&self) -> Option<&str> {
+        (!self.is_locked())
+            .then(|| self.updates.ready_version())
+            .flatten()
     }
 
     /// The tray's Suzaku Server section, from the last reply of the local server.
@@ -8796,6 +8916,7 @@ impl DesktopState {
 
     pub fn close_settings(&mut self) {
         self.auto_import.editor = Default::default();
+        self.auto_import.confirm_remove = None;
         self.capturing_shortcut = None;
         self.paired_device_confirm_revoke = None;
         self.pairing_modal_open = false;
@@ -8862,10 +8983,175 @@ impl DesktopState {
         self.prefs = prefs;
         if let Some(lib) = &self.live_library {
             lib.set_read_only_mode(self.prefs.read_only_mode);
+            lib.set_ocr_enabled(self.prefs.ai_models.ocr.enabled);
             #[cfg(not(test))]
             if !self.prefs.read_only_mode {
                 LiveLibrary::spawn_exif_backfill(lib);
             }
+        }
+        self.spawn_ocr_backfill_if_allowed();
+    }
+
+    /// Starts background OCR backfill when the library is writable and automatic OCR is enabled.
+    pub fn spawn_ocr_backfill_if_allowed(&self) {
+        self.start_ocr_worker(true);
+    }
+
+    fn start_ocr_worker(&self, scan: bool) {
+        if !cfg!(test)
+            && !self.is_read_only()
+            && self.prefs.ai_models.ocr.enabled
+            && let Some(lib) = &self.live_library
+        {
+            let inbox = Arc::clone(&self.aux_inbox);
+            let waker = self.waker.clone();
+            let mut last_refresh = std::time::Instant::now();
+            let mut dirty = false;
+            LiveLibrary::spawn_ocr_backfill(lib, scan, move |updated| {
+                // Refresh inspector text immediately but give active searches time to finish.
+                dirty |= updated.is_some();
+                let refresh_search = dirty
+                    && (updated.is_none() || last_refresh.elapsed() >= Duration::from_secs(2));
+                if refresh_search {
+                    last_refresh = std::time::Instant::now();
+                    dirty = false;
+                }
+                let (item_id, text) = match updated {
+                    Some((id, text)) => (Some(id), Some(text)),
+                    None => (None, None),
+                };
+                inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(AuxDelivery::OcrUpdated {
+                        manual: false,
+                        refresh_search,
+                        item_id,
+                        text,
+                        error: None,
+                    });
+                if let Some(waker) = &waker {
+                    waker();
+                }
+            });
+        }
+    }
+
+    /// Current OCR engine status and backfill progress for AI Settings.
+    pub fn ocr_backfill_status(&self) -> crate::library::OcrBackfillStatus {
+        if let Some(lib) = &self.live_library {
+            lib.ocr_status()
+        } else {
+            crate::library::OcrBackfillStatus {
+                enabled: self.prefs.ai_models.ocr.enabled,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Enables or disables automatic background OCR indexing and persists the preference.
+    pub fn set_ocr_enabled(&mut self, enabled: bool) {
+        self.prefs.ai_models.ocr.enabled = enabled;
+        self.save_prefs();
+        if let Some(lib) = &self.live_library {
+            lib.set_ocr_enabled(enabled);
+        }
+        if enabled {
+            self.spawn_ocr_backfill_if_allowed();
+        }
+    }
+
+    /// Pauses or resumes background OCR indexing while keeping the preference enabled.
+    pub fn toggle_ocr_paused(&mut self) {
+        let Some(lib) = &self.live_library else {
+            return;
+        };
+        let paused = !lib.ocr_status().paused;
+        lib.set_ocr_paused(paused);
+        if !paused {
+            self.spawn_ocr_backfill_if_allowed();
+        }
+    }
+
+    /// Forces a fresh on-device OCR extraction for `item_id` off the UI thread.
+    /// Honours Read-Only Mode (`reject_if_read_only`).
+    pub fn rerun_item_ocr(&mut self, item_id: ItemId) {
+        if self.is_locked() || self.reject_if_read_only("re-run OCR") {
+            return;
+        }
+        if self.ocr_running_item.is_some() {
+            self.status_toast = Some("An image is already being scanned".to_string());
+            return;
+        }
+        let Some(lib) = self.live_library.clone() else {
+            self.status_toast = Some("No library is open".to_string());
+            return;
+        };
+        if !lib.ocr_availability().is_available() {
+            self.status_toast = Some(
+                lib.ocr_availability()
+                    .setup_hint()
+                    .unwrap_or("Local OCR engine is not available")
+                    .to_string(),
+            );
+            return;
+        }
+        self.ocr_running_item = Some(item_id);
+        let Some(waker) = self.waker.clone() else {
+            // Headless tests run inline for determinism.
+            let outcome = lib.run_ocr_for_item_now(item_id, true);
+            self.ocr_running_item = None;
+            match outcome {
+                Ok(crate::library::ocr_backfill::OcrJobOutcome::Indexed { text, .. }) => {
+                    if self.selected_item == Some(item_id)
+                        && let Some(extra) = self.inspector_extra.as_mut()
+                    {
+                        extra.ocr_indexed = true;
+                        extra.ocr_text = (!text.trim().is_empty()).then_some(text);
+                    }
+                    self.status_toast = Some("OCR extraction updated".to_string());
+                }
+                Ok(_) => {
+                    self.status_toast = Some("OCR skipped for this item".to_string());
+                }
+                Err(e) => {
+                    self.status_toast = Some(format!("OCR failed: {e}"));
+                }
+            }
+            return;
+        };
+        let inbox = Arc::clone(&self.aux_inbox);
+        let spawned = std::thread::Builder::new()
+            .name("suzaku-ocr-rerun".into())
+            .spawn(move || {
+                let (text, error) = match lib.run_ocr_for_item_now(item_id, true) {
+                    Ok(crate::library::ocr_backfill::OcrJobOutcome::Indexed { text, .. }) => {
+                        (Some(text), None)
+                    }
+                    Ok(crate::library::ocr_backfill::OcrJobOutcome::EngineUnavailable(msg)) => {
+                        (None, Some(msg))
+                    }
+                    Ok(crate::library::ocr_backfill::OcrJobOutcome::FailedTransient(msg)) => {
+                        (None, Some(format!("OCR failed: {msg}")))
+                    }
+                    Ok(crate::library::ocr_backfill::OcrJobOutcome::Skipped) => (None, None),
+                    Err(e) => (None, Some(format!("OCR failed: {e}"))),
+                };
+                inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(AuxDelivery::OcrUpdated {
+                        manual: true,
+                        refresh_search: text.is_some(),
+                        item_id: Some(item_id),
+                        text,
+                        error,
+                    });
+                waker();
+            });
+        if spawned.is_err() {
+            self.ocr_running_item = None;
+            self.status_toast = Some("Could not start image text recognition".to_string());
         }
     }
 
@@ -12194,12 +12480,8 @@ mod tests {
             .item_media_paths
             .get(&ItemId(1))
             .expect("hydrating the first chunk resolved the thumbnail");
-        // APFS (macOS) is case-insensitive, so the probe may answer `item1.jpg` for this file.
-        assert!(
-            path.ends_with("item1.JPG")
-                || (cfg!(target_os = "macos") && path.ends_with("item1.jpg")),
-            "{path:?}"
-        );
+        assert!(path.file_name().unwrap().eq_ignore_ascii_case("item1.JPG"));
+        assert_eq!(std::fs::read(path).unwrap(), b"jpg");
         assert!(
             !s.item_media_paths.contains_key(&ItemId(5)),
             "no file, no path"

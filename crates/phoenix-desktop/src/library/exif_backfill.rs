@@ -190,7 +190,10 @@ fn row_matches_filter(row: &ItemExifRow, filter: &ExifFilter) -> bool {
     filter.matches(&meta)
 }
 
-fn locked_folders_clause(locked: &HashSet<FolderId>, binds: &mut Vec<Value>) -> Option<String> {
+pub(super) fn locked_folders_clause(
+    locked: &HashSet<FolderId>,
+    binds: &mut Vec<Value>,
+) -> Option<String> {
     if locked.is_empty() {
         return None;
     }
@@ -231,15 +234,17 @@ fn locked_folders_clause(locked: &HashSet<FolderId>, binds: &mut Vec<Value>) -> 
 }
 
 impl LiveLibrary {
-    /// Tells EXIF indexing which password-protected folders are open this session.
-    pub(crate) fn set_exif_unlocked_folders(&self, unlocked: &HashSet<FolderId>) {
+    /// Shares session unlocks with EXIF and OCR indexing. Returns true on a new unlock.
+    pub(crate) fn set_exif_unlocked_folders(&self, unlocked: &HashSet<FolderId>) -> bool {
         let mut current = self
             .exif_unlocked_folders
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let opened = !unlocked.is_subset(&current);
         if *current != *unlocked {
             current.clone_from(unlocked);
         }
+        opened
     }
 
     fn exif_locked_folders(&self, conn: &rusqlite::Connection) -> Result<HashSet<FolderId>> {

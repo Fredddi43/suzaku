@@ -767,34 +767,46 @@ impl LiveLibrary {
 
         // Pre-evaluate pure auto-filing rules outside the SQLite write lock so rule matching
         // never extends lock hold time and so we know every tag/folder needed by the batch.
-        let pre_plans: Vec<Option<phoenix_core::auto_filing::FilingPlan>> = if auto_filing_rules
-            .is_empty()
-        {
-            vec![None; batch.len()]
-        } else {
-            batch
-                .iter()
-                .map(|(_, prepared)| {
-                    let Ok(item) = prepared else { return None };
-                    let copy = item.copy.as_ref()?;
-                    let (width, height) =
-                        copy.probe.as_ref().map_or((0, 0), |p| (p.width, p.height));
-                    let input = phoenix_core::auto_filing::ItemInput {
-                        name: copy.stem.clone(),
-                        ext: copy.ext.clone(),
-                        kind: copy.kind,
-                        width,
-                        height,
-                        url: None,
-                        tags: rules.map(|r| r.tags.clone()).unwrap_or_default(),
-                        rating: 0,
-                        favourite: false,
+        let pre_plans: Vec<Option<phoenix_core::auto_filing::FilingPlan>> =
+            if auto_filing_rules.is_empty() {
+                vec![None; batch.len()]
+            } else {
+                let compiled_rules =
+                    phoenix_core::auto_filing::CompiledRuleset::compile(auto_filing_rules);
+                if compiled_rules.is_empty() {
+                    vec![None; batch.len()]
+                } else {
+                    let mut scratch = phoenix_core::auto_filing::AutoFilingScratch::default();
+                    let inspects_tags = compiled_rules.inspected_fields().tags;
+                    let watch_tags = if inspects_tags {
+                        rules.map(|r| r.tags.as_slice()).unwrap_or(&[])
+                    } else {
+                        &[]
                     };
-                    let plan = phoenix_core::auto_filing::evaluate_rules(auto_filing_rules, &input);
-                    (!plan.is_empty()).then_some(plan)
-                })
-                .collect()
-        };
+                    batch
+                        .iter()
+                        .map(|(_, prepared)| {
+                            let Ok(item) = prepared else { return None };
+                            let copy = item.copy.as_ref()?;
+                            let (width, height) =
+                                copy.probe.as_ref().map_or((0, 0), |p| (p.width, p.height));
+                            let input = phoenix_core::auto_filing::ItemInput {
+                                name: copy.stem.clone(),
+                                ext: copy.ext.clone(),
+                                kind: copy.kind,
+                                width,
+                                height,
+                                url: None,
+                                tags: watch_tags.to_vec(),
+                                rating: 0,
+                                favourite: false,
+                            };
+                            let plan = compiled_rules.evaluate_with_scratch(&input, &mut scratch);
+                            (!plan.is_empty()).then_some(plan)
+                        })
+                        .collect()
+                }
+            };
 
         let mut created = Vec::new();
         let mut db = self.lock_writer_ready()?;

@@ -171,7 +171,7 @@ pub fn parse_probe(json: &str) -> Result<MediaInfo, String> {
 
 /// Runs `ffprobe` on `path` (blocking, killed after [`PROBE_TIMEOUT`]).
 pub fn probe_file(path: &Path) -> Result<MediaInfo, String> {
-    let mut child = Command::new("ffprobe")
+    let mut child = Command::new(phoenix_media::video::resolve_ffprobe_program())
         .args([
             "-v",
             "error",

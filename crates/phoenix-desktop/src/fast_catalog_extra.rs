@@ -160,9 +160,9 @@ impl FastCatalog {
     /// Narrows `matched` to items whose fields in `scope` contain `q`.
     ///
     /// `fts_item_ids` are the SQLite FTS hits for `q` over the scope's FTS columns (name, note,
-    /// URL, tags), fetched by the library for queries of three or more characters. Without them
-    /// (shorter text) the name is matched in RAM and URL / notes cannot match: the trigram index
-    /// needs three characters. Folder names, folder descriptions and extensions are always
+    /// URL, tags, OCR). For queries shorter than three characters the supplied IDs only cover
+    /// OCR. Match names in RAM as usual. URL and notes need three characters for the trigram
+    /// index. Folder names, folder descriptions and extensions are always
     /// matched in RAM.
     pub(crate) fn apply_text(
         &self,
@@ -191,7 +191,7 @@ impl FastCatalog {
                 }
             }
         }
-        if fts_item_ids.is_none() && scope.name {
+        if scope.name && (fts_item_ids.is_none() || q.chars().take(3).count() < 3) {
             let candidates: Vec<u32> = matched.iter().filter(|s| !hits.contains(*s)).collect();
             let name_hits: Vec<u32> = candidates
                 .into_par_iter()

@@ -385,6 +385,7 @@ pub fn scope_popover(state: &DesktopState, theme: &PhoenixTheme) -> El {
                                 tags: true,
                                 url: true,
                                 notes: true,
+                                ocr_text: true,
                             })
                         },
                     ),

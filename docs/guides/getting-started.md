@@ -11,7 +11,7 @@ Download the latest build for your platform from [GitHub Releases](https://githu
   - Clear the update checkbox during setup to start with automatic updates off. The choice applies to new profiles. Existing users keep their saved preferences.
   - To update manually, close Suzaku and its server, then run the new MSI with the same scope. To remove Suzaku, use **Settings → Apps → Installed apps → Suzaku → Uninstall**.
   - For a portable copy, extract `suzaku-windows-x86_64.zip` and run `suzaku.exe`. Keep `suzakud.exe` and `suzaku-cli.exe` alongside it. To remove the portable version, close both programs and delete the extracted program folder. Keep your library in a separate folder.
-- On Linux, choose a package below. For video thumbnails and metadata, install `ffmpeg` and `ffprobe` if your distribution does not include them.
+- On Linux, choose a package below. Video thumbnails and metadata use FFmpeg and FFprobe. See the [Linux package notes](#linux) for older builds.
 
 ### Homebrew
 
@@ -72,6 +72,8 @@ Use `choco upgrade suzaku --source .` from the folder containing a newer package
 
 Choose **x86_64 / amd64** for Intel or AMD PCs and **aarch64 / arm64** for 64-bit ARM devices. Run `uname -m` if you’re unsure. Native downloads require glibc 2.35 or newer. Flatpak uses its own runtime.
 
+**Video tools.** Linux releases with `suzaku-ffmpeg-source.tar.gz` include FFmpeg and FFprobe in the AppImage, Flatpak and portable desktop archive. APT installs them as a dependency. When extracting a portable archive, keep all the files together. If you used an older portable updater and previews are missing, extract the complete desktop archive again. For older builds such as 0.1.2, install your distribution’s `ffmpeg` package.
+
 **Flatpak** installs the desktop app from Suzaku’s signed repository. [Open the Flatpak installer](https://fredddi43.github.io/suzaku/suzaku.flatpakref) or run the following commands. Flatpak may offer to add Flathub to install the Freedesktop runtime.
 
 ```sh
@@ -122,6 +124,12 @@ Suzaku is built for daily media browsing and fast triage:
 - **Non-destructive Edits:** Crop, rotate, and flip without modifying originals; export edited copies with preserved ICC profiles and orientation-normalized EXIF.
 - **Compare & Moodboards:** Select two items for side-by-side comparison, or open **Boards** to arrange spatial reference moodboards alongside your main library.
 - **Originals & Trash:** Right-click any item for **Open in Default App**, **Open In…**, **Show in Finder / Explorer / Folder**, or undoable **Move to Trash**.
+
+### Search for text in images
+
+In builds with **Settings → AI Models → Image Text (OCR)**, Suzaku indexes still images locally by default. It uses Apple Vision on macOS, Windows OCR on Windows, and Tesseract when available on Linux. For a native Ubuntu or Debian installation, run `sudo apt install tesseract-ocr` and restart Suzaku. A Flatpak may lack access to tools installed on the host.
+
+Search for a phrase in a screenshot or open the inspector to copy the recognized text. Use **Re-run OCR** to scan one image again. Turning off **Automatic OCR indexing** stops background scans. Existing indexed text stays in the library. Uncheck **Image text (OCR)** in the search menu to leave it out of results.
 
 ## Next Steps
 

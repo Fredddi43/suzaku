@@ -8,7 +8,7 @@ Suzaku runs on standard GitHub-hosted virtual machines. Each job starts on a fre
 
 | Job | GitHub runner | Checks |
 | --- | --- | --- |
-| Rust | Ubuntu, macOS and Windows | Native Clippy on all three platforms, formatting on Linux, nextest and doctests on Linux and macOS |
+| Rust | Ubuntu, macOS and Windows | Native Clippy on all three platforms, formatting on Linux, nextest and doctests on Linux, macOS and Windows |
 | Mobile | Ubuntu | Frozen Bun install, Biome, TypeScript and Node tests |
 | Android | Ubuntu | JDK 17, project SDK and NDK, unit tests and arm64 debug APK |
 | Website, registry and extensions | Ubuntu | Registry validation and Node tests for the site, clipper and packaging |

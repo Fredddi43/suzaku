@@ -50,6 +50,17 @@ pub(crate) struct WatchEditor {
     library: std::sync::Weak<LiveLibrary>,
 }
 
+impl WatchEditor {
+    pub(super) fn new_watch(path: String, lib: &Arc<LiveLibrary>) -> Self {
+        Self {
+            path: Some(path),
+            library: Arc::downgrade(lib),
+            enable: true,
+            ..Default::default()
+        }
+    }
+}
+
 impl DesktopState {
     pub(super) fn rule_problem(&self, watch: &WatchedFolder) -> Option<&'static str> {
         let rules = watch.rules.as_ref()?;
@@ -72,6 +83,13 @@ impl DesktopState {
         let Some(watch) = self.prefs.auto_import.folders.get(index) else {
             return;
         };
+        if let Some(path) = &self.auto_import.editor.path {
+            if path != &watch.path {
+                self.auto_import.editor.error =
+                    Some("Save or cancel these rules before editing another watch.".into());
+            }
+            return;
+        }
         let Some(lib) = self.live_library.as_ref() else {
             self.status_toast = Some("Open a library to configure import rules.".into());
             return;
@@ -109,11 +127,19 @@ impl DesktopState {
             .ok_or("Library changed. Reopen Rules.")?;
         let path = draft.path.as_deref().ok_or("Reopen Rules.")?;
         let folders = &self.prefs.auto_import.folders;
-        let index = folders
-            .iter()
-            .position(|f| f.path == path)
-            .ok_or("Watch removed.")?;
-        let old = folders[index].clone();
+        let existing_index = if draft.enable {
+            if let Some(reason) = self.watch_refusal(Path::new(path)) {
+                return Err(reason);
+            }
+            None
+        } else {
+            Some(
+                folders
+                    .iter()
+                    .position(|f| f.path == path)
+                    .ok_or("Watch removed.")?,
+            )
+        };
         if let Some(target) = &draft.target
             && self
                 .folder(FolderId(target.id))
@@ -123,7 +149,14 @@ impl DesktopState {
         {
             return Err("Choose a current destination or Unsorted.");
         }
-        if folders.iter().any(|other| {
+        if draft.enable {
+            if folders
+                .iter()
+                .any(|other| paths_overlap(Path::new(&other.path), Path::new(path)))
+            {
+                return Err("That folder overlaps an existing watch.");
+            }
+        } else if folders.iter().any(|other| {
             other.path != path && paths_overlap(Path::new(&other.path), Path::new(path))
         }) {
             return Err("Remove overlapping watches before assigning rules.");
@@ -135,14 +168,27 @@ impl DesktopState {
             mirror: draft.mirror,
             tags: tags(&draft.tags.text)?,
         };
-        let watch = &mut self.prefs.auto_import.folders[index];
-        watch.rules = Some(rules);
-        watch.enabled |= draft.enable;
-        if !self.prefs.save() {
-            self.prefs.auto_import.folders[index] = old;
-            return Err("Could not save import rules. Try again.");
+        let path = path.to_owned();
+        if let Some(index) = existing_index {
+            let old = self.prefs.auto_import.folders[index].clone();
+            let watch = &mut self.prefs.auto_import.folders[index];
+            watch.rules = Some(rules);
+            if !self.prefs.save() {
+                self.prefs.auto_import.folders[index] = old;
+                return Err("Could not save import rules. Try again.");
+            }
+        } else {
+            self.prefs.auto_import.folders.push(WatchedFolder {
+                path: path.clone(),
+                enabled: true,
+                rules: Some(rules),
+            });
+            if !self.prefs.save() {
+                self.prefs.auto_import.folders.pop();
+                return Err("Could not save the watched folder. Try again.");
+            }
         }
-        self.auto_import.cancel_watch(path);
+        self.auto_import.cancel_watch(&path);
         Ok(())
     }
 }

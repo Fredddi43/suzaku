@@ -50,6 +50,7 @@ mod exif_backfill;
 mod funscript_links;
 mod item_edits;
 mod manage;
+pub(crate) mod ocr_backfill;
 pub(crate) mod originals;
 mod phash_backfill;
 mod transfer;
@@ -62,6 +63,7 @@ pub use manage::{
     Assignment, EmptyTrashPlan, EmptyTrashReport, FolderDeleteMode, FolderSnapshot, ItemEditState,
     LibraryCounts, ReviewedTags, TagSnapshot, TagUnmerge,
 };
+pub use ocr_backfill::OcrBackfillStatus;
 pub(crate) use transfer::ExportRow;
 pub use transfer::ImportReport;
 pub use transfer::is_supported_media_file;
@@ -415,6 +417,8 @@ pub struct LiveLibrary {
     exif_failed: Mutex<HashMap<i64, std::time::Instant>>,
     /// EXIF rows read in Read-Only Mode, which cannot store them in `item_exif`.
     exif_read_only_rows: Mutex<HashMap<u32, phoenix_db::exif::ItemExifRow>>,
+    /// Priority-scheduled OCR backfill queue, engine, and cached progress counts.
+    ocr_state: Mutex<ocr_backfill::OcrBackfillState>,
     /// Cached `FolderId -> (ItemId, resolved cover PathBuf)` persisted in
     /// `<data_dir>/folder_covers.idx`. Storing `ItemId` lets us validate against `FastCatalog`
     /// and invalidate cleanly when items are trashed, moved, deleted, or missing on disk.
@@ -1157,6 +1161,7 @@ impl LiveLibrary {
             exif_backfill_waiters: Mutex::new(Vec::new()),
             exif_failed: Mutex::new(HashMap::new()),
             exif_read_only_rows: Mutex::new(HashMap::new()),
+            ocr_state: ocr_backfill::new_ocr_state(),
             resolved_folder_covers: Mutex::new(initial_folder_covers),
             folder_names: Mutex::new(HashMap::new()),
             catalog: Arc::new(RwLock::new(None)),
@@ -2044,12 +2049,12 @@ impl LiveLibrary {
             || !query.extra.url_text.is_empty()
             || !query.extra.note_text.is_empty()
             || !query.extra.exif.is_empty()
-            || (crate::fast_catalog::search_free_text(&query.search)
-                .trim()
-                .chars()
-                .count()
-                >= 3
-                && query.extra.scope.uses_fts())
+            || {
+                let q = crate::fast_catalog::search_free_text(&query.search);
+                let q = q.trim();
+                (q.chars().count() >= 3 && query.extra.scope.uses_fts())
+                    || (!q.is_empty() && query.extra.scope.ocr_text)
+            }
         {
             // Needs SQLite (manual folder order, URL / note text, full-text search).
             return None;
@@ -2227,7 +2232,8 @@ impl LiveLibrary {
         }
     }
 
-    /// Runs only the fast FTS5 full-text search to obtain matching item IDs when `search.len() >= 3`.
+    /// Runs FTS5 (when `search.chars().count() >= 3`) or `LIKE` fallback (for `< 3`-char queries)
+    /// across the checked metadata/comment/OCR indexes to obtain matching item IDs of any length.
     fn query_fts_item_ids(
         &self,
         search: &str,
@@ -2235,30 +2241,49 @@ impl LiveLibrary {
         cancel: Option<&QueryCancel>,
     ) -> phoenix_core::Result<Vec<u32>> {
         let superseded = || cancel.is_some_and(QueryCancel::cancelled);
-        let fts_expr = scope.fts_expr(search);
-        // The Notes scope also covers item comments (their own trigram index).
-        let comments = scope
-            .notes
-            .then(|| phoenix_db::comments::fts_phrase(search));
+        let short = search.chars().count() < 3;
         self.run_interruptible(|conn| {
             if superseded() {
                 return Err(storage_error("query superseded".to_string()));
             }
-            let sql = if comments.is_some() {
-                format!(
-                    "SELECT rowid FROM items_fts WHERE items_fts MATCH ?1 UNION {}",
-                    phoenix_db::comments::search_subquery(2, false)
-                )
-            } else {
-                "SELECT rowid FROM items_fts WHERE items_fts MATCH ?1".to_string()
-            };
+            let mut unions: Vec<String> = Vec::new();
+            let mut binds: Vec<String> = Vec::new();
+
+            if !short {
+                if scope.uses_items_fts() {
+                    binds.push(scope.fts_expr(search));
+                    unions.push(format!(
+                        "SELECT rowid FROM items_fts WHERE items_fts MATCH ?{}",
+                        binds.len()
+                    ));
+                }
+                if scope.notes {
+                    binds.push(phoenix_db::comments::fts_phrase(search));
+                    unions.push(phoenix_db::comments::search_subquery(binds.len(), false));
+                }
+                if scope.ocr_text {
+                    binds.push(phoenix_db::ocr::fts_phrase(search));
+                    unions.push(phoenix_db::ocr::search_subquery(binds.len(), false));
+                }
+            } else if scope.ocr_text {
+                // Short names and tags are matched in memory by FastCatalog. The trigram
+                // indexes for notes and URLs cannot match fewer than three characters.
+                binds.push(phoenix_db::ocr::like_pattern(search));
+                unions.push(phoenix_db::ocr::search_subquery(1, true));
+            }
+
+            if unions.is_empty() {
+                return Ok(Vec::new());
+            }
+            let sql = unions.join(" UNION ");
             let mut stmt = conn
                 .prepare(&sql)
                 .map_err(|e| storage_error(format!("prepare fts: {e}")))?;
-            let mut binds: Vec<&str> = vec![fts_expr.as_str()];
-            binds.extend(comments.as_deref());
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(binds), |r| r.get::<_, u32>(0))
+                .query_map(
+                    rusqlite::params_from_iter(binds.iter().map(String::as_str)),
+                    |r| r.get::<_, u32>(0),
+                )
                 .map_err(|e| storage_error(format!("query fts: {e}")))?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| storage_error(format!("read fts: {e}")))
@@ -3362,8 +3387,9 @@ impl LiveLibrary {
             .replace('%', "\\%")
             .replace('_', "\\_");
         let short = q.chars().count() < 3;
-        let needs_like =
-            (short && (scope.name || scope.tags)) || scope.folder_name || scope.folder_description;
+        let needs_like = (short && (scope.name || scope.tags || scope.ocr_text))
+            || scope.folder_name
+            || scope.folder_description;
         // Bound only when a `LIKE` part uses it (SQLite rejects unused parameters).
         let like_idx = if needs_like {
             bind_vals.push(Value::Text(format!("%{escaped}%")));
@@ -3373,7 +3399,7 @@ impl LiveLibrary {
         };
         let mut parts: Vec<String> = Vec::new();
         if q.chars().count() >= 3 {
-            if scope.uses_fts() {
+            if scope.uses_items_fts() {
                 bind_vals.push(Value::Text(scope.fts_expr(q)));
                 parts.push(format!(
                     "i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?{})",
@@ -3388,12 +3414,25 @@ impl LiveLibrary {
                     phoenix_db::comments::search_subquery(bind_vals.len(), false)
                 ));
             }
+            if scope.ocr_text {
+                bind_vals.push(Value::Text(phoenix_db::ocr::fts_phrase(q)));
+                parts.push(format!(
+                    "i.id IN ({})",
+                    phoenix_db::ocr::search_subquery(bind_vals.len(), false)
+                ));
+            }
         } else {
             if scope.name {
                 parts.push(format!("i.name LIKE ?{like_idx} ESCAPE '\\'"));
             }
             if scope.tags {
                 parts.push(format!("i.tags_text LIKE ?{like_idx} ESCAPE '\\'"));
+            }
+            if scope.ocr_text {
+                parts.push(format!(
+                    "i.id IN ({})",
+                    phoenix_db::ocr::search_subquery(like_idx, true)
+                ));
             }
         }
         if scope.folder_name {
@@ -3550,8 +3589,8 @@ impl LiveLibrary {
         let q = free_text.trim();
         let can_use_catalog = !crate::fast_catalog::needs_sql_manual_order(query);
         let fts_ids = if can_use_catalog
-            && q.chars().count() >= 3
-            && query.extra.scope.uses_fts()
+            && ((q.chars().count() >= 3 && query.extra.scope.uses_fts())
+                || (!q.is_empty() && query.extra.scope.ocr_text))
             && self.with_fresh_catalog(|_| ()).is_some()
         {
             Some(self.query_fts_item_ids(q, &query.extra.scope, cancel)?)
@@ -3627,8 +3666,8 @@ impl LiveLibrary {
         let q = free_text.trim();
         let can_use_catalog = !crate::fast_catalog::needs_sql_manual_order(query);
         let fts_ids = if can_use_catalog
-            && q.chars().count() >= 3
-            && query.extra.scope.uses_fts()
+            && ((q.chars().count() >= 3 && query.extra.scope.uses_fts())
+                || (!q.is_empty() && query.extra.scope.ocr_text))
             && self.with_fresh_catalog(|_| ()).is_some()
         {
             Some(self.query_fts_item_ids(q, &query.extra.scope, cancel)?)
@@ -3665,8 +3704,8 @@ impl LiveLibrary {
         let q = free_text.trim();
         let can_use_catalog = !crate::fast_catalog::needs_sql_manual_order(query);
         let fts_ids = if can_use_catalog
-            && q.chars().count() >= 3
-            && query.extra.scope.uses_fts()
+            && ((q.chars().count() >= 3 && query.extra.scope.uses_fts())
+                || (!q.is_empty() && query.extra.scope.ocr_text))
             && self.with_fresh_catalog(|_| ()).is_some()
         {
             Some(self.query_fts_item_ids(q, &query.extra.scope, cancel)?)
@@ -4039,11 +4078,16 @@ impl LiveLibrary {
             );
         }
 
-        // Build inspector extra metadata (folder hierarchy and similar palette matches).
+        // Build inspector extra metadata (folder hierarchy, OCR text, and similar palette matches).
+        let ocr_row = phoenix_db::ocr::get_item_ocr(conn, item.id).ok().flatten();
         let mut extra = InspectorExtraMeta {
             total_tag_count: item.tags.len() as u32,
             // A library opened before migration 0018 ran has no comments table: none to show.
             comments: phoenix_db::comments::list_comments(conn, item.id).unwrap_or_default(),
+            ocr_indexed: ocr_row.is_some(),
+            ocr_text: ocr_row
+                .filter(|r| r.has_text && !r.ocr_text.trim().is_empty())
+                .map(|r| r.ocr_text),
             ..InspectorExtraMeta::default()
         };
         if let Some(&first_folder) = item.folders.first() {
@@ -9644,6 +9688,7 @@ pub(crate) mod tests {
                 tags: false,
                 url: false,
                 notes: false,
+                ocr_text: false,
                 ..SearchScope::default()
             };
             s.set(f, true);
@@ -10367,23 +10412,17 @@ pub(crate) mod tests {
         lib.set_name(ItemId(6), "totally renamed/with slash")
             .unwrap();
 
-        // APFS (macOS) is case-insensitive, so the probe may answer `item1.jpg` for this file.
-        let item1 = |path: Option<PathBuf>| {
-            if cfg!(target_os = "macos") && path == Some(info(1).join("item1.jpg")) {
-                Some(info(1).join("item1.JPG"))
-            } else {
-                path
-            }
-        };
-        assert_eq!(
-            item1(lib.resolve_original_for_item(ItemId(1))),
-            Some(info(1).join("item1.JPG"))
-        );
-        // JPG original is decodable, so it is its own thumbnail.
-        assert_eq!(
-            item1(lib.resolve_thumb_for_item(ItemId(1))),
-            Some(info(1).join("item1.JPG"))
-        );
+        // A case-insensitive volume can resolve the lowercase probe directly.
+        // Both paths must actually open the original, including for the thumbnail.
+        for path in [
+            lib.resolve_original_for_item(ItemId(1)),
+            lib.resolve_thumb_for_item(ItemId(1)),
+        ] {
+            let path = path.expect("resolved JPEG");
+            assert_eq!(path.parent(), Some(info(1).as_path()));
+            assert!(path.file_name().unwrap().eq_ignore_ascii_case("item1.JPG"));
+            assert_eq!(std::fs::read(path).unwrap(), b"jpg");
+        }
         assert_eq!(
             lib.resolve_original_for_item(ItemId(5)),
             Some(info(5).join("item5.pdf"))

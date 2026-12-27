@@ -1185,7 +1185,8 @@ impl ItemRepository for PhoenixDb {
             let where_clause = (1..=patterns.len())
                 .map(|i| {
                     format!(
-                        "(name LIKE ?{i} ESCAPE '\\' OR annotation LIKE ?{i} ESCAPE '\\' OR url LIKE ?{i} ESCAPE '\\' OR tags_text LIKE ?{i} ESCAPE '\\')"
+                        "(name LIKE ?{i} ESCAPE '\\' OR annotation LIKE ?{i} ESCAPE '\\' OR url LIKE ?{i} ESCAPE '\\' OR tags_text LIKE ?{i} ESCAPE '\\' OR id IN ({}))",
+                        crate::ocr::search_subquery(i, true)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1214,10 +1215,18 @@ impl ItemRepository for PhoenixDb {
             let mut stmt = self
                 .conn()
                 .prepare_cached(
-                    "SELECT f.rowid FROM items_fts f
-                     JOIN items i ON i.id = f.rowid
-                     WHERE items_fts MATCH ?1 AND i.trashed_at_ms IS NULL
-                     ORDER BY f.rank LIMIT ?2",
+                    "SELECT id FROM (
+                         SELECT f.rowid AS id, f.rank AS rank FROM items_fts f
+                         JOIN items i ON i.id = f.rowid
+                         WHERE items_fts MATCH ?1 AND i.trashed_at_ms IS NULL
+                         UNION ALL
+                         SELECT o.rowid AS id, o.rank AS rank FROM item_ocr_fts o
+                         JOIN items i ON i.id = o.rowid
+                         WHERE item_ocr_fts MATCH ?1 AND i.trashed_at_ms IS NULL
+                     )
+                     GROUP BY id
+                     ORDER BY MIN(rank), id
+                     LIMIT ?2",
                 )
                 .map_err(storage("prepare fts search"))?;
             stmt.query_map(rusqlite::params![match_expr, limit], |row| {
@@ -3138,5 +3147,30 @@ mod tests {
         assert_eq!(full.rows_deleted, 1);
         assert_eq!(full.eagle_ids, vec!["EAGLE00000003".to_string()]);
         assert_eq!(full.kept_synced, 1);
+    }
+
+    #[test]
+    fn search_fts_returns_ocr_matches_for_short_and_long_queries() {
+        let mut db = PhoenixDb::open_in_memory().expect("db");
+        let item1 = base_item(1, "img_0001");
+        let item2 = base_item(2, "img_0002");
+        db.upsert_items_batch(&[item1, item2]).unwrap();
+
+        let ocr = crate::ocr::ItemOcrRow::from_extracted(
+            ItemId(1),
+            100,
+            1024,
+            "ECONNREFUSED on port 8080 東京",
+            "apple-vision",
+            1000,
+        );
+        crate::ocr::upsert_item_ocr(db.conn(), &ocr).unwrap();
+        let empty = crate::ocr::ItemOcrRow::empty_probe(ItemId(2), 100, 1024, "apple-vision", 1000);
+        crate::ocr::upsert_item_ocr(db.conn(), &empty).unwrap();
+
+        assert_eq!(db.search_fts("ECONNREFUSED", 10).unwrap(), vec![ItemId(1)]);
+        assert_eq!(db.search_fts("80", 10).unwrap(), vec![ItemId(1)]);
+        assert_eq!(db.search_fts("東京", 10).unwrap(), vec![ItemId(1)]);
+        assert!(db.search_fts("nonexistent", 10).unwrap().is_empty());
     }
 }

@@ -79,8 +79,8 @@ pub struct FfmpegVideoPipeline {
 impl Default for FfmpegVideoPipeline {
     fn default() -> Self {
         Self {
-            ffprobe_program: OsString::from("ffprobe"),
-            ffmpeg_program: OsString::from("ffmpeg"),
+            ffprobe_program: resolve_ffprobe_program(),
+            ffmpeg_program: resolve_ffmpeg_program(),
         }
     }
 }
@@ -769,19 +769,93 @@ pub fn scrub_times(duration_ms: u64, count: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Whether an `ffmpeg` binary can be started from `PATH` (probed once per process).
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves `name` next to `exe_dir` first, falling back to `name` on `PATH`.
+fn resolve_program_beside(exe_dir: Option<&Path>, name: &str) -> OsString {
+    if let Some(dir) = exe_dir {
+        // Portable Linux packages use private names so an upgrade never replaces
+        // a copy of ffmpeg that a user installed independently.
+        #[cfg(target_os = "linux")]
+        {
+            let bundled = dir.join(format!("suzaku-{name}"));
+            if is_executable_file(&bundled) {
+                return bundled.into_os_string();
+            }
+        }
+        let candidate = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        if is_executable_file(&candidate) {
+            return candidate.into_os_string();
+        }
+    }
+    OsString::from(name)
+}
+
+/// Resolves `ffmpeg` next to the running executable first, then falls back to `PATH`.
+pub fn resolve_ffmpeg_program() -> OsString {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    resolve_program_beside(exe_dir.as_deref(), "ffmpeg")
+}
+
+pub fn resolve_ffprobe_program() -> OsString {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    resolve_program_beside(exe_dir.as_deref(), "ffprobe")
+}
+
+fn probe_ffmpeg_program(program: &OsStr) -> bool {
+    let mut command = Command::new(program);
+    command.arg("-version").stdin(Stdio::null());
+    hide_console_window(&mut command);
+    matches!(
+        run_cancellable_bounded(command, &|| false, Duration::from_secs(5), 64 * 1024, 4096),
+        Ok(RunOutcome::Done(output)) if output.status.success()
+    )
+}
+
+fn ffmpeg_available_with(
+    cache: &std::sync::atomic::AtomicBool,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    if cache.load(Ordering::Acquire) {
+        return true;
+    }
+    let found = probe();
+    if found {
+        cache.store(true, Ordering::Release);
+    }
+    found
+}
+
+/// Whether an `ffmpeg` binary can be started next to the running executable or from `PATH`.
+///
+/// Caches a positive result for the rest of the process, but re-probes when `ffmpeg` was
+/// previously absent so installing it while the app is running takes effect without a restart.
 pub fn ffmpeg_available() -> bool {
-    use std::sync::OnceLock;
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let mut command = Command::new("ffmpeg");
-        command
-            .arg("-version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        hide_console_window(&mut command);
-        command.status().map(|s| s.success()).unwrap_or(false)
+    use std::sync::atomic::AtomicBool;
+    static AVAILABLE: AtomicBool = AtomicBool::new(false);
+    ffmpeg_available_with(&AVAILABLE, || {
+        probe_ffmpeg_program(&resolve_ffmpeg_program())
     })
 }
 
@@ -1847,5 +1921,80 @@ mod tests {
             return None;
         }
         Some(temp)
+    }
+
+    #[test]
+    fn resolve_program_beside_prefers_sibling_executable_over_path() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        // Missing sibling falls back to bare name on PATH.
+        assert_eq!(
+            resolve_program_beside(Some(temp.path()), "ffmpeg"),
+            OsString::from("ffmpeg")
+        );
+
+        let candidate = temp
+            .path()
+            .join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&candidate, b"#!/bin/sh\nexit 0\n").expect("write stub");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Non-executable regular file is ignored and falls back to PATH.
+            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+            assert_eq!(
+                resolve_program_beside(Some(temp.path()), "ffmpeg"),
+                OsString::from("ffmpeg")
+            );
+            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+
+        assert_eq!(
+            resolve_program_beside(Some(temp.path()), "ffmpeg"),
+            candidate.as_os_str()
+        );
+        #[cfg(target_os = "linux")]
+        for name in ["ffmpeg", "ffprobe"] {
+            let private = temp.path().join(format!("suzaku-{name}"));
+            std::fs::copy(&candidate, &private).unwrap();
+            assert_eq!(
+                resolve_program_beside(Some(temp.path()), name),
+                private.as_os_str()
+            );
+        }
+    }
+
+    #[test]
+    fn ffmpeg_available_rechecks_after_absence_and_caches_once_found() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let cache = AtomicBool::new(false);
+        let probes = AtomicUsize::new(0);
+
+        assert!(!ffmpeg_available_with(&cache, || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        assert!(!ffmpeg_available_with(&cache, || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            2,
+            "absent ffmpeg must be re-probed"
+        );
+
+        assert!(ffmpeg_available_with(&cache, || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        assert!(ffmpeg_available_with(&cache, || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            panic!("positive result should be cached without re-probing")
+        }));
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
     }
 }

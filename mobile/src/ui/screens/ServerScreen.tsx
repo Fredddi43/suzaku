@@ -13,7 +13,26 @@ import { pluginSearchTerms } from "../../plugins/index.ts";
 import { useCallback, useLayoutEffect, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { GestureRecognizerState,PanGestureRecognizer,type ViewRef,ScrollView, ScrollViewContent, View, useKeyboardInset, useSafeAreaInsets } from "nitro-ui-renderer";
 import { storage } from "../storage.ts";
-import { transferThumbnail, validTransfer, choose, waitingForWifi, scanDesktops, configurePaste, transferProgress, wifiOnly, sharedFiles, readSharedFile, reviewInbox, dismissKeyboard, diagnostics, getCacheSizeBytes, scanQrCode, triggerHaptic } from "../nativeBridge.ts";
+import {
+  cameraBackupAlbums,
+  cameraBackupPermission,
+  runCameraBackup,
+  transferThumbnail, validTransfer, choose, waitingForWifi, scanDesktops, configurePaste, transferProgress, wifiOnly, sharedFiles, readSharedFile, reviewInbox, dismissKeyboard, diagnostics, getCacheSizeBytes, scanQrCode, triggerHaptic,
+  type CameraBackupAlbum,
+  type CameraBackupPermissionStatus,
+} from "../nativeBridge.ts";
+import {
+  emptySummary,
+  forgetCameraBackup,
+  savedCameraBackupEnabled,
+  readCameraBackupStatus,
+  loadCameraBackupConfig,
+  normalizeBackupTags,
+  syncCameraBackup,
+  saveCameraBackupConfig,
+  type CameraBackupConfig,
+  type CameraBackupSummary,
+} from "../cameraBackup.ts";
 import type { QueueEntry } from "../offline.ts";
 import { failureText } from "../errorText.ts";
 import { DISPLAY_MODES, THUMBNAIL_ASPECTS, folderIndex } from "../logic.ts";
@@ -258,6 +277,7 @@ const settingTerms = {
   display:"grid display layout default size columns compact wide uniform justified masonry list aspect thumbnails names captions metadata extension badges subfolders folders",
   viewer:"viewer video autoplay mute muted sound loop playback speed rate filmstrip swipe right left rtl direction gesture help pinch zoom rating",
   offline:"offline cache storage disk limit clear wi-fi wifi transfers pinned download folders uploads edits queue sync history recent changes",
+  backup:"camera backup auto automatic photos videos albums roll charging power wifi wi-fi folder tags blake3 deduplication",
   plugins: pluginSearchTerms,
 };
 // The terms above are English; the visible titles make the same rows findable in the UI language.
@@ -267,6 +287,7 @@ const settingTitles:Record<keyof typeof settingTerms,readonly TranslationKey[]> 
   display:["settings.grid_display","settings.layout","settings.phone_columns","settings.wide_columns","settings.thumbnail_shape","settings.filenames","settings.extensions","settings.dimensions_and_size","settings.ratings_and_badges","settings.subfolder_strip","settings.include_subfolders"],
   viewer:["settings.viewer_and_video","viewer.filmstrip","settings.swipe_rtl","settings.autoplay_videos","settings.start_muted","settings.loop_videos","viewer.playback_speed","viewer.gestures_help"],
   offline:["sync.offline_cache_transfers","sync.pinned_folders","sync.uploads_and_edits","sync.wifi_only","sync.offline_storage_limit","sync.clear_disk_cache"],
+  backup:["backup.section_title","backup.enable","backup.albums","sync.wifi_only","backup.charging_only","backup.destination_folder","backup.tags","backup.scan_now"],
   plugins:["settings.plugins"],
 };
 function Preferences({match}:{match:(key:keyof typeof settingTerms)=>boolean}) {
@@ -629,7 +650,7 @@ export function ServerBody({ toast, show, queuePage, openQueue, initialPair }: {
                 <View layout={{paddingHorizontal:16,minHeight:52,flexDirection:"row",alignItems:"center"}}>
                   <View layout={{position:"absolute",height:1,left:16,bottom:0,right:0}} style={{background:css(palette.hair)}}/>
                   <View layout={{flex:1}}><Label role="body" color={palette.text}>{t("sync.wifi_only")}</Label></View>
-                  <Toggle label={t("sync.wifi_only")} value={wifi} onChange={value=>{setWifi(value);wifiOnly(value);storage.set("cache/wifi",value?"yes":"no");}}/>
+                  <Toggle label={t("sync.wifi_only")} value={wifi} onChange={value=>{setWifi(value);wifiOnly(value);storage.set("cache/wifi",value?"yes":"no");syncCameraBackup();}}/>
                 </View>
                 <Menu title={t("sync.offline_storage_limit")} choices={names} selected={names[sizes.indexOf(Math.round(budget*1024**3/1e9))]}
                   onPick={label=>{
@@ -649,6 +670,19 @@ export function ServerBody({ toast, show, queuePage, openQueue, initialPair }: {
                 <SettingsRow last title={t("sync.clear_disk_cache")} variant="danger" onTap={() => void clear()} />
                 </SettingsGroup>
             </> : null}
+            {match("backup") ? (
+              <CameraBackupSection
+                key={store.backupDestination?.scope ?? store.serverUrl}
+                wifi={wifi}
+                onWifiChange={(value) => {
+                  setWifi(value);
+                  wifiOnly(value);
+                  storage.set("cache/wifi", value ? "yes" : "no");
+                  syncCameraBackup();
+                }}
+                show={show}
+              />
+            ) : null}
             {match("plugins") ? <>
               <SectionTitle title={t("settings.plugins")} />
               <PluginsGroup show={show} />
@@ -659,6 +693,292 @@ export function ServerBody({ toast, show, queuePage, openQueue, initialPair }: {
       </ScrollView>
       {toast}
     </View>
+  );
+}
+
+/** Camera-roll automatic background backup configuration and live counts. */
+function CameraBackupSection({
+  wifi,
+  onWifiChange,
+  show,
+}: {
+  readonly wifi: boolean;
+  readonly onWifiChange: (value: boolean) => void;
+  readonly show: (text: string) => void;
+}) {
+  const t = useT();
+  const { palette } = useTheme();
+  const store = usePhoenix();
+  const destination = store.backupDestination;
+  const paired = !!destination;
+  const [offlineEnabled, setOfflineEnabled] = useState(() => !paired && !store.demoMode && savedCameraBackupEnabled(store.serverUrl));
+  const [config, setConfig] = useState<CameraBackupConfig>(() => loadCameraBackupConfig(destination));
+  const [permission, setPermission] = useState<CameraBackupPermissionStatus>("not_determined");
+  const [albums, setAlbums] = useState<CameraBackupAlbum[]>([]);
+  const [albumsOpen, setAlbumsOpen] = useState(false);
+  const [tagsOpen, setTagsOpen] = useState(false);
+  const [tagsDraft, setTagsDraft] = useState(() => config.tags.join(", "));
+  const [scanning, setScanning] = useState(false);
+  const [summary, setSummary] = useState<CameraBackupSummary>(emptySummary);
+  const [pausedReason, setPausedReason] = useState<"wifi" | "charging" | null>(null);
+
+  const refreshPermissionAndAlbums = useCallback(async (request: boolean) => {
+    const status = await cameraBackupPermission(request);
+    setPermission(status);
+    if (status === "authorized" || status === "limited") {
+      setAlbums(await cameraBackupAlbums());
+    }
+    return status;
+  }, []);
+
+  useEffect(() => {
+    if (config.enabled && permission === "not_determined") void refreshPermissionAndAlbums(false);
+  }, [config.enabled, permission, refreshPermissionAndAlbums]);
+
+  const persist = (next: CameraBackupConfig) => {
+    if (!saveCameraBackupConfig(destination, next)) {
+      show(t("backup.pair_required"));
+      return false;
+    }
+    setConfig(next);
+    return true;
+  };
+
+  useEffect(() => {
+    if (!destination || !config.enabled) return;
+    let cancelled = false;
+    const update = async () => {
+      const status = await readCameraBackupStatus(destination.scope);
+      if (cancelled) return;
+      setSummary(status.summary);
+      setPausedReason(status.pausedReason);
+      setScanning(status.running);
+    };
+    void update();
+    const timer = setInterval(() => void update(), 3000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [destination, config, wifi]);
+
+  const runPass = async () => {
+    if (!destination || !store.isCurrentSession()) return;
+    setScanning(true);
+    await runCameraBackup(destination.scope);
+    const status = await readCameraBackupStatus(destination.scope);
+    setSummary(status.summary);
+    setPausedReason(status.pausedReason);
+    setScanning(status.running);
+  };
+
+  const onToggleEnabled = async (nextEnabled: boolean) => {
+    void triggerHaptic("selection");
+    if (!paired && !nextEnabled && offlineEnabled && store.isCurrentSession()) {
+      forgetCameraBackup(store.serverUrl);
+      setOfflineEnabled(false);
+      return;
+    }
+    if (!paired) {
+      show(t("backup.pair_required"));
+      return;
+    }
+    if (!nextEnabled) {
+      persist({ ...config, enabled: false });
+      setPausedReason(null);
+      return;
+    }
+    const status = await refreshPermissionAndAlbums(true);
+    if (status !== "authorized" && status !== "limited") {
+      persist({ ...config, enabled: false });
+      show(t("backup.permission_denied"));
+      return;
+    }
+    if (!store.isCurrentSession() || !persist({ ...config, enabled: true })) return;
+    if (config.albumIds.length === 0) {
+      setAlbumsOpen(true);
+    } else {
+      void runPass();
+    }
+  };
+
+  const toggleAlbum = (albumId: string) => {
+    void triggerHaptic("selection");
+    const exists = config.albumIds.includes(albumId);
+    const nextIds = exists
+      ? config.albumIds.filter((id) => id !== albumId)
+      : [...config.albumIds, albumId];
+    if (persist({ ...config, albumIds: nextIds }) && nextIds.length > 0) void runPass();
+  };
+
+  const folderOptions = useMemo(() => {
+    const names = [t("backup.library_root"), ...store.folders.map((f) => f.name)];
+    const ids: Array<string | null> = [null, ...store.folders.map((f) => f.id)];
+    const selectedIndex = Math.max(0, ids.indexOf(config.folderId));
+    return { names, ids, selectedIndex };
+  }, [store.folders, config.folderId, t]);
+
+  const selectedAlbumNames = albums
+    .filter((a) => config.albumIds.includes(a.id))
+    .map((a) => a.title);
+  const albumsDetail =
+    config.albumIds.length === 0
+      ? t("backup.no_albums_selected")
+      : selectedAlbumNames.length > 0
+        ? selectedAlbumNames.join(", ")
+        : formatCount(config.albumIds.length);
+
+  return (
+    <>
+      <SectionTitle title={t("backup.section_title")} />
+      <SettingsGroup>
+        <SettingToggle
+          title={t("backup.enable")}
+          value={paired ? config.enabled : offlineEnabled}
+          change={(next) => void onToggleEnabled(next)}
+          last={!paired || !config.enabled}
+        />
+        {!paired || !config.enabled ? null : (
+          <>
+            {permission === "limited" ? (
+              <Expand id="backup-limited">
+                <Label role="meta" lines={3} color={palette.warn}>
+                  {t("backup.permission_limited")}
+                </Label>
+              </Expand>
+            ) : null}
+            {permission === "denied" ? (
+              <Expand id="backup-denied">
+                <Label role="meta" lines={3} color={palette.danger}>
+                  {t("backup.permission_denied")}
+                </Label>
+              </Expand>
+            ) : null}
+            {config.enabled && config.albumIds.length === 0 ? (
+              <Expand id="backup-select-hint">
+                <Label role="meta" lines={2} color={palette.text2}>
+                  {t("backup.select_album_hint")}
+                </Label>
+              </Expand>
+            ) : null}
+            <SettingsRow
+              title={t("backup.albums")}
+              detail={albumsDetail}
+              onTap={() => {
+                void triggerHaptic("selection");
+                if (!albumsOpen && (permission === "authorized" || permission === "limited")) {
+                  void refreshPermissionAndAlbums(false);
+                } else if (!albumsOpen && permission === "not_determined") {
+                  void refreshPermissionAndAlbums(true);
+                }
+                setAlbumsOpen((open) => !open);
+              }}
+            />
+            {albumsOpen ? (
+              <Expand id="backup-albums">
+                {albums.length === 0 ? (
+                  <Label role="body" lines={2} color={palette.text2}>
+                    {t("backup.no_albums_found")}
+                  </Label>
+                ) : (
+                  albums.map((album) => {
+                    const selected = config.albumIds.includes(album.id);
+                    return (
+                      <Tap
+                        key={album.id}
+                        label={`${album.title}, ${formatCount(album.count)}`}
+                        onTap={() => toggleAlbum(album.id)}
+                        layout={{ flexDirection: "row", alignItems: "center", minHeight: 44, gap: 10 }}
+                      >
+                        <View layout={{ flex: 1 }}>
+                          <Label role="body" oneLine color={palette.text}>
+                            {album.title}
+                          </Label>
+                          <Label role="meta" oneLine color={palette.text2}>
+                            {t("count.files", { count: formatCount(album.count) })}
+                          </Label>
+                        </View>
+                        <Toggle label={album.title} value={selected} onChange={() => toggleAlbum(album.id)} />
+                      </Tap>
+                    );
+                  })
+                )}
+              </Expand>
+            ) : null}
+            <SettingToggle
+              title={t("sync.wifi_only")}
+              value={wifi}
+              change={onWifiChange}
+            />
+            <SettingToggle
+              title={t("backup.charging_only")}
+              value={config.chargingOnly}
+              change={(next) => {
+                persist({ ...config, chargingOnly: next });
+              }}
+            />
+            <Choice
+              title={t("backup.destination_folder")}
+              names={folderOptions.names}
+              index={folderOptions.selectedIndex}
+              select={(idx) => {
+                const folderId = folderOptions.ids[idx] ?? null;
+                persist({ ...config, folderId });
+              }}
+            />
+            <SettingsRow
+              title={t("backup.tags")}
+              detail={config.tags.length > 0 ? config.tags.join(", ") : t("common.none")}
+              onTap={() => {
+                setTagsDraft(config.tags.join(", "));
+                setTagsOpen((open) => !open);
+              }}
+            />
+            {tagsOpen ? (
+              <Expand id="backup-tags">
+                <View layout={{ gap: 10 }}>
+                  <Field
+                    value={tagsDraft}
+                    onChange={setTagsDraft}
+                    placeholder={t("backup.tags_placeholder")}
+                    inset
+                  />
+                  <Label role="meta" color={palette.text2}>
+                    {t("backup.tags_hint")}
+                  </Label>
+                  <GlassButton
+                    compact
+                    label={t("common.done")}
+                    onTap={() => {
+                      persist({ ...config, tags: normalizeBackupTags(tagsDraft) });
+                      setTagsOpen(false);
+                      void dismissKeyboard();
+                    }}
+                  />
+                </View>
+              </Expand>
+            ) : null}
+            <View layout={{ paddingHorizontal: 16, paddingVertical: 12, gap: 8 }}>
+              <View layout={{ flexDirection: "row", gap: 8 }}>
+                <InlineStat label={t("backup.status_backed_up")} value={formatCount(summary.backedUp)} />
+                <InlineStat label={t("backup.status_pending")} value={formatCount(summary.pending)} />
+                <InlineStat label={t("backup.status_skipped")} value={formatCount(summary.skipped)} />
+                <InlineStat label={t("backup.status_failed")} value={formatCount(summary.failed)} />
+              </View>
+              {pausedReason ? (
+                <Label role="meta" color={palette.warn}>
+                  {pausedReason === "wifi" ? t("backup.paused_wifi") : t("backup.paused_charging")}
+                </Label>
+              ) : null}
+              <View layout={{ position: "absolute", height: 1, left: 16, bottom: 0, right: 0 }} style={{ background: css(palette.hair) }} />
+            </View>
+            <SettingsRow
+              last
+              title={scanning ? t("backup.scanning") : t("backup.scan_now")}
+              disabled={scanning || !config.enabled || config.albumIds.length === 0}
+              onTap={() => void runPass()}
+            />
+          </>
+        )}
+      </SettingsGroup>
+    </>
   );
 }
 

@@ -9720,6 +9720,11 @@ async fn item_infos_batches_dedups_enforces_cap_auth_and_locked_folder_isolation
         &[],
         &[FolderId(2)],
     );
+    let private_hash = blake3::hash(b"private photo").to_hex().to_string();
+    sql(
+        &state,
+        &format!("UPDATE items SET blake3_hash=X'{private_hash}' WHERE id=3;"),
+    );
     let salt = SaltString::from_b64("c2FsdHlzYWx0eXNhbHQ").expect("salt");
     let params = argon2::Params::new(1024, 1, 1, None).expect("argon2 params");
     let phc = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
@@ -9866,6 +9871,21 @@ async fn item_infos_batches_dedups_enforces_cap_auth_and_locked_folder_isolation
     assert_eq!(resp_b.status(), StatusCode::OK);
     let body_b: Value = resp_b.json().await.expect("parse B");
     assert_eq!(ids_of(&body_b["data"]), ["PUBITEM0001"]);
+
+    // A hash probe must respect the same per-device locks as item lookup.
+    for (token, expected) in [(&token_a, json!([private_hash])), (&token_b, json!([]))] {
+        let reply: Value = client
+            .post(rpc_url(addr, "/api/item/check-hashes"))
+            .bearer_auth(token)
+            .json(&json!({"hashes":[private_hash]}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reply["data"]["existing"], expected);
+    }
 }
 
 #[path = "library_api_tests.rs"]

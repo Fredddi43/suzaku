@@ -10,6 +10,7 @@ name: Release
 #   suzaku.<version>.nupkg            Chocolatey package with the verified release MSI
 #   suzaku-linux-{x86_64,aarch64}.{tar.gz,AppImage,flatpak}
 #   suzaku-linux-{amd64,arm64}.deb and suzaku-cli-linux-{x86_64,aarch64}.tar.gz
+#   suzaku-ffmpeg-source.tar.gz          sources for bundled Linux media tools
 #   suzaku-linux-repositories.tar.gz     signed APT and Flatpak feeds for Pages
 #   Suzaku-<version>.ipa               no Apple identity, for Feather / SideStore / AltStore Classic
 #   Suzaku-<version>.apk               only with a release keystore
@@ -251,6 +252,7 @@ jobs:
     needs: [gate, build-windows]
     if: ${{ !cancelled() && needs.build-windows.result == 'success' }}
     runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'push' && 'windows-signing' || 'package-rehearsal' }}
     # A SignPath Foundation request waits for the maintainer's approval.
     timeout-minutes: 90
     permissions:
@@ -595,6 +597,7 @@ jobs:
     needs: [gate, build-android]
     if: ${{ !cancelled() && needs.build-android.result == 'success' }}
     runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'push' && 'android-signing' || 'package-rehearsal' }}
     timeout-minutes: 15
     outputs:
       signing: ${{ steps.sign.outputs.signing }}

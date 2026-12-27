@@ -12,7 +12,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use phoenix_core::auto_filing::{AutoFilingRule, ItemInput, evaluate_rules, scan_requirements};
+use phoenix_core::auto_filing::{
+    AutoFilingRule, AutoFilingScratch, CompiledRuleset, ItemInput, scan_requirements,
+};
 use phoenix_core::{ChangeOp, FolderId, ItemId, MediaKind, PhoenixError, Result};
 use rusqlite::Connection;
 
@@ -233,6 +235,8 @@ where
         }
     }
 
+    let compiled_rules = CompiledRuleset::compile(rules);
+    let mut scratch = AutoFilingScratch::default();
     let mut stats = AutoFilingScanStats::default();
     let mut stmt = conn
         .prepare_cached(
@@ -279,7 +283,7 @@ where
             rating,
             favourite,
         };
-        let plan = evaluate_rules(rules, &input);
+        let plan = compiled_rules.evaluate_with_scratch(&input, &mut scratch);
         if plan.matched_rule_ids.is_empty() {
             continue;
         }

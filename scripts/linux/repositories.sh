@@ -78,6 +78,16 @@ for arch in x86_64 aarch64; do
   build="$work/$arch"
   dpkg-deb -x "$apt/$deb" "$build"
   mv "$build/usr" "$build/files"
+  # The Flatpak runtime need not provide command line media tools.
+  portable="suzaku-linux-$arch"
+  mkdir "$build/media"
+  tar -xzf "$packages/$portable.tar.gz" -C "$build/media" --strip-components=1 \
+    "$portable"/suzaku-{ffmpeg,ffprobe,ffmpeg.LICENSE}
+  for tool in ffmpeg ffprobe; do
+    install -m755 "$build/media/suzaku-$tool" "$build/files/bin/$tool"
+  done
+  install -m644 "$build/media/suzaku-ffmpeg.LICENSE" "$build/files/share/doc/suzaku/ffmpeg.LICENSE"
+  rm -rf -- "${build:?}/media"
   cat > "$build/metadata" <<EOF
 [Application]
 name=$id
