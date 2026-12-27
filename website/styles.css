@@ -3718,6 +3718,23 @@ html[data-page-theme="light"] .hero-ambient {
   gap: 8px;
 }
 
+.prose-body a {
+  color: var(--ember-ink);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  text-decoration-thickness: 1px;
+  transition: color 160ms var(--ease-out), text-decoration-thickness 160ms var(--ease-out);
+}
+
+.prose-body a:hover {
+  color: var(--ink);
+  text-decoration-thickness: 2px;
+}
+
+.prose-body a:focus-visible {
+  border-radius: 2px;
+}
+
 .prose-summary-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

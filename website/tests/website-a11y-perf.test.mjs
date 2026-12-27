@@ -1229,3 +1229,71 @@ test('mobile overhaul: responsive layout rules, comparison cards, demo mobile dr
     'contribute section must link to CONTRIBUTING.md',
   );
 });
+
+test('prose links are underlined with WCAG AA ember-ink contrast and active nav links expose aria-current="page"', () => {
+  const stylesCss = fs.readFileSync(path.join(WEBSITE_DIR, 'styles.css'), 'utf8');
+  const privacyHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'privacy.html'), 'utf8');
+  const pluginsHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'plugins.html'), 'utf8');
+
+  // 1. .prose-body link rules: persistent underline, --ember-ink color, hover and focus-visible states
+  const proseLinkBlock = stylesCss.match(/\.prose-body\s+a\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+  assert.ok(proseLinkBlock, 'styles.css must define a .prose-body a rule');
+  assert.match(proseLinkBlock, /color:\s*var\(--ember-ink\);/, '.prose-body a must set color: var(--ember-ink)');
+  assert.match(proseLinkBlock, /text-decoration:\s*underline;/, '.prose-body a must set text-decoration: underline');
+  assert.match(proseLinkBlock, /text-underline-offset:\s*0\.2em;/, '.prose-body a must set text-underline-offset: 0.2em');
+  assert.match(proseLinkBlock, /text-decoration-thickness:\s*1px;/, '.prose-body a must set text-decoration-thickness: 1px');
+
+  const proseLinkHoverBlock = stylesCss.match(/\.prose-body\s+a:hover\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+  assert.ok(proseLinkHoverBlock, 'styles.css must define a .prose-body a:hover rule');
+  assert.match(proseLinkHoverBlock, /color:\s*var\(--ink\);/, '.prose-body a:hover must set color: var(--ink)');
+  assert.match(
+    proseLinkHoverBlock,
+    /text-decoration-thickness:\s*2px;/,
+    '.prose-body a:hover must set text-decoration-thickness: 2px',
+  );
+
+  const proseLinkFocusBlock = stylesCss.match(/\.prose-body\s+a:focus-visible\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+  assert.ok(proseLinkFocusBlock, 'styles.css must define a .prose-body a:focus-visible rule');
+  assert.match(
+    proseLinkFocusBlock,
+    /border-radius:\s*2px;/,
+    '.prose-body a:focus-visible must set border-radius: 2px',
+  );
+
+  // Verify --ember-ink on --bg-surface meets WCAG AA (>= 4.5:1) in both dark and light themes
+  const rootVars = extractCssVars(stylesCss, /:root\s*\{([\s\S]*?)\n\}/);
+  const lightVars = extractCssVars(stylesCss, /html\[data-page-theme="light"\]\s*\{([\s\S]*?)\n\}/);
+  for (const [modeName, vars] of [
+    ['dark', rootVars],
+    ['light', lightVars],
+  ]) {
+    const ratio = contrastRatio(parseCssColor(vars['--ember-ink']), parseCssColor(vars['--bg-surface']));
+    assert.ok(
+      ratio >= 4.5,
+      `styles.css (${modeName}) --ember-ink (${vars['--ember-ink']}) on --bg-surface contrast is ${ratio.toFixed(2)}:1 (expected >= 4.5:1)`,
+    );
+  }
+
+  // 2. privacy.html must not rely on inline text-decoration styles
+  assert.equal(
+    /style="[^"]*text-decoration/i.test(privacyHtml),
+    false,
+    'privacy.html must not use inline text-decoration styles',
+  );
+
+  // 3. Active .nav-links anchors in privacy.html and plugins.html must include aria-current="page"
+  for (const [name, html] of [
+    ['privacy.html', privacyHtml],
+    ['plugins.html', pluginsHtml],
+  ]) {
+    const navLinksBlock = html.match(/<div class="nav-links">([\s\S]*?)<\/div>/)?.[1] ?? '';
+    const activeAnchors = [...navLinksBlock.matchAll(/<a\b[^>]*\bclass="[^"]*\bis-active\b[^"]*"[^>]*>/g)];
+    assert.ok(activeAnchors.length >= 1, `${name} must have an active .nav-links anchor`);
+    for (const match of activeAnchors) {
+      assert.ok(
+        /\baria-current="page"/.test(match[0]),
+        `${name} active nav link must include aria-current="page": ${match[0]}`,
+      );
+    }
+  }
+});
