@@ -959,12 +959,14 @@ test('nav.hero-platforms links satisfy WCAG 2.5.3 Label-in-Name', () => {
   for (const [, attrs, innerHtml] of anchors) {
     const ariaLabel = attrs.match(/\baria-label="([^"]*)"/)?.[1];
     const visibleText = normalize(extractVisibleText(innerHtml));
-    assert.ok(visibleText.length > 0, `hero-platforms link must have visible text: ${innerHtml}`);
+    const imgAlt = innerHtml.match(/<img\b[^>]*\balt="([^"]*)"/)?.[1];
+    const labelSource = visibleText || (imgAlt !== undefined ? normalize(imgAlt) : '');
+    assert.ok(labelSource.length > 0, `hero-platforms link must have visible text or non-empty img alt: ${innerHtml}`);
     if (ariaLabel !== undefined) {
       const accessibleName = normalize(ariaLabel);
       assert.ok(
-        accessibleName.includes(visibleText),
-        `WCAG 2.5.3 Label-in-Name violation: aria-label "${ariaLabel}" must contain visible text "${visibleText}"`,
+        accessibleName.includes(labelSource),
+        `WCAG 2.5.3 Label-in-Name violation: aria-label "${ariaLabel}" must contain visible label "${labelSource}"`,
       );
     }
   }

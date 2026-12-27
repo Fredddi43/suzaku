@@ -943,6 +943,21 @@ mod tests {
     }
 
     #[test]
+    fn first_desktop_launch_opens_a_writable_catalog_without_restarting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suzaku.db");
+        let launch = |mode| crate::default_launch_db(mode, path.clone());
+        assert!(launch(crate::LaunchMode::Offscreen).is_none());
+        let mut state = crate::initial_state_for(launch(crate::LaunchMode::Desktop), true);
+        crate::on_setup(&mut state, Arc::new(|| {}));
+        drain_until(&mut state, |s| s.live_library.is_some());
+        assert!(path.is_file());
+        assert_eq!(state.total_items, 0);
+        assert!(launch(crate::LaunchMode::Demo).is_none());
+        assert_eq!(launch(crate::LaunchMode::Offscreen), Some(path));
+    }
+
+    #[test]
     fn the_window_state_exists_before_the_library_is_opened_and_the_job_installs_it() {
         let (path, dir) = old_library("launch-job");
         let mut state = crate::initial_state_for(Some(path.clone()), true);

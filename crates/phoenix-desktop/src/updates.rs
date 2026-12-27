@@ -50,7 +50,7 @@ pub(crate) fn managed_program(exe: &std::path::Path) -> bool {
 
 #[cfg(windows)]
 fn managed_program(exe: &std::path::Path) -> bool {
-    exe.parent().is_some_and(scoop_install)
+    crate::MICROSOFT_STORE || exe.parent().is_some_and(scoop_install)
 }
 
 /// Scoop extracts the same ZIP as a portable install. Its two receipts live
@@ -65,7 +65,7 @@ fn scoop_install(folder: &std::path::Path) -> bool {
 
 pub fn default_enabled() -> bool {
     #[cfg(windows)]
-    if OFFICIAL && !cfg!(test) {
+    if OFFICIAL && !crate::MICROSOFT_STORE && !cfg!(test) {
         return install::default_updates();
     }
     true
@@ -121,6 +121,9 @@ fn remaining(last: i64, now: i64) -> Duration {
 
 #[cfg(not(test))]
 pub fn setup(state: &mut DesktopState) {
+    if crate::MICROSOFT_STORE {
+        return;
+    }
     state.updates.active = self_updates();
     if state.updates.active && state.prefs.automatic_updates {
         let wait = remaining(
@@ -294,6 +297,15 @@ pub fn settings(state: &DesktopState, theme: &PhoenixTheme) -> El {
             .font(TYPE_SUBHEAD)
             .color(theme.text_primary),
     );
+    if crate::MICROSOFT_STORE {
+        return section.child(
+            text(format!(
+                "Suzaku {VERSION} · Microsoft Store manages updates."
+            ))
+            .color(theme.text_secondary)
+            .wrap(),
+        );
+    }
     if self_updates() || cfg!(test) {
         section = section.child(setting_row(
             "Automatic updates",
@@ -362,6 +374,15 @@ pub fn settings(state: &DesktopState, theme: &PhoenixTheme) -> El {
 mod tests {
     use super::*;
     use crate::state::DesktopPreferences;
+
+    #[cfg(all(windows, feature = "microsoft-store"))]
+    #[test]
+    fn store_install_never_self_updates() {
+        assert!(!self_updates());
+        assert!(managed_program(std::path::Path::new(
+            r"C:\Apps\Suzaku\suzaku.exe"
+        )));
+    }
 
     #[test]
     fn scoop_receipts_distinguish_managed_installs_from_portable_copies() {

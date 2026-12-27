@@ -169,10 +169,10 @@
         </div>
         <p id="download-detail">Choose a desktop or mobile version below.</p>
         <nav class="hero-platforms" aria-label="Download by platform">
-          <a aria-label="Download for Windows Unsigned MSI (x64)" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon windows" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-windows.svg#mark"/></svg><span>Windows <small>Unsigned MSI</small></span></a>
+          <a aria-label="Download for Windows (x64 MSI)" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon windows" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-windows.svg#mark"/></svg>Windows</a>
           <a aria-label="Download for macOS (Apple Silicon DMG)" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon macos" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-macos.svg#mark"/></svg>macOS</a>
           <a aria-label="Download for Linux (x64 AppImage)" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon linux" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-linux.svg#mark"/></svg>Linux</a>
-          <a aria-label="App Store iPhone &amp; iPad" href="https://apps.apple.com/app/id6844010636"><svg class="platform-icon app-store" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-app-store.svg#mark"/></svg><span>App Store <small>iPhone &amp; iPad</small></span></a>
+          <a id="hero-app-store" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" alt="Download on the App Store for iPhone and iPad"></a>
           <a aria-label="iOS IPA (download for iPhone and iPad)" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon ios" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-ios.svg#mark"/></svg>iOS · IPA</a>
           <a aria-label="Download for Android (ARM64 APK)" data-release="android" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon android" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-android.svg#mark"/></svg>Android</a>
         </nav>
@@ -281,7 +281,7 @@
               <div class="dl-buttons">
                 <a id="windows-download" class="dl-btn" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases">
                   <svg class="platform-icon windows" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-windows.svg#mark"/></svg>
-                  <span><strong>Windows installer</strong><small>Unsigned x64 MSI · Everyone or just you</small></span>
+                  <span><strong>Windows installer</strong><small>x64 MSI · Everyone or just you</small></span>
                   <span aria-hidden="true">↓</span>
                 </a>
                 <a id="macos-download" class="dl-btn" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases">
@@ -308,11 +308,7 @@
                 <p>Get Suzaku with Safari Clipper on the App Store ($3.99 one-time purchase in the US), or download the free IPA and sign it yourself.</p>
               </div>
               <div class="dl-buttons">
-                <a id="app-store-download" class="dl-btn" href="https://apps.apple.com/app/id6844010636">
-                  <svg class="platform-icon app-store" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-app-store.svg#mark"/></svg>
-                  <span><strong>App Store</strong><small>iPhone &amp; iPad · Includes Safari Clipper</small></span>
-                  <span aria-hidden="true">↗</span>
-                </a>
+                <a id="app-store-download" class="install-badge" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" alt="Download on the App Store for iPhone and iPad"></a>
                 <a class="dl-btn" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases">
                   <svg class="platform-icon ios" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-ios.svg#mark"/></svg>
                   <span><strong>Download IPA</strong><small>Sideload with your own signing setup</small></span>
@@ -380,10 +376,10 @@
         <section class="package-options" aria-labelledby="package-title">
           <h3 id="package-title">More ways to install</h3>
           <nav class="direct-downloads" aria-label="Direct downloads">
-            <a class="install-badge" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-windows.svg" width="164" height="56" alt="Download for Windows (unsigned x64 MSI)"></a>
+            <a class="install-badge" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-windows.svg" width="164" height="56" alt="Download for Windows (x64 MSI)"></a>
             <a class="install-badge" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-macos.svg" width="164" height="56" alt="Download for macOS (Apple Silicon DMG)"></a>
             <a class="install-badge" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-linux.svg" width="164" height="56" alt="Download for Linux (x64 AppImage)"></a>
-            <a class="install-badge" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="56" alt="App Store for iPhone and iPad"></a>
+            <a class="install-badge" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" alt="Download on the App Store for iPhone and iPad"></a>
             <a class="install-badge" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-ios.svg" width="164" height="56" alt="Download for iPhone and iPad (IPA)"></a>
             <a class="install-badge" data-release="android" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-android.svg" width="164" height="56" alt="Download for Android (ARM64 APK)"></a>
           </nav>
@@ -491,7 +487,7 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
         </section>
         <p class="section-sub download-trust">
           Direct desktop downloads update automatically. You can turn this off in Settings.
-          Suzaku checks the signed update manifest and the package checksum. Windows may still warn about the unsigned installer.
+          Suzaku checks the signed update manifest and the package checksum.
         </p>
         <p class="downloads-footer">
           <a href="https://github.com/Fredddi43/suzaku/releases">All releases &amp; checksums ↗</a>
