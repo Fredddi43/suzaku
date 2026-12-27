@@ -922,8 +922,10 @@ test('nav.hero-platforms links satisfy WCAG 2.5.3 Label-in-Name', () => {
   const anchors = [...heroPlatforms.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)];
   assert.equal(anchors.length, 6, 'nav.hero-platforms should contain 6 platform links');
 
+  const HTML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", nbsp: ' ' };
   const normalize = (text) =>
     text
+      .replace(/&(amp|lt|gt|quot|#39|nbsp);/g, (_, name) => HTML_ENTITIES[name])
       .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
       .replace(/\s+/g, ' ')
       .trim()
