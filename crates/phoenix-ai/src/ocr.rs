@@ -606,49 +606,49 @@ mod apple_vision {
 #[cfg(windows)]
 mod windows_ocr {
     use std::path::Path;
+    use std::sync::LazyLock;
 
     use windows::Graphics::Imaging::BitmapDecoder;
     use windows::Media::Ocr::OcrEngine as WinOcrEngine;
     use windows::Storage::{FileAccessMode, StorageFile};
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
     use windows::core::HSTRING;
 
     use super::{OcrAvailability, OcrError, normalize_ocr_text};
 
-    struct ComGuard(bool);
-
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: Balance this call's successful S_OK or S_FALSE on its own thread.
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-
-    fn ensure_com_init() -> ComGuard {
-        // SAFETY: Both callers keep the guard on this thread until all COM objects drop.
-        // RPC_E_CHANGED_MODE leaves the caller's existing apartment untouched.
-        ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    fn create_engine() -> windows::core::Result<WinOcrEngine> {
+        // windows-rs caches agile WinRT factories for the process lifetime. Tearing down
+        // the last COM apartment between calls can leave those factories dangling.
+        static MTA: LazyLock<windows::core::Result<()>> = LazyLock::new(|| {
+            // SAFETY: Acquire one process-wide MTA reference for the lifetime of the
+            // cached factories. This leaves any existing UI thread apartment unchanged.
+            unsafe { CoIncrementMTAUsage() }.map(|_| ())
+        });
+        MTA.clone()?;
+        WinOcrEngine::TryCreateFromUserProfileLanguages()
     }
 
     pub fn check_availability() -> OcrAvailability {
-        let _com = ensure_com_init();
-        match WinOcrEngine::TryCreateFromUserProfileLanguages() {
+        // Settings and the inspector can request this on every frame.
+        static STATUS: LazyLock<OcrAvailability> = LazyLock::new(probe_availability);
+        STATUS.clone()
+    }
+
+    fn probe_availability() -> OcrAvailability {
+        match create_engine() {
             Ok(_) => OcrAvailability::Available {
                 engine_id: "windows-ocr".to_string(),
                 label: "Windows OCR (on-device)".to_string(),
             },
             Err(e) => OcrAvailability::Unavailable {
                 reason: format!("Windows OCR language pack unavailable ({e})"),
-                setup_hint: "Install a Windows language pack with Optical Character Recognition in Windows Settings → Time & Language → Language & Region.".to_string(),
+                setup_hint: "Install a Windows language pack with Optical Character Recognition in Windows Settings → Time & Language → Language & Region, then restart Suzaku.".to_string(),
             },
         }
     }
 
     pub fn recognize_text(path: &Path) -> std::result::Result<String, OcrError> {
-        let _com = ensure_com_init();
-        let engine = WinOcrEngine::TryCreateFromUserProfileLanguages()
+        let engine = create_engine()
             .map_err(|e| OcrError::Unavailable(format!("Windows.Media.Ocr init failed: {e}")))?;
 
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -702,6 +702,27 @@ mod windows_ocr {
 mod tests {
     use super::*;
     use crate::scheduler::SchedulerConfig;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ocr_survives_repeated_probes_and_worker_exits() {
+        let status = windows_ocr::check_availability();
+        assert_eq!(windows_ocr::check_availability(), status);
+        for _ in 0..2 {
+            let result = std::thread::spawn(|| {
+                let image = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../phoenix-desktop/assets/suzaku-icon-64.png");
+                windows_ocr::recognize_text(&image)
+            })
+            .join()
+            .expect("OCR worker");
+            if status.is_available() {
+                result.expect("recognize a valid PNG");
+            } else {
+                assert!(matches!(result, Err(OcrError::Unavailable(_))));
+            }
+        }
+    }
 
     #[test]
     fn normalize_ocr_text_strips_blank_lines_and_outer_whitespace() {
