@@ -1,0 +1,1 @@
+You can now back up camera photos to your paired desktop library. Backup is off by default and checks the destination before uploading.

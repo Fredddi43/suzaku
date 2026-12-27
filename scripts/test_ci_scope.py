@@ -192,8 +192,10 @@ class HostedWorkflows(unittest.TestCase):
         self.assertIn("if: always()", apple)
         self.assertIn("ci_apple_signing.py cleanup", apple)
         release = (workflows / "release.yml").read_text()
-        for store in ("browser-extensions", "apple-appstore"):
+        self.assertIn("submit_stores: ${{ github.ref != 'refs/tags/v0.1.3' }}", release)
+        for store in ("browser-extensions", "apple-appstore", "microsoft-store"):
             job = release.split(f"  submit-{store}:\n", 1)[1].split("\n  submit-", 1)[0]
+            self.assertIn("needs.gate.outputs.submit_stores == 'true'", job.split("runs-on:", 1)[0])
             self.assertIn("needs.publish-release.result == 'success'", job)
             self.assertIn("github.event_name == 'push'", job)
             self.assertIn("startsWith(github.ref, 'refs/tags/v')", job)

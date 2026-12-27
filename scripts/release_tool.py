@@ -333,6 +333,16 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
             links.append(("Android · APK", f"Suzaku-{version}.apk"))
         if links:
             lines += [" · ".join(f"**[{label}]({download_url}/{name})**" for label, name in links), ""]
+    if version == "0.1.3" and targets == {"desktop", "ios", "android", "extensions"}:
+        lines += [
+            "## What’s new", "",
+            "- Search for text inside images with on-device OCR on supported desktops.",
+            "- Edit items in batches and select, arrange and undo changes to multiple moodboard cards.",
+            "- Opt in to camera backup on iOS or Android. Suzaku checks the paired desktop library before uploading.",
+            "- Play and preview videos with bundled FFmpeg tools in Linux AppImages and portable archives.",
+            "- Clipper 0.2.2 fixes local connections in Chrome and Edge when LAN sharing is enabled.",
+            "", "## Installation", "",
+        ]
     if "desktop" in targets and version in {"0.1.1", "0.1.2"}:
         lines += [
             "**Upgrading from desktop 0.1.0?** Install this update manually once. "
