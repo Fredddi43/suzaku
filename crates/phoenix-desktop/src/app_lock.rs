@@ -1053,7 +1053,8 @@ impl DesktopState {
             self.close_dialog();
         }
         self.active_subfolders.clear();
-        self.board.selected_item_id = None;
+        self.board.clear_selection();
+        self.board.arrange_menu_open = false;
         self.invalidate_board_item_cache();
         self.hovered_set = None;
         self.hovered_island_star = None;
@@ -1987,7 +1988,7 @@ mod tests {
         // Populate active viewer, compare, selection, inspector, hover/preview, dialogs, and popovers.
         s.active_folder = Some(FolderId(2));
         s.active_subfolders = vec![FolderId(3)];
-        s.board.selected_item_id = Some("42".into());
+        s.board.select_single("42".into());
         s.selected_item = Some(ItemId(42));
         s.multi_selection.insert(ItemId(42));
         s.multi_selection.insert(ItemId(43));
@@ -2057,7 +2058,7 @@ mod tests {
         assert!(!s.crumb_popover_open);
         assert!(s.dialog.is_none());
         assert!(s.active_subfolders.is_empty());
-        assert!(s.board.selected_item_id.is_none());
+        assert!(!s.board.has_selection());
         assert!(s.hovered_set.is_none());
         assert!(s.hovered_island_star.is_none());
         assert!(!s.island_tag_popover_open);

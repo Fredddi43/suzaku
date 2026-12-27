@@ -1957,8 +1957,13 @@ fn global_shortcut_with_focus(state: &mut DesktopState, event: &KeyEvent, typing
                 state.save_prefs();
                 true
             } else if state.active_view == ActiveView::Board {
-                if state.board.selected_item_id.is_some() {
-                    state.board.selected_item_id = None;
+                if state.cancel_active_board_drag() {
+                    true
+                } else if state.board.arrange_menu_open {
+                    state.board.arrange_menu_open = false;
+                    true
+                } else if state.board.has_selection() {
+                    state.board.clear_selection();
                     true
                 } else {
                     false
@@ -6734,7 +6739,7 @@ mod tests {
             .create_board(Some("Ref".into()), &[grid_item])
             .expect("board created");
         assert_eq!(state.active_view, ActiveView::Board);
-        assert_eq!(state.board.selected_item_id, None);
+        assert!(!state.board.has_selection());
         assert_eq!(state.selected_item, Some(grid_item));
 
         // Delete on Board with no board item selected MUST be consumed and must NOT trash
@@ -6749,7 +6754,7 @@ mod tests {
 
         // Same for Backspace when Read-Only Mode is on and a board item IS selected.
         let bi_id = state.active_board().unwrap().items[0].id.clone();
-        state.board.selected_item_id = Some(bi_id.clone());
+        state.board.select_single(bi_id.clone());
         state.prefs.read_only_mode = true;
         assert!(global_shortcut(
             &mut state,
@@ -6765,17 +6770,87 @@ mod tests {
         state.command_palette_open = true;
         assert!(global_shortcut(&mut state, &escape));
         assert!(!state.command_palette_open);
-        assert_eq!(
-            state.board.selected_item_id.as_deref(),
-            Some(bi_id.as_str())
-        );
+        assert!(state.board.is_selected(&bi_id));
 
         assert!(global_shortcut(&mut state, &escape));
-        assert_eq!(state.board.selected_item_id, None);
+        assert!(!state.board.has_selection());
         assert_eq!(
             state.selected_item,
             Some(grid_item),
             "Escape on Board must not clear hidden Grid selection"
+        );
+    }
+
+    #[test]
+    fn board_ctrl_a_selects_visible_board_cards_without_modifying_grid_selection() {
+        let mut state = demo_state(true, ActiveView::AllItems);
+        let first_grid = state.selected_item.expect("grid item selected");
+        let all_ids: Vec<ItemId> = (0..state.store.len().min(3))
+            .filter_map(|i| state.store.id_at(i))
+            .collect();
+        assert!(all_ids.len() >= 2);
+        let _board_id = state
+            .create_board(Some("Refs".into()), &all_ids)
+            .expect("board created");
+        assert_eq!(state.active_view, ActiveView::Board);
+        assert_eq!(state.selected_item, Some(first_grid));
+        assert!(state.multi_selection.len() <= 1);
+        let grid_sel_before = state.multi_selection.clone();
+
+        // Ctrl+A selects all visible board cards and leaves hidden library grid selection alone.
+        let ctrl_a = key_event(
+            Key::Command('a'),
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        assert!(global_shortcut(&mut state, &ctrl_a));
+        assert_eq!(state.board.selected_count(), all_ids.len());
+        assert_eq!(state.selected_item, Some(first_grid));
+        assert_eq!(state.multi_selection, grid_sel_before);
+
+        // Cmd+A also works identically without touching the library grid selection.
+        state.board.clear_selection();
+        let cmd_a = key_event(
+            Key::Command('a'),
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        );
+        assert!(global_shortcut(&mut state, &cmd_a));
+        assert_eq!(state.board.selected_count(), all_ids.len());
+        assert_eq!(state.multi_selection, grid_sel_before);
+
+        // Press G to toggle grayscale on all selected board cards, then Ctrl+Z to undo in one step.
+        assert!(global_shortcut(
+            &mut state,
+            &key_event(Key::Text("g".into()), Mods::default())
+        ));
+        assert!(
+            state
+                .active_board()
+                .unwrap()
+                .items
+                .iter()
+                .all(|it| it.grayscale)
+        );
+        let ctrl_z = key_event(
+            Key::Command('z'),
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        assert!(global_shortcut(&mut state, &ctrl_z));
+        assert!(
+            state
+                .active_board()
+                .unwrap()
+                .items
+                .iter()
+                .all(|it| !it.grayscale)
         );
     }
 

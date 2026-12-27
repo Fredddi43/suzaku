@@ -2477,7 +2477,8 @@ fn edit_size(edit: &Edit) -> usize {
         | Edit::Comment { .. }
         | Edit::RestoreSmartFolder { .. }
         | Edit::DeleteSmartFolder(_)
-        | Edit::SmartFolderFilter(_) => 1,
+        | Edit::SmartFolderFilter(_)
+        | Edit::BoardItems { .. } => 1,
     }
 }
 

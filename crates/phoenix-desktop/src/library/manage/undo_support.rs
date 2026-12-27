@@ -674,10 +674,11 @@ fn edit_refs(edit: &Edit, out: &mut Refs) {
             out.items.extend(unmerge.into_before.iter().map(|a| a.item));
             out.items.extend(&unmerge.into_added);
         }
-        // Presets live in schema_meta and have no item, tag or folder row identity.
+        // Presets live in schema_meta and moodboards live in boards.json (no SQLite row identity).
         Edit::RestoreSmartFolder { .. }
         | Edit::DeleteSmartFolder(_)
-        | Edit::SmartFolderFilter(_) => {}
+        | Edit::SmartFolderFilter(_)
+        | Edit::BoardItems { .. } => {}
         Edit::Comment { item, .. } => out.items.push(*item),
         Edit::Many(list) => list.iter().for_each(|e| edit_refs(e, out)),
     }
@@ -955,7 +956,8 @@ fn edit_conflict(conn: &rusqlite::Connection, edit: &Edit) -> Option<String> {
         }
         Edit::RestoreSmartFolder { .. }
         | Edit::DeleteSmartFolder(_)
-        | Edit::SmartFolderFilter(_) => None,
+        | Edit::SmartFolderFilter(_)
+        | Edit::BoardItems { .. } => None,
         Edit::Comment { item, .. } => items_conflict(conn, [*item]),
         Edit::Many(list) => list.iter().find_map(|e| edit_conflict(conn, e)),
     }

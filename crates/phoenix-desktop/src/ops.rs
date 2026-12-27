@@ -926,6 +926,11 @@ impl DesktopState {
                     return EditOutcome::Failed;
                 }
             }
+            Edit::BoardItems { board_id, items } => {
+                if !self.apply_board_items_snapshot(board_id, &items.0) {
+                    return EditOutcome::Failed;
+                }
+            }
             Edit::Many(edits) => {
                 // Each step is its own idempotent database transaction (folder deletion itself
                 // is one transaction in `delete_folder`). Stop at the first failure instead of
