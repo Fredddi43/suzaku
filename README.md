@@ -14,17 +14,19 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 ## Download Suzaku
 
 <p align="center">
-  <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi"><img src="website/assets/install/download-windows.svg" width="164" alt="Download for Windows (x64 MSI)"></a>
+  <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi"><img src="website/assets/install/download-windows.svg" width="164" alt="Download for Windows (unsigned x64 MSI)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2-macos-arm64.dmg"><img src="website/assets/install/download-macos.svg" width="164" alt="Download for macOS (Apple Silicon DMG)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.AppImage"><img src="website/assets/install/download-linux.svg" width="164" alt="Download for Linux (x64 AppImage)"></a><br>
-  <a href="https://apps.apple.com/app/id6844010636"><img src="website/assets/install/download-app-store.svg" width="164" alt="App Store for iPhone and iPad (in review)"></a>
+  <a href="https://apps.apple.com/app/id6844010636"><img src="website/assets/install/download-app-store.svg" width="164" alt="App Store for iPhone and iPad"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.ipa"><img src="website/assets/install/download-ios.svg" width="164" alt="Download for iPhone and iPad (IPA)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.apk"><img src="website/assets/install/download-android.svg" width="164" alt="Download for Android (ARM64 APK)"></a>
 </p>
 
 **[All downloads & checksums](https://github.com/Fredddi43/suzaku/releases/latest)** · [Windows portable ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) · [Linux ARM64 AppImage](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-aarch64.AppImage) · [More installers](#downloads)
 
-**[Official plugins ↗](https://github.com/Fredddi43/suzaku-plugins)** · [Website](https://fredddi43.github.io/suzaku/) · [Docs & Guides](#documentation) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Contributing](CONTRIBUTING.md)
+**Windows** · The MSI and portable EXEs will remain unsigned. Windows may show “Unknown publisher” or a SmartScreen warning. [Verify the SHA-256 checksum](docs/release/code-signing-policy.md#verify-a-download) before opening the file.
+
+**[Official plugins ↗](https://github.com/Fredddi43/suzaku-plugins)** · [Source code](https://github.com/Fredddi43/suzaku) · [Website](https://fredddi43.github.io/suzaku/) · [Docs & Guides](#documentation) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Contributing](CONTRIBUTING.md)
 
 [![CI](https://github.com/Fredddi43/suzaku/actions/workflows/ci.yml/badge.svg)](https://github.com/Fredddi43/suzaku/actions/workflows/ci.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
@@ -65,10 +67,10 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 ## Downloads
 
 <p align="center">
-  <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi"><img src="website/assets/install/download-windows.svg" width="164" alt="Download for Windows (x64 MSI)"></a>
+  <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi"><img src="website/assets/install/download-windows.svg" width="164" alt="Download for Windows (unsigned x64 MSI)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2-macos-arm64.dmg"><img src="website/assets/install/download-macos.svg" width="164" alt="Download for macOS (Apple Silicon DMG)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.AppImage"><img src="website/assets/install/download-linux.svg" width="164" alt="Download for Linux (x64 AppImage)"></a><br>
-  <a href="https://apps.apple.com/app/id6844010636"><img src="website/assets/install/download-app-store.svg" width="164" alt="App Store for iPhone and iPad (in review)"></a>
+  <a href="https://apps.apple.com/app/id6844010636"><img src="website/assets/install/download-app-store.svg" width="164" alt="App Store for iPhone and iPad"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.ipa"><img src="website/assets/install/download-ios.svg" width="164" alt="Download for iPhone and iPad (IPA)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.apk"><img src="website/assets/install/download-android.svg" width="164" alt="Download for Android (ARM64 APK)"></a>
 </p>
@@ -100,9 +102,9 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 | Platform | Package / Distribution | Link |
 | --- | --- | --- |
 | **macOS** (Apple Silicon, 13+) | Open the disk image and drag **Suzaku.app** to Applications. | [Download DMG](https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2-macos-arm64.dmg) |
-| **Windows** (x64) | Install for everyone (administrator) or just for yourself. The portable ZIP needs no setup. | [Windows installer](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi) · [Portable ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) |
+| **Windows** (x64) | The MSI installs for everyone (administrator) or just for you. Both the MSI and portable EXEs are unsigned. | [Windows installer](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi) · [Portable ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) |
 | **Linux** (x64 and ARM64) | AppImage, Flatpak, Debian, desktop archives and CLI-only archives | [x64 AppImage](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.AppImage) · [ARM64 AppImage](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-aarch64.AppImage) · [Flatpak installer](https://fredddi43.github.io/suzaku/suzaku.flatpakref) · [APT setup](docs/guides/getting-started.md#linux) |
-| **iOS** (iPhone & iPad) | App Store (in review, `$3.99` one-time, includes Safari Web Extension) · Free Feather / SideStore / AltStore Classic & source builds | [App Store (in review)](https://apps.apple.com/app/id6844010636) · [Download IPA](https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.ipa) · [AltStore Source JSON](https://fredddi43.github.io/suzaku/altstore-source.json) |
+| **iOS** (iPhone & iPad) | App Store ($3.99 one-time in the US, includes Safari Clipper) · Free Feather / SideStore / AltStore Classic & source builds | [View on the App Store](https://apps.apple.com/app/id6844010636) · [Download IPA](https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.ipa) · [AltStore Source JSON](https://fredddi43.github.io/suzaku/altstore-source.json) |
 | **Android** (8.0+, arm64) | Free signed `.apk` via GitHub Releases / Obtainium | [Download APK](https://github.com/Fredddi43/suzaku/releases/download/v0.1.2/Suzaku-0.1.2.apk) · [Obtainium Config](https://fredddi43.github.io/suzaku/obtainium-config.json) |
 | **Safari (macOS 13+)** | Free **Suzaku Clipper for Safari** (Mac App Store review pending) | [`extensions/safari-macos/`](extensions/safari-macos/) |
 | **Chrome / Brave / Chromium** | Free **Suzaku Clipper** (Manifest V3) | [Chrome Web Store](https://chromewebstore.google.com/detail/fllbbkeecmpkjfdpfjkbaklhfclpebhn) *(in review / sideload via [`extensions/browser/`](extensions/browser/README.md))* |
@@ -169,7 +171,7 @@ To install a plugin, open **Settings → Plugins → Plugin Store** in Suzaku De
 
 On Mac, open the DMG and drag **Suzaku.app** to Applications. The background server and command-line tool are bundled inside the app.
 
-On Windows, run the MSI and open **Suzaku** from the Start menu. In the portable ZIP, keep `suzaku.exe`, `suzakud.exe` and `suzaku-cli.exe` together. Windows builds are currently unsigned. [Verify the download](docs/release/code-signing-policy.md#verify-a-download) before running it.
+On Windows, run the MSI and open **Suzaku** from the Start menu. In the portable ZIP, keep `suzaku.exe`, `suzakud.exe` and `suzaku-cli.exe` together. The MSI and EXEs are unsigned. [Check the SHA-256 checksum](docs/release/code-signing-policy.md#verify-a-download) before running them.
 
 1. **Adopt an existing Eagle library:** Choose **Import from Another App… → Eagle**. Suzaku keeps originals in place and stores its own data under `<library>/suzaku/`. On slow or removable drives, keep the working SQLite database on a local SSD with a portable snapshot inside the library.
 2. **Import folders:** Open a destination folder and drag-and-drop directories onto the grid — nested hierarchy and empty folders are preserved, and matching sibling folders are reused.

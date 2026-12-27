@@ -47,12 +47,48 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
       const anchors = section.match(/<a [^>]+>[\s\S]*?<\/a>/g).filter(link => link.includes(mark));
       assert.equal(anchors.length, 1, name);
       assert.ok(anchors[0].includes(target), anchors[0]);
-      if (name === 'app-store') assert.match(anchors[0], /in review/i);
+      if (name === 'app-store') assert.doesNotMatch(anchors[0], /in review/i);
     }
   }
   const extras = html.split('<div class="extra-downloads">')[1].split('</div>')[0];
   assert.match(extras, /data-release="windows-portable"[^>]+>Windows portable ZIP/);
   assert.match(extras, /data-release="linux-arm-appimage"[^>]+>Linux ARM64 AppImage/);
+});
+
+test('store availability and Windows signing guidance stay current across download surfaces', () => {
+  const storeBadge = read('../assets/install/download-app-store.svg');
+  const windowsBadge = read('../assets/install/download-windows.svg');
+  assert.match(storeBadge, /iPhone &amp; iPad/);
+  assert.doesNotMatch(storeBadge + html, /in review|opens after approval|seeking code signing/i);
+  assert.match(windowsBadge, /Unsigned MSI/);
+  for (const page of [html, readme]) {
+    assert.doesNotMatch(page, /App Store[^<\n]*in review/i);
+    assert.match(page, /MSI and portable EXEs will remain unsigned/);
+    assert.match(page, /SmartScreen/);
+    assert.ok(page.includes('code-signing-policy.md#verify-a-download'));
+    assert.ok(page.includes(repo + '"') || page.includes('](' + repo + ')'));
+  }
+});
+
+test('iOS recommends the App Store independently of the sideloaded IPA release', () => {
+  const href = html.match(/id="app-store-download"[^>]*href="([^"]+)"/)[1];
+  const label = {};
+  const primary = { href: '#downloads', querySelector: () => label };
+  const all = { hidden: true };
+  const detail = {};
+  const card = { parentElement: { prepend: item => assert.equal(item, card) } };
+  const doc = {
+    getElementById: id => ({
+      'hero-download': primary, 'ios-downloads': card, 'app-store-download': { href }, 'download-detail': detail,
+    })[id],
+    querySelector: selector => selector === '[data-all-downloads]' ? all : null,
+  };
+  initDownload(doc, { platform: 'MacIntel', maxTouchPoints: 5 });
+  assert.equal(primary.href, 'https://apps.apple.com/app/id6844010636');
+  assert.match(label.textContent, /App Store/);
+  assert.match(detail.textContent, /\$3\.99.*Free IPA/);
+  assert.equal(all.hidden, false);
+  assert.match(suggestedDownload({ platform: 'Win32' })[2], /Unsigned.*Unknown publisher/);
 });
 
 test('the suggested package distinguishes phone, tablet, desktop and Linux CPU types', () => {
@@ -103,8 +139,8 @@ test('only a published package can replace the all-platform fallback', () => {
   assert.match(detail.textContent, /Apple Silicon.*Notarized DMG/);
 });
 
-test('iPhone and iPadOS hero CTA routes to #ios-downloads with updated copy', () => {
-  const ipaUrl = repo + '/releases/download/v1.2.3/Suzaku-1.2.3.ipa';
+test('iPhone and iPadOS hero CTA handles App Store routing and missing DOM elements safely', () => {
+  const appStoreUrl = html.match(/id="app-store-download"[^>]*href="([^"]+)"/)[1];
   for (const device of [
     { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X)' },
     { platform: 'MacIntel', maxTouchPoints: 5 },
@@ -116,21 +152,21 @@ test('iPhone and iPadOS hero CTA routes to #ios-downloads with updated copy', ()
     const detail = { textContent: 'Choose a desktop or mobile version below.' };
     const prepended = [];
     const iosCard = { id: 'ios-downloads', parentElement: { prepend: (el) => prepended.push(el) } };
-    const file = { getAttribute: () => repo + '/releases' };
+    let listing = null;
     const doc = {
       getElementById: (id) => ({
         'hero-download': primary,
         'download-detail': detail,
         'ios-downloads': iosCard,
+        'app-store-download': listing,
       })[id] ?? null,
       querySelector: (selector) => ({
-        '[data-release="ios"]': file,
         '[data-release-version]': version,
         '[data-all-downloads]': all,
       })[selector] ?? null,
     };
 
-    // Unpublished release keeps #hero-download on #downloads and hides [data-all-downloads]
+    // Missing App Store link keeps #hero-download on #downloads and hides [data-all-downloads]
     initDownload(doc, device);
     assert.deepEqual(prepended, [iosCard]);
     assert.equal(primary.href, '#downloads');
@@ -138,17 +174,15 @@ test('iPhone and iPadOS hero CTA routes to #ios-downloads with updated copy', ()
     assert.ok(all.hidden);
     assert.ok(version.hidden);
 
-    // Published IPA routes #hero-download to #ios-downloads instead of the raw .ipa URL
+    // Published App Store listing routes #hero-download to the App Store independently of GitHub releases
     prepended.length = 0;
-    file.getAttribute = () => ipaUrl;
+    listing = { href: appStoreUrl };
     initDownload(doc, device);
     assert.deepEqual(prepended, [iosCard]);
-    assert.equal(primary.href, '#ios-downloads');
-    assert.equal(label.textContent, 'Install on iPhone & iPad');
-    assert.equal(detail.textContent, 'iOS 16+ · App Store, Feather, SideStore, AltStore or IPA');
-    assert.equal(version.textContent, 'v1.2.3');
-    assert.equal(version.parentElement.href, repo + '/releases/tag/v1.2.3');
-    assert.ok(!version.hidden);
+    assert.equal(primary.href, appStoreUrl);
+    assert.equal(label.textContent, 'View on the App Store');
+    assert.equal(detail.textContent, 'iOS 16+ · $3.99 in the US · Free IPA below');
+    assert.ok(version.hidden);
     assert.ok(!all.hidden);
 
     // Missing #ios-downloads card does not throw
@@ -157,6 +191,7 @@ test('iPhone and iPadOS hero CTA routes to #ios-downloads with updated copy', ()
       getElementById: (id) => ({
         'hero-download': primary,
         'download-detail': detail,
+        'app-store-download': listing,
       })[id] ?? null,
     };
     assert.doesNotThrow(() => initDownload(docWithoutCard, device));
