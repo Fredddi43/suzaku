@@ -120,6 +120,9 @@
   let modalLayer = null;
   let captureLayer = null;
   let toastLayer = null;
+  let politeToastLayer = null;
+  let assertiveToastLayer = null;
+  let activeDialog = null;
 
   const SHADOW_CSS = `
     :host {
@@ -161,6 +164,22 @@
       --warn: #c78512;
       --err: #d12c29;
       --shadow: 0 18px 50px rgba(15, 20, 35, 0.22);
+    }
+
+    .sz-root :is(button, input, select, textarea, a, [tabindex]):focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .sz-sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
     }
 
     .sz-drag-backdrop {
@@ -259,7 +278,6 @@
       background: var(--surface-alt);
       color: var(--text);
       font-size: 12.5px;
-      outline: none;
     }
     .sz-input:focus { border-color: var(--accent); }
     .sz-folder-list {
@@ -271,6 +289,7 @@
       gap: 3px;
     }
     .sz-folder-row {
+      width: 100%;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -278,7 +297,9 @@
       padding: 7px 10px;
       border-radius: 8px;
       border: 1px solid transparent;
+      background: transparent;
       color: var(--text);
+      text-align: left;
       cursor: pointer;
       transition: background 100ms ease, border-color 100ms ease;
     }
@@ -476,7 +497,6 @@
       background: var(--surface-alt);
       color: var(--text);
       font-size: 12.5px;
-      outline: none;
     }
     .sz-textarea:focus { border-color: var(--accent); }
     .sz-btn {
@@ -594,19 +614,59 @@
       pointer-events: auto;
       user-select: none;
     }
-    .sz-area-hint {
+    .sz-area-toolbar {
       position: fixed;
-      top: 16px;
+      top: 14px;
       left: 50%;
       transform: translateX(-50%);
-      padding: 7px 14px;
-      border-radius: 999px;
-      background: rgba(18, 20, 28, 0.88);
-      color: #fff;
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      max-width: calc(100vw - 24px);
+      padding: 8px 12px;
+      border-radius: 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      color: var(--text);
+      pointer-events: auto;
+      cursor: default;
+      z-index: 2;
+    }
+    .sz-area-toolbar-title {
       font-size: 12.5px;
-      font-weight: 500;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      font-weight: 600;
+      margin-right: 4px;
+    }
+    .sz-area-toolbar-hint {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .sz-area-toolbar-actions {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .sz-area-toolbar .sz-btn[aria-pressed="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .sz-area-corner {
+      position: fixed;
+      width: 12px;
+      height: 12px;
+      margin-left: -6px;
+      margin-top: -6px;
+      border-radius: 999px;
+      background: var(--accent);
+      border: 2px solid #fff;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
       pointer-events: none;
+      z-index: 1;
     }
     .sz-area-box {
       position: fixed;
@@ -625,6 +685,7 @@
       font-variant-numeric: tabular-nums;
       pointer-events: none;
       white-space: nowrap;
+      z-index: 1;
     }
 
     .sz-toast-stack {
@@ -635,6 +696,11 @@
       flex-direction: column;
       gap: 8px;
       pointer-events: none;
+    }
+    .sz-toast-region {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
     }
     .sz-toast {
       display: flex;
@@ -695,6 +761,20 @@
     toastLayer = document.createElement("div");
     toastLayer.className = "sz-toast-stack";
 
+    politeToastLayer = document.createElement("div");
+    politeToastLayer.className = "sz-toast-region";
+    politeToastLayer.setAttribute("role", "status");
+    politeToastLayer.setAttribute("aria-live", "polite");
+    politeToastLayer.setAttribute("aria-atomic", "true");
+
+    assertiveToastLayer = document.createElement("div");
+    assertiveToastLayer.className = "sz-toast-region";
+    assertiveToastLayer.setAttribute("role", "alert");
+    assertiveToastLayer.setAttribute("aria-live", "assertive");
+    assertiveToastLayer.setAttribute("aria-atomic", "true");
+
+    toastLayer.append(politeToastLayer, assertiveToastLayer);
+
     root.append(overlayLayer, modalLayer, captureLayer, toastLayer);
     shadowRoot.appendChild(root);
     (document.documentElement || document.body).appendChild(hostEl);
@@ -722,10 +802,166 @@
     const span = document.createElement("span");
     span.textContent = message;
     toast.appendChild(span);
-    toastLayer.appendChild(toast);
+    const targetRegion = tone === "error" ? assertiveToastLayer : politeToastLayer;
+    targetRegion.appendChild(toast);
     setTimeout(() => {
       toast.remove();
     }, 3400);
+  }
+
+  // ---------- Shared Closed-Shadow-DOM Overlay Dialog Controller ----------
+  const FOCUSABLE_SELECTOR = [
+    "button:not([disabled])",
+    "[href]",
+    'input:not([disabled]):not([type="hidden"])',
+    "select:not([disabled])",
+    "textarea:not([disabled])",
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(", ");
+
+  function isElementVisibleForFocus(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.hasAttribute("hidden")) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    return el.getClientRects().length > 0;
+  }
+
+  function getFocusableElements(container) {
+    if (!container) return [];
+    return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isElementVisibleForFocus);
+  }
+
+  function safeFocus(el) {
+    if (!el || typeof el.focus !== "function" || !el.isConnected) return;
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      try {
+        el.focus();
+      } catch {
+        // Ignore unfocusable elements.
+      }
+    }
+  }
+
+  function capturePriorHostFocus() {
+    if (activeDialog && activeDialog.previousFocus) {
+      return activeDialog.previousFocus;
+    }
+    const current = document.activeElement;
+    if (current && current !== hostEl && current !== document.body && current !== document.documentElement) {
+      return current;
+    }
+    return current && current !== hostEl ? current : null;
+  }
+
+  function openOverlayDialog({
+    layer,
+    mountEl,
+    dialogEl,
+    labelledById,
+    backdropEl = null,
+    initialFocusEl = null,
+    previousFocus = undefined,
+    onClose = null,
+    onKeyDown = null,
+  }) {
+    ensureShadowHost();
+    const targetLayer = layer || modalLayer;
+    const savedPreviousFocus =
+      previousFocus !== undefined ? previousFocus : capturePriorHostFocus();
+
+    if (activeDialog) {
+      activeDialog.close({ restoreFocus: false });
+    }
+
+    dialogEl.setAttribute("role", "dialog");
+    dialogEl.setAttribute("aria-modal", "true");
+    if (labelledById) {
+      dialogEl.setAttribute("aria-labelledby", labelledById);
+    }
+    if (!dialogEl.hasAttribute("tabindex")) {
+      dialogEl.setAttribute("tabindex", "-1");
+    }
+
+    targetLayer.replaceChildren(mountEl || dialogEl);
+
+    let closed = false;
+    const controller = {
+      layer: targetLayer,
+      dialogEl,
+      previousFocus: savedPreviousFocus,
+      close({ restoreFocus = true } = {}) {
+        if (closed) return;
+        closed = true;
+        window.removeEventListener("keydown", handleKeyDown, true);
+        if (activeDialog === controller) {
+          activeDialog = null;
+        }
+        targetLayer.replaceChildren();
+        if (typeof onClose === "function") {
+          onClose();
+        }
+        if (restoreFocus && savedPreviousFocus && savedPreviousFocus.isConnected) {
+          safeFocus(savedPreviousFocus);
+        }
+      },
+    };
+
+    const handleKeyDown = (e) => {
+      if (closed) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        controller.close();
+        return;
+      }
+      if (e.key === "Tab") {
+        const focusables = getFocusableElements(dialogEl);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          safeFocus(dialogEl);
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const current = shadowRoot ? shadowRoot.activeElement : null;
+        const inside = Boolean(current && dialogEl.contains(current));
+        if (e.shiftKey) {
+          if (!inside || current === first || current === dialogEl) {
+            e.preventDefault();
+            safeFocus(last);
+          }
+        } else if (!inside || current === last) {
+          e.preventDefault();
+          safeFocus(first);
+        }
+        return;
+      }
+      if (typeof onKeyDown === "function") {
+        onKeyDown(e, controller);
+      }
+    };
+
+    if (backdropEl) {
+      backdropEl.addEventListener("click", (e) => {
+        if (e.target === backdropEl) {
+          controller.close();
+        }
+      });
+    }
+
+    activeDialog = controller;
+    window.addEventListener("keydown", handleKeyDown, true);
+
+    const focusTarget =
+      initialFocusEl && isElementVisibleForFocus(initialFocusEl)
+        ? initialFocusEl
+        : getFocusableElements(dialogEl)[0] || dialogEl;
+    safeFocus(focusTarget);
+
+    return controller;
   }
 
   async function withHostHidden(fn) {
@@ -1112,7 +1348,8 @@
         return;
       }
       for (const folder of folders.slice(0, isDock ? 10 : 40)) {
-        const el = document.createElement("div");
+        const el = document.createElement("button");
+        el.type = "button";
         el.className = isDock ? "sz-dock-pill" : "sz-folder-row";
         if (isDock) {
           el.textContent = folder.name;
@@ -1126,6 +1363,13 @@
           el.append(nameSpan, countSpan);
         }
         wireDropTarget(el, (dropped) => saveCollectedItem(dropped, { folderId: folder.id }));
+        el.addEventListener("click", () => {
+          const savedItem = activeDragItem;
+          closeDragOverlay();
+          if (savedItem) {
+            void saveCollectedItem(savedItem, { folderId: folder.id });
+          }
+        });
         container.appendChild(el);
       }
     };
@@ -1177,6 +1421,7 @@
       searchInput.className = "sz-input";
       searchInput.type = "text";
       searchInput.placeholder = "Filter folders…";
+      searchInput.setAttribute("aria-label", msg("overlay.filterFolders", "Filter folders"));
       searchInput.addEventListener("input", () => {
         filterText = searchInput.value;
         renderFoldersList(folderListContainer, false);
@@ -1321,15 +1566,20 @@
 
   // ---------- "Ask where to save" Modal ----------
   async function openAskWhereToSaveModal(item, preselectedFolderId = "", focusNewFolder = false) {
+    const previousFocus = capturePriorHostFocus();
     ensureShadowHost();
     await refreshFolderCache();
-    modalLayer.replaceChildren();
 
     const backdrop = document.createElement("div");
     backdrop.className = "sz-modal-backdrop";
 
     const modal = document.createElement("div");
     modal.className = "sz-modal";
+
+    let dialog = null;
+    const closeModal = () => {
+      if (dialog) dialog.close();
+    };
 
     const head = document.createElement("div");
     head.className = "sz-modal-head";
@@ -1343,6 +1593,7 @@
       titleWrap.appendChild(img);
     }
     const titleText = document.createElement("span");
+    titleText.id = "sz-save-modal-title";
     titleText.textContent = msg("modal.title", "Save to Suzaku");
     titleWrap.appendChild(titleText);
 
@@ -1350,7 +1601,7 @@
     closeBtn.type = "button";
     closeBtn.className = "sz-btn-icon";
     closeBtn.textContent = "×";
-    const closeModal = () => modalLayer.replaceChildren();
+    closeBtn.setAttribute("aria-label", msg("modal.close", "Close"));
     closeBtn.addEventListener("click", closeModal);
     head.append(titleWrap, closeBtn);
 
@@ -1382,12 +1633,14 @@
 
     const folderField = document.createElement("div");
     folderField.className = "sz-field";
-    const folderLbl = document.createElement("span");
+    const folderLbl = document.createElement("label");
     folderLbl.className = "sz-label";
+    folderLbl.htmlFor = "sz-save-folder-select";
     folderLbl.textContent = msg("modal.folder", "Folder");
     const folderRow = document.createElement("div");
     folderRow.className = "sz-row";
     const folderSelect = document.createElement("select");
+    folderSelect.id = "sz-save-folder-select";
     folderSelect.className = "sz-input";
     folderSelect.style.flex = "1";
 
@@ -1408,27 +1661,39 @@
     };
     fillSelect(preselectedFolderId || currentSettings.folderId || "");
 
+    const createRow = document.createElement("div");
+    createRow.id = "sz-save-new-folder-row";
+    createRow.className = "sz-inline-create";
+    createRow.style.display = focusNewFolder ? "flex" : "none";
+
     const newFolderToggle = document.createElement("button");
     newFolderToggle.type = "button";
     newFolderToggle.className = "sz-btn";
     newFolderToggle.textContent = "+ New";
+    newFolderToggle.setAttribute("aria-controls", createRow.id);
+    newFolderToggle.setAttribute("aria-expanded", String(Boolean(focusNewFolder)));
     folderRow.append(folderSelect, newFolderToggle);
 
-    const createRow = document.createElement("div");
-    createRow.className = "sz-inline-create";
-    createRow.style.display = focusNewFolder ? "flex" : "none";
     const newFolderInput = document.createElement("input");
+    newFolderInput.type = "text";
     newFolderInput.className = "sz-input";
     newFolderInput.placeholder = msg("overlay.createFolderPlaceholder", "New folder name…");
+    newFolderInput.setAttribute("aria-label", msg("overlay.createFolderLabel", "New folder name"));
     const createConfirmBtn = document.createElement("button");
     createConfirmBtn.type = "button";
     createConfirmBtn.className = "sz-btn sz-btn-primary";
     createConfirmBtn.textContent = msg("overlay.createBtn", "Create");
     createRow.append(newFolderInput, createConfirmBtn);
 
+    const setCreateRowOpen = (isOpen) => {
+      createRow.style.display = isOpen ? "flex" : "none";
+      newFolderToggle.setAttribute("aria-expanded", String(Boolean(isOpen)));
+    };
+
     newFolderToggle.addEventListener("click", () => {
-      createRow.style.display = createRow.style.display === "none" ? "flex" : "none";
-      if (createRow.style.display === "flex") newFolderInput.focus();
+      const nextOpen = createRow.style.display === "none";
+      setCreateRowOpen(nextOpen);
+      if (nextOpen) newFolderInput.focus();
     });
 
     const handleCreateFolder = async () => {
@@ -1446,7 +1711,8 @@
         cachedQuickFolders = res.quickFolders || cachedQuickFolders;
         fillSelect(String(res.folder.id));
         newFolderInput.value = "";
-        createRow.style.display = "none";
+        setCreateRowOpen(false);
+        folderSelect.focus();
       } else {
         showToast(res?.error || "Could not create folder.", "error");
       }
@@ -1479,14 +1745,18 @@
     const starField = document.createElement("div");
     starField.className = "sz-field";
     const starLbl = document.createElement("span");
+    starLbl.id = "sz-save-rating-label";
     starLbl.className = "sz-label";
     starLbl.textContent = msg("modal.rating", "Rating");
     const starsRow = document.createElement("div");
     starsRow.className = "sz-stars";
+    starsRow.setAttribute("role", "group");
+    starsRow.setAttribute("aria-labelledby", starLbl.id);
     const starBtns = [];
     const paintStars = () => {
       starBtns.forEach((btn, idx) => {
         btn.classList.toggle("active", idx < rating);
+        btn.setAttribute("aria-pressed", String(idx + 1 === rating));
       });
     };
     for (let s = 1; s <= 5; s += 1) {
@@ -1494,7 +1764,10 @@
       sb.type = "button";
       sb.className = "sz-star";
       sb.textContent = "★";
-      sb.title = `${s} star${s > 1 ? "s" : ""}`;
+      const label = `${s} star${s > 1 ? "s" : ""}`;
+      sb.title = label;
+      sb.setAttribute("aria-label", label);
+      sb.setAttribute("aria-pressed", "false");
       sb.addEventListener("click", () => {
         rating = rating === s ? 0 : s;
         paintStars();
@@ -1502,6 +1775,7 @@
       starBtns.push(sb);
       starsRow.appendChild(sb);
     }
+    paintStars();
     starField.append(starLbl, starsRow);
     body.appendChild(starField);
 
@@ -1544,16 +1818,16 @@
 
     modal.append(head, body, foot);
     backdrop.appendChild(modal);
-    backdrop.addEventListener("click", (e) => {
-      if (e.target === backdrop) closeModal();
-    });
-    modalLayer.appendChild(backdrop);
 
-    if (focusNewFolder) {
-      newFolderInput.focus();
-    } else {
-      tagsInput.focus();
-    }
+    dialog = openOverlayDialog({
+      layer: modalLayer,
+      mountEl: backdrop,
+      dialogEl: modal,
+      labelledById: titleText.id,
+      backdropEl: backdrop,
+      initialFocusEl: focusNewFolder ? newFolderInput : tagsInput,
+      previousFocus,
+    });
   }
 
   // ---------- In-Page Batch Save Modal (normalized via shared lib/page-scanner.js in background) ----------
@@ -1616,6 +1890,7 @@
   }
 
   async function openInPageBatchModal() {
+    const previousFocus = capturePriorHostFocus();
     await syncSettingsAndMessages();
     const rawItems = collectRawDocumentMedia();
     const normRes = await sendRuntime({
@@ -1633,7 +1908,6 @@
     }
     ensureShadowHost();
     await refreshFolderCache();
-    modalLayer.replaceChildren();
 
     let typeFilter = "all";
     let minEdge = 0;
@@ -1642,17 +1916,22 @@
     backdrop.className = "sz-modal-backdrop";
     const modal = document.createElement("div");
     modal.className = "sz-modal wide";
-    const closeModal = () => modalLayer.replaceChildren();
+    let dialog = null;
+    const closeModal = () => {
+      if (dialog) dialog.close();
+    };
 
     const head = document.createElement("div");
     head.className = "sz-modal-head";
     const titleWrap = document.createElement("div");
+    titleWrap.id = "sz-batch-modal-title";
     titleWrap.className = "sz-modal-title";
     titleWrap.textContent = `${msg("action.batchSave", "Batch Save")} (${items.length})`;
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "sz-btn-icon";
     closeBtn.textContent = "×";
+    closeBtn.setAttribute("aria-label", msg("modal.close", "Close"));
     closeBtn.addEventListener("click", closeModal);
     head.append(titleWrap, closeBtn);
 
@@ -1668,6 +1947,9 @@
     const videoCount = items.filter((i) => i.kind === "video").length;
     const filterGroup = document.createElement("div");
     filterGroup.className = "sz-row";
+    filterGroup.setAttribute("role", "group");
+    filterGroup.setAttribute("aria-label", msg("batch.filterGroupLabel", "Filter media type"));
+    let firstFilterChip = null;
     for (const [val, lbl] of [
       ["all", `${msg("batch.filterAll", "All")} (${items.length})`],
       ["image", `${msg("batch.filterImages", "Images")} (${imageCount})`],
@@ -1675,14 +1957,21 @@
     ]) {
       const chip = document.createElement("button");
       chip.type = "button";
-      chip.className = `sz-chip${val === "all" ? " active" : ""}`;
+      const isInitial = val === "all";
+      chip.className = `sz-chip${isInitial ? " active" : ""}`;
+      chip.setAttribute("aria-pressed", String(isInitial));
       chip.textContent = lbl;
       chip.addEventListener("click", () => {
         typeFilter = val;
-        filterGroup.querySelectorAll(".sz-chip").forEach((c) => c.classList.remove("active"));
+        filterGroup.querySelectorAll(".sz-chip").forEach((c) => {
+          c.classList.remove("active");
+          c.setAttribute("aria-pressed", "false");
+        });
         chip.classList.add("active");
+        chip.setAttribute("aria-pressed", "true");
         renderGrid();
       });
+      if (!firstFilterChip) firstFilterChip = chip;
       filterGroup.appendChild(chip);
     }
 
@@ -1739,9 +2028,11 @@
     folderSelect.value = currentSettings.folderId || "";
 
     const tagsInput = document.createElement("input");
+    tagsInput.type = "text";
     tagsInput.className = "sz-input";
     tagsInput.style.flex = "1";
     tagsInput.placeholder = msg("batch.tagsPlaceholder", "Tags (comma-separated)");
+    tagsInput.setAttribute("aria-label", msg("batch.tagsLabel", "Tags (comma-separated)"));
     tagsInput.value = currentSettings.defaultTags || "";
     metaRow.append(folderSelect, tagsInput);
 
@@ -1888,11 +2179,17 @@
     body.append(controls, metaRow, grid);
     modal.append(head, body, foot);
     backdrop.appendChild(modal);
-    backdrop.addEventListener("click", (e) => {
-      if (e.target === backdrop) closeModal();
-    });
-    modalLayer.appendChild(backdrop);
     renderGrid();
+
+    dialog = openOverlayDialog({
+      layer: modalLayer,
+      mountEl: backdrop,
+      dialogEl: modal,
+      labelledById: titleWrap.id,
+      backdropEl: backdrop,
+      initialFocusEl: firstFilterChip || closeBtn,
+      previousFocus,
+    });
   }
 
   // ---------- Screenshot Helpers (Area, Visible, Full Page — Math Delegated to lib/capture-math.js) ----------
@@ -1982,54 +2279,208 @@
     }
   }
 
+  async function commitAreaCapture(selection) {
+    const res = await withHostHidden(() =>
+      sendRuntime({ type: "suzaku:capture-visible-tab", format: "png" }),
+    );
+    if (!res || !res.ok || !res.dataUrl) {
+      showToast(res?.error || "Area capture failed.", "error");
+      return;
+    }
+
+    try {
+      const img = await loadImageFromDataUrl(res.dataUrl);
+      const mathRes = await sendRuntime({
+        type: "suzaku:compute-crop-rect",
+        selection,
+        viewport: { width: window.innerWidth || 1, height: window.innerHeight || 1 },
+        imageSize: { width: img.naturalWidth, height: img.naturalHeight },
+        dpr: window.devicePixelRatio || 1,
+        pageTitle: document.title || window.location.hostname || "",
+      });
+      if (!mathRes || !mathRes.ok) {
+        throw new Error(mathRes?.error || "Selection area is too small.");
+      }
+      const { sx, sy, sw, sh, outWidth, outHeight } = mathRes.rect;
+
+      const canvas = document.createElement("canvas");
+      canvas.width = outWidth;
+      canvas.height = outHeight;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outWidth, outHeight);
+      const encoded = encodeCanvasWithFormat(canvas, mathRes.format);
+
+      await saveCollectedItem({
+        kind: "image",
+        url: encoded,
+        isDataUrl: true,
+        name: mathRes.name,
+        website: window.location.href,
+        referer: window.location.href,
+      });
+    } catch (err) {
+      showToast(err?.message || "Failed to crop screenshot.", "error");
+    }
+  }
+
   function startAreaCapture() {
     if (areaCaptureActive || visibleCaptureActive || pageCaptureActive) return;
+    const previousFocus = capturePriorHostFocus();
     ensureShadowHost();
     areaCaptureActive = true;
-    captureLayer.replaceChildren();
+
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    const defaultW = Math.min(vw, Math.max(120, Math.min(480, Math.round(vw * 0.5))));
+    const defaultH = Math.min(vh, Math.max(90, Math.min(320, Math.round(vh * 0.45))));
+    let rectLeft = Math.max(0, Math.round((vw - defaultW) / 2));
+    let rectTop = Math.max(0, Math.round((vh - defaultH) / 2));
+    let rectWidth = Math.min(defaultW, vw - rectLeft);
+    let rectHeight = Math.min(defaultH, vh - rectTop);
 
     const overlay = document.createElement("div");
     overlay.className = "sz-area-overlay";
-    const hint = document.createElement("div");
-    hint.className = "sz-area-hint";
-    hint.textContent = "Drag to select area · Press Esc to cancel";
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "sz-area-toolbar";
+
+    const titleEl = document.createElement("span");
+    titleEl.id = "sz-area-capture-title";
+    titleEl.className = "sz-area-toolbar-title";
+    titleEl.textContent = msg("action.captureArea", "Capture Area");
+
+    const hintEl = document.createElement("span");
+    hintEl.className = "sz-area-toolbar-hint";
+    hintEl.textContent = "Drag, click two corners, or use Arrows / Shift+Arrows";
+
+    const actions = document.createElement("div");
+    actions.className = "sz-area-toolbar-actions";
+
+    const captureBtn = document.createElement("button");
+    captureBtn.type = "button";
+    captureBtn.className = "sz-btn sz-btn-primary";
+    captureBtn.textContent = msg("capture.confirm", "Capture");
+
+    const fullViewportBtn = document.createElement("button");
+    fullViewportBtn.type = "button";
+    fullViewportBtn.className = "sz-btn";
+    fullViewportBtn.textContent = msg("capture.fullViewport", "Full viewport");
+
+    const twoClickBtn = document.createElement("button");
+    twoClickBtn.type = "button";
+    twoClickBtn.className = "sz-btn";
+    twoClickBtn.textContent = msg("capture.twoClickMode", "Two-click mode");
+    twoClickBtn.setAttribute("aria-pressed", "false");
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "sz-btn";
+    cancelBtn.textContent = msg("modal.cancel", "Cancel");
+
+    actions.append(captureBtn, fullViewportBtn, twoClickBtn, cancelBtn);
+    toolbar.append(titleEl, hintEl, actions);
+
+    // Prevent toolbar pointer events from triggering drag/corner selection on the overlay.
+    toolbar.addEventListener("pointerdown", (e) => e.stopPropagation());
+    toolbar.addEventListener("pointerup", (e) => e.stopPropagation());
+    toolbar.addEventListener("click", (e) => e.stopPropagation());
 
     const box = document.createElement("div");
     box.className = "sz-area-box";
-    box.style.display = "none";
 
     const dims = document.createElement("div");
     dims.className = "sz-area-dims";
-    dims.style.display = "none";
 
-    overlay.append(hint, box, dims);
-    captureLayer.appendChild(overlay);
+    const cornerMarker = document.createElement("div");
+    cornerMarker.className = "sz-area-corner";
+    cornerMarker.style.display = "none";
+
+    const liveStatus = document.createElement("div");
+    liveStatus.className = "sz-sr-only";
+    liveStatus.setAttribute("role", "status");
+    liveStatus.setAttribute("aria-live", "polite");
+    liveStatus.setAttribute("aria-atomic", "true");
+
+    overlay.append(toolbar, box, dims, cornerMarker, liveStatus);
 
     let dragging = false;
-    let startX = 0;
-    let startY = 0;
-    let curX = 0;
-    let curY = 0;
+    let twoClickMode = false;
+    let firstCorner = null;
+    let prevRect = null;
+    let startX = rectLeft;
+    let startY = rectTop;
+    let curX = rectLeft + rectWidth;
+    let curY = rectTop + rectHeight;
+    let announceTimer = null;
+    let dialog = null;
 
-    const cleanup = () => {
-      areaCaptureActive = false;
-      captureLayer.replaceChildren();
-      window.removeEventListener("keydown", onKey, true);
+    const announceStatus = (text, immediate = false) => {
+      if (announceTimer) {
+        clearTimeout(announceTimer);
+        announceTimer = null;
+      }
+      if (immediate) {
+        liveStatus.textContent = text;
+        return;
+      }
+      announceTimer = setTimeout(() => {
+        announceTimer = null;
+        if (areaCaptureActive && liveStatus.isConnected) {
+          liveStatus.textContent = text;
+        }
+      }, 150);
     };
 
-    const onKey = (e) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        cleanup();
+    const setRect = (left, top, width, height, { announce = false, immediate = false } = {}) => {
+      const curVw = Math.max(1, window.innerWidth);
+      const curVh = Math.max(1, window.innerHeight);
+      const minSize = 10;
+      const clampedW = Math.max(Math.min(minSize, curVw), Math.min(curVw, Math.round(width)));
+      const clampedH = Math.max(Math.min(minSize, curVh), Math.min(curVh, Math.round(height)));
+      const clampedL = Math.max(0, Math.min(curVw - clampedW, Math.round(left)));
+      const clampedT = Math.max(0, Math.min(curVh - clampedH, Math.round(top)));
+
+      rectLeft = clampedL;
+      rectTop = clampedT;
+      rectWidth = clampedW;
+      rectHeight = clampedH;
+
+      box.style.display = "block";
+      box.style.left = `${rectLeft}px`;
+      box.style.top = `${rectTop}px`;
+      box.style.width = `${rectWidth}px`;
+      box.style.height = `${rectHeight}px`;
+
+      const dpr = Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1;
+      const scaleLabel = currentSettings.retinaCapture && dpr > 1 ? ` (${Math.min(2, dpr)}x)` : "";
+      dims.style.display = "block";
+      dims.textContent = `${rectWidth} × ${rectHeight} px${scaleLabel}`;
+      dims.style.left = `${Math.min(curVw - 140, Math.max(8, rectLeft))}px`;
+      dims.style.top = `${Math.max(8, rectTop - 28)}px`;
+
+      if (announce) {
+        announceStatus(
+          `Selection ${rectWidth} by ${rectHeight} pixels at ${rectLeft}, ${rectTop}`,
+          immediate,
+        );
       }
     };
-    window.addEventListener("keydown", onKey, true);
 
-    const updateRect = () => {
-      const left = Math.min(startX, curX);
-      const top = Math.min(startY, curY);
-      const width = Math.abs(curX - startX);
-      const height = Math.abs(curY - startY);
+    const setRectFromPoints = (x1, y1, x2, y2, opts) => {
+      const curVw = Math.max(1, window.innerWidth);
+      const curVh = Math.max(1, window.innerHeight);
+      const cx1 = Math.max(0, Math.min(curVw, x1));
+      const cy1 = Math.max(0, Math.min(curVh, y1));
+      const cx2 = Math.max(0, Math.min(curVw, x2));
+      const cy2 = Math.max(0, Math.min(curVh, y2));
+      const left = Math.min(cx1, cx2);
+      const top = Math.min(cy1, cy2);
+      const width = Math.abs(cx2 - cx1);
+      const height = Math.abs(cy2 - cy1);
+      rectLeft = Math.round(left);
+      rectTop = Math.round(top);
+      rectWidth = Math.round(width);
+      rectHeight = Math.round(height);
 
       box.style.display = "block";
       box.style.left = `${left}px`;
@@ -2041,81 +2492,184 @@
       const scaleLabel = currentSettings.retinaCapture && dpr > 1 ? ` (${Math.min(2, dpr)}x)` : "";
       dims.style.display = "block";
       dims.textContent = `${Math.round(width)} × ${Math.round(height)} px${scaleLabel}`;
-      dims.style.left = `${Math.min(window.innerWidth - 140, Math.max(8, left))}px`;
+      dims.style.left = `${Math.min(curVw - 140, Math.max(8, left))}px`;
       dims.style.top = `${Math.max(8, top - 28)}px`;
+
+      if (opts?.announce) {
+        announceStatus(
+          `Selection ${Math.round(width)} by ${Math.round(height)} pixels at ${Math.round(left)}, ${Math.round(top)}`,
+          Boolean(opts.immediate),
+        );
+      }
     };
+
+    const closeCapture = () => {
+      if (dialog) dialog.close();
+    };
+
+    const confirmCurrentSelection = () => {
+      if (rectWidth < 2 || rectHeight < 2) {
+        showToast("Selection area is too small.", "warn");
+        return;
+      }
+      const selection = {
+        x1: rectLeft,
+        y1: rectTop,
+        x2: rectLeft + rectWidth,
+        y2: rectTop + rectHeight,
+      };
+      closeCapture();
+      void commitAreaCapture(selection);
+    };
+
+    captureBtn.addEventListener("click", confirmCurrentSelection);
+    cancelBtn.addEventListener("click", closeCapture);
+    fullViewportBtn.addEventListener("click", () => {
+      firstCorner = null;
+      cornerMarker.style.display = "none";
+      setRect(0, 0, window.innerWidth, window.innerHeight, { announce: true, immediate: true });
+    });
+    twoClickBtn.addEventListener("click", () => {
+      twoClickMode = !twoClickMode;
+      twoClickBtn.setAttribute("aria-pressed", String(twoClickMode));
+      firstCorner = null;
+      cornerMarker.style.display = "none";
+      announceStatus(
+        twoClickMode
+          ? "Two-click mode enabled. Click to set the first corner."
+          : "Two-click mode disabled.",
+        true,
+      );
+    });
 
     overlay.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
+      if (twoClickMode) {
+        const px = Math.max(0, Math.min(window.innerWidth, e.clientX));
+        const py = Math.max(0, Math.min(window.innerHeight, e.clientY));
+        if (!firstCorner) {
+          firstCorner = { x: px, y: py };
+          cornerMarker.style.left = `${px}px`;
+          cornerMarker.style.top = `${py}px`;
+          cornerMarker.style.display = "block";
+          announceStatus(
+            `First corner set at ${Math.round(px)}, ${Math.round(py)}. Click to set opposite corner.`,
+            true,
+          );
+        } else {
+          setRectFromPoints(firstCorner.x, firstCorner.y, px, py, {
+            announce: true,
+            immediate: true,
+          });
+          firstCorner = null;
+          cornerMarker.style.display = "none";
+        }
+        return;
+      }
       dragging = true;
+      prevRect = { left: rectLeft, top: rectTop, width: rectWidth, height: rectHeight };
       startX = curX = e.clientX;
       startY = curY = e.clientY;
-      overlay.setPointerCapture(e.pointerId);
-      updateRect();
+      try {
+        overlay.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore synthetic pointer events without an active pointer ID.
+      }
+      setRectFromPoints(startX, startY, curX, curY);
     });
 
     overlay.addEventListener("pointermove", (e) => {
+      if (twoClickMode && firstCorner) {
+        const px = Math.max(0, Math.min(window.innerWidth, e.clientX));
+        const py = Math.max(0, Math.min(window.innerHeight, e.clientY));
+        setRectFromPoints(firstCorner.x, firstCorner.y, px, py);
+        return;
+      }
       if (!dragging) return;
       curX = Math.max(0, Math.min(window.innerWidth, e.clientX));
       curY = Math.max(0, Math.min(window.innerHeight, e.clientY));
-      updateRect();
+      setRectFromPoints(startX, startY, curX, curY);
     });
 
-    overlay.addEventListener("pointerup", async (e) => {
+    overlay.addEventListener("pointerup", (e) => {
       if (!dragging) return;
       dragging = false;
       curX = Math.max(0, Math.min(window.innerWidth, e.clientX));
       curY = Math.max(0, Math.min(window.innerHeight, e.clientY));
       const selection = { x1: startX, y1: startY, x2: curX, y2: curY };
 
-      cleanup();
       if (Math.abs(curX - startX) < 2 || Math.abs(curY - startY) < 2) {
-        return;
-      }
-
-      const res = await withHostHidden(() =>
-        sendRuntime({ type: "suzaku:capture-visible-tab", format: "png" }),
-      );
-      if (!res || !res.ok || !res.dataUrl) {
-        showToast(res?.error || "Area capture failed.", "error");
-        return;
-      }
-
-      try {
-        const img = await loadImageFromDataUrl(res.dataUrl);
-        const mathRes = await sendRuntime({
-          type: "suzaku:compute-crop-rect",
-          selection,
-          viewport: { width: window.innerWidth || 1, height: window.innerHeight || 1 },
-          imageSize: { width: img.naturalWidth, height: img.naturalHeight },
-          dpr: window.devicePixelRatio || 1,
-          pageTitle: document.title || window.location.hostname || "",
-        });
-        if (!mathRes || !mathRes.ok) {
-          throw new Error(mathRes?.error || "Selection area is too small.");
+        if (prevRect) {
+          setRect(prevRect.left, prevRect.top, prevRect.width, prevRect.height);
         }
-        const { sx, sy, sw, sh, outWidth, outHeight } = mathRes.rect;
-
-        const canvas = document.createElement("canvas");
-        canvas.width = outWidth;
-        canvas.height = outHeight;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outWidth, outHeight);
-        const encoded = encodeCanvasWithFormat(canvas, mathRes.format);
-
-        await saveCollectedItem({
-          kind: "image",
-          url: encoded,
-          isDataUrl: true,
-          name: mathRes.name,
-          website: window.location.href,
-          referer: window.location.href,
-        });
-      } catch (err) {
-        showToast(err?.message || "Failed to crop screenshot.", "error");
+        prevRect = null;
+        return;
       }
+      prevRect = null;
+
+      closeCapture();
+      void commitAreaCapture(selection);
     });
+
+    const handleCaptureKeyDown = (e) => {
+      const step = e.altKey ? 1 : 10;
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          setRect(rectLeft, rectTop, rectWidth - step, rectHeight, { announce: true });
+        } else {
+          setRect(rectLeft - step, rectTop, rectWidth, rectHeight, { announce: true });
+        }
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          setRect(rectLeft, rectTop, rectWidth + step, rectHeight, { announce: true });
+        } else {
+          setRect(rectLeft + step, rectTop, rectWidth, rectHeight, { announce: true });
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          setRect(rectLeft, rectTop, rectWidth, rectHeight - step, { announce: true });
+        } else {
+          setRect(rectLeft, rectTop - step, rectWidth, rectHeight, { announce: true });
+        }
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          setRect(rectLeft, rectTop, rectWidth, rectHeight + step, { announce: true });
+        } else {
+          setRect(rectLeft, rectTop + step, rectWidth, rectHeight, { announce: true });
+        }
+      } else if (e.key === "Enter") {
+        const active = shadowRoot ? shadowRoot.activeElement : null;
+        if (active && active.tagName === "BUTTON") {
+          return;
+        }
+        e.preventDefault();
+        confirmCurrentSelection();
+      }
+    };
+
+    dialog = openOverlayDialog({
+      layer: captureLayer,
+      mountEl: overlay,
+      dialogEl: overlay,
+      labelledById: titleEl.id,
+      initialFocusEl: captureBtn,
+      previousFocus,
+      onKeyDown: handleCaptureKeyDown,
+      onClose: () => {
+        areaCaptureActive = false;
+        if (announceTimer) {
+          clearTimeout(announceTimer);
+          announceTimer = null;
+        }
+      },
+    });
+
+    setRect(rectLeft, rectTop, rectWidth, rectHeight, { announce: true, immediate: true });
   }
 
   function findFixedOrStickyElements() {
@@ -2294,12 +2848,13 @@
           closeDragOverlay();
           return;
         }
-        if (modalLayer && modalLayer.childElementCount > 0) {
-          modalLayer.replaceChildren();
+        if (activeDialog) {
+          e.preventDefault();
+          activeDialog.close();
           return;
         }
       }
-      if (isEditable(e.target)) return;
+      if (activeDialog || isEditable(e.target) || isEditable(shadowRoot?.activeElement)) return;
       const pressed = eventToShortcutString(e);
       if (!pressed) return;
       const shortcuts = currentSettings.shortcuts || DEFAULT_CONTENT_SETTINGS.shortcuts;
