@@ -1,7 +1,6 @@
 package com.margelo.nitro.app.suzakunative
 
 import android.content.Context
-import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -18,16 +17,17 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [33])
+@Config(sdk = [34])
 class CameraBackupTest {
   private lateinit var context: Context
 
   @Before
   fun setUp() {
-    context = ApplicationProvider.getApplicationContext()
+    context = RuntimeEnvironment.getApplication()
     SuzakuNativeModule.initialize(context)
     val config = Configuration.Builder()
       .setExecutor(SynchronousExecutor())

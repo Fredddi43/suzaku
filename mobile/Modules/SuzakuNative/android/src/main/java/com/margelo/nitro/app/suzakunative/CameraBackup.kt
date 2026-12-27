@@ -359,8 +359,6 @@ internal object CameraBackup {
       .edit()
       .putString(KEY_CONFIG, configJson)
       .apply()
-    TransferPolicy.wifiOnly = config.wifiOnly
-    TransferPolicy.chargingOnly = config.chargingOnly
     val manager = WorkManager.getInstance(context)
     if (!config.enabled || config.albumIds.isEmpty() || config.serverUrl.isEmpty()) {
       manager.cancelUniqueWork(TRIGGER_WORK_NAME)
