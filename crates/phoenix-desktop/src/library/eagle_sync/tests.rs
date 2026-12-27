@@ -1546,10 +1546,7 @@ fn a_forced_pass_does_not_stat_items_that_are_merely_unlisted_and_skips_an_uncha
     let f = fixture("unlisted");
     // The index lists only one of the three items; the other two are present on disk.
     write_mtime(&f.root, &[("ITEMAAAAAAAA1", 1_000)]);
-    std::fs::File::open(f.root.join("images"))
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
-        .unwrap();
+    age_images(&f);
     let before = stats_of(&f.lib);
     let report = f.lib.sync_from_eagle().unwrap();
     assert!(!report.has_changes(), "{report:?}");
@@ -1743,7 +1740,7 @@ fn a_cancelled_pass_still_invalidates_the_caches_of_rows_it_committed() {
 
 #[test]
 fn folder_counts_fall_back_to_a_full_recount_and_never_lose_the_dirty_set() {
-    let f = fixture("folder-counts");
+    let mut f = fixture("folder-counts");
     // A burst touching absurdly many folders: every folder's count is recomputed (the old code
     // dropped the dirty set and told the UI to keep its stale counts).
     {
@@ -1765,12 +1762,11 @@ fn folder_counts_fall_back_to_a_full_recount_and_never_lose_the_dirty_set() {
 
     // A failed read keeps the set so the next delivery retries.
     f.lib.eagle_refresh.dirty_folders.lock().unwrap().insert(f1);
-    let moved = f.dir.join("moved.db");
-    let original = f.lib.db_path.clone();
-    std::fs::rename(&original, &moved).unwrap();
+    // Fail the private reader without renaming a database held open by SQLite.
+    let original = std::mem::replace(&mut f.lib.db_path, f.dir.join("absent.db"));
     assert!(f.lib.take_eagle_folder_counts().is_none());
     assert_eq!(f.lib.eagle_refresh.dirty_folders.lock().unwrap().len(), 1);
-    std::fs::rename(&moved, &original).unwrap();
+    f.lib.db_path = original;
     assert!(f.lib.take_eagle_folder_counts().is_some());
 }
 
@@ -1845,14 +1841,7 @@ fn empty_trash_deletes_missing_and_user_trash_but_leaves_eagles_own_trash() {
 fn flagged_missing_items_are_not_stat_ed_again_while_images_is_unchanged() {
     let f = fixture("recheck-gate");
     trash_gamma(&f);
-    let images = f.root.join("images");
-    let age = || {
-        std::fs::File::open(&images)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
-            .unwrap();
-    };
-    age();
+    age_images(&f);
     // This pass checks the flagged item (folder still gone) and remembers images/'s signature.
     f.lib.sync_from_eagle().unwrap();
     let before = stats_of(&f.lib).probes;
@@ -2052,10 +2041,7 @@ fn next_row_id(conn: &rusqlite::Connection) -> i64 {
 }
 
 fn age_images(f: &Fixture) {
-    std::fs::File::open(f.root.join("images"))
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
-        .unwrap();
+    age_file(&f.root.join("images"), 60);
 }
 
 const ORIGIN: &str = r#"{"lastModified":1}"#;
@@ -2245,10 +2231,7 @@ fn a_watcher_batch_at_zero_budget_does_not_make_the_next_forced_pass_relist() {
     let images = f.root.join("images");
     let signature = std::fs::metadata(&images).unwrap().modified().unwrap();
     remove_item_dir(&f.root, "ITEMAAAAAAAA1");
-    std::fs::File::open(&images)
-        .unwrap()
-        .set_modified(signature)
-        .unwrap();
+    set_fixture_mtime(&images, signature);
     let watcher = f
         .lib
         .sync_eagle_ids(&["ITEMAAAAAAAA1".to_string()], false)
@@ -2300,10 +2283,7 @@ fn launch_auto_sync_skips_unchanged_eagle_files_across_reopen_and_detects_mutati
     let age_all = |root: &Path| {
         age_file(&root.join("metadata.json"), 60);
         age_file(&root.join("mtime.json"), 60);
-        std::fs::File::open(root.join("images"))
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
-            .unwrap();
+        age_file(&root.join("images"), 60);
     };
     age_all(&f.root);
     let initial = f.lib.sync_from_eagle().unwrap();
@@ -2405,10 +2385,7 @@ fn launch_auto_sync_runs_full_check_when_persisted_sigs_are_absent_or_cancelled(
     *f.lib.eagle_sync_cache.lock().unwrap() = SyncCache::default();
     age_file(&f.root.join("metadata.json"), 60);
     age_file(&f.root.join("mtime.json"), 60);
-    std::fs::File::open(f.root.join("images"))
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
-        .unwrap();
+    age_images(&f);
 
     // A cancelled pass must not persist signatures.
     let cancelled = AtomicBool::new(true);
@@ -2505,9 +2482,7 @@ fn unverified_images_dir_does_not_persist_images_sig_and_next_launch_detects_del
         // Restore real `images/` temporarily with a fresh (unsettled) mtime to trigger `busy_wait`.
         std::fs::remove_file(&images_dir).unwrap();
         std::fs::rename(&images_backup, &images_dir).unwrap();
-        let _ = std::fs::File::open(&images_dir)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now());
+        age_file(&images_dir, 0);
         let mut missing = MissingState {
             listed_at: Some(Instant::now()),
             busy_relist_after: Some(Duration::from_secs(120)),
@@ -2531,10 +2506,7 @@ fn unverified_images_dir_does_not_persist_images_sig_and_next_launch_detects_del
 
     // With `images/` restored and settled, the next launch sync must NOT skip and must detect
     // the missing item, then persist `META_IMAGES_SIG`.
-    std::fs::File::open(&images_dir)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
-        .unwrap();
+    age_file(&images_dir, 60);
     let reopened = LiveLibrary::open(&f.lib.db_path).unwrap();
     let recovery = reopened
         .sync_from_eagle_launch_cancellable(&cancel)

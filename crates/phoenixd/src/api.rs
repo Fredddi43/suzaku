@@ -8005,23 +8005,17 @@ mod media_tests {
         for (name, ext, kind, files, expected) in cases {
             let dir = fixture(files);
             let item = media(name, ext, *kind);
-            // APFS (macOS) is case-insensitive: an exact-name probe can hit
-            // `hero_thumbnail.png` where the listing holds `hero_thumbnail.PNG`. Same file.
-            let fold = |name: Option<String>| {
-                if cfg!(target_os = "macos") {
-                    name.map(|n| n.to_lowercase())
-                } else {
-                    name
-                }
+            // Each fixture file contains its exact name. Compare what actually
+            // opens, even on volumes where .png and .PNG resolve to the same file.
+            let contents = |result: Result<PathBuf, ApiError>| {
+                result
+                    .ok()
+                    .map(|path| std::fs::read_to_string(path).unwrap())
             };
-            let scanned = fold(picked(scan_thumbnail_file(dir.path(), &item)));
-            let found = fold(picked(find_thumbnail_file(dir.path(), &item)));
+            let scanned = contents(scan_thumbnail_file(dir.path(), &item));
+            let found = contents(find_thumbnail_file(dir.path(), &item));
             assert_eq!(found, scanned, "{name}.{ext} in {files:?}");
-            assert_eq!(
-                found,
-                fold(expected.map(str::to_string)),
-                "{name}.{ext} in {files:?}"
-            );
+            assert_eq!(found.as_deref(), *expected, "{name}.{ext} in {files:?}");
         }
     }
 

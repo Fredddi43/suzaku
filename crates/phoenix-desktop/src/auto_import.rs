@@ -2025,7 +2025,8 @@ mod tests {
             eagle.clone(),
             eagle.join("images"),
             eagle.join("images").join("A.info"),
-            PathBuf::from("/"),
+            // On Windows the root must include the fixture's drive.
+            data_dir.ancestors().last().unwrap().to_path_buf(),
         ] {
             assert!(
                 !s.add_watched_folder(&refused),

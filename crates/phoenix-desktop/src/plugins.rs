@@ -2621,14 +2621,11 @@ mod tests {
     }
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "suzaku-plugin-test-{tag}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        tempfile::Builder::new()
+            .prefix(&format!("suzaku-plugin-test-{tag}-"))
+            .tempdir()
+            .unwrap()
+            .keep()
     }
 
     fn manifest_json(id: &str) -> String {
@@ -3125,9 +3122,12 @@ mod tests {
                 wasm: None,
                 command: if cfg!(windows) {
                     vec![
-                        "cmd".into(),
-                        "/C".into(),
-                        r#"echo {"toast":"hello-hook"}"#.into(),
+                        // cmd /C echo prints the Rust argv escaping literally.
+                        "powershell.exe".into(),
+                        "-NoProfile".into(),
+                        "-NonInteractive".into(),
+                        "-Command".into(),
+                        "@{toast='hello-hook'} | ConvertTo-Json -Compress".into(),
                     ]
                 } else {
                     vec![

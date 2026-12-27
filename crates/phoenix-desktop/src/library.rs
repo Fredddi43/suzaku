@@ -10412,23 +10412,17 @@ pub(crate) mod tests {
         lib.set_name(ItemId(6), "totally renamed/with slash")
             .unwrap();
 
-        // APFS (macOS) is case-insensitive, so the probe may answer `item1.jpg` for this file.
-        let item1 = |path: Option<PathBuf>| {
-            if cfg!(target_os = "macos") && path == Some(info(1).join("item1.jpg")) {
-                Some(info(1).join("item1.JPG"))
-            } else {
-                path
-            }
-        };
-        assert_eq!(
-            item1(lib.resolve_original_for_item(ItemId(1))),
-            Some(info(1).join("item1.JPG"))
-        );
-        // JPG original is decodable, so it is its own thumbnail.
-        assert_eq!(
-            item1(lib.resolve_thumb_for_item(ItemId(1))),
-            Some(info(1).join("item1.JPG"))
-        );
+        // A case-insensitive volume can resolve the lowercase probe directly.
+        // Both paths must actually open the original, including for the thumbnail.
+        for path in [
+            lib.resolve_original_for_item(ItemId(1)),
+            lib.resolve_thumb_for_item(ItemId(1)),
+        ] {
+            let path = path.expect("resolved JPEG");
+            assert_eq!(path.parent(), Some(info(1).as_path()));
+            assert!(path.file_name().unwrap().eq_ignore_ascii_case("item1.JPG"));
+            assert_eq!(std::fs::read(path).unwrap(), b"jpg");
+        }
         assert_eq!(
             lib.resolve_original_for_item(ItemId(5)),
             Some(info(5).join("item5.pdf"))

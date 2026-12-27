@@ -194,16 +194,28 @@ pub(super) fn write_item_with(
     std::fs::write(path, meta.to_string()).unwrap();
 }
 
-/// Sets a file's modification time `secs` seconds into the past (so a signature taken of it
+/// Sets a file or directory's modification time `secs` seconds into the past (so a signature taken of it
 /// counts as settled).
 pub(super) fn age_file(path: &Path, secs: u64) {
     let when = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
-    std::fs::File::options()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(when)
-        .unwrap();
+    set_fixture_mtime(path, when);
+}
+
+pub(super) fn set_fixture_mtime(path: &Path, when: std::time::SystemTime) {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Windows requires a write-capable directory handle for SetFileTime.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::File::options()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(path).unwrap();
+    file.set_modified(when).unwrap();
 }
 
 /// The `suzaku_edited` mask of the item with `eagle` id.

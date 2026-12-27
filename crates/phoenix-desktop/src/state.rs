@@ -12480,12 +12480,8 @@ mod tests {
             .item_media_paths
             .get(&ItemId(1))
             .expect("hydrating the first chunk resolved the thumbnail");
-        // APFS (macOS) is case-insensitive, so the probe may answer `item1.jpg` for this file.
-        assert!(
-            path.ends_with("item1.JPG")
-                || (cfg!(target_os = "macos") && path.ends_with("item1.jpg")),
-            "{path:?}"
-        );
+        assert!(path.file_name().unwrap().eq_ignore_ascii_case("item1.JPG"));
+        assert_eq!(std::fs::read(path).unwrap(), b"jpg");
         assert!(
             !s.item_media_paths.contains_key(&ItemId(5)),
             "no file, no path"
