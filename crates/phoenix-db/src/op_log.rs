@@ -85,7 +85,7 @@ pub fn read_change_set_ops(conn: &Connection, id: ChangeSetId) -> Result<Vec<Cha
             let read_error = |e| PhoenixError::Storage(format!("read op_log forward row: {e}"));
             let mut rows = stmt.query([change_set_id]).map_err(read_error)?;
             let mut hasher = blake3::Hasher::new();
-            let mut ops = Vec::with_capacity(receipt.count);
+            let mut ops = Vec::new();
             while let Some(row) = rows.next().map_err(read_error)? {
                 let fwd: String = row.get(0).map_err(read_error)?;
                 hasher.update(&(fwd.len() as u64).to_le_bytes());
@@ -121,7 +121,7 @@ impl OpLogRepository for PhoenixDb {
         validate_device_id(device_id)?;
         let change_set_id = id_to_i64(change_set.id.0)?;
 
-        let mut forward_jsons = Vec::with_capacity(change_set.ops.len());
+        let mut forward_jsons = Vec::new();
         let mut hasher = blake3::Hasher::new();
         for op in &change_set.ops {
             let fwd = serde_json::to_string(op)
@@ -176,7 +176,7 @@ impl OpLogRepository for PhoenixDb {
 
         if !change_set.ops.is_empty() {
             let runs = split_into_runs(change_set.ops.len(), |i| &change_set.ops[i]);
-            let mut inverse_jsons = Vec::with_capacity(change_set.ops.len());
+            let mut inverse_jsons = Vec::new();
             for run in runs {
                 if run.batchable && run.len() >= 2 {
                     let batch_ops: Vec<BatchOpRef<'_>> = (run.start..run.end)
@@ -475,12 +475,7 @@ fn read_inverse_entries(
         .query(params![change_set_id, expected.is_some()])
         .map_err(read_error)?;
 
-    let capacity = match expected {
-        Some(StoredOpsJson::Legacy(ops)) => ops.len(),
-        Some(StoredOpsJson::Compact(receipt)) => receipt.count,
-        None => 0,
-    };
-    let mut entries = Vec::with_capacity(capacity);
+    let mut entries = Vec::new();
 
     match expected {
         None => {
@@ -511,8 +506,8 @@ fn read_inverse_entries(
             Ok((entries, Some(expected_ops.clone())))
         }
         Some(StoredOpsJson::Compact(receipt)) => {
-            let mut forward_raws_desc = Vec::with_capacity(receipt.count);
-            let mut forward_ops_desc = Vec::with_capacity(receipt.count);
+            let mut forward_raws_desc = Vec::new();
+            let mut forward_ops_desc = Vec::new();
             while let Some(row) = rows.next().map_err(read_error)? {
                 let raw_fwd: String = row.get(2).map_err(read_error)?;
                 let forward: ChangeOp = serde_json::from_str(&raw_fwd)
