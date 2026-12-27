@@ -269,6 +269,12 @@ impl DesktopState {
         self.engage_lock();
     }
 
+    #[cfg(test)]
+    pub(crate) fn complete_unlock_for_tests(&mut self) -> bool {
+        *self.lock.job.lock().unwrap() = Some(LockJobResult::Unlock(true));
+        self.drain_lock_job()
+    }
+
     fn engage_lock(&mut self) {
         self.lock.locked = true;
         self.popup = None;

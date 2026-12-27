@@ -565,12 +565,7 @@ mod tests {
     #[test]
     fn ready_outcome_while_locked_queues_notice_and_updates_menus_after_unlock() {
         let mut state = DesktopState::default();
-        state.lock.params_override = Some((8, 1));
-        state.prefs.lock.password_hash = Some(
-            crate::app_lock::hash_password("pw-1234", argon2::Params::new(8, 1, 1, None).unwrap())
-                .unwrap(),
-        );
-        state.lock_at_launch();
+        state.engage_lock_for_tests();
 
         let (cancel_tx, _rx) = watch::channel(false);
         state.updates.job = Some(Job {
@@ -599,15 +594,7 @@ mod tests {
         ));
 
         // Unlocking replays the queued ready toast and exposes Quit & Install in menus.
-        state.lock.entry = rune::TextEdit::new("pw-1234");
-        state.submit_unlock();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while state.lock.busy && Instant::now() < deadline {
-            if state.drain_lock_job() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert!(state.complete_unlock_for_tests());
         assert!(!state.is_locked());
         assert_eq!(
             state.status_toast.as_deref(),
