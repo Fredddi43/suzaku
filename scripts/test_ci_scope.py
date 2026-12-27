@@ -184,6 +184,16 @@ class HostedWorkflows(unittest.TestCase):
         setup = (ROOT / ".github/actions/prepare-apple/action.yml").read_text()
         self.assertNotIn("secrets.", setup)
 
+    def test_rust_ci_runs_tests_on_windows(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        rust_job = ci.split("\n  rust:\n", 1)[1].split("\n  mobile:\n", 1)[0]
+        self.assertIn("windows-latest", rust_job)
+        test_step = rust_job.split("- name: Unit, integration and documentation tests\n", 1)[1]
+        self.assertNotIn("runner.os != 'Windows'", rust_job)
+        self.assertIn("scripts/ci_ensure_nextest.sh", test_step)
+        self.assertIn("cargo nextest run", test_step)
+        self.assertIn("--doc", test_step)
+
 
 class SigningProfiles(unittest.TestCase):
     def test_ci_settings_and_export_select_the_same_profiles(self):

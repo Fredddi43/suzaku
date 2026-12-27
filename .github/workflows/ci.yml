@@ -79,7 +79,6 @@ jobs:
           read -r -a packages <<< "${CARGO_ARGS:---workspace}"
           cargo clippy "${packages[@]}" --all-targets --no-deps --locked -- -D warnings
       - name: Unit, integration and documentation tests
-        if: runner.os != 'Windows'
         run: |
           if [[ "$RUNNER_OS" == macOS ]]; then ulimit -n 10240; fi
           read -r -a packages <<< "${CARGO_ARGS:---workspace}"
