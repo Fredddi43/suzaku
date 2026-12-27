@@ -53,6 +53,7 @@ use crate::grid_layout::{
     split_scroll, width_bucket,
 };
 use crate::item_store::QuerySnapshot;
+use crate::sidebar::format_count;
 use crate::state::{
     ActiveView, DesktopState, DuplicateGroup, DuplicateMode, DuplicateReason, DuplicateSensitivity,
     LayoutMode, ListColumn, TagSection,
@@ -1823,19 +1824,6 @@ fn status_columns_label(state: &DesktopState) -> String {
             LayoutMode::Grid | LayoutMode::Masonry => format!("{} cols", active_columns(state)),
         },
     }
-}
-
-/// Thousands-separated count (`5,214`) matching the header's readouts.
-fn format_count(count: u32) -> String {
-    let digits = count.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
 }
 
 fn folder(state: &DesktopState, id: FolderId) -> Option<&Folder> {

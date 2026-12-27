@@ -35,6 +35,7 @@ use rune_kit::{ScrollBar, ScrollBarStyle};
 use crate::assets;
 use crate::dialogs::Dialog;
 use crate::panel_dock::{DockHeader, DockPanel};
+use crate::sidebar::format_count;
 use crate::state::{ActiveView, DesktopState, HistogramChannel, InspectorExtraMeta, SettingsTab};
 use crate::tag_suggest::TagFieldTarget;
 use crate::theme as ui;
@@ -2132,19 +2133,6 @@ pub fn format_bytes(bytes: u64) -> String {
 fn format_duration(ms: u64) -> String {
     let seconds = ms / 1000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
-}
-
-/// Counts with thousands separators (`5,214`).
-fn format_count(count: u32) -> String {
-    let digits = count.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, ch) in digits.char_indices() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 /// Compact inline rating row: five crisp stars and the content-rating pill on the right.
@@ -4664,13 +4652,6 @@ mod tests {
         assert_eq!(format_duration(0), "0:00");
         assert_eq!(format_duration(34_000), "0:34");
         assert_eq!(format_duration(2 * 60_000 + 5_000), "2:05");
-    }
-
-    #[test]
-    fn formats_counts_with_thousands_separators() {
-        assert_eq!(format_count(0), "0");
-        assert_eq!(format_count(5214), "5,214");
-        assert_eq!(format_count(1_502_652), "1,502,652");
     }
 
     #[test]

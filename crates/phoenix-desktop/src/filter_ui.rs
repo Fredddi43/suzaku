@@ -21,6 +21,7 @@ use crate::filters::{
     format_size_short, now_ms, parse_duration_ms, parse_hex_color, parse_pixels, parse_ratio,
     parse_size_bytes,
 };
+use crate::sidebar::format_count;
 use crate::state::{ColorFilterBucket, DesktopState, OrientationFilter};
 use crate::theme as ui;
 use crate::theme::{
@@ -289,18 +290,6 @@ pub fn tag_predicates(
     }
     preds.extend(excludes.into_iter().map(TagPredicate::Not));
     preds
-}
-
-fn format_count(n: u32) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, ch) in digits.char_indices() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 impl DesktopState {
