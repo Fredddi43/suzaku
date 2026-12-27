@@ -193,6 +193,12 @@ class HostedWorkflows(unittest.TestCase):
         self.assertIn("scripts/ci_ensure_nextest.sh", test_step)
         self.assertIn("cargo nextest run", test_step)
         self.assertIn("--doc", test_step)
+        eol = subprocess.check_output(
+            ["git", "check-attr", "eol", "--", "scripts/ci_ensure_nextest.sh"],
+            cwd=ROOT,
+            text=True,
+        )
+        self.assertIn("eol: lf", eol)
 
 
 class SigningProfiles(unittest.TestCase):
