@@ -149,7 +149,10 @@ class PublicDownloads(unittest.TestCase):
             self.assertEqual(html.count(f'href="{links["windows"]}"'), 4)
             for platform in ("macos", "ios", "android"):
                 self.assertEqual(html.count(f'href="{links[platform]}"'), 3)
-            self.assertEqual(html.count('href="https://apps.apple.com/app/id6844010636"'), 3)
+            app_store = 'href="https://apps.apple.com/app/id6844010636"'
+            downloads, _, clipper = html.partition('<section id="clipper"')
+            self.assertEqual(downloads.count(app_store), 3)
+            self.assertIn(app_store, clipper.split("</section>", 1)[0])
             self.assertIn("Unnotarized DMG", html)
 
     def test_refuses_broken_or_untrusted_source_entries(self):
