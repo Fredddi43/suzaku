@@ -14,6 +14,7 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 ## Download Suzaku
 
 <p align="center">
+  <a href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="website/assets/install/download-microsoft-store.svg" width="164" alt="Get Suzaku from Microsoft Store"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi"><img src="website/assets/install/download-windows.svg" width="164" alt="Download for Windows (x64 MSI)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.3/Suzaku-0.1.3-macos-arm64.dmg"><img src="website/assets/install/download-macos.svg" width="164" alt="Download for macOS (Apple Silicon DMG)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.AppImage"><img src="website/assets/install/download-linux.svg" width="164" alt="Download for Linux (x64 AppImage)"></a><br>
@@ -24,7 +25,9 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 
 **[All downloads & checksums](https://github.com/Fredddi43/suzaku/releases/latest)** · [Windows portable ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) · [Linux ARM64 AppImage](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-aarch64.AppImage) · [More installers](#downloads)
 
-**Windows** · The MSI and portable EXEs will remain unsigned. Windows may show “Unknown publisher” or a SmartScreen warning. [Verify the SHA-256 checksum](docs/release/code-signing-policy.md#verify-a-download) before opening the file.
+**Windows** · [Microsoft Store](https://apps.microsoft.com/detail/9NDL6WX7CZ6B) · [Download the signed Store installer](https://get.microsoft.com/installer/download/9NDL6WX7CZ6B) · `winget install --id 9NDL6WX7CZ6B --source msstore --exact`
+
+<a href="https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn"><img src="website/assets/install/chrome-web-store.png" alt="Suzaku Clipper on the Chrome Web Store" width="170"></a>
 
 **[Official plugins ↗](https://github.com/Fredddi43/suzaku-plugins)** · [Source code](https://github.com/Fredddi43/suzaku) · [Website](https://fredddi43.github.io/suzaku/) · [Docs & Guides](#documentation) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Contributing](CONTRIBUTING.md)
 
@@ -67,6 +70,7 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 ## Downloads
 
 <p align="center">
+  <a href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="website/assets/install/download-microsoft-store.svg" width="164" alt="Get Suzaku from Microsoft Store"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi"><img src="website/assets/install/download-windows.svg" width="164" alt="Download for Windows (x64 MSI)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.3/Suzaku-0.1.3-macos-arm64.dmg"><img src="website/assets/install/download-macos.svg" width="164" alt="Download for macOS (Apple Silicon DMG)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.AppImage"><img src="website/assets/install/download-linux.svg" width="164" alt="Download for Linux (x64 AppImage)"></a><br>
@@ -102,18 +106,18 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 | Platform | Package / Distribution | Link |
 | --- | --- | --- |
 | **macOS** (Apple Silicon, 13+) | Open the disk image and drag **Suzaku.app** to Applications. | [Download DMG](https://github.com/Fredddi43/suzaku/releases/download/v0.1.3/Suzaku-0.1.3-macos-arm64.dmg) |
-| **Windows** (x64) | The MSI installs for everyone (administrator) or just for you. | [Windows installer](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi) · [Portable ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) |
+| **Windows** (x64) | Microsoft signs and updates the Store MSIX. The standalone MSI supports all users or just you. | [Microsoft Store](https://apps.microsoft.com/detail/9NDL6WX7CZ6B) · [Signed Store installer](https://get.microsoft.com/installer/download/9NDL6WX7CZ6B) · [Windows MSI](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi) · [Portable ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.zip) |
 | **Linux** (x64 and ARM64) | AppImage, Flatpak, Debian, desktop archives and CLI-only archives | [x64 AppImage](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.AppImage) · [ARM64 AppImage](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-aarch64.AppImage) · [Flatpak installer](https://fredddi43.github.io/suzaku/suzaku.flatpakref) · [APT setup](docs/guides/getting-started.md#linux) |
 | **iOS** (iPhone & iPad) | App Store ($3.99 one-time in the US, includes Safari Clipper) · Free Feather / SideStore / AltStore Classic & source builds | [View on the App Store](https://apps.apple.com/app/id6844010636) · [Download IPA](https://github.com/Fredddi43/suzaku/releases/download/v0.1.3/Suzaku-0.1.3.ipa) · [AltStore Source JSON](https://fredddi43.github.io/suzaku/altstore-source.json) |
 | **Android** (8.0+, arm64) | Free signed `.apk` via GitHub Releases / Obtainium | [Download APK](https://github.com/Fredddi43/suzaku/releases/download/v0.1.3/Suzaku-0.1.3.apk) · [Obtainium Config](https://fredddi43.github.io/suzaku/obtainium-config.json) |
 | **Safari (macOS 13+)** | Free **Suzaku Clipper for Safari** (Mac App Store review pending) | [`extensions/safari-macos/`](extensions/safari-macos/) |
-| **Chrome / Brave / Chromium** | Free **Suzaku Clipper** (Manifest V3) | [Chrome Web Store](https://chromewebstore.google.com/detail/fllbbkeecmpkjfdpfjkbaklhfclpebhn) *(in review / sideload via [`extensions/browser/`](extensions/browser/README.md))* |
+| **Chrome / Brave / Chromium** | Free **Suzaku Clipper** (Manifest V3) | [Chrome Web Store](https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn) · [Manual setup](extensions/browser/README.md) |
 | **Microsoft Edge** | Free **Suzaku Clipper** | [Get it from Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid) |
 | **Firefox** (128+) | Free **Suzaku Clipper** (AMO) | [Firefox Setup (`extensions/browser/`)](extensions/browser/README.md) *(AMO in review)* |
 
 > **Pricing & open-source note:** Suzaku Desktop (Windows, macOS, Linux), Android, Chrome/Firefox/Edge extensions, **macOS Safari Clipper**, Feather/SideStore/AltStore Classic sideloads, and building from source are **100% free**. The iOS App Store build is a **$3.99 USD one-time purchase** (no subscription, no IAP, includes the iOS/iPadOS Safari Web Extension) that directly supports ongoing open-source development.
 
-**Desktop updates** are on by default for the MSI, macOS app, AppImages and direct portable downloads. Scoop, APT and Flatpak manage their own updates. Suzaku checks GitHub daily, verifies the signed release information and package checksum, and installs the update when you quit. Use **Settings → General → Software updates** to turn this off or check manually. [How updates work](docs/guides/getting-started.md#desktop-updates)
+**Desktop updates** are on by default for the MSI, macOS app, AppImages and direct portable downloads. Microsoft Store, Scoop, APT and Flatpak manage their own updates. Suzaku checks GitHub daily, verifies the signed release information and package checksum, and installs the update when you quit. Use **Settings → General → Software updates** to turn this off or check manually. [How updates work](docs/guides/getting-started.md#desktop-updates)
 
 > **Mobile companion note:** Suzaku Mobile pairs with Suzaku Desktop over your local network or private VPN/Tailscale via QR code and also includes a built-in demo library so you can explore the app before pairing.
 

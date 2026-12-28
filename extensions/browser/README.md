@@ -33,6 +33,8 @@ Zero-dependency Manifest V3 WebExtension for capturing images, videos, screensho
 - **Right-Click Context Menus**:
   - **Save Image to Suzaku**, **Save Video to Suzaku**, and **Save Page Bookmark to Suzaku** — honoring **Download through the browser** and **Ask where to save**.
 
+Install from the [Chrome Web Store](https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn) or [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid). For an unpacked copy, follow the steps below.
+
 ## Loading in Chrome, Edge, or Brave (121+)
 
 1. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
@@ -69,7 +71,7 @@ Suzaku ships ready-to-build Safari Web Extension projects that reuse `extensions
 
 ## Store Distribution & Packaging
 
-- **Chrome Web Store:** <https://chromewebstore.google.com/detail/fllbbkeecmpkjfdpfjkbaklhfclpebhn> *(in review)*
+- [Install Suzaku Clipper from the Chrome Web Store](https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn)
 - [Install Suzaku Clipper from Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid). Its CRX ID is `clmdefoepemipoogookdoacbpbpbcjid` and its Store ID is `0RDCKBSHDXNV`. For automated publishing via `scripts/publish_extensions.mjs`, set `EDGE_PRODUCT_ID` to the Partner Center Product ID (a GUID).
 - **Firefox Add-ons (AMO):** Add-on ID `suzaku-clipper@suzaku.local` *(in review)*
 

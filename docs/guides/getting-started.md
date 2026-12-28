@@ -4,10 +4,11 @@ Suzaku (朱雀, Japanese for phoenix) is a local-first media organizer, high-spe
 
 ## 1. Install
 
-Download the latest build for your platform from [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest):
+Choose your platform below or browse [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest).
 
 - **macOS (Apple Silicon, 13+):** Open the `.dmg` and drag **Suzaku.app** into Applications.
-- On **Windows x64**, the MSI and portable executables will remain unsigned. Windows may show “Unknown publisher” or a SmartScreen warning. [Verify the download](../release/code-signing-policy.md#verify-a-download) and open `suzaku-windows-x86_64.msi`. **Everyone on this PC** is the default and needs administrator access. Choose **Just me** to install without administrator access. Open Suzaku from the Start menu.
+- **Windows 10 or 11 (x64)** · [Download the signed Store installer](https://get.microsoft.com/installer/download/9NDL6WX7CZ6B) or [open Microsoft Store](https://apps.microsoft.com/detail/9NDL6WX7CZ6B). Microsoft installs the signed MSIX, handles dependencies and updates the app. Store versions can differ from GitHub releases.
+- **Standalone Windows MSI** · Open [suzaku-windows-x86_64.msi](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi). **Everyone on this PC** is the default and needs administrator access. Choose **Just me** to install without administrator access. Open Suzaku from the Start menu.
   - Clear the update checkbox during setup to start with automatic updates off. The choice applies to new profiles. Existing users keep their saved preferences.
   - To update manually, close Suzaku and its server, then run the new MSI with the same scope. To remove Suzaku, use **Settings → Apps → Installed apps → Suzaku → Uninstall**.
   - For a portable copy, extract `suzaku-windows-x86_64.zip` and run `suzaku.exe`. Keep `suzakud.exe` and `suzaku-cli.exe` alongside it. To remove the portable version, close both programs and delete the extracted program folder. Keep your library in a separate folder.
@@ -27,6 +28,20 @@ Homebrew may ask you to trust the Suzaku cask. Check that the source is `github.
 The cask declares built-in updates. For a manual Homebrew upgrade, run `brew upgrade --cask --greedy fredddi43/suzaku/suzaku`. Remove it with `brew uninstall --cask fredddi43/suzaku/suzaku`.
 
 ### WinGet
+
+Install the signed Microsoft Store edition on Windows with one command.
+
+```powershell
+winget install --id 9NDL6WX7CZ6B --source msstore --exact
+```
+
+For an offline copy, [WinGet download](https://learn.microsoft.com/windows/package-manager/winget/download) requires a Microsoft Entra sign-in. This command requests the x64 MSIX and dependencies without an offline license file.
+
+```powershell
+winget download --id 9NDL6WX7CZ6B --source msstore --exact --architecture x64 --skip-license
+```
+
+#### Standalone MSI with local manifests
 
 Download the [WinGet ZIP](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-winget.zip) into an empty folder. It contains the three manifests for `Suzaku.Suzaku`. WinGet 1.28 or newer verifies the x64 installer against the SHA-256 checksum in the manifest. This uses local manifests and works independently of the Microsoft community catalog.
 
@@ -100,7 +115,7 @@ Subsequent upgrades arrive through APT. For a one-time installation, download th
 
 ### Desktop updates
 
-The Windows, macOS, Linux AppImage and portable desktop downloads check GitHub for a stable release once a day while Suzaku is running. In **Settings → General → Software updates**, switch off **Automatic updates** to stop background checks and cancel any pending installation. **Check for updates** still works. When an update is available, select **Download update** to install it on quit or **View release notes** to read about the changes.
+Microsoft Store manages updates for the Store edition. The Windows MSI, macOS, Linux AppImage and portable desktop downloads check GitHub for a stable release once a day while Suzaku is running. In **Settings → General → Software updates**, switch off **Automatic updates** to stop background checks and cancel any pending installation. **Check for updates** still works. When an update is available, select **Download update** to install it on quit or **View release notes** to read about the changes.
 
 Suzaku verifies the release signature and checks the package against its signed size and SHA-256 digest. It installs only a newer version. Choose **Quit** to finish the update. Closing the window to the tray leaves Suzaku running. You can cancel a queued update before quitting.
 

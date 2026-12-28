@@ -922,7 +922,7 @@ test('nav.hero-platforms links satisfy WCAG 2.5.3 Label-in-Name', () => {
   const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
   const heroPlatforms = indexHtml.match(/<nav\b[^>]*class="hero-platforms"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? '';
   const anchors = [...heroPlatforms.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)];
-  assert.equal(anchors.length, 6, 'nav.hero-platforms should contain 6 platform links');
+  assert.equal(anchors.length, 7, 'nav.hero-platforms should contain 7 platform links');
 
   const HTML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", nbsp: ' ' };
   const normalize = (text) =>
@@ -1540,16 +1540,20 @@ test('brand icons avoid duplicate eager theme fetches and sync on applyPageTheme
   assert.equal(mockBrandIcon.getAttribute('src'), './assets/suzaku-icon-light-64.png');
 });
 
-test('all 18 below-the-fold install badges use lazy loading, async decoding, and explicit dimensions', () => {
+test('all 20 below-the-fold install badges use lazy loading, async decoding, and explicit dimensions', () => {
   const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
   const downloadsSection = indexHtml.match(/<section id="downloads"[\s\S]*?<\/section>\s*<\/div>|<section id="downloads"[\s\S]*?<section id="contribute"/)?.[0] ?? '';
   assert.ok(downloadsSection.length > 0, 'downloads section not found');
   const badgeImgs = [...downloadsSection.matchAll(/<img\b[^>]*src="\.\/assets\/install\/[^"]+\.svg"[^>]*>/gi)].map((m) => m[0]);
-  assert.equal(badgeImgs.length, 18, `expected 18 below-the-fold install badge <img> elements, found ${badgeImgs.length}`);
+  assert.equal(badgeImgs.length, 20, `expected 20 below-the-fold install badge <img> elements, found ${badgeImgs.length}`);
 
   for (const tag of badgeImgs) {
     assert.match(tag, /\bloading="lazy"/, `install badge missing loading="lazy": ${tag}`);
     assert.match(tag, /\bdecoding="async"/, `install badge missing decoding="async": ${tag}`);
+    if (tag.includes('download-microsoft-store.svg')) {
+      assert.match(tag, /width="161" height="44"/);
+      continue;
+    }
     assert.match(tag, /\bwidth="(?:164|184)"/, `install badge missing explicit width: ${tag}`);
     const expectedHeight = tag.includes('download-app-store.svg') ? /\bheight="55"/ : /\bheight="56"/;
     assert.match(tag, expectedHeight, `install badge missing expected explicit height: ${tag}`);

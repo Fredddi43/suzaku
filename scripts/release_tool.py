@@ -317,11 +317,17 @@ def expected_files(version: str, targets: set[str], notarized: bool, android_sig
 def release_notes(version: str, targets: set[str], notarized: bool, windows_signed: bool, android_signed: bool,
                   download_url: str = "") -> str:
     lines = ["## Downloads", ""]
+    if "desktop" in targets:
+        lines += [
+            "**[Windows · Signed Store installer](https://get.microsoft.com/installer/download/9NDL6WX7CZ6B)** · "
+            "[Microsoft Store](https://apps.microsoft.com/detail/9NDL6WX7CZ6B) manages MSIX updates. "
+            "Store versions can differ from the GitHub files below.", "",
+        ]
     if download_url:
         links = []
         if "desktop" in targets:
             links += [
-                ("Windows installer", WINDOWS_INSTALLER),
+                ("Windows MSI", WINDOWS_INSTALLER),
                 ("Portable ZIP", WINDOWS_ARCHIVE),
                 ("macOS · Apple Silicon DMG", dmg_name(version, notarized)),
                 ("Linux x64", LINUX_APPIMAGES[0]),
@@ -364,22 +370,22 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
         lines.append(f"  The separate `{MACOS_ARCHIVE}` is for portable installations. "
                      "The app already includes the server and command-line tool.")
         lines.append(
-            f"- **Windows installer** (x64) · `{WINDOWS_INSTALLER}`. Choose **Everyone on this PC** "
+            f"- **Windows MSI** (x64) · `{WINDOWS_INSTALLER}`. Choose **Everyone on this PC** "
             "(administrator access required) or **Just me**. Open Suzaku from the Start menu."
         )
         lines.append(f"- **Windows portable** (x64) · Extract `{WINDOWS_ARCHIVE}` and run `suzaku.exe`.")
         if download_url:
-            lines.append(f"- **WinGet** · [Download the manifests]({download_url}/suzaku-winget.zip) "
+            lines.append("- **WinGet** · `winget install --id 9NDL6WX7CZ6B --source msstore --exact` installs the Store edition. "
+                         f"For the MSI, [download the manifests]({download_url}/suzaku-winget.zip) "
                          "and [choose an installation scope](https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md#winget).")
             lines.append(f"- **Scoop** · [Download the manifest]({download_url}/suzaku.json) "
                          "or [add the Suzaku bucket](https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md#scoop) for updates.")
         lines.append(f"- **Chocolatey** (x64) · Download `suzaku.{version}.nupkg` to an empty folder. "
                      "Open an administrator terminal there and run `choco install suzaku --source .`.")
-        notice = ("SignPath Foundation signed the MSI and all three executables in the installer and portable ZIP. "
-                  "Chocolatey uses the same signed MSI." if windows_signed else
-                  "The MSI and EXEs, including the Chocolatey payload, are **not code-signed**. "
-                  "Windows may show an unknown publisher warning.")
-        lines.append(f"  {notice} [Code signing policy](https://github.com/Fredddi43/suzaku/blob/main/docs/release/code-signing-policy.md)")
+        if windows_signed:
+            lines.append("  SignPath Foundation signed the MSI and all three executables in the installer and portable ZIP. "
+                         "Chocolatey uses the same signed MSI.")
+        lines.append("  [Code signing policy](https://github.com/Fredddi43/suzaku/blob/main/docs/release/code-signing-policy.md)")
         lines.append(
             "- **Linux** (x64 and ARM64) · [Install via Flatpak](https://fredddi43.github.io/suzaku/suzaku.flatpakref) "
             "or [set up APT](https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md#linux). "
@@ -395,10 +401,12 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
     if "android" in targets and android_signed:
         lines.append(f"- **Android** (arm64, 8.0 or newer): `Suzaku-{version}.apk`. Obtainium can keep it up to date.")
     if "extensions" in targets:
-        lines.append("- **Suzaku Clipper** · `suzaku-clipper-chrome.zip` for Chrome and Edge, "
+        lines.append("- **Suzaku Clipper** · [Chrome Web Store](https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn) "
+                     "or [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid). "
+                     "For manual installation, use `suzaku-clipper-chrome.zip` for Chrome and Edge or "
                      "`suzaku-clipper-firefox.zip` for Firefox. The Firefox archive is unsigned.")
     if "desktop" in targets:
-        lines += ["", "Direct desktop downloads check GitHub daily and install verified updates on quit. APT and Flatpak manage their own updates. "
+        lines += ["", "GitHub desktop downloads check for updates daily and install verified updates on quit. APT and Flatpak manage their own updates. "
                   "Turn this off or check manually in **Settings → General → Software updates**."]
     lines += ["", "`SHA256SUMS.txt` has the checksum of every file.", ""]
     return "\n".join(lines)

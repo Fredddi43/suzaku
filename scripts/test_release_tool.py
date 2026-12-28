@@ -294,7 +294,7 @@ class AssembleTests(TempCase):
             self.assertEqual("Apple notarization" in notes, notarized)
             self.assertNotIn(tool.MACOS_ARCHIVE, downloads)
             self.assertIn(tool.dmg_name(version, notarized), downloads)
-            self.assertLess(notes.index("**[Windows installer]"), notes.index("- **macOS**"))
+            self.assertLess(notes.index("**[Windows MSI]"), notes.index("- **macOS**"))
         self.assertNotIn("releases/download/", tool.release_notes("0.1.1", targets, False, False, False))
 
     def inputs(self, dmg="Suzaku-0.1.0-macos-arm64-unnotarized.dmg", apk=False, signed=False):
@@ -335,10 +335,17 @@ class AssembleTests(TempCase):
         result = self.run_tool("--release", "--macos-signing", "notarized", "--android-signing", "signed")
         self.assertEqual(result, (0, ""))
         notes = (self.dir / "out/notes.md").read_text()
-        self.assertIn("not code-signed", notes)
-        self.assertIn("Chocolatey payload", notes)
+        self.assertNotIn("unknown publisher", notes)
+        self.assertIn("https://get.microsoft.com/installer/download/9NDL6WX7CZ6B", notes)
+        self.assertIn("winget install --id 9NDL6WX7CZ6B --source msstore --exact", notes)
         self.assertNotIn("-unnotarized.dmg", notes)
         self.assertIn("drag **Suzaku.app** to Applications", notes)
+
+    def test_clipper_downloads_include_live_store_listings(self):
+        notes = tool.release_notes("0.1.3", {"extensions"}, False, False, False)
+        self.assertIn("https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn", notes)
+        self.assertIn("https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid", notes)
+        self.assertNotIn("get.microsoft.com/installer", notes)
 
     def test_windows_managers_pin_final_release_packages_and_both_msi_scopes(self):
         self.inputs(signed=True)
@@ -391,7 +398,8 @@ class AssembleTests(TempCase):
             self.assertEqual(digest, hashlib.sha256((files / name).read_bytes()).hexdigest())
         notes = (self.dir / "out/notes.md").read_text()
         self.assertIn("not notarized", notes)
-        self.assertIn("not code-signed", notes)
+        self.assertNotIn("unknown publisher", notes)
+        self.assertIn("https://get.microsoft.com/installer/download/9NDL6WX7CZ6B", notes)
         self.assertIn(tool.WINDOWS_INSTALLER, notes)
         self.assertIn("Everyone on this PC", notes)
         self.assertIn("Just me", notes)

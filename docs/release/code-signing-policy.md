@@ -1,12 +1,12 @@
 # Code signing policy
 
-The Windows MSI and the executables in both the installer and portable ZIP will remain **unsigned**. Windows may display “Unknown publisher” or a Microsoft Defender SmartScreen warning. Suzaku has no plans to purchase a Windows code signing certificate.
+[Download the signed Store installer](https://get.microsoft.com/installer/download/9NDL6WX7CZ6B) or [open Microsoft Store](https://apps.microsoft.com/detail/9NDL6WX7CZ6B). Microsoft signs the Store installer and the [MSIX package](microsoft-store.md) and manages updates.
+
+The standalone MSI and portable executables do not carry an Authenticode signature.
 
 Download Windows packages from the [official Suzaku repository](https://github.com/Fredddi43/suzaku/releases/latest) and [verify the checksum](#verify-a-download) before opening them. A matching checksum confirms the file matches the release. It does not establish the publisher’s identity.
 
 WinGet downloads the same MSI, and Chocolatey bundles it. Scoop downloads the portable ZIP. The WinGet and Scoop manifests pin the corresponding package by its SHA-256 checksum.
-
-The [Microsoft Store package](microsoft-store.md) uses a separate MSIX build. Microsoft signs the package for Store distribution and manages updates. The standalone downloads keep their existing signing policy.
 
 ## Privacy policy
 
@@ -14,7 +14,7 @@ Suzaku requires no account and has no usage analytics. The [privacy policy](http
 
 Direct desktop downloads check GitHub daily for newer releases and download available updates by default. You can switch off **Automatic updates** under **Settings → General → Software updates** and check manually. [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) receives the IP address, a common updater user agent and the requested file path, which can identify the package and version. Checks send no library data or unique device ID.
 
-Suzaku checks the update manifest's Ed25519 signature and verifies the selected package's size and SHA-256 digest before installing on quit. Windows Authenticode separately identifies the publisher to Windows. Windows may still show an unknown publisher warning for an update that Suzaku has verified.
+Suzaku checks the update manifest's Ed25519 signature and verifies the selected package's size and SHA-256 digest before installing on quit. Windows Authenticode separately identifies the publisher to Windows.
 
 The desktop app and its background server talk to each other on your computer. Other connections depend on the features you use.
 

@@ -10,6 +10,9 @@ const readme = read('../../README.md');
 const site = 'https://fredddi43.github.io/suzaku/';
 const source = site + 'altstore-source.json';
 const repo = 'https://github.com/Fredddi43/suzaku';
+const storeInstaller = 'https://get.microsoft.com/installer/download/9NDL6WX7CZ6B';
+const storeListing = 'https://apps.microsoft.com/detail/9NDL6WX7CZ6B';
+const chromeListing = 'https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn';
 
 test('downloads precede the screenshot on GitHub and the optional browser preview on Pages', () => {
   const beforeScreenshot = readme.split('docs/screenshots/')[0];
@@ -22,8 +25,9 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
   const top = [...beforeScreenshot.matchAll(buttons)].map(([, href, name]) => [name, href]);
   const downloads = [...readme.split('## Downloads\n')[1].matchAll(buttons)].map(([, href, name]) => [name, href]);
   assert.deepEqual(downloads, top);
-  assert.deepEqual(top.map(([name]) => name), ['windows', 'macos', 'linux', 'app-store', 'ios', 'android']);
+  assert.deepEqual(top.map(([name]) => name), ['microsoft-store', 'windows', 'macos', 'linux', 'app-store', 'ios', 'android']);
   const direct = Object.fromEntries(top);
+  assert.equal(direct['microsoft-store'], storeInstaller);
   assert.equal(direct.windows, repo + '/releases/latest/download/suzaku-windows-x86_64.msi');
   assert.equal(direct.linux, repo + '/releases/latest/download/suzaku-linux-x86_64.AppImage');
   assert.equal(direct['app-store'], 'https://apps.apple.com/app/id6844010636');
@@ -39,10 +43,11 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
     const badge = read('../' + file);
     assert.doesNotMatch(badge, /<script|<image|<foreignObject|href=/i);
     const image = 'src="./' + file + '"';
-    const icon = name === 'app-store' ? image : '<use href="./' + file + '#mark"/>';
-    if (name !== 'app-store') assert.match(badge, /id="mark"/);
+    const store = name === 'app-store' || name === 'microsoft-store';
+    const icon = store ? image : '<use href="./' + file + '#mark"/>';
+    if (!store) assert.match(badge, /id="mark"/);
     const platform = name === 'linux' ? 'linux-appimage' : name;
-    const target = name === 'app-store'
+    const target = store
       ? 'href="' + direct[name] + '"'
       : 'data-release="' + platform + '" href="' + repo + '/releases"';
     for (const [section, mark] of [[hero, icon], [cards, icon], [more, image]]) {
@@ -67,12 +72,37 @@ test('store availability and Windows signing guidance stay current across downlo
   assert.doesNotMatch(windowsBadge, /unsigned/i);
   for (const page of [html, readme]) {
     assert.doesNotMatch(page, /App Store[^<\n]*in review/i);
-    assert.equal(page.match(/unsigned/gi)?.length, 1);
-    assert.match(page, /MSI and portable EXEs will remain unsigned/);
-    assert.match(page, /SmartScreen/);
-    assert.ok(page.includes('code-signing-policy.md#verify-a-download'));
+    assert.doesNotMatch(page, /unsigned|unknown publisher|smartscreen/i);
+    assert.ok(page.includes(storeListing));
+    assert.ok(page.includes(storeInstaller));
+    assert.ok(page.includes('winget install --id 9NDL6WX7CZ6B --source msstore --exact'));
+    assert.ok(page.includes(chromeListing));
     assert.ok(page.includes(repo + '"') || page.includes('](' + repo + ')'));
   }
+});
+
+test('Windows promotes Microsoft’s signed installer independently of the GitHub MSI', () => {
+  const listing = {
+    href: html.match(/id="hero-microsoft-store"[^>]*href="([^"]+)"/)[1],
+    setAttribute(name, value) { this[name] = value; },
+  };
+  const primary = { replaceWith(item) { this.replacement = item; } };
+  const all = { hidden: true };
+  const detail = {};
+  initDownload({
+    getElementById: id => ({
+      'hero-download': primary, 'hero-microsoft-store': listing, 'download-detail': detail,
+    })[id],
+    querySelector: selector => selector === '[data-all-downloads]' ? all : null,
+  }, { platform: 'Win32' });
+  assert.equal(primary.replacement, listing);
+  assert.equal(listing.href, storeInstaller);
+  assert.equal(listing['aria-describedby'], 'download-detail');
+  assert.match(detail.textContent, /Microsoft-signed Store installer/);
+  assert.equal(all.hidden, false);
+  // Microsoft’s official en-us dark badge, with LF line endings.
+  assert.equal(createHash('sha256').update(read('../assets/install/download-microsoft-store.svg')).digest('hex'),
+    'e7e6f8b2df6b51d5343f86000b387b176145efb0ab82e2ef1954cc04f922e21e');
 });
 
 test('iOS recommends the App Store independently of the sideloaded IPA release', () => {
@@ -173,8 +203,11 @@ test('the Edge install links open the same published Clipper listing', () => {
   const listing = 'https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid';
   assert.ok(html.includes('href="' + listing + '"'));
   assert.match(html, /Add to Microsoft Edge/);
+  assert.ok(html.includes('href="' + chromeListing + '"'));
   for (const page of [readme, read('../../extensions/browser/README.md'), read('../../docs/guides/mobile-and-extensions.md')]) {
     assert.ok(page.includes('](' + listing + ')'));
+    assert.ok(page.includes('](' + chromeListing + ')'));
+    assert.doesNotMatch(page, /Chrome Web Store.*in review/i);
   }
 });
 
@@ -223,12 +256,12 @@ test('manual mobile installation uses the same public source, bundle ID and sign
 });
 
 test('Windows visitors can choose an MSI or the portable ZIP', () => {
-  const links = [...readme.matchAll(/\[(Windows installer|Portable ZIP)\]\(([^)]+)\)/g)];
+  const links = [...readme.matchAll(/\[(Windows MSI|Portable ZIP)\]\(([^)]+)\)/g)];
   assert.deepEqual(links.map(([,label,url]) => [label, url]), [
-    ['Windows installer', repo + '/releases/latest/download/suzaku-windows-x86_64.msi'],
+    ['Windows MSI', repo + '/releases/latest/download/suzaku-windows-x86_64.msi'],
     ['Portable ZIP', repo + '/releases/latest/download/suzaku-windows-x86_64.zip'],
   ]);
-  assert.match(html, /data-release="windows"[^>]*>\s*(?:<svg[^>]*>.*?<\/svg>\s*)?<span><strong>Windows installer/);
+  assert.match(html, /data-release="windows"[^>]*>\s*(?:<svg[^>]*>.*?<\/svg>\s*)?<span><strong>Windows MSI/);
   assert.match(html, /data-release="windows-portable"[^>]*>Windows portable ZIP/);
 });
 
@@ -267,5 +300,5 @@ test('desktop badges open the setup file or guide on GitHub and matching panels 
   }
   const guide = read('../../docs/guides/getting-started.md');
   assert.ok(guide.includes('scoop bucket add suzaku ' + repo + '.git\nscoop install suzaku/suzaku'));
-  assert.equal(html.match(/data-action="copy-package"/g)?.length, 6);
+  assert.equal(html.match(/data-action="copy-package"/g)?.length, 7);
 });

@@ -1,6 +1,6 @@
 # Microsoft Store releases
 
-Suzaku uses a Windows Desktop x64 MSIX for Partner Center product `9NDL6WX7CZ6B`. The package contains the desktop app, local server, CLI and license. It requires Windows 10 build 19041 or later. Microsoft reviews the Win32 `runFullTrust` capability and signs the Store package. The standalone MSI and ZIP remain unsigned.
+Suzaku uses a Windows Desktop x64 MSIX for [Microsoft Store product `9NDL6WX7CZ6B`](https://apps.microsoft.com/detail/9NDL6WX7CZ6B). The package contains the desktop app, local server, CLI and license. It requires Windows 10 build 19041 or later. Microsoft reviews the Win32 `runFullTrust` capability and signs the Store package. The standalone MSI and ZIP remain unsigned.
 
 ## Package
 

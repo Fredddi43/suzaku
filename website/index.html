@@ -180,7 +180,8 @@
         </div>
         <p id="download-detail">Choose a desktop or mobile version below.</p>
         <nav class="hero-platforms" aria-label="Download by platform">
-          <a aria-label="Download for Windows (x64 MSI)" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon windows" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-windows.svg#mark"/></svg>Windows</a>
+          <a id="hero-microsoft-store" href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="./assets/install/download-microsoft-store.svg" width="161" height="44" alt="Get Suzaku from Microsoft Store"></a>
+          <a aria-label="Download for Windows MSI (x64)" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon windows" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-windows.svg#mark"/></svg>Windows MSI</a>
           <a aria-label="Download for macOS (Apple Silicon DMG)" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon macos" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-macos.svg#mark"/></svg>macOS</a>
           <a aria-label="Download for Linux (x64 AppImage)" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon linux" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-linux.svg#mark"/></svg>Linux</a>
           <a id="hero-app-store" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" alt="Download on the App Store for iPhone and iPad"></a>
@@ -303,12 +304,13 @@
               <div class="dl-header">
                 <span class="dl-badge">Desktop</span>
                 <h3>Windows, macOS &amp; Linux</h3>
-                <p>The Windows MSI and portable EXEs will remain unsigned. Windows may show “Unknown publisher” or a SmartScreen warning. <a href="https://github.com/Fredddi43/suzaku/blob/main/docs/release/code-signing-policy.md#verify-a-download">Verify the checksum</a> before opening the file.</p>
+                <p>Get the signed Windows MSIX through <a href="https://apps.microsoft.com/detail/9NDL6WX7CZ6B">Microsoft Store</a> for automatic Store updates. Choose the MSI for an all-users install.</p>
               </div>
               <div class="dl-buttons">
+                <a id="microsoft-store-download" class="install-badge" href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="./assets/install/download-microsoft-store.svg" width="161" height="44" loading="lazy" decoding="async" alt="Get Suzaku from Microsoft Store"></a>
                 <a id="windows-download" class="dl-btn" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases">
                   <svg class="platform-icon windows" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-windows.svg#mark"/></svg>
-                  <span><strong>Windows installer</strong><small>x64 MSI · Everyone or just you</small></span>
+                  <span><strong>Windows MSI</strong><small>x64 · Everyone or just you</small></span>
                   <span aria-hidden="true">↓</span>
                 </a>
                 <a id="macos-download" class="dl-btn" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases">
@@ -403,6 +405,7 @@
         <section class="package-options" aria-labelledby="package-title">
           <h3 id="package-title">More ways to install</h3>
           <nav class="direct-downloads" aria-label="Direct downloads">
+            <a class="install-badge" href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="./assets/install/download-microsoft-store.svg" width="161" height="44" loading="lazy" decoding="async" alt="Get Suzaku from Microsoft Store"></a>
             <a class="install-badge" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-windows.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for Windows (x64 MSI)"></a>
             <a class="install-badge" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-macos.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for macOS (Apple Silicon DMG)"></a>
             <a class="install-badge" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-linux.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for Linux (x64 AppImage)"></a>
@@ -482,6 +485,13 @@ brew install --cask fredddi43/suzaku/suzaku</code></pre>
             </article>
             <article id="winget" class="package-panel" tabindex="-1">
               <h4>WinGet for Windows</h4>
+              <p>Install the signed MSIX from Microsoft Store.</p>
+              <div class="package-command">
+                <pre><code>winget install --id 9NDL6WX7CZ6B --source msstore --exact</code></pre>
+                <button type="button" data-action="copy-package" aria-label="Copy Microsoft Store install command" hidden>Copy</button>
+              </div>
+              <p class="package-note"><a href="https://github.com/Fredddi43/suzaku/blob/main/docs/guides/getting-started.md#winget">Download the MSIX for offline use ↗</a></p>
+              <h4>Standalone MSI with WinGet</h4>
               <p>Save the ZIP to an empty folder. With WinGet 1.28 or later and local manifests enabled, open PowerShell in that folder and install for everyone.</p>
               <a class="package-download" data-release="winget" href="https://github.com/Fredddi43/suzaku/releases">Download WinGet ZIP ↓</a>
               <div class="package-command">
@@ -513,7 +523,7 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
           </div>
         </section>
         <p class="section-sub download-trust">
-          Direct desktop downloads update automatically. You can turn this off in Settings.
+          Microsoft Store updates the Store edition. GitHub desktop downloads update automatically. You can turn this off in Settings.
           Suzaku checks the signed update manifest and the package checksum.
         </p>
         <p class="downloads-footer">
@@ -922,13 +932,16 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
             </ul>
 
             <div class="clipper-install-links">
+              <a class="install-badge" href="https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn">
+                <img src="./assets/install/chrome-web-store.png" width="170" height="48" loading="lazy" decoding="async" alt="Suzaku Clipper on the Chrome Web Store">
+              </a>
               <a class="btn btn-primary btn-md" href="https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid" target="_blank" rel="noopener noreferrer">
                 <span>Add to Microsoft Edge</span>
                 <span class="btn-orb" aria-hidden="true">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M9 7h8v8"/></svg>
                 </span>
               </a>
-              <a class="btn btn-outline btn-md" href="https://github.com/Fredddi43/suzaku/tree/main/extensions/browser#loading-in-chrome-edge-or-brave-121">Other browsers</a>
+              <a class="btn btn-outline btn-md" href="https://github.com/Fredddi43/suzaku/tree/main/extensions/browser#loading-in-firefox-128">Firefox setup</a>
             </div>
           </div>
 
