@@ -3800,7 +3800,7 @@ dependencies = [
 name = "phoenix-crash"
 version = "0.1.3"
 dependencies = [
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "phoenix-core",
  "reqwest",
  "serde",
@@ -3835,7 +3835,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "flate2",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "image",
  "kamadak-exif",
  "keyring",
@@ -3998,7 +3998,7 @@ dependencies = [
  "flate2",
  "fs2",
  "futures-util",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "if-addrs 0.16.0",
  "image",
  "libc",
