@@ -1165,7 +1165,7 @@ test('the hero describes the app, Why Suzaku explains the name, and pricing and 
 
   // Accurate iOS App Store $3.99 one-time pricing & free macOS Safari Clipper copy
   assert.ok(indexHtml.includes('$3.99 one-time'), 'index.html should note $3.99 one-time iOS App Store pricing');
-  assert.ok(indexHtml.includes('Safari (macOS Free &amp; iOS)'), 'index.html should highlight free macOS Safari Clipper & iOS Safari');
+  assert.ok(indexHtml.includes('Clipper is free for Chrome, Edge, Firefox and Safari on Mac.') && indexHtml.includes('Safari · iPhone &amp; iPad'), 'index.html should highlight free macOS Safari Clipper & iOS Safari');
 
   // Positioning highlights media organizer, viewer, visual library, 1M+ large libraries, and local-first AI
   assert.match(heroLead, /media organizer/i, 'hero lead should highlight media organizer positioning');
@@ -1540,16 +1540,20 @@ test('brand icons avoid duplicate eager theme fetches and sync on applyPageTheme
   assert.equal(mockBrandIcon.getAttribute('src'), './assets/suzaku-icon-light-64.png');
 });
 
-test('all 20 below-the-fold install badges use lazy loading, async decoding, and explicit dimensions', () => {
+test('all 23 below-the-fold install badges use lazy loading, async decoding, and explicit dimensions', () => {
   const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
   const downloadsSection = indexHtml.match(/<section id="downloads"[\s\S]*?<\/section>\s*<\/div>|<section id="downloads"[\s\S]*?<section id="contribute"/)?.[0] ?? '';
   assert.ok(downloadsSection.length > 0, 'downloads section not found');
-  const badgeImgs = [...downloadsSection.matchAll(/<img\b[^>]*src="\.\/assets\/install\/[^"]+\.svg"[^>]*>/gi)].map((m) => m[0]);
-  assert.equal(badgeImgs.length, 20, `expected 20 below-the-fold install badge <img> elements, found ${badgeImgs.length}`);
+  const badgeImgs = [...downloadsSection.matchAll(/<img\b[^>]*src="\.\/assets\/install\/[^"]+\.(?:png|svg)"[^>]*>/gi)].map((m) => m[0]);
+  assert.equal(badgeImgs.length, 23, `expected 23 below-the-fold install badge <img> elements, found ${badgeImgs.length}`);
 
   for (const tag of badgeImgs) {
     assert.match(tag, /\bloading="lazy"/, `install badge missing loading="lazy": ${tag}`);
     assert.match(tag, /\bdecoding="async"/, `install badge missing decoding="async": ${tag}`);
+    if (tag.includes('chrome-web-store.png') || tag.includes('edge-add-ons.png')) {
+      assert.match(tag, tag.includes('edge-add-ons.png') ? /width="1178" height="312"/ : /width="340" height="96"/);
+      continue;
+    }
     if (tag.includes('download-microsoft-store.svg')) {
       assert.match(tag, /width="161" height="44"/);
       continue;

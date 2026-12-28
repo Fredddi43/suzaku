@@ -180,11 +180,13 @@
         </div>
         <p id="download-detail">Choose a desktop or mobile version below.</p>
         <nav class="hero-platforms" aria-label="Download by platform">
-          <a id="hero-microsoft-store" href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="./assets/install/download-microsoft-store.svg" width="161" height="44" alt="Get Suzaku from Microsoft Store"></a>
+          <div class="store-badges">
+            <a id="hero-microsoft-store" href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="./assets/install/download-microsoft-store.svg" width="161" height="44" alt="Get Suzaku from Microsoft Store"></a>
+            <a id="hero-app-store" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" alt="Download on the App Store for iPhone and iPad"></a>
+          </div>
           <a aria-label="Download for Windows MSI (x64)" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon windows" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-windows.svg#mark"/></svg>Windows MSI</a>
           <a aria-label="Download for macOS (Apple Silicon DMG)" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon macos" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-macos.svg#mark"/></svg>macOS</a>
           <a aria-label="Download for Linux (x64 AppImage)" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon linux" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-linux.svg#mark"/></svg>Linux</a>
-          <a id="hero-app-store" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" alt="Download on the App Store for iPhone and iPad"></a>
           <a aria-label="iOS · IPA (download for iPhone and iPad)" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon ios" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-ios.svg#mark"/></svg>iOS · IPA</a>
           <a aria-label="Download for Android (ARM64 APK)" data-release="android" href="https://github.com/Fredddi43/suzaku/releases"><svg class="platform-icon android" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-android.svg#mark"/></svg>Android</a>
         </nav>
@@ -304,10 +306,10 @@
               <div class="dl-header">
                 <span class="dl-badge">Desktop</span>
                 <h3>Windows, macOS &amp; Linux</h3>
-                <p>Get the signed Windows MSIX through <a href="https://apps.microsoft.com/detail/9NDL6WX7CZ6B">Microsoft Store</a> for automatic Store updates. Choose the MSI for an all-users install.</p>
+                <a id="microsoft-store-download" class="install-badge" href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="./assets/install/download-microsoft-store.svg" width="161" height="44" loading="lazy" decoding="async" alt="Get Suzaku from Microsoft Store"></a>
+                <p>Automatic updates through <a href="https://apps.microsoft.com/detail/9NDL6WX7CZ6B">Microsoft Store</a>.</p>
               </div>
               <div class="dl-buttons">
-                <a id="microsoft-store-download" class="install-badge" href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="./assets/install/download-microsoft-store.svg" width="161" height="44" loading="lazy" decoding="async" alt="Get Suzaku from Microsoft Store"></a>
                 <a id="windows-download" class="dl-btn" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases">
                   <svg class="platform-icon windows" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-windows.svg#mark"/></svg>
                   <span><strong>Windows MSI</strong><small>x64 · Everyone or just you</small></span>
@@ -334,13 +336,13 @@
               <div class="dl-header">
                 <span class="dl-badge sky">iOS &amp; iPadOS</span>
                 <h3>iPhone &amp; iPad</h3>
-                <p>Get Suzaku with Safari Clipper on the App Store ($3.99 one-time purchase in the US), or download the free IPA and sign it yourself.</p>
+                <a id="app-store-download" class="install-badge" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" loading="lazy" decoding="async" alt="Download on the App Store for iPhone and iPad"></a>
+                <p>Includes Safari Clipper · $3.99 one-time purchase in the US</p>
               </div>
               <div class="dl-buttons">
-                <a id="app-store-download" class="install-badge" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" loading="lazy" decoding="async" alt="Download on the App Store for iPhone and iPad"></a>
                 <a class="dl-btn" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases">
                   <svg class="platform-icon ios" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><use href="./assets/install/download-ios.svg#mark"/></svg>
-                  <span><strong>Download IPA</strong><small>Sideload with your own signing setup</small></span>
+                  <span><strong>Download free IPA</strong><small>Sign it yourself to sideload</small></span>
                   <span aria-hidden="true">↓</span>
                 </a>
                 <button type="button" class="dl-btn" data-action="copy-altstore">
@@ -405,11 +407,13 @@
         <section class="package-options" aria-labelledby="package-title">
           <h3 id="package-title">More ways to install</h3>
           <nav class="direct-downloads" aria-label="Direct downloads">
-            <a class="install-badge" href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="./assets/install/download-microsoft-store.svg" width="161" height="44" loading="lazy" decoding="async" alt="Get Suzaku from Microsoft Store"></a>
+            <div class="store-badges">
+              <a class="install-badge" href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="./assets/install/download-microsoft-store.svg" width="161" height="44" loading="lazy" decoding="async" alt="Get Suzaku from Microsoft Store"></a>
+              <a class="install-badge" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" loading="lazy" decoding="async" alt="Download on the App Store for iPhone and iPad"></a>
+            </div>
             <a class="install-badge" data-release="windows" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-windows.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for Windows (x64 MSI)"></a>
             <a class="install-badge" data-release="macos" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-macos.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for macOS (Apple Silicon DMG)"></a>
             <a class="install-badge" data-release="linux-appimage" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-linux.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for Linux (x64 AppImage)"></a>
-            <a class="install-badge" href="https://apps.apple.com/app/id6844010636"><img src="./assets/install/download-app-store.svg" width="164" height="55" loading="lazy" decoding="async" alt="Download on the App Store for iPhone and iPad"></a>
             <a class="install-badge" data-release="ios" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-ios.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for iPhone and iPad (IPA)"></a>
             <a class="install-badge" data-release="android" href="https://github.com/Fredddi43/suzaku/releases"><img src="./assets/install/download-android.svg" width="164" height="56" loading="lazy" decoding="async" alt="Download for Android (ARM64 APK)"></a>
           </nav>
@@ -900,17 +904,27 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
             <span class="section-kicker">Dedicated Web Extension</span>
             <h2 id="clipper-heading" class="section-title">Suzaku Clipper for <em>Chrome, Firefox, Edge &amp; Safari.</em></h2>
             <p class="section-sub">
-              Save research from the open web without breaking flow. Suzaku Clipper is free for Chrome, Firefox, Edge, and
-              macOS Safari (plus bundled inside Suzaku iOS for iPhone &amp; iPad Safari), connecting automatically to your local
-              Suzaku daemon on <code>127.0.0.1</code>—or pairing securely with your remote LAN studio workstation—with zero cloud relays.
+              Save images, videos and bookmarks straight to your library. Clipper is free for Chrome, Edge, Firefox and Safari on Mac.
+              On iPhone and iPad, it’s included with Suzaku.
             </p>
 
-            <ul class="browser-badges" aria-label="Supported browsers" style="list-style:none;padding:0;">
-              <li class="browser-badge">Chrome &amp; Chromium</li>
-              <li class="browser-badge">Firefox</li>
-              <li class="browser-badge">Microsoft Edge</li>
-              <li class="browser-badge">Safari (macOS Free &amp; iOS)</li>
-            </ul>
+            <nav class="clipper-install-links" aria-label="Install Suzaku Clipper">
+              <a href="https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn">
+                <img src="./assets/install/chrome-web-store.png" width="340" height="96" loading="lazy" decoding="async" alt="Get Suzaku Clipper on the Chrome Web Store">
+                Chrome &amp; Chromium
+              </a>
+              <a href="https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid">
+                <img src="./assets/install/edge-add-ons.png" width="1178" height="312" loading="lazy" decoding="async" alt="Add to Microsoft Edge">
+                Microsoft Edge
+              </a>
+              <a href="https://apps.apple.com/app/id6844010636">
+                <img src="./assets/install/download-app-store.svg" width="164" height="55" loading="lazy" decoding="async" alt="Download Suzaku on the App Store">
+                Safari · iPhone &amp; iPad
+              </a>
+            </nav>
+            <p class="clipper-setup">
+              Manual setup · <a href="https://github.com/Fredddi43/suzaku/tree/main/extensions/browser#loading-in-firefox-128">Firefox</a> · <a href="https://github.com/Fredddi43/suzaku/tree/main/extensions/safari-macos">Safari for Mac</a>
+            </p>
 
             <ul class="clipper-list">
               <li>
@@ -930,19 +944,6 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
                 <div><strong>Download-through-browser &amp; zero-config auto-detect:</strong> Preserves authenticated browser sessions and referrer headers while discovering local Suzaku automatically (plus optional remote LAN pairing).</div>
               </li>
             </ul>
-
-            <div class="clipper-install-links">
-              <a class="install-badge" href="https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn">
-                <img src="./assets/install/chrome-web-store.png" width="170" height="48" loading="lazy" decoding="async" alt="Suzaku Clipper on the Chrome Web Store">
-              </a>
-              <a class="btn btn-primary btn-md" href="https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid" target="_blank" rel="noopener noreferrer">
-                <span>Add to Microsoft Edge</span>
-                <span class="btn-orb" aria-hidden="true">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M9 7h8v8"/></svg>
-                </span>
-              </a>
-              <a class="btn btn-outline btn-md" href="https://github.com/Fredddi43/suzaku/tree/main/extensions/browser#loading-in-firefox-128">Firefox setup</a>
-            </div>
           </div>
 
           <div class="bezel-shell">

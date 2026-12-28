@@ -848,7 +848,8 @@ html[data-page-theme="light"] .hero-ambient {
   align-items: center;
   justify-content: center;
   margin: 4px 0 0;
-  column-gap: 6px;
+  gap: 6px;
+  width: 100%;
 }
 
 .hero-plugins {
@@ -889,28 +890,27 @@ html[data-page-theme="light"] .hero-ambient {
   color: var(--ink-2);
 }
 
-.hero-platforms #hero-app-store img {
-  width: 120px;
-  height: auto;
+.hero-ctas :is(#hero-app-store, #hero-microsoft-store) {
+  max-width: 100%;
 }
 
 .hero-ctas #hero-app-store img {
-  width: 178px;
-  height: auto;
-}
-
-.hero-platforms #hero-microsoft-store img {
-  width: 144px;
+  width: 252px;
   height: auto;
 }
 
 .hero-ctas #hero-microsoft-store img {
-  width: 210px;
+  width: 308px;
   height: auto;
 }
 
-#app-store-download, #microsoft-store-download {
-  align-self: flex-start;
+.hero-platforms .store-badges a {
+  padding: 0;
+}
+
+.hero-platforms .store-badges img {
+  width: auto;
+  height: clamp(44px, 7vw, 56px);
 }
 
 .hero-platforms a:hover {
@@ -1401,23 +1401,37 @@ html[data-page-theme="light"] .hero-ambient {
   align-items: center;
 }
 
-.browser-badges {
+.clipper-install-links {
+  container-type: inline-size;
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
-  margin: 22px 0 26px;
+  align-items: flex-start;
+  gap: 16px 12px;
+  margin: 22px 0 12px;
 }
 
-.browser-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
-  border-radius: 999px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-control);
-  font-size: 0.85rem;
+.clipper-install-links a {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
   font-weight: 600;
+}
+
+.clipper-install-links img {
+  width: auto;
+  height: clamp(44px, 9cqw, 56px);
+}
+
+.clipper-setup {
+  margin: 0 0 26px;
+  color: var(--ink-2);
+  font-size: 0.9rem;
+}
+
+.clipper-setup a {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
 }
 
 .clipper-list {
@@ -1803,6 +1817,23 @@ html[data-page-theme="light"] .hero-ambient {
   letter-spacing: -0.015em;
 }
 
+/* Let the official badges fill the card before showing alternative downloads. */
+.dl-header .install-badge {
+  display: flex;
+  width: 100%;
+  justify-content: center;
+  margin: 14px auto 10px;
+}
+
+.dl-header .install-badge img {
+  max-width: 320px;
+}
+
+.dl-header .install-badge + p {
+  text-align: center;
+  text-wrap: balance;
+}
+
 .dl-header p {
   margin: 0;
   font-size: 0.9rem;
@@ -1876,7 +1907,7 @@ html[data-page-theme="light"] .hero-ambient {
 .direct-downloads {
   display: flex;
   flex-wrap: wrap;
-  max-width: 692px;
+  max-width: 868px;
   margin-inline: auto;
   justify-content: center;
   gap: 12px;
@@ -1898,8 +1929,30 @@ html[data-page-theme="light"] .hero-ambient {
   text-underline-offset: .2em;
 }
 
-.direct-downloads .install-badge {
-  width: min(164px, calc(25% - 9px));
+.store-badges {
+  display: flex;
+  flex: 0 0 100%;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.direct-downloads .store-badges img {
+  height: auto;
+  max-width: 100%;
+}
+
+.direct-downloads .store-badges a:first-child {
+  width: min(294px, 100%);
+}
+
+.direct-downloads .store-badges a:last-child {
+  width: min(240px, 100%);
+}
+
+.direct-downloads > .install-badge {
+  width: min(164px, calc(20% - 10px));
 }
 
 @media (max-width: 640px) {
@@ -1907,7 +1960,7 @@ html[data-page-theme="light"] .hero-ambient {
     gap: 8px;
   }
 
-  .direct-downloads .install-badge {
+  .direct-downloads > .install-badge {
     width: min(164px, calc(50% - 4px));
   }
 }
@@ -2106,7 +2159,6 @@ html[data-page-theme="light"] .hero-ambient {
   max-width: 58ch;
 }
 
-.clipper-install-links,
 .plugins-callout-actions {
   display: flex;
   flex-wrap: wrap;
@@ -4153,7 +4205,7 @@ html[data-motion-paused="true"] *::after {
     gap: 6px 10px;
   }
 
-  .hero-platforms a {
+  .hero-platforms > a {
     flex-direction: column;
     gap: 4px;
     min-width: 44px;
@@ -4245,14 +4297,25 @@ html[data-motion-paused="true"] *::after {
     gap: 16px;
   }
 
-  .clipper-install-links,
+  .clipper-install-links {
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .clipper-install-links img {
+    height: 56px;
+  }
+
+  .clipper-setup {
+    text-align: center;
+  }
+
   .plugins-callout-actions,
   .contribute-actions {
     width: 100%;
     flex-direction: column;
   }
 
-  .clipper-install-links .btn,
   .plugins-callout-actions .btn,
   .contribute-actions .btn {
     width: 100%;

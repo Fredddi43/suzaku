@@ -2,6 +2,14 @@
 
 Zero-dependency Manifest V3 WebExtension for capturing images, videos, screenshots, and page bookmarks directly into a running **Suzaku** (`suzakud` / `phoenixd`) library from Chrome, Edge, Brave, Firefox, and Safari — with **zero-config local auto-detection** out of the box.
 
+<p align="center">
+  <a href="https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn"><img src="../../website/assets/install/chrome-web-store.png" width="212" alt="Suzaku Clipper on the Chrome Web Store"></a>
+  <a href="https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid"><img src="../../website/assets/install/edge-add-ons.png" width="226" alt="Get Suzaku Clipper from Microsoft Edge"></a>
+  <a href="https://apps.apple.com/app/id6844010636"><img src="../../website/assets/install/download-app-store.svg" width="180" alt="Safari Clipper for iPhone and iPad on the App Store"></a>
+</p>
+
+<p align="center">Safari for iPhone and iPad is included with Suzaku. Manual setup · <a href="https://github.com/Fredddi43/suzaku/tree/main/extensions/browser#loading-in-firefox-128">Firefox</a> · <a href="https://github.com/Fredddi43/suzaku/tree/main/extensions/safari-macos">Safari for Mac</a></p>
+
 ## Features
 
 - **Zero-config Local Auto-Detection + Optional Remote / LAN Mode**:

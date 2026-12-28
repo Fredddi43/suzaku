@@ -14,11 +14,14 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 ## Download Suzaku
 
 <p align="center">
-  <a href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="website/assets/install/download-microsoft-store.svg" width="164" alt="Get Suzaku from Microsoft Store"></a>
+  <a href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="website/assets/install/download-microsoft-store.svg" width="294" alt="Get Suzaku from Microsoft Store"></a>
+  <a href="https://apps.apple.com/app/id6844010636"><img src="website/assets/install/download-app-store.svg" width="240" alt="Download on the App Store for iPhone and iPad"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi"><img src="website/assets/install/download-windows.svg" width="164" alt="Download for Windows (x64 MSI)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.3/Suzaku-0.1.3-macos-arm64.dmg"><img src="website/assets/install/download-macos.svg" width="164" alt="Download for macOS (Apple Silicon DMG)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.AppImage"><img src="website/assets/install/download-linux.svg" width="164" alt="Download for Linux (x64 AppImage)"></a><br>
-  <a href="https://apps.apple.com/app/id6844010636"><img src="website/assets/install/download-app-store.svg" width="164" alt="Download on the App Store for iPhone and iPad"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.3/Suzaku-0.1.3.ipa"><img src="website/assets/install/download-ios.svg" width="164" alt="Download for iPhone and iPad (IPA)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.3/Suzaku-0.1.3.apk"><img src="website/assets/install/download-android.svg" width="164" alt="Download for Android (ARM64 APK)"></a>
 </p>
@@ -27,7 +30,15 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 
 **Windows** · [Microsoft Store](https://apps.microsoft.com/detail/9NDL6WX7CZ6B) · [Download the signed Store installer](https://get.microsoft.com/installer/download/9NDL6WX7CZ6B) · `winget install --id 9NDL6WX7CZ6B --source msstore --exact`
 
-<a href="https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn"><img src="website/assets/install/chrome-web-store.png" alt="Suzaku Clipper on the Chrome Web Store" width="170"></a>
+**Suzaku Clipper**
+
+<p align="center">
+  <a href="https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn"><img src="website/assets/install/chrome-web-store.png" width="212" alt="Suzaku Clipper on the Chrome Web Store"></a>
+  <a href="https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid"><img src="website/assets/install/edge-add-ons.png" width="226" alt="Get Suzaku Clipper from Microsoft Edge"></a>
+  <a href="https://apps.apple.com/app/id6844010636"><img src="website/assets/install/download-app-store.svg" width="180" alt="Safari Clipper for iPhone and iPad on the App Store"></a>
+</p>
+
+<p align="center">Safari for iPhone and iPad is included with Suzaku. Manual setup · <a href="https://github.com/Fredddi43/suzaku/tree/main/extensions/browser#loading-in-firefox-128">Firefox</a> · <a href="https://github.com/Fredddi43/suzaku/tree/main/extensions/safari-macos">Safari for Mac</a></p>
 
 **[Official plugins ↗](https://github.com/Fredddi43/suzaku-plugins)** · [Source code](https://github.com/Fredddi43/suzaku) · [Website](https://fredddi43.github.io/suzaku/) · [Docs & Guides](#documentation) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Contributing](CONTRIBUTING.md)
 
@@ -70,11 +81,14 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 ## Downloads
 
 <p align="center">
-  <a href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="website/assets/install/download-microsoft-store.svg" width="164" alt="Get Suzaku from Microsoft Store"></a>
+  <a href="https://get.microsoft.com/installer/download/9NDL6WX7CZ6B"><img src="website/assets/install/download-microsoft-store.svg" width="294" alt="Get Suzaku from Microsoft Store"></a>
+  <a href="https://apps.apple.com/app/id6844010636"><img src="website/assets/install/download-app-store.svg" width="240" alt="Download on the App Store for iPhone and iPad"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi"><img src="website/assets/install/download-windows.svg" width="164" alt="Download for Windows (x64 MSI)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.3/Suzaku-0.1.3-macos-arm64.dmg"><img src="website/assets/install/download-macos.svg" width="164" alt="Download for macOS (Apple Silicon DMG)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-linux-x86_64.AppImage"><img src="website/assets/install/download-linux.svg" width="164" alt="Download for Linux (x64 AppImage)"></a><br>
-  <a href="https://apps.apple.com/app/id6844010636"><img src="website/assets/install/download-app-store.svg" width="164" alt="Download on the App Store for iPhone and iPad"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.3/Suzaku-0.1.3.ipa"><img src="website/assets/install/download-ios.svg" width="164" alt="Download for iPhone and iPad (IPA)"></a>
   <a href="https://github.com/Fredddi43/suzaku/releases/download/v0.1.3/Suzaku-0.1.3.apk"><img src="website/assets/install/download-android.svg" width="164" alt="Download for Android (ARM64 APK)"></a>
 </p>

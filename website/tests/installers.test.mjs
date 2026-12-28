@@ -22,10 +22,10 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
   assert.ok(html.indexOf('id="downloads"') < html.indexOf('id="why-suzaku"'));
   assert.match(html, /id="contribute"[\s\S]*<details id="demo" class="demo-section">/);
   const buttons = /<a href="([^"]+)"><img src="website\/assets\/install\/download-([a-z-]+)\.svg"/g;
-  const top = [...beforeScreenshot.matchAll(buttons)].map(([, href, name]) => [name, href]);
+  const top = [...beforeScreenshot.split('**Suzaku Clipper**')[0].matchAll(buttons)].map(([, href, name]) => [name, href]);
   const downloads = [...readme.split('## Downloads\n')[1].matchAll(buttons)].map(([, href, name]) => [name, href]);
   assert.deepEqual(downloads, top);
-  assert.deepEqual(top.map(([name]) => name), ['microsoft-store', 'windows', 'macos', 'linux', 'app-store', 'ios', 'android']);
+  assert.deepEqual(top.map(([name]) => name), ['microsoft-store', 'app-store', 'windows', 'macos', 'linux', 'ios', 'android']);
   const direct = Object.fromEntries(top);
   assert.equal(direct['microsoft-store'], storeInstaller);
   assert.equal(direct.windows, repo + '/releases/latest/download/suzaku-windows-x86_64.msi');
@@ -60,6 +60,24 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
   const extras = html.split('<div class="extra-downloads">')[1].split('</div>')[0];
   assert.match(extras, /data-release="windows-portable"[^>]+>Windows portable ZIP/);
   assert.match(extras, /data-release="linux-arm-appimage"[^>]+>Linux ARM64 AppImage/);
+});
+
+test('official stores lead each download group and precede the standalone files', () => {
+  for (const group of [readme.split('docs/screenshots/')[0], readme.split('## Downloads\n')[1]]) {
+    const row = group.match(/<p align="center">([\s\S]*?)<\/p>/)[1];
+    assert.match(row, /download-microsoft-store\.svg" width="294"/);
+    assert.match(row, /download-app-store\.svg" width="240"/);
+    assert.equal(row.match(/<a /g).length, 2);
+  }
+  for (const id of ['hero-platforms', 'direct-downloads']) {
+    const group = html.split('<nav class="' + id + '"')[1].split('</nav>')[0];
+    const first = group.split('data-release=')[0];
+    assert.ok(first.includes(storeInstaller));
+    assert.ok(first.includes('https://apps.apple.com/app/id6844010636'));
+  }
+  for (const id of ['microsoft-store-download', 'app-store-download']) {
+    assert.match(html, new RegExp('</h3>\\s*<a id="' + id + '"'));
+  }
 });
 
 test('store availability and Windows signing guidance stay current across download surfaces', () => {
@@ -199,11 +217,28 @@ test('a missing mobile card does not break the chooser or the official iPhone ba
   assert.ok(!all.hidden);
 });
 
-test('the Edge install links open the same published Clipper listing', () => {
+test('Clipper badges link directly to the published stores on Pages and GitHub', () => {
   const listing = 'https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid';
-  assert.ok(html.includes('href="' + listing + '"'));
-  assert.match(html, /Add to Microsoft Edge/);
-  assert.ok(html.includes('href="' + chromeListing + '"'));
+  const clipper = html.split('<nav class="clipper-install-links"')[1].split('</nav>')[0];
+  assert.match(clipper, /Safari · iPhone &amp; iPad/);
+  for (const [group, prefix] of [
+    [clipper, './'],
+    [readme.split('**Suzaku Clipper**')[1].split('</p>')[0], 'website/'],
+    [read('../../extensions/browser/README.md').split('## Features')[0], '../../website/'],
+  ]) {
+    for (const [url, image] of [
+      [chromeListing, 'chrome-web-store.png'],
+      [listing, 'edge-add-ons.png'],
+      ['https://apps.apple.com/app/id6844010636', 'download-app-store.svg'],
+    ]) {
+      const link = group.split('href="' + url + '">')[1]?.split('</a>')[0];
+      assert.ok(link?.includes('src="' + prefix + 'assets/install/' + image + '"'), image);
+    }
+  }
+  // English_Get it from Microsoft Edge.png from microsoft/MicrosoftEdge-Extensions.
+  const edgeBadge = readFileSync(new URL('../assets/install/edge-add-ons.png', import.meta.url));
+  assert.equal(createHash('sha256').update(edgeBadge).digest('hex'),
+    'aec0b32d7f8e658b7d2b226be5b1befffdcc43cbe9334882e4e3d3ace40dc458');
   for (const page of [readme, read('../../extensions/browser/README.md'), read('../../docs/guides/mobile-and-extensions.md')]) {
     assert.ok(page.includes('](' + listing + ')'));
     assert.ok(page.includes('](' + chromeListing + ')'));
