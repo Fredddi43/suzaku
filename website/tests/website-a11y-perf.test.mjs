@@ -1540,16 +1540,20 @@ test('brand icons avoid duplicate eager theme fetches and sync on applyPageTheme
   assert.equal(mockBrandIcon.getAttribute('src'), './assets/suzaku-icon-light-64.png');
 });
 
-test('all 23 below-the-fold install badges use lazy loading, async decoding, and explicit dimensions', () => {
+test('all 24 below-the-fold install badges use lazy loading, async decoding, and explicit dimensions', () => {
   const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
   const downloadsSection = indexHtml.match(/<section id="downloads"[\s\S]*?<\/section>\s*<\/div>|<section id="downloads"[\s\S]*?<section id="contribute"/)?.[0] ?? '';
   assert.ok(downloadsSection.length > 0, 'downloads section not found');
   const badgeImgs = [...downloadsSection.matchAll(/<img\b[^>]*src="\.\/assets\/install\/[^"]+\.(?:png|svg)"[^>]*>/gi)].map((m) => m[0]);
-  assert.equal(badgeImgs.length, 23, `expected 23 below-the-fold install badge <img> elements, found ${badgeImgs.length}`);
+  assert.equal(badgeImgs.length, 24, `expected 24 below-the-fold install badge <img> elements, found ${badgeImgs.length}`);
 
   for (const tag of badgeImgs) {
     assert.match(tag, /\bloading="lazy"/, `install badge missing loading="lazy": ${tag}`);
     assert.match(tag, /\bdecoding="async"/, `install badge missing decoding="async": ${tag}`);
+    if (tag.includes('firefox-add-ons.png')) {
+      assert.match(tag, /width="172" height="60"/);
+      continue;
+    }
     if (tag.includes('chrome-web-store.png') || tag.includes('edge-add-ons.png')) {
       assert.match(tag, tag.includes('edge-add-ons.png') ? /width="1178" height="312"/ : /width="340" height="96"/);
       continue;

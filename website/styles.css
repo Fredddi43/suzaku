@@ -1403,9 +1403,9 @@ html[data-page-theme="light"] .hero-ambient {
 
 .clipper-install-links {
   container-type: inline-size;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-width: 456px;
   gap: 16px 12px;
   margin: 22px 0 12px;
 }
@@ -1420,7 +1420,7 @@ html[data-page-theme="light"] .hero-ambient {
 
 .clipper-install-links img {
   width: auto;
-  height: clamp(44px, 9cqw, 56px);
+  height: clamp(44px, 12.5cqw, 56px);
 }
 
 .clipper-setup {
@@ -4298,12 +4298,7 @@ html[data-motion-paused="true"] *::after {
   }
 
   .clipper-install-links {
-    flex-direction: column;
-    align-items: center;
-  }
-
-  .clipper-install-links img {
-    height: 56px;
+    margin-inline: auto;
   }
 
   .clipper-setup {
@@ -4645,6 +4640,14 @@ html[data-motion-paused="true"] *::after {
 }
 
 @media (max-width: 374px) {
+  .clipper-install-links {
+    grid-template-columns: 1fr;
+  }
+
+  .clipper-install-links img {
+    height: 56px;
+  }
+
   .site-nav, .nav-brand, .nav-actions {
     gap: 4px;
   }

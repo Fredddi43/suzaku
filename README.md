@@ -35,10 +35,11 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 <p align="center">
   <a href="https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn"><img src="website/assets/install/chrome-web-store.png" width="212" alt="Suzaku Clipper on the Chrome Web Store"></a>
   <a href="https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid"><img src="website/assets/install/edge-add-ons.png" width="226" alt="Get Suzaku Clipper from Microsoft Edge"></a>
+  <a href="https://addons.mozilla.org/en-US/firefox/addon/suzaku-clipper/"><img src="website/assets/install/firefox-add-ons.png" width="172" alt="Get Suzaku Clipper for Firefox"></a>
   <a href="https://apps.apple.com/app/id6844010636"><img src="website/assets/install/download-app-store.svg" width="180" alt="Safari Clipper for iPhone and iPad on the App Store"></a>
 </p>
 
-<p align="center">Safari for iPhone and iPad is included with Suzaku. Manual setup · <a href="https://github.com/Fredddi43/suzaku/tree/main/extensions/browser#loading-in-firefox-128">Firefox</a> · <a href="https://github.com/Fredddi43/suzaku/tree/main/extensions/safari-macos">Safari for Mac</a></p>
+<p align="center">Safari for iPhone and iPad is included with Suzaku. <a href="https://github.com/Fredddi43/suzaku/tree/main/extensions/safari-macos">Set up Safari for Mac manually</a></p>
 
 **[Official plugins ↗](https://github.com/Fredddi43/suzaku-plugins)** · [Source code](https://github.com/Fredddi43/suzaku) · [Website](https://fredddi43.github.io/suzaku/) · [Docs & Guides](#documentation) · [Features](#feature-highlights) · [Build from Source](#build-from-source) · [Contributing](CONTRIBUTING.md)
 
@@ -127,7 +128,7 @@ Built in Rust with local AI search, in-place Eagle library support and native mo
 | **Safari (macOS 13+)** | Free **Suzaku Clipper for Safari** (Mac App Store review pending) | [`extensions/safari-macos/`](extensions/safari-macos/) |
 | **Chrome / Brave / Chromium** | Free **Suzaku Clipper** (Manifest V3) | [Chrome Web Store](https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn) · [Manual setup](extensions/browser/README.md) |
 | **Microsoft Edge** | Free **Suzaku Clipper** | [Get it from Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid) |
-| **Firefox** (128+) | Free **Suzaku Clipper** (AMO) | [Firefox Setup (`extensions/browser/`)](extensions/browser/README.md) *(AMO in review)* |
+| **Firefox** (128+) | Free **Suzaku Clipper** (AMO) | [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/suzaku-clipper/) · [Manual setup](extensions/browser/README.md#loading-in-firefox-128) |
 
 > **Pricing & open-source note:** Suzaku Desktop (Windows, macOS, Linux), Android, Chrome/Firefox/Edge extensions, **macOS Safari Clipper**, Feather/SideStore/AltStore Classic sideloads, and building from source are **100% free**. The iOS App Store build is a **$3.99 USD one-time purchase** (no subscription, no IAP, includes the iOS/iPadOS Safari Web Extension) that directly supports ongoing open-source development.
 

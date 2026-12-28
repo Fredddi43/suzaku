@@ -219,6 +219,7 @@ test('a missing mobile card does not break the chooser or the official iPhone ba
 
 test('Clipper badges link directly to the published stores on Pages and GitHub', () => {
   const listing = 'https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid';
+  const firefoxListing = 'https://addons.mozilla.org/en-US/firefox/addon/suzaku-clipper/';
   const clipper = html.split('<nav class="clipper-install-links"')[1].split('</nav>')[0];
   assert.match(clipper, /Safari · iPhone &amp; iPad/);
   for (const [group, prefix] of [
@@ -229,12 +230,17 @@ test('Clipper badges link directly to the published stores on Pages and GitHub',
     for (const [url, image] of [
       [chromeListing, 'chrome-web-store.png'],
       [listing, 'edge-add-ons.png'],
+      [firefoxListing, 'firefox-add-ons.png'],
       ['https://apps.apple.com/app/id6844010636', 'download-app-store.svg'],
     ]) {
       const link = group.split('href="' + url + '">')[1]?.split('</a>')[0];
       assert.ok(link?.includes('src="' + prefix + 'assets/install/' + image + '"'), image);
     }
   }
+  // Mozilla Extension Workshop's original 172 × 60 Get the Add-on badge.
+  const firefoxBadge = readFileSync(new URL('../assets/install/firefox-add-ons.png', import.meta.url));
+  assert.equal(createHash('sha256').update(firefoxBadge).digest('hex'),
+    '5a0f222e5f9f0ef025f969c38bee064dd05206bde1ccaca978ae136bf441b74e');
   // English_Get it from Microsoft Edge.png from microsoft/MicrosoftEdge-Extensions.
   const edgeBadge = readFileSync(new URL('../assets/install/edge-add-ons.png', import.meta.url));
   assert.equal(createHash('sha256').update(edgeBadge).digest('hex'),
@@ -242,7 +248,8 @@ test('Clipper badges link directly to the published stores on Pages and GitHub',
   for (const page of [readme, read('../../extensions/browser/README.md'), read('../../docs/guides/mobile-and-extensions.md')]) {
     assert.ok(page.includes('](' + listing + ')'));
     assert.ok(page.includes('](' + chromeListing + ')'));
-    assert.doesNotMatch(page, /Chrome Web Store.*in review/i);
+    assert.ok(page.includes('](' + firefoxListing + ')'));
+    assert.doesNotMatch(page, /(?:Chrome Web Store|Firefox Add-ons|AMO).*in review/i);
   }
 });
 

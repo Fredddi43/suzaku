@@ -5,10 +5,11 @@ Zero-dependency Manifest V3 WebExtension for capturing images, videos, screensho
 <p align="center">
   <a href="https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn"><img src="../../website/assets/install/chrome-web-store.png" width="212" alt="Suzaku Clipper on the Chrome Web Store"></a>
   <a href="https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid"><img src="../../website/assets/install/edge-add-ons.png" width="226" alt="Get Suzaku Clipper from Microsoft Edge"></a>
+  <a href="https://addons.mozilla.org/en-US/firefox/addon/suzaku-clipper/"><img src="../../website/assets/install/firefox-add-ons.png" width="172" alt="Get Suzaku Clipper for Firefox"></a>
   <a href="https://apps.apple.com/app/id6844010636"><img src="../../website/assets/install/download-app-store.svg" width="180" alt="Safari Clipper for iPhone and iPad on the App Store"></a>
 </p>
 
-<p align="center">Safari for iPhone and iPad is included with Suzaku. Manual setup · <a href="https://github.com/Fredddi43/suzaku/tree/main/extensions/browser#loading-in-firefox-128">Firefox</a> · <a href="https://github.com/Fredddi43/suzaku/tree/main/extensions/safari-macos">Safari for Mac</a></p>
+<p align="center">Safari for iPhone and iPad is included with Suzaku. <a href="https://github.com/Fredddi43/suzaku/tree/main/extensions/safari-macos">Set up Safari for Mac manually</a></p>
 
 ## Features
 
@@ -56,6 +57,8 @@ On HTTPS pages, drag-and-drop and Alt+right-click work automatically. On a plain
 
 ## Loading in Firefox (128+)
 
+[Install Suzaku Clipper from Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/suzaku-clipper/). To test an unpacked copy temporarily, follow these steps.
+
 1. Open `about:debugging#/runtime/this-firefox`.
 2. Click **Load Temporary Add-on…** and choose `extensions/browser/manifest.json`.
 3. Open **Suzaku Clipper** — it connects to local Suzaku Desktop automatically.
@@ -81,7 +84,7 @@ Suzaku ships ready-to-build Safari Web Extension projects that reuse `extensions
 
 - [Install Suzaku Clipper from the Chrome Web Store](https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn)
 - [Install Suzaku Clipper from Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid). Its CRX ID is `clmdefoepemipoogookdoacbpbpbcjid` and its Store ID is `0RDCKBSHDXNV`. For automated publishing via `scripts/publish_extensions.mjs`, set `EDGE_PRODUCT_ID` to the Partner Center Product ID (a GUID).
-- **Firefox Add-ons (AMO):** Add-on ID `suzaku-clipper@suzaku.local` *(in review)*
+- **[Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/suzaku-clipper/)** · Add-on ID `suzaku-clipper@suzaku.local`
 
 Build clean store-specific `.zip` packages (stripping Firefox-only keys for Chrome/Edge and Chrome-only keys for Firefox, and omitting tests/docs/dotfiles) with [`scripts/publish_extensions.mjs`](../../scripts/publish_extensions.mjs):
 
