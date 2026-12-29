@@ -201,7 +201,7 @@ const AUTH_REQUIRED_PATHS: [&str; 17] = [
 ];
 
 /// Mutating `/api/*` routes: they need a bearer token even on loopback.
-const MUTATING_API_PATHS: [&str; 58] = [
+const MUTATING_API_PATHS: [&str; 59] = [
     "/api/board/save",
     "/api/board/delete",
     "/api/folder/create",
@@ -230,6 +230,7 @@ const MUTATING_API_PATHS: [&str; 58] = [
     "/api/item/tags",
     "/api/tag",
     "/api/tag/group",
+    "/api/tag/parent",
     "/api/tag/delete",
     "/api/tag/rename",
     "/api/tag/merge",
@@ -439,7 +440,9 @@ pub fn build_router_with_options(state: DaemonState, options: RouterOptions) -> 
         .route("/api/item/batch-update", post(api::item_batch_update))
         .route("/api/item/tags", post(crate::tag_api::item_tags))
         .route("/api/tag", post(crate::tag_api::tag_create))
+        .route("/api/tag/list", get(crate::tag_api::tag_list))
         .route("/api/tag/group", post(crate::tag_api::tag_set_group))
+        .route("/api/tag/parent", post(crate::tag_api::tag_set_parent))
         .route("/api/tag/delete", post(crate::tag_api::tag_delete))
         .route("/api/tag/rename", post(tag_manage_api::tag_rename))
         .route("/api/tag/merge", post(tag_manage_api::tag_merge))

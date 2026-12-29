@@ -498,6 +498,10 @@ pub struct SmartFolderPreset {
     pub tags: Vec<String>,
     /// Excluded tags (items carrying any of them are left out), by name.
     pub excluded_tags: Vec<String>,
+    /// Required exact-only tags (direct assignments without descendants), stored by name.
+    pub exact_tags: Vec<String>,
+    /// Excluded exact-only tags (direct assignments without descendants), stored by name.
+    pub exact_excluded_tags: Vec<String>,
     /// The required tags combine with "any" (at least one) instead of "all".
     pub tags_any: bool,
     /// The tag filter includes the "no tags" predicate.
@@ -526,6 +530,8 @@ impl SmartFolderPreset {
             extensions: Vec::new(),
             tags: Vec::new(),
             excluded_tags: Vec::new(),
+            exact_tags: Vec::new(),
+            exact_excluded_tags: Vec::new(),
             tags_any: false,
             tag_untagged: false,
             oklab_bins: Vec::new(),
@@ -556,6 +562,8 @@ impl SmartFolderPreset {
             "extensions": self.extensions,
             "tags": self.tags,
             "excluded_tags": self.excluded_tags,
+            "exact_tags": self.exact_tags,
+            "exact_excluded_tags": self.exact_excluded_tags,
             "tags_any": self.tags_any,
             "tag_untagged": self.tag_untagged,
             "oklab_bins": self.oklab_bins,
@@ -661,6 +669,24 @@ impl SmartFolderPreset {
                         .collect()
                 })
                 .unwrap_or_default(),
+            exact_tags: v
+                .get("exact_tags")
+                .and_then(|e| e.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| e.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            exact_excluded_tags: v
+                .get("exact_excluded_tags")
+                .and_then(|e| e.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| e.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
             tags_any: v.get("tags_any").and_then(|b| b.as_bool()).unwrap_or(false),
             tag_untagged: v
                 .get("tag_untagged")
@@ -745,8 +771,14 @@ impl SmartFolderPreset {
                 parts.push(format!("#{t}"));
             }
         }
+        for t in &self.exact_tags {
+            parts.push(format!("=#{t}"));
+        }
         for t in &self.excluded_tags {
             parts.push(format!("not #{t}"));
+        }
+        for t in &self.exact_excluded_tags {
+            parts.push(format!("not =#{t}"));
         }
         if self.tag_untagged && !self.untagged_only {
             parts.push("untagged".into());
@@ -942,11 +974,17 @@ pub enum AuxDelivery {
         snapshot: HashMap<u32, u32>,
         result: Box<Result<crate::library::FolderTree, String>>,
     },
-    /// Only the tag catalog & tag groups changed: re-read off the UI thread.
+    /// Only the tag catalog, tag groups & parent links changed: re-read off the UI thread.
     TagCatalog {
         catalog: HashMap<TagId, TagDisplayInfo>,
         groups: Vec<TagGroup>,
         members: HashMap<TagGroupId, Vec<TagId>>,
+        parents: HashMap<TagId, TagId>,
+    },
+    /// Recursive active item counts per tag (respecting locked folders), computed off-thread.
+    TagRecursiveCounts {
+        generation: u64,
+        counts: HashMap<TagId, u32>,
     },
     /// Tag item counts and group colours for the Quick Switcher's Tags tab.
     TagStats(Arc<crate::quick_switcher::TagStats>),
@@ -1738,6 +1776,9 @@ pub struct DesktopState {
     /// Latest completed Copy Image result waiting for `on_poll` / `detached_viewer_poll`.
     pub copy_image_inbox: Arc<Mutex<Option<CopyImageDelivery>>>,
     pub counts_worker: Arc<CoalescingWorker>,
+    /// Dedicated coalescing worker for recursive tag counts so ordinary sidebar counters never
+    /// cancel or queue behind cold recursive tag counts.
+    pub tag_counts_worker: Arc<CoalescingWorker>,
     /// Folder-tree reloads (54k folders) and tag-catalog reloads after a sync.
     pub tree_worker: Arc<CoalescingWorker>,
     pub tag_catalog_worker: Arc<CoalescingWorker>,
@@ -1955,6 +1996,26 @@ pub struct DesktopState {
     pub tag_catalog: HashMap<TagId, TagDisplayInfo>,
     pub tag_groups: Vec<TagGroup>,
     pub tag_group_members: HashMap<TagGroupId, Vec<TagId>>,
+    /// Direct parent of each child tag (`tag_id -> parent_tag_id`; root tags are absent).
+    pub tag_parents: HashMap<TagId, TagId>,
+    /// Active, non-locked recursive item count per tag (including descendant tags).
+    pub tag_recursive_counts: HashMap<TagId, u32>,
+    /// Bumped whenever `tag_recursive_counts` changes (for tag picker and sidebar row caches).
+    pub tag_counts_rev: u64,
+    /// Monotonic generation for async `TagRecursiveCounts` deliveries; bumped on clear/refresh so
+    /// stale pre-lock or pre-switch results are dropped when they arrive late.
+    pub tag_counts_generation: u64,
+    /// Bumped whenever `tag_catalog`, `tag_parents`, `tag_groups`, `tag_recursive_counts`, or
+    /// `sidebar_tags_expanded` changes, so `flatten_visible_tag_rows` only rebuilds on edits.
+    pub tag_tree_rev: u64,
+    /// Whether the collapsible "Tags" hierarchy section in the sidebar is collapsed.
+    pub sidebar_tags_collapsed: bool,
+    /// Parent tags currently expanded in the sidebar tag tree.
+    pub sidebar_tags_expanded: HashSet<TagId>,
+    /// Sidebar tag row currently hovered by a dragged tag.
+    pub tag_drop_hover: Option<TagId>,
+    /// Whether the sidebar "Tags" header is hovered by a dragged tag (promote to root).
+    pub tag_drop_root_hover: bool,
     /// Sections collapsed in the All Tags browser.
     pub collapsed_tag_groups: HashSet<TagSection>,
     /// Tag Group currently filtering the grid (from the sidebar or All Tags view).
@@ -3770,6 +3831,7 @@ impl Default for DesktopState {
             copy_image_generation: 0,
             copy_image_inbox: Arc::new(Mutex::new(None)),
             counts_worker: CoalescingWorker::new("suzaku-counts"),
+            tag_counts_worker: CoalescingWorker::new("suzaku-tag-counts"),
             smart_counts_worker: CoalescingWorker::new("suzaku-smart-counts"),
             smart_folder_counts: HashMap::new(),
             smart_counts_key: None,
@@ -3903,6 +3965,15 @@ impl Default for DesktopState {
             tag_catalog: HashMap::new(),
             tag_groups: Vec::new(),
             tag_group_members: HashMap::new(),
+            tag_parents: HashMap::new(),
+            tag_recursive_counts: HashMap::new(),
+            tag_counts_rev: 0,
+            tag_counts_generation: 0,
+            tag_tree_rev: 0,
+            sidebar_tags_collapsed: false,
+            sidebar_tags_expanded: HashSet::new(),
+            tag_drop_hover: None,
+            tag_drop_root_hover: false,
             collapsed_tag_groups: HashSet::new(),
             active_tag_group: None,
             inspector_extra: None,
@@ -4637,15 +4708,30 @@ impl DesktopState {
                     catalog,
                     groups,
                     members,
+                    parents,
                 } => {
                     self.tag_catalog = catalog;
                     self.tag_groups = groups;
                     self.tag_group_members = members;
+                    self.tag_parents = parents;
+                    self.touch_tag_tree();
                     self.invalidate_tags_browser();
+                    self.refresh_tag_recursive_counts();
                     if self.tags_browser_open {
                         self.ensure_tags_browser_loaded();
                     }
                     changed = true;
+                }
+                AuxDelivery::TagRecursiveCounts { generation, counts } => {
+                    if generation == self.tag_counts_generation {
+                        self.set_tag_recursive_counts(counts);
+                        if self.filter_popover_open
+                            && self.filter_ui.kind == crate::filter_ui::FilterKind::Tags
+                        {
+                            self.refresh_filter_tag_rows();
+                        }
+                        changed = true;
+                    }
                 }
                 AuxDelivery::Originals(result) => {
                     self.accept_originals(*result);
@@ -5802,6 +5888,8 @@ impl DesktopState {
                             p,
                             phoenix_core::TagPredicate::Has(id)
                                 | phoenix_core::TagPredicate::Not(id)
+                                | phoenix_core::TagPredicate::HasExact(id)
+                                | phoenix_core::TagPredicate::NotExact(id)
                                 if *id == tag_id
                         )
                     });
@@ -6627,6 +6715,7 @@ impl DesktopState {
             tag_catalog: boot.tag_catalog,
             tag_groups: boot.tag_groups,
             tag_group_members: boot.tag_group_members,
+            tag_parents: boot.tag_parents,
             total_items: boot.total_items,
             recent_count: boot.recent_count,
             unsorted_count: boot.unsorted_count,
@@ -6647,6 +6736,174 @@ impl DesktopState {
         state.load_item_edits_from_library();
         state.apply_loaded_boards(boot.boards);
         state
+    }
+
+    /// Cycle-safe set of all descendant tag ids strictly below `root`.
+    pub fn tag_descendants(&self, root: TagId) -> HashSet<TagId> {
+        let mut children: HashMap<TagId, Vec<TagId>> = HashMap::new();
+        for (&child, &parent) in &self.tag_parents {
+            children.entry(parent).or_default().push(child);
+        }
+        let mut out = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if let Some(kids) = children.get(&cur) {
+                for &kid in kids {
+                    if kid != root && out.insert(kid) {
+                        stack.push(kid);
+                    }
+                }
+            }
+            if out.len() > 1_000_000 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// `lighting / studio` ancestor path above `id` (empty for root tags). Cycle-safe.
+    pub fn tag_ancestor_path(&self, id: TagId) -> String {
+        let mut parts = Vec::new();
+        let mut cursor = self.tag_parents.get(&id).copied();
+        let mut seen = HashSet::from([id]);
+        while let Some(current) = cursor {
+            if !seen.insert(current) || parts.len() >= 64 {
+                break;
+            }
+            let Some(info) = self.tag_catalog.get(&current) else {
+                break;
+            };
+            parts.push(info.name.clone());
+            cursor = self.tag_parents.get(&current).copied();
+        }
+        parts.reverse();
+        parts.join(" / ")
+    }
+
+    /// Marks the sidebar tag tree cache dirty after any tag catalog, parent, group, count, or
+    /// expand/collapse mutation.
+    pub fn touch_tag_tree(&mut self) {
+        self.tag_tree_rev = self.tag_tree_rev.wrapping_add(1);
+    }
+
+    /// Replaces `tag_recursive_counts` and bumps both `tag_counts_rev` and `tag_tree_rev` when
+    /// values changed.
+    pub fn set_tag_recursive_counts(&mut self, counts: HashMap<TagId, u32>) {
+        if self.tag_recursive_counts != counts {
+            self.tag_recursive_counts = counts;
+            self.tag_counts_rev = self.tag_counts_rev.wrapping_add(1);
+            self.touch_tag_tree();
+        }
+    }
+
+    /// Clears `tag_recursive_counts` immediately (e.g. on lock) and invalidates caches and any
+    /// in-flight background count calculation from an earlier lock state.
+    pub fn clear_tag_recursive_counts(&mut self) {
+        self.tag_counts_generation = self.tag_counts_generation.wrapping_add(1);
+        if !self.tag_recursive_counts.is_empty() {
+            self.tag_recursive_counts.clear();
+            self.tag_counts_rev = self.tag_counts_rev.wrapping_add(1);
+            self.touch_tag_tree();
+        }
+    }
+
+    /// Toggles expand/collapse state for a parent tag in the sidebar tag tree.
+    pub fn toggle_sidebar_tag(&mut self, id: TagId) {
+        if !self.sidebar_tags_expanded.remove(&id) {
+            self.sidebar_tags_expanded.insert(id);
+        }
+        self.touch_tag_tree();
+    }
+
+    /// Recomputes `tag_recursive_counts` (active, non-locked items per tag including descendants),
+    /// off the UI thread on its own `tag_counts_worker` when interactive and inline in tests.
+    pub fn refresh_tag_recursive_counts(&mut self) {
+        let Some(lib) = self.live_library.clone() else {
+            return;
+        };
+        self.tag_counts_generation = self.tag_counts_generation.wrapping_add(1);
+        let generation = self.tag_counts_generation;
+        let excluded = self.locked_folder_ids_set();
+        let Some(waker) = self.waker.clone() else {
+            let counts = lib.tag_recursive_counts(&excluded);
+            self.set_tag_recursive_counts(counts);
+            return;
+        };
+        let inbox = Arc::clone(&self.aux_inbox);
+        self.tag_counts_worker.submit(move || {
+            let counts = lib.tag_recursive_counts(&excluded);
+            inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(AuxDelivery::TagRecursiveCounts { generation, counts });
+            waker();
+        });
+    }
+
+    /// Filters the library grid by a sidebar tag (recursively including descendant tags by
+    /// default, or direct assignments only when `exact` is true).
+    pub fn apply_sidebar_tag_filter(&mut self, id: TagId, exact: bool) {
+        let Some(name) = self.tag_catalog.get(&id).map(|t| t.name.clone()) else {
+            return;
+        };
+        let pred = if exact {
+            phoenix_core::TagPredicate::HasExact(id)
+        } else {
+            phoenix_core::TagPredicate::Has(id)
+        };
+        self.push_nav_history();
+        self.reset_folder_unlock_prompt();
+        self.active_folder = None;
+        self.clear_filter_criteria();
+        self.trash_view = false;
+        self.untagged_only = false;
+        self.unsorted_only = false;
+        self.tags_browser_open = false;
+        self.active_smart_folder = None;
+        self.active_tag_group = None;
+        self.active_view = ActiveView::AllItems;
+        self.filter.tags = vec![pred];
+        self.reset_scroll();
+        self.refresh_live_query();
+        self.status_toast = Some(if exact {
+            format!("Filtering exact tag “{name}”")
+        } else {
+            format!("Filtering tag “{name}”")
+        });
+        self.status_toast_filter = Some(ToastFilterLink::Tag(id));
+    }
+
+    /// Excludes a sidebar tag (and its descendants unless `exact` is true) from the active grid.
+    pub fn exclude_sidebar_tag_filter(&mut self, id: TagId, exact: bool) {
+        let Some(name) = self.tag_catalog.get(&id).map(|t| t.name.clone()) else {
+            return;
+        };
+        let pred = if exact {
+            phoenix_core::TagPredicate::NotExact(id)
+        } else {
+            phoenix_core::TagPredicate::Not(id)
+        };
+        self.filter.tags.retain(|p| {
+            !matches!(
+                p,
+                phoenix_core::TagPredicate::Has(t)
+                    | phoenix_core::TagPredicate::HasExact(t)
+                    | phoenix_core::TagPredicate::Not(t)
+                    | phoenix_core::TagPredicate::NotExact(t)
+                    if *t == id
+            )
+        });
+        self.filter.tags.push(pred);
+        self.tags_browser_open = false;
+        self.active_view = ActiveView::AllItems;
+        self.reset_scroll();
+        self.refresh_live_query();
+        self.status_toast = Some(if exact {
+            format!("Excluding exact tag “{name}”")
+        } else {
+            format!("Excluding tag “{name}”")
+        });
+        self.status_toast_filter = Some(ToastFilterLink::Tag(id));
     }
 
     /// Starts switching to the Suzaku database at `db_path`: it opens (and migrates, and
@@ -6771,6 +7028,12 @@ impl DesktopState {
         self.folder_tree_revision = old.folder_tree_revision + 1;
         self.folder_data_revision = old.folder_data_revision + 1;
         self.tags_browser_rev = old.tags_browser_rev + 1;
+        self.tag_counts_rev = old.tag_counts_rev + 1;
+        self.tag_counts_generation = old.tag_counts_generation.wrapping_add(1);
+        self.tag_tree_rev = old.tag_tree_rev + 1;
+        if self.waker.is_some() {
+            self.refresh_tag_recursive_counts();
+        }
         self.last_decode_epoch = old.last_decode_epoch;
         self.last_grayscale_epoch = old.last_grayscale_epoch;
         self.last_detached_grayscale_epoch = old.last_detached_grayscale_epoch;
@@ -7409,8 +7672,31 @@ impl DesktopState {
         id: String,
         name: String,
     ) -> SmartFolderPreset {
-        // The whole tag filter, as the filter bar reads it: included, excluded and Any / All.
+        // The whole tag filter, as the filter bar reads it: included, excluded, exact and Any / All.
         let (includes, excludes, any) = self.tag_filter_parts();
+        let (exact_includes, exact_excludes) = self.tag_filter_exact_sets();
+        let mut tags = Vec::new();
+        let mut exact_tags = Vec::new();
+        for id in &includes {
+            if let Some(info) = self.tag_catalog.get(id) {
+                if exact_includes.contains(id) {
+                    exact_tags.push(info.name.clone());
+                } else {
+                    tags.push(info.name.clone());
+                }
+            }
+        }
+        let mut excluded_tags = Vec::new();
+        let mut exact_excluded_tags = Vec::new();
+        for id in &excludes {
+            if let Some(info) = self.tag_catalog.get(id) {
+                if exact_excludes.contains(id) {
+                    exact_excluded_tags.push(info.name.clone());
+                } else {
+                    excluded_tags.push(info.name.clone());
+                }
+            }
+        }
         SmartFolderPreset {
             min_rating: self.filter.min_rating,
             unseen_only: self.filter.unseen_only,
@@ -7419,14 +7705,10 @@ impl DesktopState {
             orientation: self.orientation_filter,
             color: self.active_color_filter,
             extensions: self.filter.extensions.clone(),
-            tags: includes
-                .iter()
-                .filter_map(|id| self.tag_catalog.get(id).map(|t| t.name.clone()))
-                .collect(),
-            excluded_tags: excludes
-                .iter()
-                .filter_map(|id| self.tag_catalog.get(id).map(|t| t.name.clone()))
-                .collect(),
+            tags,
+            excluded_tags,
+            exact_tags,
+            exact_excluded_tags,
             tags_any: any,
             tag_untagged: self
                 .filter
@@ -7931,11 +8213,27 @@ impl DesktopState {
             }
             ids
         };
-        let include_ids = resolve(&preset.tags);
-        let exclude_ids = resolve(&preset.excluded_tags);
-        let tag_preds = crate::filter_ui::tag_predicates(
+        let mut include_ids = resolve(&preset.tags);
+        let exact_include_ids = resolve(&preset.exact_tags);
+        let exact_include_set: HashSet<TagId> = exact_include_ids.iter().copied().collect();
+        for id in exact_include_ids {
+            if !include_ids.contains(&id) {
+                include_ids.push(id);
+            }
+        }
+        let mut exclude_ids = resolve(&preset.excluded_tags);
+        let exact_exclude_ids = resolve(&preset.exact_excluded_tags);
+        let exact_exclude_set: HashSet<TagId> = exact_exclude_ids.iter().copied().collect();
+        for id in exact_exclude_ids {
+            if !exclude_ids.contains(&id) {
+                exclude_ids.push(id);
+            }
+        }
+        let tag_preds = crate::filter_ui::tag_predicates_with_exact(
             include_ids,
+            &exact_include_set,
             exclude_ids,
+            &exact_exclude_set,
             preset.tags_any,
             preset.tag_untagged,
         );
@@ -8767,14 +9065,16 @@ impl DesktopState {
         self.sort_dir = target.dir;
     }
 
-    /// Toggles a `Has(tag)` filter without touching other tag predicates, the open folder or
-    /// the navigation history (Inspector tag pills).
+    /// Toggles a `Has(tag)` / `HasExact(tag)` filter without touching other tag predicates, the
+    /// open folder or the navigation history (Inspector tag pills).
     pub fn toggle_tag_filter(&mut self, tag_id: TagId) -> bool {
-        let pos = self
-            .filter
-            .tags
-            .iter()
-            .position(|p| matches!(p, phoenix_core::TagPredicate::Has(id) if *id == tag_id));
+        let pos = self.filter.tags.iter().position(|p| {
+            matches!(
+                p,
+                phoenix_core::TagPredicate::Has(id) | phoenix_core::TagPredicate::HasExact(id)
+                    if *id == tag_id
+            )
+        });
         let added = match pos {
             Some(pos) => {
                 self.filter.tags.remove(pos);
@@ -14238,5 +14538,273 @@ mod tests {
             .unwrap()
             .push(AuxDelivery::ExifBackfillDone);
         assert!(!plain.drain_aux());
+    }
+
+    #[test]
+    fn refresh_counts_and_tag_recursive_counts_use_separate_workers_and_both_deliver() {
+        let dir = std::env::temp_dir().join(format!(
+            "phoenix-split-workers-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).expect("open");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO tags (id, name, parent_id) VALUES (1, 'parent', NULL), (2, 'child', 1);
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES (1, 'e1', 'shot', 'jpg', 'image', 100, 1, 1, NULL);
+                     INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms)
+                     VALUES (1, 2, 0, 'user', 1);",
+                )
+                .unwrap();
+        }
+
+        let lib = crate::library::LiveLibrary::open(&db_path).expect("live");
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut s = DesktopState::from_library(Arc::new(lib), boot);
+        // from_library must NOT synchronously compute tag_recursive_counts on the UI thread (H2).
+        assert!(
+            s.tag_recursive_counts.is_empty(),
+            "from_library must defer tag_recursive_counts to background worker"
+        );
+
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_c = Arc::clone(&wakes);
+        s.waker = Some(Arc::new(move || {
+            wakes_c.fetch_add(1, Ordering::AcqRel);
+        }));
+
+        // Zero out counts, then trigger refresh_counts + refresh_tag_recursive_counts back-to-back.
+        s.total_items = 0;
+        s.refresh_counts();
+        s.refresh_tag_recursive_counts();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got_counts = false;
+        let mut got_tag_counts = false;
+        while std::time::Instant::now() < deadline && !(got_counts && got_tag_counts) {
+            if s.drain_aux() {
+                if s.total_items == 1 {
+                    got_counts = true;
+                }
+                if s.tag_recursive_counts.get(&TagId(1)) == Some(&1)
+                    && s.tag_recursive_counts.get(&TagId(2)) == Some(&1)
+                {
+                    got_tag_counts = true;
+                }
+            }
+            if !(got_counts && got_tag_counts) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(
+            got_counts,
+            "Counts delivery must not be cancelled by TagRecursiveCounts"
+        );
+        assert!(
+            got_tag_counts,
+            "TagRecursiveCounts delivery must land independently"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tag_add_remove_and_undo_refresh_tag_recursive_counts_and_tag_picker() {
+        let dir = std::env::temp_dir().join(format!(
+            "phoenix-tag-add-remove-counts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).expect("open");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO tags (id, name, parent_id) VALUES (1, 'lighting', NULL), (2, 'rim', 1);
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES
+                       (1, 'e1', 'one', 'jpg', 'image', 100, 1, 1, NULL),
+                       (2, 'e2', 'two', 'jpg', 'image', 100, 2, 2, NULL);
+                     INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms)
+                     VALUES (1, 1, 0, 'user', 1);",
+                )
+                .unwrap();
+        }
+
+        let lib = crate::library::LiveLibrary::open(&db_path).expect("live");
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut s = DesktopState::from_library(Arc::new(lib), boot);
+        s.refresh_tag_recursive_counts();
+        assert_eq!(s.tag_recursive_counts.get(&TagId(1)), Some(&1));
+        assert_eq!(s.tag_recursive_counts.get(&TagId(2)), None);
+
+        // Add child tag `rim` by name to item 2 -> both `rim` (1) and parent `lighting` (2) update.
+        assert_eq!(s.apply_items_add_tag(&[ItemId(2)], "rim"), Some(TagId(2)));
+        assert_eq!(s.tag_recursive_counts.get(&TagId(1)), Some(&2));
+        assert_eq!(s.tag_recursive_counts.get(&TagId(2)), Some(&1));
+
+        // Tag picker rows immediately reflect the fresh recursive counts.
+        s.filter_ui.kind = crate::filter_ui::FilterKind::Tags;
+        s.refresh_filter_tag_rows();
+        let row_count = |name: &str| {
+            s.filter_ui
+                .tag_rows
+                .iter()
+                .find(|r| r.name == name)
+                .map(|r| r.count)
+        };
+        assert_eq!(row_count("lighting"), Some(2));
+        assert_eq!(row_count("rim"), Some(1));
+
+        // Remove `rim` from item 2 -> counts drop back to {lighting: 1}.
+        assert!(s.apply_items_remove_tag(&[ItemId(2)], TagId(2)));
+        assert_eq!(s.tag_recursive_counts.get(&TagId(1)), Some(&1));
+        assert_eq!(s.tag_recursive_counts.get(&TagId(2)), None);
+
+        // Undo remove -> counts return to {lighting: 2, rim: 1}.
+        assert!(s.undo_last_edit());
+        assert_eq!(s.tag_recursive_counts.get(&TagId(1)), Some(&2));
+        assert_eq!(s.tag_recursive_counts.get(&TagId(2)), Some(&1));
+
+        // Redo remove -> counts drop again.
+        assert!(s.redo_last_edit());
+        assert_eq!(s.tag_recursive_counts.get(&TagId(1)), Some(&1));
+        assert_eq!(s.tag_recursive_counts.get(&TagId(2)), None);
+
+        // Add by tag id -> counts update again.
+        assert_eq!(s.apply_items_add_tag_id(&[ItemId(2)], TagId(2)), Some(1));
+        assert_eq!(s.tag_recursive_counts.get(&TagId(1)), Some(&2));
+        assert_eq!(s.tag_recursive_counts.get(&TagId(2)), Some(&1));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_tag_recursive_counts_delivery_is_dropped_after_relock() {
+        let mut s = DesktopState {
+            tag_counts_generation: 3,
+            ..DesktopState::default()
+        };
+        // Clear (as triggered on lock/relock) bumps the generation so an in-flight pre-lock
+        // result stamped with generation 3 is dropped on delivery.
+        s.clear_tag_recursive_counts();
+        let current_gen = s.tag_counts_generation;
+        assert_eq!(current_gen, 4);
+
+        let mut stale = HashMap::new();
+        stale.insert(TagId(1), 2);
+        stale.insert(TagId(2), 1);
+        s.aux_inbox
+            .lock()
+            .unwrap()
+            .push(AuxDelivery::TagRecursiveCounts {
+                generation: 3,
+                counts: stale,
+            });
+        assert!(!s.drain_aux());
+        assert!(
+            s.tag_recursive_counts.is_empty(),
+            "stale pre-lock TagRecursiveCounts must not repopulate counts"
+        );
+
+        let mut fresh = HashMap::new();
+        fresh.insert(TagId(1), 1);
+        s.aux_inbox
+            .lock()
+            .unwrap()
+            .push(AuxDelivery::TagRecursiveCounts {
+                generation: current_gen,
+                counts: fresh,
+            });
+        assert!(s.drain_aux());
+        assert_eq!(s.tag_recursive_counts.get(&TagId(1)), Some(&1));
+        assert_eq!(s.tag_recursive_counts.get(&TagId(2)), None);
+    }
+
+    #[test]
+    fn library_switch_delivers_new_tag_recursive_counts_with_waker() {
+        let base = std::env::temp_dir().join(format!(
+            "phoenix-switch-tag-counts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let db_a = dir_a.join("library.db");
+        let db_b = dir_b.join("library.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_a).expect("open a");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO tags (id, name, parent_id) VALUES (1, 'a_parent', NULL);
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES (1, 'ea1', 'one', 'jpg', 'image', 100, 1, 1, NULL);
+                     INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms)
+                     VALUES (1, 1, 0, 'user', 1);",
+                )
+                .unwrap();
+        }
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_b).expect("open b");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO tags (id, name, parent_id) VALUES (10, 'b_parent', NULL), (11, 'b_child', 10);
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES
+                       (1, 'eb1', 'one', 'jpg', 'image', 100, 1, 1, NULL),
+                       (2, 'eb2', 'two', 'jpg', 'image', 100, 2, 2, NULL);
+                     INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms)
+                     VALUES (1, 10, 0, 'user', 1), (2, 11, 0, 'user', 2);",
+                )
+                .unwrap();
+        }
+
+        let lib_a = Arc::new(crate::library::LiveLibrary::open(&db_a).expect("live a"));
+        let boot_a = lib_a.bootstrap().expect("boot a");
+        let mut s = DesktopState::from_library(lib_a, boot_a);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_c = Arc::clone(&wakes);
+        s.waker = Some(Arc::new(move || {
+            wakes_c.fetch_add(1, Ordering::AcqRel);
+        }));
+        s.refresh_tag_recursive_counts();
+        let wait_for = |state: &mut DesktopState, pred: &dyn Fn(&DesktopState) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline && !pred(state) {
+                let _ = state.drain_aux();
+                if !pred(state) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            assert!(pred(state), "timed out waiting for tag_recursive_counts");
+        };
+        wait_for(&mut s, &|st| {
+            st.tag_recursive_counts.get(&TagId(1)) == Some(&1)
+        });
+
+        // Switch to library B with the waker already live: B's async counts must land (not be
+        // dropped by generation bump ordering).
+        let lib_b = Arc::new(crate::library::LiveLibrary::open(&db_b).expect("live b"));
+        let boot_b = lib_b.bootstrap().expect("boot b");
+        s.install_library(lib_b, boot_b);
+        wait_for(&mut s, &|st| {
+            st.tag_recursive_counts.get(&TagId(10)) == Some(&2)
+                && st.tag_recursive_counts.get(&TagId(11)) == Some(&1)
+        });
+        assert_eq!(s.tag_recursive_counts.get(&TagId(1)), None);
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }

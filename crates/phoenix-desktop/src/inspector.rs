@@ -4205,6 +4205,7 @@ fn confirm_suggested_tag(state: &mut DesktopState, item_id: ItemId, tag_id: TagI
         if !state.persist(|lib| lib.add_tag(item_id, &name, now_ms)) {
             return;
         }
+        state.refresh_tag_recursive_counts();
     }
     if let Some(item) = state
         .selected_item_detail
@@ -7214,13 +7215,15 @@ mod tests {
             live_library: Some(std::sync::Arc::new(lib)),
             folders: boot.folders,
             tag_catalog: boot.tag_catalog,
-            waker: Some(std::sync::Arc::new(move || {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })),
             ..DesktopState::default()
         };
         let ids = [phoenix_core::ItemId(1), phoenix_core::ItemId(2)];
         let kyoto = s.apply_items_add_tag(&ids, "kyoto").expect("tag");
+        // Wire the waker after seeding the tag so `apply_items_add_tag`'s recursive tag count
+        // refresh runs inline and does not add an unrelated wake to the multi-selection count.
+        s.waker = Some(std::sync::Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
         invalidate_multi_tags();
         s.multi_selection = ids.into_iter().collect();
 

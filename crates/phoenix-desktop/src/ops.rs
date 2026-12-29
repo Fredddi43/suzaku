@@ -653,12 +653,14 @@ impl DesktopState {
                     return EditOutcome::Failed;
                 }
                 self.sync_selected_detail();
+                self.refresh_tag_recursive_counts();
             }
             Edit::RemoveTag { ids, tag } => {
                 if !self.persist(|lib| lib.batch_remove_tag(ids, *tag)) {
                     return EditOutcome::Failed;
                 }
                 self.sync_selected_detail();
+                self.refresh_tag_recursive_counts();
             }
             Edit::AddToFolder { ids, folder } => {
                 let present = self
@@ -763,6 +765,15 @@ impl DesktopState {
             Edit::RenameTag(id, name) => {
                 if !self.persist(|lib| lib.rename_tag(*id, name)) {
                     return EditOutcome::Failed;
+                }
+                self.after_tag_structure_change();
+            }
+            Edit::ReparentTag { id, parent } => {
+                if !self.persist(|lib| lib.reparent_tag(*id, *parent)) {
+                    return EditOutcome::Failed;
+                }
+                if let Some(p) = parent {
+                    self.sidebar_tags_expanded.insert(*p);
                 }
                 self.after_tag_structure_change();
             }
@@ -1322,9 +1333,13 @@ impl DesktopState {
                 Edit::AddTag { ids: added, tag },
             );
         }
+        if known.is_none() {
+            self.touch_tag_tree();
+        }
         self.sync_selected_detail_tags(ids, tag);
         crate::inspector::invalidate_multi_tags();
         self.note_recent_tag(tag);
+        self.refresh_tag_recursive_counts();
         Some(tag)
     }
 
@@ -2196,6 +2211,127 @@ impl DesktopState {
 
     // ── Tags ─────────────────────────────────────────────────────────────────────────────
 
+    /// Opens the Create Tag dialog (at root level or as a child of `parent`), blocked in
+    /// Read-Only Mode.
+    pub fn open_create_tag(&mut self, parent: Option<TagId>) {
+        if self.reject_if_read_only("create a tag") {
+            return;
+        }
+        if let Some(pid) = parent
+            && !self.tag_catalog.contains_key(&pid)
+        {
+            return;
+        }
+        self.open_dialog(Dialog::CreateTag(parent));
+    }
+
+    /// Opens the Move Under Tag (reparent) picker dialog for `id`, blocked in Read-Only Mode.
+    pub fn open_reparent_tag(&mut self, id: TagId) {
+        if self.reject_if_read_only("move a tag") {
+            return;
+        }
+        if !self.tag_catalog.contains_key(&id) {
+            return;
+        }
+        self.open_dialog(Dialog::ReparentTag(id));
+    }
+
+    /// Creates a new tag (at root level or under `parent`) and refreshes the sidebar tag tree.
+    pub fn create_tag_now(&mut self, name: &str, parent: Option<TagId>) -> bool {
+        if self.reject_if_item_edit_blocked("create a tag") {
+            return false;
+        }
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            self.status_toast = Some("A tag needs a name".to_string());
+            return false;
+        }
+        let Some(lib) = self.live_library.clone() else {
+            return false;
+        };
+        match lib.create_tag(trimmed, None, parent) {
+            Ok(tag) => {
+                if let Some(pid) = tag.parent_id {
+                    self.sidebar_tags_expanded.insert(pid);
+                }
+                self.reload_library_metadata();
+                self.status_toast =
+                    Some(match tag.parent_id.and_then(|p| self.tag_catalog.get(&p)) {
+                        Some(parent_info) => {
+                            format!("Created tag “{}” under “{}”", tag.name, parent_info.name)
+                        }
+                        None => format!("Created tag “{}”", tag.name),
+                    });
+                true
+            }
+            Err(e) => {
+                self.status_toast = Some(
+                    e.to_string()
+                        .replace("storage error: ", "")
+                        .replace("invalid input: ", ""),
+                );
+                false
+            }
+        }
+    }
+
+    /// Moves tag `id` under `new_parent` (`None` = root level) with cycle protection and Undo.
+    pub fn reparent_tag_now(&mut self, id: TagId, new_parent: Option<TagId>) -> bool {
+        if self.reject_if_item_edit_blocked("move a tag") {
+            return false;
+        }
+        if new_parent == Some(id) {
+            self.status_toast =
+                Some("A tag cannot be moved under itself or its child tags".to_string());
+            return false;
+        }
+        let current_parent = self.tag_parents.get(&id).copied();
+        if current_parent == new_parent {
+            return true;
+        }
+        let Some(lib) = self.live_library.clone() else {
+            return false;
+        };
+        let name = self
+            .tag_catalog
+            .get(&id)
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        match lib.reparent_tag(id, new_parent) {
+            Ok(old_parent) => {
+                self.record_undo(
+                    "Move tag",
+                    Edit::ReparentTag {
+                        id,
+                        parent: old_parent,
+                    },
+                    Edit::ReparentTag {
+                        id,
+                        parent: new_parent,
+                    },
+                );
+                if let Some(pid) = new_parent {
+                    self.sidebar_tags_expanded.insert(pid);
+                }
+                self.reload_library_metadata();
+                self.refresh_live_query();
+                self.status_toast = Some(match new_parent.and_then(|p| self.tag_catalog.get(&p)) {
+                    Some(parent_info) => format!("Moved “{name}” under “{}”", parent_info.name),
+                    None => format!("Moved “{name}” to root level"),
+                });
+                true
+            }
+            Err(e) => {
+                self.status_toast = Some(
+                    e.to_string()
+                        .replace("storage error: ", "")
+                        .replace("invalid input: ", ""),
+                );
+                false
+            }
+        }
+    }
+
     /// Renames a tag everywhere. A name another tag uses is refused with a clear message.
     pub fn rename_tag_now(&mut self, id: TagId, new_name: &str) -> bool {
         if self.reject_if_item_edit_blocked("rename a tag") {
@@ -2471,7 +2607,14 @@ impl DesktopState {
         self.filter.tags = std::mem::take(&mut self.filter.tags)
             .into_iter()
             .filter_map(|p| match p {
-                TagPredicate::Has(t) | TagPredicate::Not(t) if t == tag => None,
+                TagPredicate::Has(t)
+                | TagPredicate::Not(t)
+                | TagPredicate::HasExact(t)
+                | TagPredicate::NotExact(t)
+                    if t == tag =>
+                {
+                    None
+                }
                 TagPredicate::AnyOf(list) => {
                     let list: Vec<TagId> = list.into_iter().filter(|t| *t != tag).collect();
                     (!list.is_empty()).then_some(TagPredicate::AnyOf(list))
@@ -2529,6 +2672,8 @@ impl DesktopState {
         self.tag_catalog = tree.tag_catalog;
         self.tag_groups = tree.tag_groups;
         self.tag_group_members = tree.tag_group_members;
+        self.tag_parents = tree.tag_parents;
+        self.touch_tag_tree();
         self.invalidate_tags_browser();
         if self.tags_browser_open {
             self.ensure_tags_browser_loaded();
@@ -2580,12 +2725,15 @@ impl DesktopState {
     pub fn reload_tag_catalog_async(&mut self) {
         let (Some(lib), Some(waker)) = (self.live_library.clone(), self.waker.clone()) else {
             if let Some(lib) = self.live_library.clone()
-                && let Ok((catalog, groups, members)) = lib.load_tag_catalog_off_thread()
+                && let Ok((catalog, groups, members, parents)) = lib.load_tag_catalog_off_thread()
             {
                 self.tag_catalog = catalog;
                 self.tag_groups = groups;
                 self.tag_group_members = members;
+                self.tag_parents = parents;
+                self.touch_tag_tree();
                 self.invalidate_tags_browser();
+                self.refresh_tag_recursive_counts();
                 if self.tags_browser_open {
                     self.ensure_tags_browser_loaded();
                 }
@@ -2594,7 +2742,7 @@ impl DesktopState {
         };
         let inbox = Arc::clone(&self.aux_inbox);
         self.tag_catalog_worker.submit(move || {
-            if let Ok((catalog, groups, members)) = lib.load_tag_catalog_off_thread() {
+            if let Ok((catalog, groups, members, parents)) = lib.load_tag_catalog_off_thread() {
                 inbox
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2602,6 +2750,7 @@ impl DesktopState {
                         catalog,
                         groups,
                         members,
+                        parents,
                     });
                 waker();
             }
@@ -2675,6 +2824,7 @@ impl DesktopState {
         let Some(waker) = self.waker.clone() else {
             let counts = lib.library_counts();
             self.apply_counts(counts);
+            self.refresh_tag_recursive_counts();
             return;
         };
         let inbox = Arc::clone(&self.aux_inbox);
@@ -2686,6 +2836,9 @@ impl DesktopState {
                 .push(AuxDelivery::Counts(counts));
             waker();
         });
+        // Runs independently on `tag_counts_worker` so ordinary counters are never blocked or
+        // overwritten by recursive tag count queries.
+        self.refresh_tag_recursive_counts();
     }
 
     /// Applies an off-thread counter refresh (see [`Self::refresh_counts`]).

@@ -25,9 +25,11 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::rc::Rc;
 
-use phoenix_core::{Folder, FolderId, ItemId, MediaKind, SortDir, SortKey, TagGroup};
+use phoenix_core::{
+    Folder, FolderId, ItemId, MediaKind, SortDir, SortKey, TagGroup, TagId, TagPredicate,
+};
 use rune::{
-    Align, Beat, Color, Cx, Easing, El, FileDialogOptions, GrowthSpec, Key, KeyEvent,
+    Align, Beat, Color, Cx, DragPayload, Easing, El, FileDialogOptions, GrowthSpec, Key, KeyEvent,
     PayloadHoverPhase, PointerPress, PopupItem, PopupMenu, ScrollSpec, Sequence, Side, SurfaceFit,
     TextEdit, Transition, Tx, col, el, icon, row, text, text_input,
 };
@@ -67,6 +69,8 @@ const BODY_PAD: f32 = 8.0;
 /// Largest the pinned-set section may take, in points: beyond it the pins scroll within
 /// the section instead of consuming the rail and starving the folder tree.
 const PINNED_MAX_H: f32 = 136.0;
+/// Largest the hierarchical tag-tree section may take, in points, before scrolling internally.
+const TAGS_TREE_MAX_H: f32 = 180.0;
 /// Blank room below the last folder row, clear of the 20 pt bottom fade.
 const TREE_END_PAD: f32 = 24.0;
 /// Height of the fade (and the end padding it covers) at the foot of the scrolling top section.
@@ -3023,6 +3027,467 @@ pub(crate) fn add_tag_group(state: &mut DesktopState) {
     state.open_create_tag_group();
 }
 
+/// Drag payload for reparenting a tag in the sidebar tag tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagDrag(pub TagId);
+
+/// One visible row in the sidebar's hierarchical tag tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibleTagRow {
+    pub tag_id: TagId,
+    pub name: String,
+    pub depth: u32,
+    pub has_children: bool,
+    pub expanded: bool,
+    pub parent_id: Option<TagId>,
+    pub item_count: u32,
+    pub group_color: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct VisibleTagRowsCacheKey {
+    state_ptr: usize,
+    tag_tree_rev: u64,
+    tag_counts_rev: u64,
+    catalog_len: usize,
+    parents_len: usize,
+    groups_len: usize,
+    expanded_len: usize,
+    expanded_xor: u64,
+    counts_len: usize,
+}
+
+impl VisibleTagRowsCacheKey {
+    fn from_state(state: &DesktopState) -> Self {
+        let mut expanded_xor = 0u64;
+        for id in &state.sidebar_tags_expanded {
+            // Mix each expanded id so toggling between same-sized sets invalidates.
+            expanded_xor ^= u64::from(id.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        Self {
+            state_ptr: state as *const DesktopState as usize,
+            tag_tree_rev: state.tag_tree_rev,
+            tag_counts_rev: state.tag_counts_rev,
+            catalog_len: state.tag_catalog.len(),
+            parents_len: state.tag_parents.len(),
+            groups_len: state.tag_groups.len(),
+            expanded_len: state.sidebar_tags_expanded.len(),
+            expanded_xor,
+            counts_len: state.tag_recursive_counts.len(),
+        }
+    }
+}
+
+thread_local! {
+    static VISIBLE_TAG_ROWS_CACHE: std::cell::RefCell<Option<(VisibleTagRowsCacheKey, Rc<Vec<VisibleTagRow>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Returns the cached visible sidebar tag rows, rebuilding only when the tag catalog,
+/// hierarchy, expanded set, or recursive counts actually changed.
+fn cached_visible_tag_rows(state: &DesktopState) -> Rc<Vec<VisibleTagRow>> {
+    let key = VisibleTagRowsCacheKey::from_state(state);
+    VISIBLE_TAG_ROWS_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((cached_key, rows)) = guard.as_ref()
+            && *cached_key == key
+        {
+            return Rc::clone(rows);
+        }
+        let rows = Rc::new(flatten_visible_tag_rows(state));
+        *guard = Some((key, Rc::clone(&rows)));
+        rows
+    })
+}
+
+/// Flattens the library's tag hierarchy into visible sidebar rows iteratively and cycle-safely.
+pub fn flatten_visible_tag_rows(state: &DesktopState) -> Vec<VisibleTagRow> {
+    if state.tag_catalog.is_empty() {
+        return Vec::new();
+    }
+    let group_colors: HashMap<&str, &str> = state
+        .tag_groups
+        .iter()
+        .map(|g| (g.name.as_str(), g.color_hex.as_str()))
+        .collect();
+    // Pre-fold tag names once so sorting never allocates inside comparators.
+    let lower_names: HashMap<TagId, String> = state
+        .tag_catalog
+        .iter()
+        .map(|(&id, info)| (id, info.name.to_lowercase()))
+        .collect();
+    let mut children: HashMap<Option<TagId>, Vec<TagId>> = HashMap::new();
+    for &id in state.tag_catalog.keys() {
+        let parent = state
+            .tag_parents
+            .get(&id)
+            .copied()
+            .filter(|p| *p != id && state.tag_catalog.contains_key(p));
+        children.entry(parent).or_default().push(id);
+    }
+    let sort_ids = |ids: &mut Vec<TagId>| {
+        ids.sort_unstable_by(|a, b| {
+            let na = lower_names.get(a).map_or("", String::as_str);
+            let nb = lower_names.get(b).map_or("", String::as_str);
+            na.cmp(nb).then_with(|| a.0.cmp(&b.0))
+        });
+    };
+    for list in children.values_mut() {
+        sort_ids(list);
+    }
+
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    // Explicit stack: (tag_id, depth, parent_id). Push in reverse so first-sorted pops first.
+    let mut stack: Vec<(TagId, u32, Option<TagId>)> = Vec::new();
+    if let Some(roots) = children.get(&None) {
+        for &root in roots.iter().rev() {
+            stack.push((root, 0, None));
+        }
+    }
+    while let Some((id, depth, parent_id)) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(info) = state.tag_catalog.get(&id) else {
+            continue;
+        };
+        let kids = children.get(&Some(id));
+        let has_children = kids.is_some_and(|k| !k.is_empty());
+        let expanded = has_children && state.sidebar_tags_expanded.contains(&id);
+        let group_color = group_colors
+            .get(info.group.as_str())
+            .map(|c| (*c).to_string());
+        let item_count = state.tag_recursive_counts.get(&id).copied().unwrap_or(0);
+        out.push(VisibleTagRow {
+            tag_id: id,
+            name: info.name.clone(),
+            depth,
+            has_children,
+            expanded,
+            parent_id,
+            item_count,
+            group_color,
+        });
+        if expanded && let Some(kids) = kids {
+            for &kid in kids.iter().rev() {
+                stack.push((kid, depth + 1, Some(id)));
+            }
+        }
+    }
+
+    // Defensive fallback: any tag stuck inside a corrupt cycle (walking `parent` loops without
+    // reaching a root) still surfaces at depth 0 instead of disappearing silently, while
+    // collapsed descendants of valid roots stay hidden.
+    if visited.len() < state.tag_catalog.len() {
+        let is_cyclic = |start: TagId| -> bool {
+            let mut cur = Some(start);
+            let mut seen = HashSet::new();
+            while let Some(node) = cur {
+                if !seen.insert(node) {
+                    return true;
+                }
+                cur = state
+                    .tag_parents
+                    .get(&node)
+                    .copied()
+                    .filter(|p| state.tag_catalog.contains_key(p));
+            }
+            false
+        };
+        let mut orphans: Vec<TagId> = state
+            .tag_catalog
+            .keys()
+            .copied()
+            .filter(|id| !visited.contains(id) && is_cyclic(*id))
+            .collect();
+        sort_ids(&mut orphans);
+        for id in orphans {
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(info) = state.tag_catalog.get(&id) else {
+                continue;
+            };
+            let has_children = children.get(&Some(id)).is_some_and(|k| !k.is_empty());
+            let expanded = has_children && state.sidebar_tags_expanded.contains(&id);
+            let group_color = group_colors
+                .get(info.group.as_str())
+                .map(|c| (*c).to_string());
+            let item_count = state.tag_recursive_counts.get(&id).copied().unwrap_or(0);
+            out.push(VisibleTagRow {
+                tag_id: id,
+                name: info.name.clone(),
+                depth: 0,
+                has_children,
+                expanded,
+                parent_id: state.tag_parents.get(&id).copied(),
+                item_count,
+                group_color,
+            });
+        }
+    }
+    out
+}
+
+fn toggle_tags_section(state: &mut DesktopState) {
+    state.sidebar_tags_collapsed = !state.sidebar_tags_collapsed;
+}
+
+pub(crate) fn add_root_tag(state: &mut DesktopState) {
+    state.open_create_tag(None);
+}
+
+fn tag_tree_sidebar_menu(writable: bool, has_parent: bool) -> PopupMenu {
+    let mut menu = PopupMenu::new()
+        .item(PopupItem::new(
+            "filter_recursive",
+            "Filter (Include Child Tags)",
+        ))
+        .item(PopupItem::new("filter_exact", "Filter Exact Tag Only"))
+        .item(PopupItem::new(
+            "exclude_recursive",
+            "Exclude Tag (and Children)",
+        ))
+        .separator()
+        .item(PopupItem::new("new_child", "New Child Tag…").enabled(writable))
+        .item(PopupItem::new("reparent", "Move Under Tag…").enabled(writable));
+    if has_parent {
+        menu = menu.item(PopupItem::new("promote_root", "Move to Root Level").enabled(writable));
+    }
+    menu.separator()
+        .item(PopupItem::new("rename", "Rename Tag…").enabled(writable))
+        .item(PopupItem::new("merge", "Merge Into…").enabled(writable))
+        .item(PopupItem::new("group", "Set Tag Group…").enabled(writable))
+        .item(PopupItem::new("delete", "Delete Tag…").enabled(writable))
+}
+
+fn tag_is_active_filter(state: &DesktopState, tid: TagId) -> bool {
+    state
+        .filter
+        .tags
+        .iter()
+        .any(|p| matches!(p, TagPredicate::Has(id) | TagPredicate::HasExact(id) if *id == tid))
+}
+
+fn tag_indent_guides(tag_id: TagId, depth: u32, theme: &PhoenixTheme) -> impl Iterator<Item = El> {
+    let color = theme
+        .text_tertiary
+        .alpha(if theme.dark { 0.20 } else { 0.26 });
+    (0..depth.min(MAX_INDENT_GUIDES)).map(move |level| {
+        el().key(format!("tag-indent-{}-{level}", tag_id.0))
+            .pin(Some(indent_guide_x(level)), Some(0.0), None, Some(0.0))
+            .w(1.0)
+            .fill(color)
+    })
+}
+
+fn tag_chevron_el(descriptor: &VisibleTagRow, theme: &PhoenixTheme) -> El {
+    let tid = descriptor.tag_id;
+    let (hit_w, hit_h) = CHEVRON_HIT;
+    let mut base = el()
+        .key(format!("tag-tree-chevron-{}", tid.0))
+        .size(hit_w, hit_h)
+        .mx(-(hit_w - CHEVRON_COLUMN) * 0.5)
+        .my(-(hit_h - SMART_FOLDER_ROW_H) * 0.5)
+        .radius(4.0)
+        .center();
+    if descriptor.has_children {
+        let glyph = if descriptor.expanded {
+            &assets::CARET_DOWN
+        } else {
+            &assets::CARET_RIGHT
+        };
+        base = base
+            .role("button")
+            .label(if descriptor.expanded {
+                format!("Collapse {}", descriptor.name)
+            } else {
+                format!("Expand {}", descriptor.name)
+            })
+            .hover_fill(theme.hover)
+            .on_press(move |s: &mut DesktopState| s.toggle_sidebar_tag(tid))
+            .child(icon(glyph, 11.0).color(theme.text_tertiary));
+    }
+    base
+}
+
+/// Whether dropping `dragged` onto `target` (`None` = root level) is a valid hierarchy move.
+/// Rejects read-only mode, no-op drops onto the current parent, self-drops, and descendant drops.
+fn can_drop_tag_onto(state: &DesktopState, dragged: TagId, target: Option<TagId>) -> bool {
+    if state.is_read_only() {
+        return false;
+    }
+    if state.tag_parents.get(&dragged).copied() == target {
+        return false;
+    }
+    let Some(dest) = target else {
+        return true;
+    };
+    if dest == dragged {
+        return false;
+    }
+    let mut cur = state.tag_parents.get(&dest).copied();
+    let mut seen = HashSet::from([dest]);
+    while let Some(ancestor) = cur {
+        if ancestor == dragged {
+            return false;
+        }
+        if !seen.insert(ancestor) {
+            break;
+        }
+        cur = state.tag_parents.get(&ancestor).copied();
+    }
+    true
+}
+
+fn tag_tree_row(
+    descriptor: &VisibleTagRow,
+    state: &DesktopState,
+    show_counts: bool,
+    theme: &PhoenixTheme,
+) -> El {
+    let tid = descriptor.tag_id;
+    let has_parent = descriptor.parent_id.is_some();
+    let active = tag_is_active_filter(state, tid);
+    let indent = 6.0 + descriptor.depth as f32 * INDENT_STEP;
+    let tint = descriptor
+        .group_color
+        .as_deref()
+        .map(crate::dialogs::hex_color)
+        .unwrap_or(if active {
+            theme.accent
+        } else {
+            theme.text_tertiary
+        });
+    let mut r = row()
+        .key(format!("tag-tree-row-{}", tid.0))
+        .h(SMART_FOLDER_ROW_H)
+        .w_full()
+        .pl(indent)
+        .pr(14.0)
+        .gap(5.0)
+        .center_y()
+        .radius(ui::RADIUS_CONTROL)
+        .continuous_corners()
+        .role("treeitem")
+        .label(descriptor.name.clone())
+        .focusable(true)
+        .focus_ring(2.0, 1.0, theme.selection)
+        .press_scale(0.96)
+        .on_press(move |s: &mut DesktopState| {
+            s.apply_sidebar_tag_filter(tid, false);
+        })
+        .on_payload_hover(
+            move |s: &mut DesktopState, hover, _tx| match hover.phase() {
+                PayloadHoverPhase::Leave => {
+                    if s.tag_drop_hover == Some(tid) {
+                        s.tag_drop_hover = None;
+                    }
+                }
+                _ => {
+                    let valid = hover
+                        .downcast_ref::<TagDrag>()
+                        .is_some_and(|drag| can_drop_tag_onto(s, drag.0, Some(tid)));
+                    if valid {
+                        s.tag_drop_hover = Some(tid);
+                    } else if s.tag_drop_hover == Some(tid) {
+                        s.tag_drop_hover = None;
+                    }
+                }
+            },
+        )
+        .on_payload_drop_as(move |s: &mut DesktopState, drag: &TagDrag, _pt, _tx| {
+            s.tag_drop_hover = None;
+            if can_drop_tag_onto(s, drag.0, Some(tid)) {
+                s.reparent_tag_now(drag.0, Some(tid));
+            }
+        })
+        .on_secondary_press(
+            move |state: &mut DesktopState, press: PointerPress, tx: &mut Tx| {
+                let writable = !state.is_read_only();
+                tx.popup_menu(
+                    tag_tree_sidebar_menu(writable, has_parent),
+                    press,
+                    move |s: &mut DesktopState, picked: Option<&str>, _tx: &mut Tx| match picked {
+                        Some("filter_recursive") => s.apply_sidebar_tag_filter(tid, false),
+                        Some("filter_exact") => s.apply_sidebar_tag_filter(tid, true),
+                        Some("exclude_recursive") => s.exclude_sidebar_tag_filter(tid, false),
+                        Some("new_child") => s.open_create_tag(Some(tid)),
+                        Some("reparent") => s.open_reparent_tag(tid),
+                        Some("promote_root") => {
+                            s.reparent_tag_now(tid, None);
+                        }
+                        Some("rename") if !s.reject_if_read_only("rename a tag") => {
+                            s.open_dialog(Dialog::RenameTag(tid));
+                        }
+                        Some("merge") if !s.reject_if_read_only("merge tags") => {
+                            s.open_dialog(Dialog::MergeTag(tid));
+                        }
+                        Some("group") if !s.reject_if_read_only("change a tag group") => {
+                            s.open_dialog(Dialog::TagGroup(tid));
+                        }
+                        Some("delete") if !s.reject_if_read_only("delete a tag") => {
+                            s.open_dialog(Dialog::DeleteTag(tid));
+                        }
+                        _ => {}
+                    },
+                );
+            },
+        );
+    r = row_active_state(r, active, theme);
+    if state.tag_drop_hover == Some(tid) {
+        r = r.fill(theme.accent.alpha(0.16)).border(1.5, theme.accent);
+    }
+    let mut body = row()
+        .key(format!("tag-tree-body-{}", tid.0))
+        .h_full()
+        .min_w(0.0)
+        .grow(1.0)
+        .gap(5.0)
+        .center_y()
+        .on_press(move |s: &mut DesktopState| {
+            s.apply_sidebar_tag_filter(tid, false);
+        })
+        .on_drag_payload(move |s: &DesktopState| {
+            (!s.is_read_only()).then(|| DragPayload::new(TagDrag(tid)))
+        })
+        .drag_preview_label(descriptor.name.clone())
+        .child(
+            el().size(FOLDER_ICON, FOLDER_ICON)
+                .center()
+                .child(icon(&assets::TAG_ICON, 13.0).color(tint)),
+        )
+        .child(
+            text(descriptor.name.clone())
+                .key(format!("tag-tree-name-{}", tid.0))
+                .font(if active { TYPE_BODY_MEDIUM } else { TYPE_BODY })
+                .color(if active {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                })
+                .min_w(0.0)
+                .truncate()
+                .grow(1.0),
+        );
+    if show_counts && descriptor.item_count > 0 {
+        body = body.child(
+            text(format_count(descriptor.item_count))
+                .key(format!("tag-tree-count-{}", tid.0))
+                .font(TYPE_MICRO_TABULAR)
+                .color(if active {
+                    theme.text_secondary
+                } else {
+                    theme.text_tertiary
+                }),
+        );
+    }
+    r.children(tag_indent_guides(tid, descriptor.depth, theme))
+        .child(tag_chevron_el(descriptor, theme))
+        .child(body)
+}
+
 fn tag_group_sidebar_menu(writable: bool) -> PopupMenu {
     PopupMenu::new()
         .item(PopupItem::new("filter", "Show Items in This Group"))
@@ -3343,6 +3808,93 @@ pub(crate) fn sidebar_view_in_stage(
                     )
                 }),
             ));
+        }
+    }
+
+    if sb.show_tools {
+        let mut tags_header = section_header(
+            "sidebar-tags-label",
+            "Tags".to_string(),
+            c((!state.tag_catalog.is_empty()).then_some(state.tag_catalog.len() as u32)),
+            Some((state.sidebar_tags_collapsed, toggle_tags_section)),
+            Some(("sidebar-tag-add", "New Tag", add_root_tag)),
+            theme,
+        )
+        .on_payload_hover(|s: &mut DesktopState, hover, _tx| match hover.phase() {
+            PayloadHoverPhase::Leave => s.tag_drop_root_hover = false,
+            _ => {
+                s.tag_drop_root_hover = hover
+                    .downcast_ref::<TagDrag>()
+                    .is_some_and(|drag| can_drop_tag_onto(s, drag.0, None));
+            }
+        })
+        .on_payload_drop_as(|s: &mut DesktopState, drag: &TagDrag, _pt, _tx| {
+            s.tag_drop_root_hover = false;
+            if can_drop_tag_onto(s, drag.0, None) {
+                s.reparent_tag_now(drag.0, None);
+            }
+        });
+        if state.tag_drop_root_hover {
+            tags_header = tags_header
+                .fill(theme.accent.alpha(0.16))
+                .border(1.5, theme.accent);
+        }
+        body = body.child(tags_header);
+        if !state.sidebar_tags_collapsed && !state.tag_catalog.is_empty() {
+            let tag_rows = cached_visible_tag_rows(state);
+            if !tag_rows.is_empty() {
+                let tags_sb = ScrollBarStyle::native(
+                    theme.text_tertiary.alpha(0.50),
+                    theme.text_secondary.alpha(0.82),
+                )
+                .inside();
+                let tree_el = if tag_rows.len() <= 200 {
+                    col()
+                        .key("sidebar-tag-tree-scroll")
+                        .w_full()
+                        .max_h(TAGS_TREE_MAX_H)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .role("tree")
+                        .children(
+                            tag_rows
+                                .iter()
+                                .map(|row| tag_tree_row(row, state, counts, theme)),
+                        )
+                        .scroll_bar_styled(tags_sb)
+                } else {
+                    let key_rows = Rc::clone(&tag_rows);
+                    let build_rows = Rc::clone(&tag_rows);
+                    let row_theme = *theme;
+                    col()
+                        .key("sidebar-tag-tree-scroll")
+                        .w_full()
+                        .h(TAGS_TREE_MAX_H)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            col()
+                                .key("sidebar-tag-tree")
+                                .w_full()
+                                .growth(GrowthSpec::default())
+                                .role("tree")
+                                .virtual_rows(
+                                    tag_rows.len(),
+                                    SMART_FOLDER_ROW_H,
+                                    move |_: &DesktopState, i| {
+                                        format!("tag-tree-row-{}", key_rows[i].tag_id.0).into()
+                                    },
+                                    move |s: &DesktopState, i| {
+                                        tag_tree_row(&build_rows[i], s, counts, &row_theme)
+                                    },
+                                ),
+                        )
+                        .scroll_bar_styled(tags_sb)
+                };
+                body = body.child(tree_el);
+            }
         }
     }
 
@@ -6697,5 +7249,159 @@ mod tests {
         // Confirming deletes the board.
         assert!(rt.state.dialog_confirm());
         assert!(rt.state.board.boards.is_empty());
+    }
+
+    #[test]
+    fn sidebar_hierarchical_tag_tree_expands_filters_and_respects_read_only() {
+        use phoenix_core::{TagGroup, TagGroupId, TagId, TagPredicate};
+
+        let mut state = DesktopState {
+            tag_groups: vec![TagGroup {
+                id: TagGroupId(1),
+                name: "Style".into(),
+                color_hex: "#14b8a6".into(),
+                collapsed_by_default: false,
+            }],
+            ..DesktopState::default()
+        };
+        state.tag_catalog.insert(
+            TagId(1),
+            crate::state::TagDisplayInfo {
+                name: "lighting".into(),
+                group: "Style".into(),
+            },
+        );
+        state.tag_catalog.insert(
+            TagId(2),
+            crate::state::TagDisplayInfo {
+                name: "studio".into(),
+                group: "Style".into(),
+            },
+        );
+        state.tag_catalog.insert(
+            TagId(3),
+            crate::state::TagDisplayInfo {
+                name: "rim".into(),
+                group: "General".into(),
+            },
+        );
+        state.tag_parents.insert(TagId(2), TagId(1));
+        state.tag_parents.insert(TagId(3), TagId(2));
+        state.tag_recursive_counts.insert(TagId(1), 5);
+        state.tag_recursive_counts.insert(TagId(2), 3);
+        state.tag_recursive_counts.insert(TagId(3), 2);
+
+        // Initially only root `lighting` is flattened; expanding reveals `studio`, then `rim`.
+        let rows0 = flatten_visible_tag_rows(&state);
+        assert_eq!(rows0.len(), 1);
+        assert_eq!(rows0[0].tag_id, TagId(1));
+        assert_eq!(rows0[0].depth, 0);
+        assert!(rows0[0].has_children);
+        assert_eq!(rows0[0].item_count, 5);
+
+        let mut rt = Runtime::new(
+            state,
+            sidebar_test_view,
+            (SIDEBAR_WIDTH, 1100.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        // Both flat Tag Groups and hierarchical Tags tree coexist cleanly.
+        assert!(rt.presented("sidebar-tag-groups-label-text").is_some());
+        assert!(rt.presented("sidebar-tags-label-text").is_some());
+        assert!(rt.presented("tag-tree-row-1").is_some());
+        assert!(rt.presented("tag-tree-row-2").is_none());
+
+        // Clicking chevron expands `lighting` -> reveals `studio` at depth 1.
+        click(&mut rt, "tag-tree-chevron-1");
+        rt.frame(1.0);
+        assert!(rt.state.sidebar_tags_expanded.contains(&TagId(1)));
+        assert!(rt.presented("tag-tree-row-2").is_some());
+        assert!(rt.presented("tag-tree-row-3").is_none());
+
+        // Clicking chevron on `studio` reveals `rim` at depth 2.
+        click(&mut rt, "tag-tree-chevron-2");
+        rt.frame(2.0);
+        assert!(rt.state.sidebar_tags_expanded.contains(&TagId(2)));
+        assert!(rt.presented("tag-tree-row-3").is_some());
+        let rows2 = flatten_visible_tag_rows(&rt.state);
+        assert_eq!(
+            rows2
+                .iter()
+                .map(|r| (r.tag_id, r.depth, r.item_count))
+                .collect::<Vec<_>>(),
+            vec![(TagId(1), 0, 5), (TagId(2), 1, 3), (TagId(3), 2, 2)]
+        );
+
+        // Clicking a parent tag filters recursively by default (`Has`).
+        click(&mut rt, "tag-tree-row-1");
+        assert_eq!(rt.state.filter.tags, vec![TagPredicate::Has(TagId(1))]);
+
+        // Context menu on a child tag offers Exact filter, New Child, Move Under, and Move to Root.
+        let (x, y) = rt.find("tag-tree-row-2").expect("child tag row");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+        let menu = rt.popup_menu().expect("tag tree menu");
+        assert!(menu.find("filter_recursive").is_some());
+        assert!(menu.find("filter_exact").is_some());
+        assert!(menu.find("new_child").is_some());
+        assert!(menu.find("reparent").is_some());
+        assert!(menu.find("promote_root").is_some());
+        rt.resolve_popup(Some("filter_exact")).expect("pick exact");
+        rt.frame(0.0);
+        assert_eq!(rt.state.filter.tags, vec![TagPredicate::HasExact(TagId(2))]);
+
+        // Read-Only Mode disables mutating context-menu entries while keeping filter entries enabled.
+        rt.state.prefs.read_only_mode = true;
+        rt.invalidate();
+        rt.frame(0.0);
+        let (x, y) = rt.find("tag-tree-row-2").expect("child tag row ro");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+        let ro_menu = rt.popup_menu().expect("ro tag tree menu");
+        assert!(ro_menu.find("filter_recursive").unwrap().is_enabled());
+        assert!(!ro_menu.find("new_child").unwrap().is_enabled());
+        assert!(!ro_menu.find("reparent").unwrap().is_enabled());
+        assert!(!ro_menu.find("promote_root").unwrap().is_enabled());
+        assert!(!ro_menu.find("delete").unwrap().is_enabled());
+
+        // Drop-target validation suppresses invalid highlights (self, descendant, current parent, RO).
+        rt.state.prefs.read_only_mode = false;
+        assert!(
+            !can_drop_tag_onto(&rt.state, TagId(1), Some(TagId(1))),
+            "self drop"
+        );
+        assert!(
+            !can_drop_tag_onto(&rt.state, TagId(1), Some(TagId(2))),
+            "direct child drop"
+        );
+        assert!(
+            !can_drop_tag_onto(&rt.state, TagId(1), Some(TagId(3))),
+            "descendant drop"
+        );
+        assert!(
+            !can_drop_tag_onto(&rt.state, TagId(2), Some(TagId(1))),
+            "already current parent"
+        );
+        assert!(
+            !can_drop_tag_onto(&rt.state, TagId(1), None),
+            "already root"
+        );
+        assert!(
+            can_drop_tag_onto(&rt.state, TagId(3), Some(TagId(1))),
+            "promote under grandparent"
+        );
+        assert!(
+            can_drop_tag_onto(&rt.state, TagId(2), None),
+            "promote to root"
+        );
+        rt.state.prefs.read_only_mode = true;
+        assert!(
+            !can_drop_tag_onto(&rt.state, TagId(2), None),
+            "read-only blocks drops"
+        );
     }
 }

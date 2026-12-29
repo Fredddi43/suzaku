@@ -6,11 +6,13 @@ The desktop tagger connects over loopback with the primary per-run daemon token.
 
 | Request | Behaviour |
 | --- | --- |
-| `POST /api/tag` | Create a tag with `name` and optional `group`, or send `tags` as an array of names or objects. Existing exact names keep their groups. |
+| `GET /api/tag/list` | List all tags with `id`, `name`, `group`, `groupId`, and `parentId`. |
+| `POST /api/tag` | Create a tag with `name`, optional `group`, and optional `parentId`, or send `tags` as an array of names or objects. Existing exact names keep their groups. |
 | `POST /api/tag/group` | Set the group for each named tag. Send an explicit JSON null to clear a group. |
-| `POST /api/tag/delete` | Send `name`, `names` or `tags`. A tag with any assignment makes the whole request fail with 409. An explicit `force: true` also removes assignments. |
+| `POST /api/tag/parent` | Reparent a tag by `id` or `name` to `parentId` (or `null` for root). Rejects self-parenting and cycles with 400. |
+| `POST /api/tag/delete` | Send `name`, `names` or `tags`. A tag with any assignment makes the whole request fail with 409. An explicit `force: true` also removes assignments. Deleting a parent promotes its direct children to its former parent. |
 
-A group can be a name or an id. New groups require `createGroup: true`. Returned tags include their name, numeric id, group name and group id. Creation also returns a `created` flag per tag.
+A group can be a name or an id. New groups require `createGroup: true`. Returned tags include their name, numeric id, group name, group id, and optional `parentId`. Creation also returns a `created` flag per tag.
 
 ## Item assignments
 

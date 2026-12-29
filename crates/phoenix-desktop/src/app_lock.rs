@@ -313,6 +313,8 @@ impl DesktopState {
         if let Some(lib) = &self.live_library {
             lib.set_exif_unlocked_folders(&std::collections::HashSet::new());
         }
+        self.clear_tag_recursive_counts();
+        self.refresh_tag_recursive_counts();
         self.invalidate_multi_meta();
         self.purge_board_item_cache();
         self.folder_unlock_input.clear();
@@ -782,6 +784,8 @@ impl DesktopState {
             let valid = self.valid_unlocked_folders();
             lib.set_exif_unlocked_folders(&valid);
         }
+        self.clear_tag_recursive_counts();
+        self.refresh_tag_recursive_counts();
         if rotated_locked {
             self.clear_locked_folder_ui_state();
         }
@@ -967,6 +971,7 @@ impl DesktopState {
             self.reset_folder_unlock_prompt();
         }
         self.touch_folder_tree();
+        self.refresh_tag_recursive_counts();
         self.refresh_live_query();
         self.status_toast = Some(format!("Unlocked “{name}”"));
         true
@@ -1166,7 +1171,9 @@ impl DesktopState {
             .map(|f| f.name.clone())
             .unwrap_or_else(|| format!("Folder {}", label_target.0));
         self.clear_locked_folder_ui_state();
+        self.clear_tag_recursive_counts();
         self.touch_folder_tree();
+        self.refresh_tag_recursive_counts();
         self.refresh_live_query();
         self.status_toast_filter = None;
         self.status_toast = Some(format!("Locked “{name}”"));
@@ -2302,5 +2309,86 @@ mod tests {
             s.auto_filing.preview.is_none(),
             "engage_lock must clear auto_filing.preview"
         );
+    }
+
+    #[test]
+    fn app_lock_and_stale_unlock_pruning_reset_locked_folder_tag_recursive_counts() {
+        use phoenix_core::{FolderId, TagId};
+        let _guard = crate::viewer::edit::global_grayscale_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let dir = std::env::temp_dir().join(format!(
+            "phoenix-app-lock-tag-counts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).expect("open");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO folders (id, name, modified_at_ms, eagle_extra_json)
+                     VALUES (1, 'Public', 1, NULL),
+                            (2, 'Secret', 1, '{\"password\":\"secret\"}');
+                     INSERT INTO tags (id, name, parent_id) VALUES (1, 'lighting', NULL), (2, 'rim', 1);
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES (1, 'e1', 'pub', 'jpg', 'image', 100, 1, 1, NULL),
+                            (2, 'e2', 'sec', 'jpg', 'image', 100, 2, 2, NULL);
+                     INSERT INTO item_folders (item_id, folder_id) VALUES (1, 1), (2, 2);
+                     INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms)
+                     VALUES (1, 1, 0, 'user', 1), (2, 2, 0, 'user', 1);",
+                )
+                .unwrap();
+        }
+        let lib = crate::library::LiveLibrary::open(&db_path).expect("live");
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut s = DesktopState::from_library(Arc::new(lib), boot);
+
+        // Unlock Secret folder -> recursive counts include both items (lighting = 2, rim = 1).
+        assert!(s.try_unlock_folder(FolderId(2), "secret"));
+        s.refresh_tag_recursive_counts();
+        assert_eq!(s.tag_recursive_counts.get(&TagId(1)), Some(&2));
+        assert_eq!(s.tag_recursive_counts.get(&TagId(2)), Some(&1));
+
+        // 1. Engaging app lock clears unlocked folders and refreshes tag counts to exclude Secret.
+        s.engage_lock_for_tests();
+        assert_eq!(
+            s.tag_recursive_counts.get(&TagId(1)),
+            Some(&1),
+            "app lock must exclude locked-folder items from parent tag count"
+        );
+        assert_eq!(
+            s.tag_recursive_counts.get(&TagId(2)),
+            None,
+            "app lock must drop counts for tags only on locked-folder items"
+        );
+
+        // 2. Re-unlock, then change the folder's password so prune_stale_folder_unlocks revokes it.
+        s.lock.locked = false;
+        assert!(s.try_unlock_folder(FolderId(2), "secret"));
+        s.refresh_tag_recursive_counts();
+        assert_eq!(s.tag_recursive_counts.get(&TagId(1)), Some(&2));
+        assert_eq!(s.tag_recursive_counts.get(&TagId(2)), Some(&1));
+
+        let secret = s
+            .folders
+            .iter_mut()
+            .find(|f| f.id == FolderId(2))
+            .expect("secret folder");
+        secret.eagle_extra_json = Some(r#"{"password":"rotated"}"#.into());
+        s.touch_folder_tree();
+        s.prune_stale_folder_unlocks();
+        assert_eq!(
+            s.tag_recursive_counts.get(&TagId(1)),
+            Some(&1),
+            "stale unlock pruning must exclude newly re-locked folder items"
+        );
+        assert_eq!(s.tag_recursive_counts.get(&TagId(2)), None);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

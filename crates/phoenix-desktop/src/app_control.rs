@@ -738,7 +738,14 @@ pub fn apply_app_action_with_origin(
             for t in remove_tags {
                 if let Some(tid) = resolve_tag_id(state, &t) {
                     state.filter.tags.retain(|p| {
-                        !matches!(p, TagPredicate::Has(id) | TagPredicate::Not(id) if *id == tid)
+                        !matches!(
+                            p,
+                            TagPredicate::Has(id)
+                                | TagPredicate::Not(id)
+                                | TagPredicate::HasExact(id)
+                                | TagPredicate::NotExact(id)
+                                if *id == tid
+                        )
                     });
                 }
             }

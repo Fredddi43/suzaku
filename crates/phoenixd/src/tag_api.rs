@@ -2,8 +2,10 @@
 //! create, regroup and delete tags.
 //!
 //! * `POST /api/item/tags` — one transaction per call for up to [`MAX_BATCH_ITEMS`] items.
-//! * `POST /api/tag` — create tags with their group.
+//! * `POST /api/tag` — create tags with their group and optional parent.
+//! * `GET /api/tag/list` — list all tags with group and `parentId`.
 //! * `POST /api/tag/group` — set (or clear) the group of tags.
+//! * `POST /api/tag/parent` — set (or clear) the parent of tags (cycle-checked).
 //! * `POST /api/tag/delete` — delete tags that have no assignments (or, forced, any).
 //!
 //! Every route here is for the trusted local caller (the process holding the per-run
@@ -13,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 use axum::{Extension, Json, extract::State, response::Response};
 use phoenix_core::{ItemId, TagId};
-use phoenix_db::PhoenixDb;
+use phoenix_db::{PhoenixDb, tags::TagRepository};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{Value, json};
 
@@ -601,15 +603,17 @@ impl GroupCache {
     }
 }
 
-/// One `{name, group?, createGroup?}` request entry; a bare string is a name.
+/// One `{name, group?, parentId?, createGroup?}` request entry; a bare string is a name.
 struct TagRequest {
     name: String,
     group: Option<Value>,
+    parent: Option<Value>,
     create_group: bool,
 }
 
 fn parse_tag_requests(body: &Value, regroup: bool) -> Result<Vec<TagRequest>, ApiError> {
     let top_create = matches!(body.get("createGroup"), Some(Value::Bool(true)));
+    let top_parent = body.get("parentId").or_else(|| body.get("parent"));
     let single;
     let list: &[Value] = match body.get("tags") {
         Some(Value::Array(list)) => list,
@@ -621,11 +625,14 @@ fn parse_tag_requests(body: &Value, regroup: bool) -> Result<Vec<TagRequest>, Ap
     };
     let mut requests = Vec::with_capacity(list.len());
     for entry in list {
-        let (name, group, create) = match entry {
-            Value::String(name) => (name.as_str(), body.get("group"), top_create),
+        let (name, group, parent, create) = match entry {
+            Value::String(name) => (name.as_str(), body.get("group"), top_parent, top_create),
             Value::Object(map) => (
                 map.get("name").and_then(Value::as_str).unwrap_or(""),
                 map.get("group").or_else(|| body.get("group")),
+                map.get("parentId")
+                    .or_else(|| map.get("parent"))
+                    .or(top_parent),
                 matches!(map.get("createGroup"), Some(Value::Bool(true))) || top_create,
             ),
             _ => return Err(ApiError::bad_request("tags hold names or {name, group}")),
@@ -640,6 +647,7 @@ fn parse_tag_requests(body: &Value, regroup: bool) -> Result<Vec<TagRequest>, Ap
         requests.push(TagRequest {
             name: name.to_string(),
             group: group.filter(|value| !value.is_null()).cloned(),
+            parent: parent.filter(|value| !value.is_null()).cloned(),
             create_group: create,
         });
     }
@@ -651,13 +659,20 @@ fn parse_tag_requests(body: &Value, regroup: bool) -> Result<Vec<TagRequest>, Ap
     Ok(requests)
 }
 
+type TagMeta = (u32, Option<i64>, Option<u32>);
+type ResolvedTag = (u32, String, Option<i64>, Option<u32>);
+
 /// The tag called `name`: the exact name, else the one tag that matches without regard to case.
-fn find_tag(tx: &Transaction<'_>, name: &str) -> Result<Option<(u32, Option<i64>)>, ApiError> {
+fn find_tag(tx: &Transaction<'_>, name: &str) -> Result<Option<TagMeta>, ApiError> {
     let exact = tx
-        .prepare_cached("SELECT id, group_id FROM tags WHERE name = ?1")
+        .prepare_cached("SELECT id, group_id, parent_id FROM tags WHERE name = ?1")
         .and_then(|mut stmt| {
             stmt.query_row([name], |row| {
-                Ok((row.get::<_, u32>(0)?, row.get::<_, Option<i64>>(1)?))
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<u32>>(2)?,
+                ))
             })
             .optional()
         })
@@ -666,10 +681,12 @@ fn find_tag(tx: &Transaction<'_>, name: &str) -> Result<Option<(u32, Option<i64>
         return Ok(exact);
     }
     let mut stmt = tx
-        .prepare_cached("SELECT id, group_id FROM tags WHERE name = ?1 COLLATE NOCASE LIMIT 2")
+        .prepare_cached(
+            "SELECT id, group_id, parent_id FROM tags WHERE name = ?1 COLLATE NOCASE LIMIT 2",
+        )
         .map_err(sql_err("read tag"))?;
-    let found: Vec<(u32, Option<i64>)> = stmt
-        .query_map([name], |row| Ok((row.get(0)?, row.get(1)?)))
+    let found: Vec<TagMeta> = stmt
+        .query_map([name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .map_err(sql_err("read tag"))?
         .collect::<Result<_, _>>()
         .map_err(sql_err("read tag"))?;
@@ -679,10 +696,64 @@ fn find_tag(tx: &Transaction<'_>, name: &str) -> Result<Option<(u32, Option<i64>
     })
 }
 
+/// Resolves a tag reference (`id` integer or tag name/numeric string) to `(id, name, group_id, parent_id)`.
+fn resolve_tag_ref(
+    tx: &Transaction<'_>,
+    value: &Value,
+    label: &str,
+) -> Result<ResolvedTag, ApiError> {
+    let by_id = |id: u32| -> Result<Option<ResolvedTag>, ApiError> {
+        tx.prepare_cached("SELECT id, name, group_id, parent_id FROM tags WHERE id = ?1")
+            .and_then(|mut stmt| {
+                stmt.query_row([id], |row| {
+                    Ok((
+                        row.get::<_, u32>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<u32>>(3)?,
+                    ))
+                })
+                .optional()
+            })
+            .map_err(sql_err("read tag"))
+    };
+    match value {
+        Value::Number(num) => {
+            let id = num
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| ApiError::bad_request(format!("invalid {label}")))?;
+            by_id(id)?.ok_or_else(|| ApiError::not_found(format!("tag {id} not found")))
+        }
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request(format!("{label} must be non-empty")));
+            }
+            if let Some((id, group_id, parent_id)) = find_tag(tx, trimmed)? {
+                let name: String = tx
+                    .prepare_cached("SELECT name FROM tags WHERE id = ?1")
+                    .and_then(|mut stmt| stmt.query_row([id], |r| r.get(0)))
+                    .map_err(sql_err("read tag name"))?;
+                return Ok((id, name, group_id, parent_id));
+            }
+            if let Ok(id) = trimmed.parse::<u32>()
+                && let Some(hit) = by_id(id)?
+            {
+                return Ok(hit);
+            }
+            Err(ApiError::not_found(format!("tag {trimmed} not found")))
+        }
+        _ => Err(ApiError::bad_request(format!(
+            "{label} must be a tag id or name"
+        ))),
+    }
+}
+
 fn preload_exact_tags<'a>(
     tx: &Transaction<'_>,
     names: impl Iterator<Item = &'a str>,
-) -> Result<HashMap<String, (u32, Option<i64>)>, ApiError> {
+) -> Result<HashMap<String, TagMeta>, ApiError> {
     let list: Vec<&str> = names.collect();
     let mut map = HashMap::with_capacity(list.len());
     if list.is_empty() {
@@ -692,7 +763,7 @@ fn preload_exact_tags<'a>(
         .map_err(|e| ApiError::internal(format!("encode tag names: {e}")))?;
     let mut stmt = tx
         .prepare_cached(
-            "SELECT name, id, group_id FROM tags WHERE name IN (SELECT value FROM json_each(?1))",
+            "SELECT name, id, group_id, parent_id FROM tags WHERE name IN (SELECT value FROM json_each(?1))",
         )
         .map_err(sql_err("read tags"))?;
     let rows = stmt
@@ -701,20 +772,55 @@ fn preload_exact_tags<'a>(
                 row.get::<_, String>(0)?,
                 row.get::<_, u32>(1)?,
                 row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<u32>>(3)?,
             ))
         })
         .map_err(sql_err("read tags"))?;
     for row in rows {
-        let (name, id, group_id) = row.map_err(sql_err("read tags"))?;
-        map.insert(name, (id, group_id));
+        let (name, id, group_id, parent_id) = row.map_err(sql_err("read tags"))?;
+        map.insert(name, (id, group_id, parent_id));
     }
     Ok(map)
 }
 
-/// `POST /api/tag`: creates tags, each with its group. Body `{name, group?, createGroup?}` or
-/// `{tags: [{name, group?, createGroup?}], createGroup?}`. A tag that exists is left as it is
-/// (its group too: change that with `POST /api/tag/group`) and reported with `created: false`.
-/// An unknown group is `404` unless `createGroup` is true.
+/// `GET /api/tag/list`: returns every tag with its `id`, `name`, `group`, `groupId`, and `parentId`.
+pub async fn tag_list(State(state): State<DaemonState>) -> Response {
+    run_json(move || {
+        let db = read_db(&state)?;
+        let groups: HashMap<i64, String> = db
+            .list_tag_groups()
+            .map_err(crate::api::storage)?
+            .into_iter()
+            .map(|g| (i64::from(g.id.0), g.name))
+            .collect();
+        let tags = db.list_tags().map_err(crate::api::storage)?;
+        let out: Vec<Value> = tags
+            .into_iter()
+            .map(|tag| {
+                let group_id = tag.group_id.map(|g| i64::from(g.0));
+                let group_name = group_id
+                    .and_then(|id| groups.get(&id))
+                    .map(|n| json!(n))
+                    .unwrap_or(Value::Null);
+                json!({
+                    "id": tag.id.0,
+                    "name": tag.name,
+                    "group": group_name,
+                    "groupId": group_id,
+                    "parentId": tag.parent_id.map(|p| p.0),
+                })
+            })
+            .collect();
+        Ok(json!({ "tags": out }))
+    })
+    .await
+}
+
+/// `POST /api/tag`: creates tags, each with its group and optional `parentId`. Body
+/// `{name, group?, parentId?, createGroup?}` or
+/// `{tags: [{name, group?, parentId?, createGroup?}], createGroup?}`. A tag that exists is left as
+/// it is (its group and parent too: change them with `POST /api/tag/group` / `POST /api/tag/parent`)
+/// and reported with `created: false`. An unknown group is `404` unless `createGroup` is true.
 pub async fn tag_create(
     State(state): State<DaemonState>,
     Extension(caller): Extension<Caller>,
@@ -730,10 +836,13 @@ pub async fn tag_create(
         let mut existing = preload_exact_tags(&tx, requests.iter().map(|r| r.name.as_str()))?;
         let mut created_groups = Vec::new();
         let mut any_created = false;
+        let mut hierarchy_changed = false;
         let mut out = Vec::with_capacity(requests.len());
         for request in &requests {
-            let (id, created, group) = match existing.get(&request.name).copied() {
-                Some((id, existing_group)) => (id, false, existing_group),
+            let (id, created, group, parent_id) = match existing.get(&request.name).copied() {
+                Some((id, existing_group, existing_parent)) => {
+                    (id, false, existing_group, existing_parent)
+                }
                 None => {
                     let group = request
                         .group
@@ -742,23 +851,38 @@ pub async fn tag_create(
                             groups.resolve(&tx, key, request.create_group, &mut created_groups)
                         })
                         .transpose()?;
-                    tx.prepare_cached("INSERT INTO tags (name, group_id) VALUES (?1, ?2)")
-                        .and_then(|mut stmt| stmt.execute(rusqlite::params![request.name, group]))
-                        .map_err(sql_err("insert tag"))?;
+                    let parent_id = request
+                        .parent
+                        .as_ref()
+                        .map(|key| resolve_tag_ref(&tx, key, "parentId").map(|(pid, _, _, _)| pid))
+                        .transpose()?;
+                    tx.prepare_cached(
+                        "INSERT INTO tags (name, group_id, parent_id) VALUES (?1, ?2, ?3)",
+                    )
+                    .and_then(|mut stmt| {
+                        stmt.execute(rusqlite::params![request.name, group, parent_id])
+                    })
+                    .map_err(sql_err("insert tag"))?;
                     any_created = true;
+                    if parent_id.is_some() {
+                        hierarchy_changed = true;
+                    }
                     let id = u32::try_from(tx.last_insert_rowid())
                         .map_err(|_| ApiError::internal("tag id out of range"))?;
-                    existing.insert(request.name.clone(), (id, group));
-                    (id, true, group)
+                    existing.insert(request.name.clone(), (id, group, parent_id));
+                    (id, true, group, parent_id)
                 }
             };
             out.push(json!({
                 "id": id, "name": request.name, "created": created,
                 "group": groups.name(group), "groupId": group,
+                "parentId": parent_id,
             }));
         }
         tx.commit().map_err(sql_err("commit tag create"))?;
-        if any_created || !created_groups.is_empty() {
+        if hierarchy_changed {
+            state.index_rebuild_tag_hierarchy(&db);
+        } else if any_created || !created_groups.is_empty() {
             state.bump_epoch();
         }
         drop(db);
@@ -786,7 +910,7 @@ pub async fn tag_set_group(
         let mut created_groups = Vec::new();
         let mut out = Vec::with_capacity(requests.len());
         for request in &requests {
-            let (id, _) = match existing.get(&request.name).copied() {
+            let (id, _, parent_id) = match existing.get(&request.name).copied() {
                 Some(hit) => hit,
                 None => find_tag(&tx, &request.name)?.ok_or_else(|| {
                     ApiError::not_found(format!("tag {} not found", request.name))
@@ -803,12 +927,89 @@ pub async fn tag_set_group(
             out.push(json!({
                 "id": id, "name": request.name,
                 "group": groups.name(group), "groupId": group,
+                "parentId": parent_id,
             }));
         }
         tx.commit().map_err(sql_err("commit tag group"))?;
         state.bump_epoch();
         drop(db);
         Ok(json!({"tags": out, "createdGroups": created_groups}))
+    })
+    .await
+}
+
+/// `POST /api/tag/parent`: reparents one or more tags (`parentId: null` moves to root).
+/// Body `{id | name, parentId}` or `{tags: [{id | name, parentId}]}`. Rejects self-parenting and
+/// cycles with `400 Bad Request` and missing tags/parents with `404 Not Found`.
+pub async fn tag_set_parent(
+    State(state): State<DaemonState>,
+    Extension(caller): Extension<Caller>,
+    Json(body): Json<Value>,
+) -> Response {
+    run_json(move || {
+        caller.require_trusted(FORBID_TAG_WRITE)?;
+        require_writable(&state)?;
+        let single;
+        let entries: &[Value] = match body.get("tags") {
+            Some(Value::Array(list)) => list,
+            Some(Value::Null) | None => {
+                single = [body.clone()];
+                &single
+            }
+            Some(_) => return Err(ApiError::bad_request("tags must be an array")),
+        };
+        if entries.is_empty() || entries.len() > MAX_BATCH_ITEMS {
+            return Err(ApiError::bad_request(format!(
+                "A call carries 1 to {MAX_BATCH_ITEMS} tags"
+            )));
+        }
+        let db = lock_db_writable(&state)?;
+        let tx = begin_write(&db)?;
+        let groups = GroupCache::load(&tx)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Value::Object(map) = entry else {
+                return Err(ApiError::bad_request(
+                    "tags entries must be objects with id or name and parentId",
+                ));
+            };
+            let target_val = map
+                .get("id")
+                .or_else(|| map.get("name"))
+                .ok_or_else(|| ApiError::bad_request("Specify id or name"))?;
+            let (id, name, group_id, _) = resolve_tag_ref(&tx, target_val, "tag")?;
+            let raw_parent = map
+                .get("parentId")
+                .or_else(|| map.get("parent"))
+                .or_else(|| body.get("parentId"))
+                .or_else(|| body.get("parent"))
+                .ok_or_else(|| {
+                    ApiError::bad_request("Specify parentId, or null to move to root")
+                })?;
+            let new_parent = if raw_parent.is_null() {
+                None
+            } else {
+                Some(resolve_tag_ref(&tx, raw_parent, "parentId")?.0)
+            };
+            phoenix_db::manage::reparent_tag(&tx, TagId(id), new_parent.map(TagId)).map_err(
+                |err| match err {
+                    phoenix_core::PhoenixError::InvalidInput(msg) => ApiError::bad_request(msg),
+                    phoenix_core::PhoenixError::NotFound(msg) => ApiError::not_found(msg),
+                    other => crate::api::storage(other),
+                },
+            )?;
+            out.push(json!({
+                "id": id,
+                "name": name,
+                "group": groups.name(group_id),
+                "groupId": group_id,
+                "parentId": new_parent,
+            }));
+        }
+        tx.commit().map_err(sql_err("commit tag reparent"))?;
+        state.index_rebuild_tag_hierarchy(&db);
+        drop(db);
+        Ok(json!({ "tags": out }))
     })
     .await
 }
@@ -839,7 +1040,7 @@ pub async fn tag_delete(
                 None => find_tag(&tx, name)?,
             };
             match hit {
-                Some((id, _)) => resolved.push((id, name.clone())),
+                Some((id, _, _)) => resolved.push((id, name.clone())),
                 None => missing.push(name.clone()),
             }
         }
@@ -914,6 +1115,32 @@ pub async fn tag_delete(
             changed.extend(items.into_iter().map(ItemId));
         }
         if !unique_ids.is_empty() {
+            // Promote direct children of each deleted tag to the nearest surviving ancestor so
+            // deleting a parent (or a chain of parents) never orphans any surviving subtree.
+            let deleting: std::collections::HashSet<u32> = unique_ids.iter().copied().collect();
+            for &id in &unique_ids {
+                let mut cursor: Option<u32> = tx
+                    .prepare_cached("SELECT parent_id FROM tags WHERE id = ?1")
+                    .and_then(|mut s| s.query_row([id], |r| r.get(0)))
+                    .unwrap_or(None);
+                let mut seen = std::collections::HashSet::from([id]);
+                while let Some(p) = cursor {
+                    if !deleting.contains(&p) {
+                        break;
+                    }
+                    if !seen.insert(p) {
+                        cursor = None;
+                        break;
+                    }
+                    cursor = tx
+                        .prepare_cached("SELECT parent_id FROM tags WHERE id = ?1")
+                        .and_then(|mut s| s.query_row([p], |r| r.get(0)))
+                        .unwrap_or(None);
+                }
+                tx.prepare_cached("UPDATE tags SET parent_id = ?1 WHERE parent_id = ?2")
+                    .and_then(|mut s| s.execute(rusqlite::params![cursor, id]))
+                    .map_err(sql_err("promote child tags"))?;
+            }
             let all_json = serde_json::to_string(&unique_ids)
                 .map_err(|e| ApiError::internal(format!("encode deleted tag ids: {e}")))?;
             tx.prepare_cached("DELETE FROM tags WHERE id IN (SELECT value FROM json_each(?1))")

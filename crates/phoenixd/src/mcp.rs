@@ -1406,6 +1406,8 @@ fn parsed_query_json(parsed: &ParsedQuery) -> Value {
     json!({
         "include_tags": parsed.include_tags,
         "exclude_tags": parsed.exclude_tags,
+        "exact_include_tags": parsed.exact_include_tags,
+        "exact_exclude_tags": parsed.exact_exclude_tags,
         "extensions": parsed.extensions,
         "kinds": parsed.kinds.iter().map(|kind| kind.as_str()).collect::<Vec<_>>(),
         "min_rating": parsed.min_rating,

@@ -158,6 +158,7 @@ fn seed_item(
                 id: TagId(0),
                 name: (*tag_name).to_string(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("upsert tag");
         assignments.push(TagAssignment {
@@ -763,6 +764,7 @@ async fn eagle_item_update_preserves_existing_tag_group_id() {
             id: TagId(0),
             name: "cinematic".to_string(),
             group_id: Some(gid),
+            parent_id: None,
         })
         .expect("grouped tag");
     }
@@ -6463,6 +6465,127 @@ async fn tag_management_is_for_the_local_token_only() {
 }
 
 #[tokio::test]
+async fn tag_hierarchy_create_reparent_cycle_check_and_batch_delete_keep_index_in_sync() {
+    let (addr, _state) = tagger_daemon().await;
+
+    // 1. Create a 4-level hierarchy: root -> mid -> child -> grandchild.
+    let (status, body) = post_as(
+        addr,
+        "/api/tag",
+        LOCAL,
+        json!({
+            "tags": [
+                { "name": "root" },
+                { "name": "mid", "parentId": "root" },
+                { "name": "child", "parentId": "mid" },
+                { "name": "grandchild", "parentId": "child" },
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let root_id = body["data"]["tags"][0]["id"].as_u64().unwrap() as u32;
+    let mid_id = body["data"]["tags"][1]["id"].as_u64().unwrap() as u32;
+    let child_id = body["data"]["tags"][2]["id"].as_u64().unwrap() as u32;
+    let grand_id = body["data"]["tags"][3]["id"].as_u64().unwrap() as u32;
+    assert_eq!(body["data"]["tags"][0]["parentId"], Value::Null);
+    assert_eq!(body["data"]["tags"][1]["parentId"], json!(root_id));
+    assert_eq!(body["data"]["tags"][2]["parentId"], json!(mid_id));
+    assert_eq!(body["data"]["tags"][3]["parentId"], json!(child_id));
+
+    // GET /api/tag/list exposes parentId.
+    let (status, list_body) = get_authed_json(addr, "/api/tag/list", LOCAL).await;
+    assert_eq!(status, StatusCode::OK, "{list_body}");
+    let tags_arr = list_body["data"]["tags"].as_array().unwrap();
+    let grand_entry = tags_arr
+        .iter()
+        .find(|t| t["name"] == "grandchild")
+        .expect("grandchild in /api/tag/list");
+    assert_eq!(grand_entry["parentId"], json!(child_id));
+
+    // Tag item 1 with grandchild.
+    let (status, body) = post_as(
+        addr,
+        "/api/item/tags",
+        LOCAL,
+        json!({"ids": [1], "addTags": ["grandchild"], "source": "ai:test-v1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Recursive query for root must find item 1.
+    let query_hits = |dsl: &'static str| async move {
+        let (status, body) =
+            get_authed_json(addr, &format!("/api/item/list?dsl={dsl}"), LOCAL).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["data"].as_array().unwrap().len()
+    };
+    assert_eq!(query_hits("tag:root").await, 1);
+    assert_eq!(query_hits("exact_tag:root").await, 0);
+
+    // 2. Cycle rejection via POST /api/tag/parent (self-parent and descendant-parent).
+    let (status, _) = post_as(
+        addr,
+        "/api/tag/parent",
+        LOCAL,
+        json!({"id": root_id, "parentId": root_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post_as(
+        addr,
+        "/api/tag/parent",
+        LOCAL,
+        json!({"id": root_id, "parentId": grand_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. Batch-delete both intermediate parents (mid + child) in one request:
+    // surviving grandchild must promote directly to root, and phoenix-index must stay in sync.
+    let (status, body) = post_as(
+        addr,
+        "/api/tag/delete",
+        LOCAL,
+        json!({"names": ["mid", "child"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, list_body) = get_authed_json(addr, "/api/tag/list", LOCAL).await;
+    assert_eq!(status, StatusCode::OK, "{list_body}");
+    let grand_after = list_body["data"]["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "grandchild")
+        .expect("grandchild survives");
+    assert_eq!(
+        grand_after["parentId"],
+        json!(root_id),
+        "grandchild must promote to nearest surviving ancestor (root)"
+    );
+    // phoenix-index recursive tag bitmaps must still match item 1 under tag:root.
+    assert_eq!(query_hits("tag:root").await, 1);
+
+    // 4. Promote grandchild to root level via POST /api/tag/parent with parentId: null.
+    let (status, body) = post_as(
+        addr,
+        "/api/tag/parent",
+        LOCAL,
+        json!({"id": grand_id, "parentId": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["tags"][0]["parentId"], Value::Null);
+    assert_eq!(
+        query_hits("tag:root").await,
+        0,
+        "after promoting grandchild to root, tag:root must no longer match item 1"
+    );
+    assert_eq!(query_hits("tag:grandchild").await, 1);
+}
+
+#[tokio::test]
 async fn library_info_advertises_the_tag_write_path() {
     let (addr, _state) = tagger_daemon().await;
     let response = reqwest::Client::new()
@@ -9886,6 +10009,92 @@ async fn item_infos_batches_dedups_enforces_cap_auth_and_locked_folder_isolation
             .unwrap();
         assert_eq!(reply["data"]["existing"], expected);
     }
+}
+
+#[tokio::test]
+async fn hierarchical_tags_expand_in_dsl_and_tags_param_and_exact_mode_limits_to_direct() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let state = DaemonState::open(&dir.path().join("library.db")).expect("open state");
+    seed_item(
+        &state,
+        1,
+        "HTAG000000001",
+        "direct_light",
+        "png",
+        &["lighting"],
+        &[],
+    );
+    seed_item(&state, 2, "HTAG000000002", "rim_shot", "png", &["rim"], &[]);
+    seed_item(
+        &state,
+        3,
+        "HTAG000000003",
+        "plain_shot",
+        "png",
+        &["other"],
+        &[],
+    );
+    {
+        let db = state.lock_db().expect("lock db");
+        let lighting = db
+            .list_tags()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.name == "lighting")
+            .unwrap();
+        let studio =
+            phoenix_db::manage::create_tag(db.conn(), "studio", None, Some(lighting.id)).unwrap();
+        let rim = db
+            .list_tags()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.name == "rim")
+            .unwrap();
+        phoenix_db::manage::reparent_tag(db.conn(), rim.id, Some(studio.id)).unwrap();
+    }
+    let addr = spawn_daemon_with(state.clone()).await;
+
+    let query_ids = |query: String| async move {
+        let (status, body) = get_json(addr, &format!("/api/item/list?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        let mut ids: Vec<String> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    assert_eq!(
+        query_ids("dsl=tag%3Alighting".into()).await,
+        vec!["HTAG000000001", "HTAG000000002"]
+    );
+    assert_eq!(
+        query_ids("dsl=%23studio".into()).await,
+        vec!["HTAG000000002"]
+    );
+    assert_eq!(
+        query_ids("dsl=exact_tag%3Alighting".into()).await,
+        vec!["HTAG000000001"]
+    );
+    assert_eq!(
+        query_ids("dsl=-tag%3Alighting".into()).await,
+        vec!["HTAG000000003"]
+    );
+    assert_eq!(
+        query_ids("dsl=-exact_tag%3Alighting".into()).await,
+        vec!["HTAG000000002", "HTAG000000003"]
+    );
+    assert_eq!(
+        query_ids("tags=lighting".into()).await,
+        vec!["HTAG000000001", "HTAG000000002"]
+    );
+    assert_eq!(
+        query_ids("tags=lighting&exactTags=true".into()).await,
+        vec!["HTAG000000001"]
+    );
 }
 
 #[path = "library_api_tests.rs"]

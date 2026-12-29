@@ -54,6 +54,11 @@ pub struct TagSnapshot {
     pub id: TagId,
     pub name: String,
     pub group_id: Option<i64>,
+    #[serde(default)]
+    pub parent_id: Option<TagId>,
+    /// Direct child tags that were promoted when this tag was deleted or merged.
+    #[serde(default)]
+    pub promoted_children: Vec<TagId>,
     pub assignments: Vec<TagAssignmentRow>,
 }
 
@@ -167,18 +172,21 @@ pub(super) fn snapshot_tag(
     conn: &rusqlite::Connection,
     tag: TagId,
 ) -> phoenix_core::Result<Option<TagSnapshot>> {
-    let (name, group_id): (String, Option<i64>) = conn
+    let (name, group_id, parent_id): (String, Option<i64>, Option<u32>) = conn
         .query_row(
-            "SELECT name, group_id FROM tags WHERE id = ?1",
+            "SELECT name, group_id, parent_id FROM tags WHERE id = ?1",
             [tag.0],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(|_| storage_err("tag does not exist"))?;
+    let promoted_children = phoenix_db::manage::direct_child_tag_ids(conn, tag)?;
     Ok(
         tag_rows(conn, tag, SNAPSHOT_CAP)?.map(|assignments| TagSnapshot {
             id: tag,
             name,
             group_id,
+            parent_id: parent_id.map(TagId),
+            promoted_children,
             assignments,
         }),
     )
@@ -259,11 +267,19 @@ fn insert_tag(tx: &rusqlite::Transaction<'_>, snap: &TagSnapshot) -> phoenix_cor
         tx.query_row("SELECT 1 FROM tag_groups WHERE id = ?1", [g], |_| Ok(()))
             .is_ok()
     });
+    let parent = snap.parent_id.filter(|p| {
+        tx.query_row("SELECT 1 FROM tags WHERE id = ?1", [p.0], |_| Ok(()))
+            .is_ok()
+    });
     tx.execute(
-        "INSERT INTO tags (id, name, group_id) VALUES (?1, ?2, ?3)",
-        params![snap.id.0, snap.name, group],
+        "INSERT INTO tags (id, name, group_id, parent_id) VALUES (?1, ?2, ?3, ?4)",
+        params![snap.id.0, snap.name, group, parent.map(|p| p.0)],
     )
     .map_err(storage_err)?;
+    for &child in &snap.promoted_children {
+        // Re-attach surviving direct children cleanly (skipping missing or cyclic targets).
+        let _ = phoenix_db::manage::reparent_tag(tx, child, Some(snap.id));
+    }
     put_assignments(tx, snap.id, &snap.assignments)
 }
 
@@ -665,6 +681,10 @@ fn edit_refs(edit: &Edit, out: &mut Refs) {
                 .extend(children.iter().map(|(child, _, _)| *child));
         }
         Edit::RenameTag(id, _) | Edit::DeleteTag(id) => out.tags.push(*id),
+        Edit::ReparentTag { id, parent } => {
+            out.tags.push(*id);
+            out.tags.extend(*parent);
+        }
         Edit::MergeTag { from, into } => out.tags.extend([*from, *into]),
         Edit::RestoreTag(snap) => out.items.extend(snap.assignments.iter().map(|a| a.item)),
         Edit::UnmergeTag { unmerge, into } => {
@@ -945,6 +965,17 @@ fn edit_conflict(conn: &rusqlite::Connection, edit: &Edit) -> Option<String> {
             )
             .is_ok()
             .then(|| format!("another tag is named “{}” now", name.trim()))
+        }),
+        Edit::ReparentTag { id, parent } => tag_conflict(conn, *id).or_else(|| {
+            let parent = (*parent)?;
+            if let Some(reason) = tag_conflict(conn, parent) {
+                return Some(reason);
+            }
+            let descendants =
+                phoenix_db::tags::list_descendant_tag_ids_in_conn(conn, *id).unwrap_or_default();
+            descendants
+                .contains(&parent)
+                .then(|| "the target tag is now inside the moved tag".to_string())
         }),
         Edit::DeleteTag(id) => tag_conflict(conn, *id),
         Edit::MergeTag { from, into } => {

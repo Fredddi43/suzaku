@@ -1,7 +1,7 @@
 import { Platform } from "nitro-ui-core";
 import { tr, useLocale, useT, type TranslationKey } from "../../i18n/index.ts";
 import { filterRanking, localSimilarity } from "../similarity.ts";
-import { activeRefine, fields as refineFields, smartFolder, type FieldName } from "../refine.ts";
+import { activeRefine, fields as refineFields, hasServerOnlyGpsOperator, smartFolder, type FieldName } from "../refine.ts";
 // Search across the offline index (instant) and the paired desktop (debounced): one dominant
 // search field + single Refine entry, clean 44pt results toolbar, and structured empty discovery.
 
@@ -891,7 +891,9 @@ function SearchBody({ contextFolderId, contextFolderName, folderOnly, onToggleFo
             failed
               ? "searchui.could_not_load_results"
               : needsDesktop
-                ? "searchui.connect_to_search_location"
+                ? hasServerOnlyGpsOperator(text)
+                  ? "searchui.connect_to_search_location"
+                  : "library.open_on_desktop"
                 : noSource
                   ? "searchui.reconnect_to_compare"
                   : "searchui.no_matches",

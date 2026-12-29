@@ -246,6 +246,7 @@ const LIBRARY_STATS_SQL: &str = "SELECT
     WHERE trashed_at_ms IS NULL";
 
 const INDEX_FOLDERS_SQL: &str = "SELECT id, parent_id FROM folders";
+const INDEX_TAGS_SQL: &str = "SELECT id, parent_id FROM tags";
 
 const INDEX_ITEMS_SQL: &str = "SELECT id, name, ext, kind, size_bytes, width, height,
         created_at_ms, modified_at_ms, rating, content_rating,
@@ -1176,6 +1177,11 @@ impl DaemonState {
         modified: &[(ItemId, i64)],
         dropped: &[TagId],
     ) {
+        let tag_links = if !dropped.is_empty() && self.is_index_hydrated() {
+            read_tag_links(db)
+        } else {
+            None
+        };
         let mut index = self.write_index();
         let epoch = self.bump_epoch();
         if self.is_index_hydrated() {
@@ -1186,7 +1192,28 @@ impl DaemonState {
                     .chain(add.iter().map(move |&tag| (*id, tag, Some(suggested))))
             });
             index.set_tag_states(states, dropped);
+            if let Some(links) = tag_links.as_deref() {
+                index.rebuild_recursive_tag_links(links);
+            }
             index.update_modified(modified);
+        }
+        index.epoch = epoch;
+        drop(index);
+        self.note_non_folder_write(db, None);
+    }
+
+    /// Rebuilds the in-memory recursive tag bitmaps after a tag hierarchy write (`POST /api/tag`
+    /// with `parentId`, `POST /api/tag/parent`, etc.). The caller holds the database mutex.
+    pub(crate) fn index_rebuild_tag_hierarchy(&self, db: &PhoenixDb) {
+        let tag_links = if self.is_index_hydrated() {
+            read_tag_links(db)
+        } else {
+            None
+        };
+        let mut index = self.write_index();
+        let epoch = self.bump_epoch();
+        if let Some(links) = tag_links.as_deref() {
+            index.rebuild_recursive_tag_links(links);
         }
         index.epoch = epoch;
         drop(index);
@@ -1212,7 +1239,7 @@ impl DaemonState {
         if !self.readers.is_empty() {
             for attempt in 0..MAX_LOCK_FREE_ATTEMPTS {
                 let base_epoch = self.current_epoch();
-                let (builder, folder_links) = {
+                let (builder, folder_links, tag_links) = {
                     let db = self.read_db()?;
                     let hook = on_lock_free_scan.map(|cb| move || cb(attempt));
                     scan_library_for_index_with_hook(&db, hook.as_ref().map(|h| h as &dyn Fn()))?
@@ -1221,7 +1248,7 @@ impl DaemonState {
                     continue;
                 }
                 let loaded = builder.item_count();
-                let mut built = builder.finish(&folder_links);
+                let mut built = builder.finish_with_tags(&folder_links, &tag_links);
 
                 let published = {
                     let _db = self.lock_db()?;
@@ -1254,9 +1281,9 @@ impl DaemonState {
         // writer across scan, sort, and publish so hydration is guaranteed to converge in one pass.
         let (loaded, epoch, retired) = {
             let db = self.lock_db()?;
-            let (builder, folder_links) = scan_library_for_index(&db)?;
+            let (builder, folder_links, tag_links) = scan_library_for_index(&db)?;
             let loaded = builder.item_count();
-            let mut built = builder.finish(&folder_links);
+            let mut built = builder.finish_with_tags(&folder_links, &tag_links);
             let mut index = self.write_index();
             let epoch = self.bump_epoch();
             built.epoch = epoch;
@@ -2695,18 +2722,35 @@ fn to_u8(value: i64, field: &str) -> Result<u8> {
 }
 
 type FolderLinks = Vec<(FolderId, Option<FolderId>)>;
+type TagLinks = Vec<(TagId, Option<TagId>)>;
 
-/// Streams the five tables consumed by [`LibraryIndex`] inside one read-only WAL transaction,
+/// Reads `(id, parent_id)` for every tag row so `phoenix-index` can rebuild `by_tag_recursive`.
+fn read_tag_links(db: &PhoenixDb) -> Option<TagLinks> {
+    let mut stmt = db
+        .conn()
+        .prepare_cached("SELECT id, parent_id FROM tags")
+        .ok()?;
+    let rows = stmt
+        .query_map([], |row| {
+            let id = TagId(row.get::<_, u32>(0)?);
+            let parent = row.get::<_, Option<u32>>(1)?.map(TagId);
+            Ok((id, parent))
+        })
+        .ok()?;
+    rows.collect::<rusqlite::Result<TagLinks>>().ok()
+}
+
+/// Streams the tables consumed by [`LibraryIndex`] inside one read-only WAL transaction,
 /// projecting only indexed columns directly into [`LibraryIndexBuilder`] without materializing
 /// `Vec<Item>` or intermediate per-item relation maps.
-fn scan_library_for_index(db: &PhoenixDb) -> Result<(LibraryIndexBuilder, FolderLinks)> {
+fn scan_library_for_index(db: &PhoenixDb) -> Result<(LibraryIndexBuilder, FolderLinks, TagLinks)> {
     scan_library_for_index_with_hook(db, None)
 }
 
 fn scan_library_for_index_with_hook(
     db: &PhoenixDb,
     after_snapshot_pinned: Option<&dyn Fn()>,
-) -> Result<(LibraryIndexBuilder, FolderLinks)> {
+) -> Result<(LibraryIndexBuilder, FolderLinks, TagLinks)> {
     let conn = db.conn();
     let _tx = if conn.is_autocommit() {
         Some(
@@ -2743,6 +2787,34 @@ fn scan_library_for_index_with_hook(
                 None => None,
             };
             folder_links.push((id, parent_id));
+        }
+    }
+
+    let mut tag_links = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare_cached(INDEX_TAGS_SQL)
+            .map_err(|e| PhoenixError::Storage(format!("prepare index tag scan: {e}")))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| PhoenixError::Storage(format!("query index tags: {e}")))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| PhoenixError::Storage(format!("read index tag row: {e}")))?
+        {
+            let id = TagId(to_u32(
+                row.get::<_, i64>(0)
+                    .map_err(|e| PhoenixError::Storage(format!("read index tag id: {e}")))?,
+                "tag id",
+            )?);
+            let parent_id = match row
+                .get::<_, Option<i64>>(1)
+                .map_err(|e| PhoenixError::Storage(format!("read index tag parent: {e}")))?
+            {
+                Some(parent) => Some(TagId(to_u32(parent, "tag parent id")?)),
+                None => None,
+            };
+            tag_links.push((id, parent_id));
         }
     }
 
@@ -2970,7 +3042,7 @@ fn scan_library_for_index_with_hook(
         }
     }
 
-    Ok((builder, folder_links))
+    Ok((builder, folder_links, tag_links))
 }
 
 /// Rewrites the flattened Eagle folder tree onto the rows already in SQLite, reusing ids by
@@ -3047,6 +3119,7 @@ impl TagBook {
                     id,
                     name: name.to_string(),
                     group_id,
+                    parent_id: None,
                 })?;
                 self.groups.insert(name.to_string(), group_id);
             }
@@ -3056,6 +3129,7 @@ impl TagBook {
             id: TagId(0),
             name: name.to_string(),
             group_id,
+            parent_id: None,
         })?;
         self.ids.insert(name.to_string(), id);
         self.groups.insert(name.to_string(), group_id);
@@ -3558,8 +3632,8 @@ mod tests {
         assert_eq!(tag_hits(&state, 1), before);
         assert_eq!(state.current_epoch(), expected_epoch);
         let db = state.lock_db().unwrap();
-        let (builder, links) = scan_library_for_index(&db).unwrap();
-        let rebuilt = builder.finish(&links);
+        let (builder, links, tag_links) = scan_library_for_index(&db).unwrap();
+        let rebuilt = builder.finish_with_tags(&links, &tag_links);
         let patched = state.read_index();
         assert_eq!(patched.epoch, expected_epoch);
         assert!(patched.bitmaps.by_suggested_tag[&TagId(1)].contains(2));
@@ -4542,6 +4616,7 @@ mod tests {
                 id: TagId(0),
                 name: "cat".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("tag");
         }
@@ -4863,12 +4938,14 @@ mod tests {
                 id: TagId(0),
                 name: "one".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("tag 1");
             db.upsert_tag(&Tag {
                 id: TagId(0),
                 name: "two".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("tag 2");
             db.upsert_items_batch(&items).expect("items");

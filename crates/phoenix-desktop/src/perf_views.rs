@@ -408,6 +408,8 @@ fn views(
                     extensions: Vec::new(),
                     tags: vec!["tag5".into()],
                     excluded_tags: Vec::new(),
+                    exact_tags: Vec::new(),
+                    exact_excluded_tags: Vec::new(),
                     tags_any: false,
                     tag_untagged: false,
                     oklab_bins: Vec::new(),

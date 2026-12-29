@@ -3947,6 +3947,9 @@ fn on_setup(state: &mut DesktopState, waker: Waker) {
     state.scrub.set_waker(waker.clone());
     state.waker = Some(waker.clone());
     state.wire_catalog_recheck();
+    if state.live_library.is_some() {
+        state.refresh_tag_recursive_counts();
+    }
     // The sibling `phoenixd` tray server starts only once the library is open and migrated
     // (`drain_library_open`; right here when there is no library to wait for), so the two
     // processes never queue behind each other's first-launch schema migration.
