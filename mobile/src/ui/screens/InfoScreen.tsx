@@ -84,7 +84,7 @@ function Section({ title, add, adding, children }: {
   );
 }
 
-function TagChip({ label, tint, tone, onTap, onRemove }: { readonly label: string; readonly tint?: string; readonly tone: "neutral" | "suggest"; readonly onTap: () => void; readonly onRemove?: () => void }) {
+function TagChip({ label, tint, icon, tone, onTap, onRemove }: { readonly label: string; readonly tint?: string; readonly icon?: Parameters<typeof SvgIcon>[0]["name"]; readonly tone: "neutral" | "suggest"; readonly onTap: () => void; readonly onRemove?: () => void }) {
   const t = useT();
   const { palette } = useTheme();
   const fg = tone === "suggest" ? palette.accent : palette.text;
@@ -96,7 +96,8 @@ function TagChip({ label, tint, tone, onTap, onRemove }: { readonly label: strin
       }}
     >
       <View layout={{position:"absolute",left:0,right:0,top:6,bottom:6}} style={{cornerRadius:12,background:tint && /^#[a-f0-9]{6}$/i.test(tint)? "rgba("+[1,3,5].map(i=>parseInt(tint.slice(i,i+2),16)).join(",")+",0.21)":css(palette.ctl)}}/>
-      <Tap onTap={onTap} layout={{ flexShrink:1,height: 44, paddingLeft: 11, paddingRight: onRemove === undefined ? 11 : 2, justifyContent: "center" }}>
+      <Tap onTap={onTap} layout={{ flexShrink:1,height: 44, paddingLeft: 11, paddingRight: onRemove === undefined ? 11 : 2, flexDirection: "row", alignItems: "center", gap: 6 }}>
+        {icon === undefined ? null : <SvgIcon name={icon} color={palette.text2} size={14} />}
         <Label role="meta" weight={tone === "suggest" ? 600 : 500} oneLine color={fg}>
           {label}
         </Label>
@@ -644,14 +645,36 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
                 </Tap>
               </View>
             ) : (
-              <View key="summary" layout={{ flexDirection: "row", alignItems: "center", gap: 12, paddingBottom: 16 }}>
-                <View layout={{ width: 60, height: 60, overflow: "hidden" }} style={{ cornerRadius: 10, cornerCurve: "continuous" }}>
-                  <Thumb item={item} cornerRadius={10} height={60} badges={false} />
+              <View key="summary" layout={{ paddingBottom: 12 }}>
+                <View layout={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+                  <View layout={{ width: 60, height: 60, overflow: "hidden" }} style={{ cornerRadius: 10, cornerCurve: "continuous" }}>
+                    <Thumb item={item} cornerRadius={10} height={60} badges={false} />
+                  </View>
+                  <View layout={{ flex: 1, minWidth: 0 }}>
+                    <Label role="title" weight={600} lines={2} color={palette.text}>{item.name}</Label>
+                    <Label role="meta" lines={2} color={palette.text2} marginTop={4}>{metadata}</Label>
+                  </View>
                 </View>
-                <View layout={{ flex: 1 }}>
-                  <Label role="title" weight={600} lines={2} color={palette.text}>{item.name}</Label>
-                  <Label role="meta" lines={2} color={palette.text2} marginTop={4}>{metadata}</Label>
-                </View>
+                {itemFolders.length > 0 ? (
+                  <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
+                    {itemFolders.map((entry) => (
+                      <Tap
+                        key={entry.id}
+                        label={`${t("viewerui.jump_to_folder")}: ${entry.name}`}
+                        haptic="selection"
+                        onTap={() => jump.folder(entry.id, entry.name)}
+                        layout={{ minHeight: 36, maxWidth: "100%", paddingHorizontal: 11, flexDirection: "row", alignItems: "center", gap: 6 }}
+                        style={{ cornerRadius: 12, background: css(palette.ctl) }}
+                      >
+                        <SvgIcon name="folder" color={palette.accent} size={14} />
+                        <View layout={{ flexShrink: 1, minWidth: 0 }}>
+                          <Label role="meta" weight={600} oneLine color={palette.text}>{entry.name}</Label>
+                        </View>
+                        <SvgIcon name="chevron-right" color={palette.text3} size={12} />
+                      </Tap>
+                    ))}
+                  </View>
+                ) : null}
               </View>
             )}
             {!hideSummary ? <>
@@ -690,22 +713,8 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
             {hideTags ? null : (
               <View key="tags">
                 <Section title={`${t("inspector.tags")} · ${tags.length}`} add={toggleAddingTag} adding={addingTag}>
-                  <View layout={{ flexDirection: "row", flexWrap: "wrap" }}>
-                    {[...remaining].map((tag) => <TagChip key={tag} tone="neutral" label={tag} onTap={() => jump.tag(tag)} onRemove={() => removeTag(tag)} />)}
-                  </View>
-                  {groups.map(group => (
-                    <View key={group.name} layout={{ flexDirection:"row", alignItems:"flex-start" }}>
-                      <View layout={{ flexDirection: "row", alignItems: "center", width:104, minHeight:44 }}>
-                        <View layout={{ width: 10, height: 10, marginRight: 7 }} style={{ cornerRadius: 5, background: group.color }} />
-                        <Label role="meta" weight={600} color={palette.text2}>{group.name}</Label>
-                      </View>
-                      <View layout={{ flex:1,flexDirection: "row", flexWrap: "wrap" }}>
-                        {group.tags.map(tag => <TagChip tint={group.color} key={tag} tone="neutral" label={tag} onTap={() => jump.tag(tag)} onRemove={() => removeTag(tag)} />)}
-                      </View>
-                    </View>
-                  ))}
                   {addingTag ? (
-                    <View layout={{ marginTop: 6 }}>
+                    <View layout={{ marginBottom: 10 }}>
                       <View layout={{ flexDirection: "row", alignItems: "center" }}>
                         <View layout={{ flex: 1, marginRight: 8 }}>
                           <Field inset value={tagDraft} onChange={setTagDraft} onSubmit={() => addTag()} placeholder={t("info.tag_name_placeholder")} minHeight={44} />
@@ -730,6 +739,22 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
                       ) : null}
                     </View>
                   ) : null}
+                  <View layout={{ flexDirection: "row", flexWrap: "wrap" }}>
+                    {[...remaining].map((tag) => <TagChip key={tag} tone="neutral" label={tag} onTap={() => jump.tag(tag)} onRemove={() => removeTag(tag)} />)}
+                  </View>
+                  {groups.map(group => (
+                    <View key={group.name} layout={{ flexDirection: "row", alignItems: "flex-start", gap: 10, marginTop: 2 }}>
+                      <View layout={{ flexDirection: "row", alignItems: "center", width: 112, flexShrink: 0, minHeight: 44, paddingVertical: 6 }}>
+                        <View layout={{ width: 10, height: 10, marginRight: 7, flexShrink: 0 }} style={{ cornerRadius: 5, background: group.color }} />
+                        <View layout={{ flex: 1, minWidth: 0 }}>
+                          <Label role="meta" weight={600} lines={2} color={palette.text2}>{group.name}</Label>
+                        </View>
+                      </View>
+                      <View layout={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap" }}>
+                        {group.tags.map(tag => <TagChip tint={group.color} key={tag} tone="neutral" label={tag} onTap={() => jump.tag(tag)} onRemove={() => removeTag(tag)} />)}
+                      </View>
+                    </View>
+                  ))}
                 </Section>
               </View>
             )}
@@ -774,6 +799,47 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
                 })() : null}
               </Section>
               <Section title={`${t("inspector.comments")} · ${comments.length}`} add={() => setAddingComment((v) => !v)} adding={addingComment}>
+                {addingComment ? (
+                  <View layout={{ marginBottom: 10, gap: 8 }}>
+                    <Field inset value={commentDraft} onChange={setCommentDraft} placeholder={t("info.write_comment_placeholder")} multiline minHeight={60} />
+                    {item.durationMs || item.kind === "video" ? (
+                      <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                        <View layout={{ flex: 1 }}>
+                          <Field inset value={commentTimeDraft} onChange={setCommentTimeDraft} placeholder={t("info.timestamp_placeholder")} minHeight={40} />
+                        </View>
+                        {activeVideo ? (
+                          <Tap
+                            label={t("info.use_current_timestamp")}
+                            onTap={applyCurrentCommentTimestamp}
+                            layout={{ height: 40, paddingHorizontal: 11, flexDirection: "row", alignItems: "center", gap: 5 }}
+                            style={{ cornerRadius: 12, background: css(palette.ctl) }}
+                          >
+                            <SvgIcon name="clock" color={palette.accent} size={14} />
+                            <Label role="meta" weight={600} oneLine color={palette.accent}>{t("info.current_time")}</Label>
+                          </Tap>
+                        ) : null}
+                      </View>
+                    ) : null}
+                    <View layout={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: activeVideo ? "space-between" : "flex-end", gap: 8 }}>
+                      {activeVideo ? (
+                        <Tap
+                          label={t("info.insert_timestamp_into_comment")}
+                          onTap={insertTimestampIntoComment}
+                          layout={{ minHeight: 36, paddingHorizontal: 10, flexDirection: "row", alignItems: "center", gap: 5 }}
+                          style={{ cornerRadius: 10, background: css(palette.ctl) }}
+                        >
+                          <SvgIcon name="plus" color={palette.accent} size={13} />
+                          <Label role="meta" weight={600} oneLine color={palette.accent}>{t("info.insert_time")}</Label>
+                        </Tap>
+                      ) : null}
+                      <Tap pulse onTap={() => void submitNewComment()}
+                        layout={{ height: 40, paddingHorizontal: 16, justifyContent: "center" }}
+                        style={{ cornerRadius: 20, background: css(commentDraft.trim() === "" ? palette.ctlStrong : palette.accentFill) }}>
+                        <Label role="meta" weight={600} color={commentDraft.trim() === "" ? palette.text3 : palette.onAccent}>{t("info.add_comment")}</Label>
+                      </Tap>
+                    </View>
+                  </View>
+                ) : null}
                 {comments.length === 0 && !addingComment ? (
                   <Label role="meta" color={palette.text2}>{commentsLoaded ? t("info.no_comments") : t("info.loading_comments")}</Label>
                 ) : null}
@@ -862,47 +928,6 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
                     </View>
                   );
                 })}
-                {addingComment ? (
-                  <View layout={{ marginTop: 6, gap: 8 }}>
-                    <Field inset value={commentDraft} onChange={setCommentDraft} placeholder={t("info.write_comment_placeholder")} multiline minHeight={60} />
-                    {item.durationMs || item.kind === "video" ? (
-                      <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                        <View layout={{ flex: 1 }}>
-                          <Field inset value={commentTimeDraft} onChange={setCommentTimeDraft} placeholder={t("info.timestamp_placeholder")} minHeight={40} />
-                        </View>
-                        {activeVideo ? (
-                          <Tap
-                            label={t("info.use_current_timestamp")}
-                            onTap={applyCurrentCommentTimestamp}
-                            layout={{ height: 40, paddingHorizontal: 11, flexDirection: "row", alignItems: "center", gap: 5 }}
-                            style={{ cornerRadius: 12, background: css(palette.ctl) }}
-                          >
-                            <SvgIcon name="clock" color={palette.accent} size={14} />
-                            <Label role="meta" weight={600} oneLine color={palette.accent}>{t("info.current_time")}</Label>
-                          </Tap>
-                        ) : null}
-                      </View>
-                    ) : null}
-                    <View layout={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: activeVideo ? "space-between" : "flex-end", gap: 8 }}>
-                      {activeVideo ? (
-                        <Tap
-                          label={t("info.insert_timestamp_into_comment")}
-                          onTap={insertTimestampIntoComment}
-                          layout={{ minHeight: 36, paddingHorizontal: 10, flexDirection: "row", alignItems: "center", gap: 5 }}
-                          style={{ cornerRadius: 10, background: css(palette.ctl) }}
-                        >
-                          <SvgIcon name="plus" color={palette.accent} size={13} />
-                          <Label role="meta" weight={600} oneLine color={palette.accent}>{t("info.insert_time")}</Label>
-                        </Tap>
-                      ) : null}
-                      <Tap pulse onTap={() => void submitNewComment()}
-                        layout={{ height: 40, paddingHorizontal: 16, justifyContent: "center" }}
-                        style={{ cornerRadius: 20, background: css(commentDraft.trim() === "" ? palette.ctlStrong : palette.accentFill) }}>
-                        <Label role="meta" weight={600} color={commentDraft.trim() === "" ? palette.text3 : palette.onAccent}>{t("info.add_comment")}</Label>
-                      </Tap>
-                    </View>
-                  </View>
-                ) : null}
               </Section>
               <Section title={t("inspector.source_url")}>
                 <Field inset address value={draft.url} onChange={url => edit("url", url)} onFocus={focusDetails} placeholder="https://…" />
@@ -916,17 +941,17 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
             {hideFolders ? null : (
               <View key="folders">
                 <Section title={`${t("inspector.folders")} · ${itemFolders.length}`} add={toggleAddingFolder} adding={addingFolder}>
-                  <View layout={{ flexDirection: "row", flexWrap: "wrap" }}>
-                    {itemFolders.map((entry) => <TagChip key={entry.id} tone="neutral" label={entry.name} onTap={() => jump.folder(entry.id, entry.name)} onRemove={() => removeFolder(entry.id)} />)}
-                  </View>
                   {addingFolder ? (
-                    <View layout={{ marginTop: 6 }}>
+                    <View layout={{ marginBottom: 10 }}>
                       <Field inset value={folderQuery} onChange={setFolderQuery} placeholder={t("info.find_folder_placeholder")} minHeight={44} />
                       <View layout={{ flexDirection: "row", flexWrap: "wrap", marginTop: 8 }}>
-                        {folderMatches.map((folder) => <TagChip key={folder.id} tone="suggest" label={folder.name} onTap={() => addFolder(folder.id)} />)}
+                        {folderMatches.map((folder) => <TagChip key={folder.id} icon="folder" tone="suggest" label={folder.name} onTap={() => addFolder(folder.id)} />)}
                       </View>
                     </View>
                   ) : null}
+                  <View layout={{ flexDirection: "row", flexWrap: "wrap" }}>
+                    {itemFolders.map((entry) => <TagChip key={entry.id} icon="folder" tone="neutral" label={entry.name} onTap={() => jump.folder(entry.id, entry.name)} onRemove={() => removeFolder(entry.id)} />)}
+                  </View>
                 </Section>
               </View>
             )}
