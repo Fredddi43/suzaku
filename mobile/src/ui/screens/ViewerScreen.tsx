@@ -39,7 +39,7 @@ import {RatingScrubber} from "./RatingScrubber.tsx";
 import { useLayoutEffect, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { GestureRecognizerState, List, PanGestureRecognizer, TapGestureRecognizer, View, ListDataSource, useSafeAreaInsets, type Animator, type ListItem, type ListRenderers, type ViewProps, type ViewRef } from "nitro-ui-renderer";
 import { useNavigation, useRoute, type StackNavigationProp } from "nitro-ui-navigation";
-import { DOUBLE_TAP_ZOOM, folderIndex, isAudioItem, isFavourite, isPdfItem, nextZoomStep } from "../logic.ts";
+import { DOUBLE_TAP_ZOOM, disambiguateFolderLabels, folderIndex, isAudioItem, isFavourite, isPdfItem, nextZoomStep } from "../logic.ts";
 import { formatCount, type PhoenixFolder, type PhoenixItem } from "../protocol.ts";
 import { constrainPan, dragAction, focalZoom, landingOffset, pageTranslation, showFilmstrip, SLIDE_GAP, type StageSize } from "../viewerMath.ts";
 import { storage } from "../storage.ts";
@@ -768,13 +768,25 @@ export function ViewerScreen() {
     () => (item?.folders ?? []).map((fid) => folderNames.get(fid)).filter((f): f is PhoenixFolder => !!f),
     [item?.folders, folderNames],
   );
+  const itemFolderChoices = useMemo(
+    () => disambiguateFolderLabels(itemFolders, store.folders),
+    [itemFolders, store.folders],
+  );
   const jumpFolder = async () => {
-    if (itemFolders.length === 0) return;
-    const labels = itemFolders.map((f, i) => `${i + 1} · ${f.name}`);
-    const folder =
-      itemFolders.length === 1
-        ? itemFolders[0]
-        : itemFolders[labels.indexOf(await choose(tr("viewerui.jump_to_folder"), labels))];
+    if (itemFolderChoices.choices.length === 0) return;
+    const pickedFolder =
+      itemFolderChoices.choices.length === 1
+        ? itemFolderChoices.choices[0]!.folder
+        : (() => undefined)();
+    let folder = pickedFolder;
+    if (!folder) {
+      const picked = await choose(
+        tr("viewerui.jump_to_folder"),
+        itemFolderChoices.choices.map((entry) => entry.label),
+      );
+      const matched = picked ? itemFolderChoices.byLabel.get(picked) : undefined;
+      folder = matched ? folderNames.get(matched.id) ?? matched : undefined;
+    }
     if (folder) void guardInspector(() => jump.folder(folder.id, folder.name));
   };
   const addToBoard = async () => {
@@ -863,8 +875,10 @@ export function ViewerScreen() {
       ...(itemFolders.length === 1
         ? { onPress: () => void guardInspector(() => jump.folder(itemFolders[0]!.id, itemFolders[0]!.name)) }
         : {
-            menu: itemFolders.map((folder) => ({
-              label: folder.name,
+            onPress: () => void jumpFolder(),
+            menu: itemFolderChoices.choices.map(({ folder, label }) => ({
+              id: `folder:${folder.id}`,
+              label,
               icon: "folder" as const,
               onPress: () => void guardInspector(() => jump.folder(folder.id, folder.name)),
             })),
@@ -876,6 +890,7 @@ export function ViewerScreen() {
       icon: "ellipsis",
       menu: [
         ...(itemFolders.length === 0 ? [] : [{
+          id: "folder",
           label: itemFolders.length === 1
             ? `${t("viewerui.jump_to_folder")} · ${itemFolders[0]!.name}`
             : t("viewerui.jump_to_folder"),

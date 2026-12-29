@@ -94,6 +94,7 @@ export interface BoardWriteResult {
   readonly readOnly?: boolean;
   readonly lockedFolder?: boolean;
   readonly offline?: boolean;
+  readonly conflict?: boolean;
   readonly message?: string;
 }
 
@@ -109,7 +110,10 @@ export interface BoardDeleteResult {
 
 export interface BoardSyncClient {
   boards(): Promise<Moodboard[]>;
-  saveBoard(board: Moodboard): Promise<Moodboard>;
+  saveBoard(
+    board: Moodboard,
+    options?: { readonly expectedUpdatedAtMs?: number },
+  ): Promise<Moodboard>;
   deleteBoard(id: string): Promise<{ readonly deleted: Moodboard | null; readonly undoable: boolean }>;
 }
 
@@ -1136,6 +1140,33 @@ export function toggleBoardItemGrayscale(
   return changed ? { ...board, items, updated_at_ms: nowMs } : board;
 }
 
+export const BOARD_OPACITY_STEPS: readonly number[] = [1.0, 0.75, 0.5, 0.25];
+
+export function setBoardItemOpacity(
+  board: Moodboard,
+  placementId: string,
+  opacity: number,
+  nowMs: number = Date.now(),
+): Moodboard {
+  const clamped = clampOpacity(opacity, 1.0);
+  let changed = false;
+  const items = board.items.map((item) => {
+    if (item.id !== placementId) return item;
+    if (Math.abs(item.opacity - clamped) < 1e-6) return item;
+    changed = true;
+    return { ...item, opacity: clamped };
+  });
+  return changed ? { ...board, items, updated_at_ms: nowMs } : board;
+}
+
+export function nextBoardItemOpacity(current: number): number {
+  const clamped = clampOpacity(current, 1.0);
+  for (const step of BOARD_OPACITY_STEPS) {
+    if (step < clamped - 0.01) return step;
+  }
+  return BOARD_OPACITY_STEPS[0]!;
+}
+
 export function rotateBoardItem90(
   board: Moodboard,
   placementId: string,
@@ -1209,6 +1240,444 @@ export function isBoardLockedFolderError(error: unknown): boolean {
   return error instanceof SuzakuApiError && error.status === 403;
 }
 
+export function isBoardConflictError(error: unknown): boolean {
+  return error instanceof SuzakuApiError && error.status === 409;
+}
+
+function sameBoardItem(a: BoardItem, b: BoardItem): boolean {
+  return (
+    a.id === b.id &&
+    a.item_id === b.item_id &&
+    a.x === b.x &&
+    a.y === b.y &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.z_index === b.z_index &&
+    a.flip_h === b.flip_h &&
+    a.grayscale === b.grayscale &&
+    a.rotation_deg === b.rotation_deg &&
+    a.opacity === b.opacity &&
+    (a.note ?? undefined) === (b.note ?? undefined)
+  );
+}
+
+function mergeBoardItemThreeWay(base: BoardItem, local: BoardItem, remote: BoardItem): BoardItem {
+  const pick = <K extends keyof BoardItem>(key: K): BoardItem[K] =>
+    local[key] !== base[key] ? local[key] : remote[key];
+  const note = (local.note ?? undefined) !== (base.note ?? undefined) ? local.note : remote.note;
+  return {
+    id: local.id,
+    item_id: pick("item_id"),
+    x: pick("x"),
+    y: pick("y"),
+    width: pick("width"),
+    height: pick("height"),
+    z_index: pick("z_index"),
+    flip_h: pick("flip_h"),
+    grayscale: pick("grayscale"),
+    rotation_deg: pick("rotation_deg"),
+    opacity: pick("opacity"),
+    ...(note !== undefined ? { note } : {}),
+  };
+}
+
+/**
+ * Performs a 3-way merge of a moodboard on HTTP 409 conflict:
+ * - Preserves concurrent remote additions and edits to items untouched locally.
+ * - Applies local moves, edits, additions, and deletions on items changed locally.
+ * - Merges board-level metadata (`name`, `background_hex`, viewport) by comparing `local` vs `base`.
+ */
+export function mergeMoodboardsThreeWay(
+  base: Moodboard | undefined,
+  local: Moodboard,
+  remote: Moodboard,
+): Moodboard {
+  const baseById = new Map<string, BoardItem>((base?.items ?? []).map((item) => [item.id, item]));
+  const localById = new Map<string, BoardItem>(local.items.map((item) => [item.id, item]));
+  const remoteById = new Map<string, BoardItem>(remote.items.map((item) => [item.id, item]));
+
+  const mergedItems: BoardItem[] = [];
+  if (!base) {
+    const seen = new Set<string>();
+    for (const item of local.items) {
+      mergedItems.push(item);
+      seen.add(item.id);
+    }
+    for (const item of remote.items) {
+      if (!seen.has(item.id)) {
+        mergedItems.push(item);
+        seen.add(item.id);
+      }
+    }
+  } else {
+    const orderedIds: string[] = [];
+    const seen = new Set<string>();
+    for (const item of remote.items) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        orderedIds.push(item.id);
+      }
+    }
+    for (const item of local.items) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        orderedIds.push(item.id);
+      }
+    }
+    for (const id of orderedIds) {
+      const b = baseById.get(id);
+      const l = localById.get(id);
+      const r = remoteById.get(id);
+      if (l && r) {
+        if (!b) {
+          mergedItems.push(l);
+        } else if (sameBoardItem(l, b)) {
+          mergedItems.push(r);
+        } else if (sameBoardItem(r, b)) {
+          mergedItems.push(l);
+        } else {
+          mergedItems.push(mergeBoardItemThreeWay(b, l, r));
+        }
+      } else if (l && !r) {
+        if (!b || !sameBoardItem(l, b)) {
+          // Locally added, or locally modified while deleted remotely -> preserve local work.
+          mergedItems.push(l);
+        }
+      } else if (!l && r) {
+        if (!b) {
+          // Concurrently added on another device -> preserve remote addition.
+          mergedItems.push(r);
+        }
+        // Otherwise deleted locally (present in base, removed in local) -> honor local delete.
+      }
+    }
+  }
+
+  const name = !base || local.name !== base.name ? local.name : remote.name;
+  const backgroundHex =
+    !base || (local.background_hex ?? undefined) !== (base.background_hex ?? undefined)
+      ? local.background_hex
+      : remote.background_hex;
+  const viewportX = !base || local.viewport_x !== base.viewport_x ? local.viewport_x : remote.viewport_x;
+  const viewportY = !base || local.viewport_y !== base.viewport_y ? local.viewport_y : remote.viewport_y;
+  const viewportZoom =
+    !base || local.viewport_zoom !== base.viewport_zoom ? local.viewport_zoom : remote.viewport_zoom;
+
+  return {
+    id: remote.id || local.id,
+    name,
+    created_at_ms: remote.created_at_ms || local.created_at_ms,
+    updated_at_ms: Math.max(remote.updated_at_ms, local.updated_at_ms),
+    viewport_x: viewportX,
+    viewport_y: viewportY,
+    viewport_zoom: viewportZoom,
+    ...(backgroundHex !== undefined ? { background_hex: backgroundHex } : {}),
+    items: mergedItems.slice(0, MAX_ITEMS_PER_BOARD),
+  };
+}
+
+export interface BoardSaveQueue {
+  /** Records server-confirmed boards from `/api/board/list` or `/api/board/save`. */
+  noteServerBoards(boards: readonly Moodboard[]): void;
+  noteServerBoard(board: Moodboard): void;
+  /** Latest server-confirmed board snapshot for `boardId`, if known. */
+  lastConfirmedBoard(boardId: string): Moodboard | undefined;
+  /** Latest server-confirmed `updated_at_ms` for `boardId`, if known. */
+  expectedUpdatedAtMs(boardId: string): number | undefined;
+  /** True while a save for `boardId` is in flight or has a newer local edit queued behind it. */
+  hasPending(boardId: string): boolean;
+  /**
+   * Serializes saves per board ID, coalescing rapid edits so the latest local draft is always
+   * flushed in order. On HTTP 409 conflict, fetches the remote board, performs a 3-way merge
+   * against the last server-confirmed base, and retries with the remote `updated_at_ms`.
+   */
+  enqueue(
+    board: Moodboard,
+    runner: (
+      latestBoard: Moodboard,
+      expectedUpdatedAtMs: number | undefined,
+    ) => Promise<BoardWriteResult>,
+    options?: {
+      readonly refreshServerBoard?: (boardId: string) => Promise<Moodboard | undefined>;
+      readonly refreshServerUpdatedAtMs?: (boardId: string) => Promise<number | undefined>;
+      readonly onConflictMerged?: (mergedBoard: Moodboard) => void;
+      readonly onSettled?: (
+        result: BoardWriteResult,
+        sentBoard: Moodboard,
+        hasNewerLocalEdit: boolean,
+      ) => void;
+    },
+  ): Promise<BoardWriteResult>;
+  /**
+   * Drops any queued saves for `boardId` and awaits any currently in-flight save for that board
+   * so a subsequent delete can never be raced and recreated by a stale save.
+   */
+  cancelAndDrain(boardId: string): Promise<void>;
+  /** Clears queued state and known server versions (e.g. on library switch). */
+  reset(): void;
+}
+
+interface BoardQueueSlot {
+  running: boolean;
+  cancelled: boolean;
+  generation: number;
+  inFlightPromise: Promise<void> | null;
+  pendingBoard: Moodboard | null;
+  pendingRunner: ((latestBoard: Moodboard, expectedUpdatedAtMs: number | undefined) => Promise<BoardWriteResult>) | null;
+  pendingRefreshBoard: ((boardId: string) => Promise<Moodboard | undefined>) | undefined;
+  pendingRefreshUpdatedAt: ((boardId: string) => Promise<number | undefined>) | undefined;
+  pendingOnConflictMerged: ((mergedBoard: Moodboard) => void) | undefined;
+  pendingOnSettled:
+    | ((result: BoardWriteResult, sentBoard: Moodboard, hasNewerLocalEdit: boolean) => void)
+    | undefined;
+  waiters: Array<(result: BoardWriteResult) => void>;
+}
+
+async function runSaveSafely(
+  runner: (latestBoard: Moodboard, expectedUpdatedAtMs: number | undefined) => Promise<BoardWriteResult>,
+  board: Moodboard,
+  expected: number | undefined,
+): Promise<BoardWriteResult> {
+  try {
+    return await runner(board, expected);
+  } catch (error) {
+    return {
+      ok: false,
+      synced: false,
+      message: error instanceof Error && error.message.trim() ? error.message : tr("boards.save_failed"),
+    };
+  }
+}
+
+export function createBoardSaveQueue(): BoardSaveQueue {
+  const slots = new Map<string, BoardQueueSlot>();
+  const serverBoards = new Map<string, Moodboard>();
+  const serverVersions = new Map<string, number>();
+  let epoch = 0;
+
+  const noteServerBoard = (board: Moodboard) => {
+    if (board.id) {
+      serverBoards.set(board.id, board);
+      if (board.updated_at_ms > 0) {
+        serverVersions.set(board.id, Math.trunc(board.updated_at_ms));
+      }
+    }
+  };
+
+  const noteServerBoards = (boards: readonly Moodboard[]) => {
+    for (const board of boards) noteServerBoard(board);
+  };
+
+  const lastConfirmedBoard = (boardId: string): Moodboard | undefined => {
+    if (!boardId) return undefined;
+    return serverBoards.get(boardId);
+  };
+
+  const expectedUpdatedAtMs = (boardId: string): number | undefined => {
+    if (!boardId) return undefined;
+    const board = serverBoards.get(boardId);
+    if (board && board.updated_at_ms > 0) return Math.trunc(board.updated_at_ms);
+    return serverVersions.get(boardId);
+  };
+
+  const hasPending = (boardId: string): boolean => {
+    const slot = slots.get(boardId || "__new__");
+    return Boolean(slot && !slot.cancelled && (slot.running || slot.pendingBoard !== null));
+  };
+
+  const clearPendingSlot = (slot: BoardQueueSlot) => {
+    slot.pendingBoard = null;
+    slot.pendingRunner = null;
+    slot.pendingRefreshBoard = undefined;
+    slot.pendingRefreshUpdatedAt = undefined;
+    slot.pendingOnConflictMerged = undefined;
+    slot.pendingOnSettled = undefined;
+  };
+
+  const cancelAndDrain = async (boardId: string): Promise<void> => {
+    if (!boardId) return;
+    serverBoards.delete(boardId);
+    serverVersions.delete(boardId);
+    const slot = slots.get(boardId);
+    if (!slot) return;
+    slot.cancelled = true;
+    clearPendingSlot(slot);
+    const queuedWaiters = slot.waiters.splice(0, slot.waiters.length);
+    for (const resolve of queuedWaiters) {
+      resolve({ ok: false, synced: false });
+    }
+    if (slots.get(boardId) === slot) {
+      slots.delete(boardId);
+    }
+    if (slot.inFlightPromise) {
+      await slot.inFlightPromise;
+    }
+  };
+
+  const reset = () => {
+    epoch++;
+    for (const slot of slots.values()) {
+      slot.cancelled = true;
+      clearPendingSlot(slot);
+      const stale = slot.waiters.splice(0, slot.waiters.length);
+      for (const resolve of stale) {
+        resolve({ ok: false, synced: false });
+      }
+    }
+    slots.clear();
+    serverBoards.clear();
+    serverVersions.clear();
+  };
+
+  const drain = async (key: string, slot: BoardQueueSlot, runEpoch: number) => {
+    slot.running = true;
+    try {
+      while (slot.pendingBoard && slot.pendingRunner && epoch === runEpoch && !slot.cancelled) {
+        const boardToSend = slot.pendingBoard;
+        const runner = slot.pendingRunner;
+        const refreshBoard = slot.pendingRefreshBoard;
+        const refreshUpdatedAt = slot.pendingRefreshUpdatedAt;
+        const onConflictMerged = slot.pendingOnConflictMerged;
+        const onSettled = slot.pendingOnSettled;
+        const batchWaiters = slot.waiters.splice(0, slot.waiters.length);
+        const startGen = slot.generation;
+        clearPendingSlot(slot);
+
+        const boardId = boardToSend.id;
+        const baseBoard = boardId ? serverBoards.get(boardId) : undefined;
+        let expected = boardId
+          ? (expectedUpdatedAtMs(boardId) ??
+            (boardToSend.updated_at_ms > 0 ? Math.trunc(boardToSend.updated_at_ms) : undefined))
+          : undefined;
+        const result = await runSaveSafely(runner, boardToSend, expected);
+
+        if (epoch !== runEpoch || slot.cancelled) {
+          for (const resolve of batchWaiters) resolve(result);
+          return;
+        }
+
+        // On 409 conflict, fetch the full remote board and perform a 3-way merge against our
+        // last server-confirmed snapshot so concurrent edits from another device are preserved.
+        if (!result.ok && result.conflict && boardId && (refreshBoard || refreshUpdatedAt)) {
+          if (refreshBoard) {
+            const remoteBoard = await refreshBoard(boardId).catch(() => undefined);
+            if (epoch !== runEpoch || slot.cancelled) {
+              for (const resolve of batchWaiters) resolve(result);
+              return;
+            }
+            if (remoteBoard) {
+              noteServerBoard(remoteBoard);
+              const latestLocal = slot.pendingBoard ?? boardToSend;
+              const retryGen = slot.generation;
+              const extraWaiters = slot.pendingBoard ? slot.waiters.splice(0, slot.waiters.length) : [];
+              if (slot.pendingBoard) {
+                clearPendingSlot(slot);
+              }
+              const merged = mergeMoodboardsThreeWay(baseBoard, latestLocal, remoteBoard);
+              onConflictMerged?.(merged);
+              const remoteExpected =
+                remoteBoard.updated_at_ms > 0 ? Math.trunc(remoteBoard.updated_at_ms) : undefined;
+              const retried = await runSaveSafely(runner, merged, remoteExpected);
+              if (epoch !== runEpoch || slot.cancelled) {
+                for (const resolve of [...batchWaiters, ...extraWaiters]) resolve(retried);
+                return;
+              }
+              if (retried.ok && retried.board) noteServerBoard(retried.board);
+              const hasNewerAfterRetry = slot.generation !== retryGen || slot.pendingBoard !== null;
+              onSettled?.(retried, merged, hasNewerAfterRetry);
+              for (const resolve of [...batchWaiters, ...extraWaiters]) resolve(retried);
+              continue;
+            }
+          } else if (refreshUpdatedAt) {
+            const refreshed = await refreshUpdatedAt(boardId).catch(() => undefined);
+            if (epoch !== runEpoch || slot.cancelled) {
+              for (const resolve of batchWaiters) resolve(result);
+              return;
+            }
+            if (refreshed !== undefined && refreshed > 0) {
+              serverVersions.set(boardId, Math.trunc(refreshed));
+              expected = Math.trunc(refreshed);
+              const retryBoard = slot.pendingBoard ?? boardToSend;
+              const retryGen = slot.generation;
+              const extraWaiters = slot.pendingBoard ? slot.waiters.splice(0, slot.waiters.length) : [];
+              if (slot.pendingBoard) {
+                clearPendingSlot(slot);
+              }
+              const retried = await runSaveSafely(runner, retryBoard, expected);
+              if (epoch !== runEpoch || slot.cancelled) {
+                for (const resolve of [...batchWaiters, ...extraWaiters]) resolve(retried);
+                return;
+              }
+              if (retried.ok && retried.board) noteServerBoard(retried.board);
+              const hasNewerAfterRetry = slot.generation !== retryGen || slot.pendingBoard !== null;
+              onSettled?.(retried, retryBoard, hasNewerAfterRetry);
+              for (const resolve of [...batchWaiters, ...extraWaiters]) resolve(retried);
+              continue;
+            }
+          }
+        }
+
+        if (result.ok && result.board) noteServerBoard(result.board);
+        const hasNewerLocalEdit = slot.generation !== startGen || slot.pendingBoard !== null;
+        onSettled?.(result, boardToSend, hasNewerLocalEdit);
+        for (const resolve of batchWaiters) resolve(result);
+      }
+    } finally {
+      slot.running = false;
+      slot.inFlightPromise = null;
+      if (!slot.pendingBoard && slot.waiters.length === 0 && slots.get(key) === slot) {
+        slots.delete(key);
+      }
+    }
+  };
+
+  const enqueue: BoardSaveQueue["enqueue"] = (board, runner, options) => {
+    const key = board.id || "__new__";
+    const runEpoch = epoch;
+    let slot = slots.get(key);
+    if (!slot || slot.cancelled) {
+      slot = {
+        running: false,
+        cancelled: false,
+        generation: 0,
+        inFlightPromise: null,
+        pendingBoard: null,
+        pendingRunner: null,
+        pendingRefreshBoard: undefined,
+        pendingRefreshUpdatedAt: undefined,
+        pendingOnConflictMerged: undefined,
+        pendingOnSettled: undefined,
+        waiters: [],
+      };
+      slots.set(key, slot);
+    }
+    slot.generation++;
+    slot.pendingBoard = board;
+    slot.pendingRunner = runner;
+    slot.pendingRefreshBoard = options?.refreshServerBoard;
+    slot.pendingRefreshUpdatedAt = options?.refreshServerUpdatedAtMs;
+    slot.pendingOnConflictMerged = options?.onConflictMerged;
+    slot.pendingOnSettled = options?.onSettled;
+    return new Promise<BoardWriteResult>((resolve) => {
+      slot!.waiters.push(resolve);
+      if (!slot!.running) {
+        slot!.inFlightPromise = drain(key, slot!, runEpoch);
+      }
+    });
+  };
+
+  return {
+    noteServerBoards,
+    noteServerBoard,
+    lastConfirmedBoard,
+    expectedUpdatedAtMs,
+    hasPending,
+    enqueue,
+    cancelAndDrain,
+    reset,
+  };
+}
+
 export async function syncLoadBoards(options: {
   readonly libraryKey: string;
   readonly demoMode: boolean;
@@ -1252,11 +1721,12 @@ export async function syncSaveBoard(options: {
   readonly online: boolean;
   readonly readOnlyMode: boolean;
   readonly client: Pick<BoardSyncClient, "saveBoard"> | null;
+  readonly expectedUpdatedAtMs?: number;
   readonly isProtectedItemId?: (itemId: string) => boolean;
   readonly kv?: KeyValueStore;
   readonly onReadOnly?: () => void;
 }): Promise<BoardWriteResult> {
-  const { board, libraryKey, demoMode, online, readOnlyMode, client, isProtectedItemId, onReadOnly } = options;
+  const { board, libraryKey, demoMode, online, readOnlyMode, client, expectedUpdatedAtMs, isProtectedItemId, onReadOnly } = options;
   const kv = options.kv ?? storage;
 
   const cleanName = sanitizeBoardName(board.name);
@@ -1296,7 +1766,10 @@ export async function syncSaveBoard(options: {
   }
 
   try {
-    const saved = await client.saveBoard({ ...board, name: cleanName });
+    const saved = await client.saveBoard(
+      { ...board, name: cleanName },
+      expectedUpdatedAtMs !== undefined ? { expectedUpdatedAtMs } : undefined,
+    );
     upsertCachedBoard(libraryKey, saved, isProtectedItemId, kv);
     return { ok: true, board: saved, synced: true };
   } catch (error) {
@@ -1315,6 +1788,14 @@ export async function syncSaveBoard(options: {
         synced: false,
         lockedFolder: true,
         message: tr("boards.locked_save"),
+      };
+    }
+    if (isBoardConflictError(error)) {
+      return {
+        ok: false,
+        synced: false,
+        conflict: true,
+        message: error instanceof Error ? error.message : tr("boards.save_failed"),
       };
     }
     return {

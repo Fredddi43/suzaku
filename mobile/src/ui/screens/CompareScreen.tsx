@@ -47,6 +47,7 @@ import { resolutionLabel } from "../gridLayout.ts";
 import { SvgIcon } from "../icons.tsx";
 import {
   GlassButton,
+  HScroll,
   Label,
   Tap,
   Thumb,
@@ -376,93 +377,25 @@ function ComparePane({
             radius={22}
             layout={{
               height: 44,
-              flexDirection: "row",
-              alignItems: "center",
-              paddingHorizontal: compactPane ? 4 : 8,
-              gap: compactPane ? 2 : 4,
+              maxWidth: Math.max(80, rect.width - 16),
+              overflow: "hidden",
+              justifyContent: "center",
             }}
           >
-            {/* Star rating badge / tap to rate */}
-            <Tap
-              label={item.star > 0 ? t("compare.stars_tap_to_change", { count: item.star }) : t("compare.rate_item")}
-              haptic="selection"
-              onTap={onToggleRating}
-              layout={{
-                height: 44,
-                minWidth: 44,
-                paddingHorizontal: 8,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 4,
-              }}
-            >
-              <SvgIcon
-                name={item.star > 0 ? "star-filled" : "star"}
-                color={item.star > 0 ? darkroomPalette.star : BRIGHT_INK}
-                size={19}
-              />
-              {item.star > 0 ? (
-                <Label role="meta" weight={600} oneLine color={darkroomPalette.star}>
-                  {String(item.star)}
-                </Label>
-              ) : null}
-            </Tap>
-
-            {/* Favorite heart toggle */}
-            <Tap
-              label={t(favourite ? "compare.remove_from_favorites" : "compare.add_to_favorites")}
-              haptic="success"
-              onTap={onToggleFavourite}
-              layout={{
-                width: 44,
-                height: 44,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <SvgIcon
-                name={favourite ? "heart" : "heart-outline"}
-                color={favourite ? darkroomPalette.heart : BRIGHT_INK}
-                size={20}
-              />
-            </Tap>
-
-            {/* Move to Trash */}
-            <Tap
-              label={t("viewer.move_to_trash")}
-              haptic="selection"
-              onTap={onTrash}
-              layout={{
-                width: 44,
-                height: 44,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <SvgIcon name="trash" color={darkroomPalette.danger} size={19} />
-            </Tap>
-
-            {/* Keep this pane (advances opposite candidate) & Next candidate when >2 items */}
-            {canAdvance ? (
-              <>
+            <HScroll paddingHorizontal={compactPane ? 4 : 8}>
+              <View
+                layout={{
+                  height: 44,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: compactPane ? 2 : 4,
+                }}
+              >
+                {/* Star rating badge / tap to rate */}
                 <Tap
-                  label={t("compare.keep_pane", { pane: badge })}
-                  haptic="success"
-                  onTap={onKeep}
-                  layout={{
-                    width: 44,
-                    height: 44,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <SvgIcon name="check" color={darkroomPalette.accent} size={19} />
-                </Tap>
-                <Tap
-                  label={t("compare.next_candidate", { pane: badge })}
+                  label={item.star > 0 ? t("compare.stars_tap_to_change", { count: item.star }) : t("compare.rate_item")}
                   haptic="selection"
-                  onTap={onAdvance}
+                  onTap={onToggleRating}
                   layout={{
                     height: 44,
                     minWidth: 44,
@@ -470,18 +403,96 @@ function ComparePane({
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "center",
-                    gap: 2,
+                    gap: 4,
                   }}
                 >
-                  {!compactPane ? (
-                    <Label role="meta" weight={600} oneLine color={BRIGHT_INK}>
-                      {t("compare.next")}
+                  <SvgIcon
+                    name={item.star > 0 ? "star-filled" : "star"}
+                    color={item.star > 0 ? darkroomPalette.star : BRIGHT_INK}
+                    size={19}
+                  />
+                  {item.star > 0 ? (
+                    <Label role="meta" weight={600} oneLine color={darkroomPalette.star}>
+                      {String(item.star)}
                     </Label>
                   ) : null}
-                  <SvgIcon name="chevron-right" color={BRIGHT_INK} size={18} />
                 </Tap>
-              </>
-            ) : null}
+
+                {/* Favorite heart toggle */}
+                <Tap
+                  label={t(favourite ? "compare.remove_from_favorites" : "compare.add_to_favorites")}
+                  haptic="success"
+                  onTap={onToggleFavourite}
+                  layout={{
+                    width: 44,
+                    height: 44,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <SvgIcon
+                    name={favourite ? "heart" : "heart-outline"}
+                    color={favourite ? darkroomPalette.heart : BRIGHT_INK}
+                    size={20}
+                  />
+                </Tap>
+
+                {/* Move to Trash */}
+                <Tap
+                  label={t("viewer.move_to_trash")}
+                  haptic="selection"
+                  onTap={onTrash}
+                  layout={{
+                    width: 44,
+                    height: 44,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <SvgIcon name="trash" color={darkroomPalette.danger} size={19} />
+                </Tap>
+
+                {/* Keep this pane (advances opposite candidate) & Next candidate when >2 items */}
+                {canAdvance ? (
+                  <>
+                    <Tap
+                      label={t("compare.keep_pane", { pane: badge })}
+                      haptic="success"
+                      onTap={onKeep}
+                      layout={{
+                        width: 44,
+                        height: 44,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <SvgIcon name="check" color={darkroomPalette.accent} size={19} />
+                    </Tap>
+                    <Tap
+                      label={t("compare.next_candidate", { pane: badge })}
+                      haptic="selection"
+                      onTap={onAdvance}
+                      layout={{
+                        height: 44,
+                        minWidth: 44,
+                        paddingHorizontal: compactPane ? 6 : 8,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 2,
+                      }}
+                    >
+                      {!compactPane ? (
+                        <Label role="meta" weight={600} oneLine color={BRIGHT_INK}>
+                          {t("compare.next")}
+                        </Label>
+                      ) : null}
+                      <SvgIcon name="chevron-right" color={BRIGHT_INK} size={18} />
+                    </Tap>
+                  </>
+                ) : null}
+              </View>
+            </HScroll>
           </GlassSurface>
         </View>
       ) : null}
@@ -981,6 +992,7 @@ export function CompareScreen() {
           ) : null}
         </GlassSurface>
       </View>
+      {undo.toast}
     </View>
   );
 }

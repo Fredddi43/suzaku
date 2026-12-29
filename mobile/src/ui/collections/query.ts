@@ -39,6 +39,7 @@ const SEARCH_FIELD_TO_REFINE: Record<SearchField, FieldName> = {
   extension: "extension",
   folderName: "folder_name",
   folderDescription: "folder_description",
+  ocrText: "ocr_text",
 };
 
 /** Default sort per collection base (desktop parity). */

@@ -1,7 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ScrollView, ScrollViewContent, View, useSafeAreaInsets } from "nitro-ui-renderer";
 import { useNavigation, type StackNavigationProp } from "nitro-ui-navigation";
 import { useT } from "../../i18n/index.ts";
+import { errorText, showText } from "../errorText.ts";
 import { GlassButton, Label, Pill, css, useTheme } from "../kit.tsx";
 import { triggerHaptic } from "../nativeBridge.ts";
 import type { RootRoutes } from "../routes.ts";
@@ -41,17 +42,43 @@ export function PairSheet() {
   const { openWorkspaceLibrary } = useChromePrefs();
   const ticket = store.pendingPairing;
   const insets = useSafeAreaInsets();
+  const [connecting, setConnecting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
   const closing = useRef(false);
   const cancel = useRef(store.cancelPairing);
   cancel.current = store.cancelPairing;
-  useEffect(() => () => cancel.current(), []);
+  useEffect(() => () => {
+    mountedRef.current = false;
+    cancel.current();
+  }, []);
   useEffect(() => {
     if (ticket === null && !closing.current && navigation.canGoBack()) navigation.goBack();
   }, [ticket, navigation]);
 
   if (ticket === null) return <View layout={{ flex: 1 }} style={{ background: css(palette.bg) }} />;
   const protectedLink = ticket.token !== undefined && ticket.token !== "";
+
+  const handleConfirm = async () => {
+    if (connecting) return;
+    setConnecting(true);
+    setErrorMessage(null);
+    void triggerHaptic("light");
+    try {
+      await store.confirmPairing();
+      if (!mountedRef.current) return;
+      closing.current = true;
+      openWorkspaceLibrary();
+      if (navigation.canGoBack()) navigation.goBack();
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setConnecting(false);
+      const text = showText(errorText(error)).trim();
+      setErrorMessage(text || t("syncui.could_not_connect"));
+    }
+  };
+
   return (
     <ScrollView layout={{ flex: 1 }} style={{ background: css(palette.bg) }}>
       <ScrollViewContent layout={{ padding: 16, paddingLeft: 16 + insets.left, paddingRight: 16 + insets.right, paddingBottom: 16 + insets.bottom }}>
@@ -74,6 +101,16 @@ export function PairSheet() {
           ? t("syncui.pairing_replaces")
           : t("syncui.pairing_removes_code")}
       </Label>
+      {errorMessage ? (
+        <View
+          layout={{ marginTop: 12, paddingHorizontal: 12, paddingVertical: 10 }}
+          style={{ cornerRadius: 12, background: css(palette.ctl) }}
+        >
+          <Label role="meta" lines={4} color={palette.danger}>
+            {errorMessage}
+          </Label>
+        </View>
+      ) : null}
       <View layout={{ height: 18 }} />
       <View layout={{ flexDirection: "row" }}>
         <GlassButton
@@ -89,12 +126,10 @@ export function PairSheet() {
         <GlassButton
           primary
           flex={1.4}
-          label={t("syncui.connect_and_pair")}
+          disabled={connecting}
+          label={connecting ? t("sync.connecting") : t("syncui.connect_and_pair")}
           onTap={() => {
-            closing.current = true;
-            void triggerHaptic("light");
-            openWorkspaceLibrary();
-            void store.confirmPairing();
+            void handleConfirm();
           }}
         />
       </View>

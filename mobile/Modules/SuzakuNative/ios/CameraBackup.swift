@@ -126,6 +126,27 @@ private final class BackupLedger: @unchecked Sendable {
     }
   }
 
+  /// Loads assets already recorded as `too_large` so subsequent backup passes do not re-read
+  /// or re-download multi-GiB originals from PhotoKit/iCloud until modified or explicitly retried.
+  func loadKnownTooLarge() throws -> [String: Int64] {
+    try dbLock.withLock {
+      var stmt: OpaquePointer?
+      guard sqlite3_prepare_v2(
+        db,
+        "SELECT id, modified FROM assets WHERE status='failed' AND error_code='too_large'",
+        -1, &stmt, nil
+      ) == SQLITE_OK, let stmt else { throw CocoaError(.fileReadUnknown) }
+      defer { sqlite3_finalize(stmt) }
+      var oversized = [String: Int64]()
+      while sqlite3_step(stmt) == SQLITE_ROW {
+        if let ptr = sqlite3_column_text(stmt, 0) {
+          oversized[String(cString: ptr)] = sqlite3_column_int64(stmt, 1)
+        }
+      }
+      return oversized
+    }
+  }
+
   func recordBatch(_ records: [Record]) throws {
     guard !records.isEmpty else { return }
     try dbLock.withLock {
@@ -697,6 +718,7 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     try FileManager.default.createDirectory(at: passStaging, withIntermediateDirectories: true)
     let ledger = try openLedger(for: config.scope)
     var confirmed = try ledger.loadConfirmed()
+    let knownTooLarge = try ledger.loadKnownTooLarge()
     var seenInPass = Set<String>()
     let options = PHFetchOptions()
     options.sortDescriptors = [NSSortDescriptor(key: "modificationDate", ascending: false)]
@@ -828,11 +850,19 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
         guard seenInPass.insert(id).inserted else { continue }
         let modified = Int64(((asset.modificationDate ?? asset.creationDate)?.timeIntervalSince1970 ?? 0) * 1000)
         if confirmed[id] == modified { continue }
+        if knownTooLarge[id] == modified {
+          failed = true
+          continue
+        }
         try await gate(config)
         let resource = Self.primaryResource(for: asset)
         let label = Self.sanitizeLabel(resource?.originalFilename ?? "")
         do {
           guard let resource else { throw BackupError(reason: FailureReason.readError) }
+          if let declaredSize = (resource.value(forKey: "fileSize") as? NSNumber)?.int64Value,
+             declaredSize > ImportPickers.maxBytes {
+            throw BackupError(reason: FailureReason.tooLarge)
+          }
           let staged = try await readAndStage(resource, in: passStaging)
           page.append(Candidate(
             id: id,

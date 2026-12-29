@@ -553,11 +553,19 @@ export class PhoenixClient {
     return normalizeBoards(data);
   }
 
-  /** `POST /api/board/save`: creates or updates a moodboard atomically (respects 423 Read-Only Mode). */
-  async saveBoard(board: Moodboard): Promise<Moodboard> {
-    const data = await this.post(buildApiUrl(this.baseUrl, "/api/board/save"), {
+  /** `POST /api/board/save`: creates or updates a moodboard atomically (respects 423 Read-Only Mode & optimistic concurrency). */
+  async saveBoard(
+    board: Moodboard,
+    options?: { readonly expectedUpdatedAtMs?: number },
+  ): Promise<Moodboard> {
+    const expected = options?.expectedUpdatedAtMs;
+    const payload: Record<string, unknown> = {
       board: serializeBoardForSave(board),
-    });
+    };
+    if (expected !== undefined && Number.isFinite(expected) && expected > 0) {
+      payload.expectedUpdatedAtMs = Math.trunc(expected);
+    }
+    const data = await this.post(buildApiUrl(this.baseUrl, "/api/board/save"), payload);
     return normalizeBoardSaveReply(data);
   }
 
@@ -873,8 +881,8 @@ export class PhoenixClient {
     }
   }
 
-  private async post(url: string, body: object, timeoutMs?: number): Promise<unknown> {
-    const data = await send(url, this.token, readJson, { method: "POST", body: JSON.stringify(body), timeoutMs });
+  private async post(url: string, body: object, timeoutMs?: number, signal?: AbortSignal): Promise<unknown> {
+    const data = await send(url, this.token, readJson, { method: "POST", body: JSON.stringify(body), timeoutMs, signal });
     return unwrapEnvelope(data);
   }
   /** Generic authenticated JSON request for optional plugin endpoints. */
@@ -1000,8 +1008,8 @@ export class PhoenixClient {
     this.commentEtags.delete(itemId);
     return normalizeCommentWrite(await this.post(buildApiUrl(this.baseUrl, "/api/item/comment/remove"), { itemId, commentId })).changeSetId;
   }
-  async assistantChat(message: string, itemIds: readonly string[] = []) {
-    return normalizeAssistant(await this.post(assistantChatUrl(this.baseUrl), { message, itemIds }));
+  async assistantChat(message: string, itemIds: readonly string[] = [], signal?: AbortSignal) {
+    return normalizeAssistant(await this.post(assistantChatUrl(this.baseUrl), { message, itemIds }, undefined, signal));
   }
   async applyChangeSet(proposalId: string): Promise<string> {
     const data = await this.post(changesetApplyUrl(this.baseUrl), { proposalId });

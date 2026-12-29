@@ -25,7 +25,8 @@ export type SearchField =
   | "url"
   | "extension"
   | "folderName"
-  | "folderDescription";
+  | "folderDescription"
+  | "ocrText";
 
 export type SortKey = "manual" | "created" | "modified" | "name" | "size" | "rating" | "random";
 export type SortDirection = "asc" | "desc";

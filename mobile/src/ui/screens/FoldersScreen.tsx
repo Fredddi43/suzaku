@@ -391,7 +391,7 @@ export function HomeBody({ onToast, parent = null, onBrowse, filter = true, hist
  * Folder detail pushed from Home, the sidebar or Search
  * ------------------------------------------------------------------------------------- */
 
-function LockedFolderPrompt({
+export function LockedFolderPrompt({
   blocker,
   password,
   onChangePassword,

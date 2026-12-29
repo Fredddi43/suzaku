@@ -86,20 +86,41 @@ export function TopBar({
     ? darkLayout.titleWidth
     : width - 32 - leading - trailing - Math.abs(balance) - (chrome.back ? 16 : 8);
   const topIconSize = chrome.tone === "dark" ? 24 : 21;
-  const nativeMenu = (action: ChromeAction, entries: readonly ChromeMenuEntry[]) => (
-    <Menu
-      key={action.id}
-      title={action.label}
-      choices={entries.map((e) => e.label)}
-      disabled={entries.filter((e) => e.disabled).map((e) => e.label)}
-      selected={(entries.find((e) => e.active && e.icon === "loop") ?? entries.find((e) => e.active))?.label}
-      destructive={entries.find((e) => e.destructive)?.label}
-      onPick={(label) => entries.find((e) => e.label === label && !e.disabled)?.onPress()}
-      layout={{ width: RAIL_BUTTON, height: RAIL_BUTTON, alignItems: "center", justifyContent: "center" }}
-    >
-      <SvgIcon name={action.icon} color={action.tint ?? ink.ink} size={topIconSize} />
-    </Menu>
-  );
+  const nativeMenu = (action: ChromeAction, entries: readonly ChromeMenuEntry[]) => {
+    const used = new Set<string>();
+    const keyed = entries.map((entry) => {
+      let choice = entry.label;
+      if (used.has(choice)) {
+        let suffix = 2;
+        while (used.has(`${entry.label} (${suffix})`)) suffix++;
+        choice = `${entry.label} (${suffix})`;
+      }
+      used.add(choice);
+      return { choice, entry };
+    });
+    const byChoice = new Map(keyed.map((item) => [item.choice, item.entry]));
+    const selectedItem =
+      keyed.find((item) => item.entry.active && item.entry.icon === "loop") ??
+      keyed.find((item) => item.entry.active);
+    const destructiveItem = keyed.find((item) => item.entry.destructive);
+    return (
+      <Menu
+        key={action.id}
+        title={action.label}
+        choices={keyed.map((item) => item.choice)}
+        disabled={keyed.filter((item) => item.entry.disabled).map((item) => item.choice)}
+        selected={selectedItem?.choice}
+        destructive={destructiveItem?.choice}
+        onPick={(choice) => {
+          const picked = byChoice.get(choice);
+          if (picked && !picked.disabled) picked.onPress();
+        }}
+        layout={{ width: RAIL_BUTTON, height: RAIL_BUTTON, alignItems: "center", justifyContent: "center" }}
+      >
+        <SvgIcon name={action.icon} color={action.tint ?? ink.ink} size={topIconSize} />
+      </Menu>
+    );
+  };
   const calloutTop = menuTop ?? top + TOP_BAR_H + 6;
   const holdCallout = (label: string, icon: IconName) =>
     onCallout === undefined

@@ -126,7 +126,9 @@ enum Downloader {
     let config = URLSessionConfiguration.ephemeral
     config.httpMaximumConnectionsPerHost = 12
     config.timeoutIntervalForRequest = 30
-    config.timeoutIntervalForResource = 300
+    // Allow large pinned video/original downloads to finish over slower LAN/Tailnet links while
+    // keeping a 30s per-chunk idle timeout (`timeoutIntervalForRequest`).
+    config.timeoutIntervalForResource = 4 * 60 * 60
     config.waitsForConnectivity = false
     config.urlCache = nil
     config.requestCachePolicy = .reloadIgnoringLocalCacheData

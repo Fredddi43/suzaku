@@ -62,6 +62,7 @@ export interface PhoenixItem {
   readonly trashed?: boolean;
   readonly modifiedAt?: number;
   readonly exif?: CameraExifInfo;
+  readonly ocrText?: string;
 }
 
 export interface PhoenixFolder {
@@ -593,6 +594,12 @@ export function normalizeItem(raw: Json): PhoenixItem | null {
     }
   }
   const exif = normalizeCameraExif(raw["exif"]);
+  const rawOcr = typeof raw["ocrText"] === "string"
+    ? raw["ocrText"]
+    : typeof raw["ocr_text"] === "string"
+      ? raw["ocr_text"]
+      : undefined;
+  const ocrText = rawOcr?.trim() ? rawOcr.trim() : undefined;
   return {
     id,
     name: str(raw["name"], id),
@@ -621,6 +628,7 @@ export function normalizeItem(raw: Json): PhoenixItem | null {
     palettes,
     modifiedAt: optionalNumber(raw.modifiedAt ?? raw.modificationTime),
     ...(exif !== undefined ? { exif } : {}),
+    ...(ocrText !== undefined ? { ocrText } : {}),
   };
 }
 

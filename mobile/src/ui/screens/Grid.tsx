@@ -28,7 +28,7 @@ import { SvgIcon, type IconName } from "../icons.tsx";
 import { AnimatedPresence, isReduceMotion, runSpring } from "../motion.tsx";
 import { dismissKeyboard, triggerHaptic } from "../nativeBridge.ts";
 import { usePhoenixCore } from "../store.tsx";
-import { useDismissOnNavigate } from "../chrome/ChromeContext.tsx";
+import { useDismissOnNavigate, useFrameUndo } from "../chrome/ChromeContext.tsx";
 
 type Rows = {
   row: RowData;
@@ -438,6 +438,7 @@ export function SelectionBar({ batchScope, onBatch, ids, show, folderRequest, tr
   const t = useT();
   const { palette } = useTheme();
   const store = usePhoenixCore();
+  const undo = useFrameUndo();
   const keyboard = useKeyboardInset();
   const insets = useSafeAreaInsets();
   const {nav}=useTools();
@@ -536,7 +537,34 @@ export function SelectionBar({ batchScope, onBatch, ids, show, folderRequest, tr
         ) : (
           <View layout={{ flexDirection: "row", alignItems: "center", minHeight: 52 }}>
             <BarIcon disabled={!count} label={t("viewer.rate")} icon="star" color={palette.text} onTap={() => toggle("rate")} />
-            <BarIcon disabled={!count} label={t("viewer.favorite")} icon="heart" color={palette.text} haptic="success" onTap={() => store.batchToggleFavourite()} />
+            <BarIcon
+              disabled={!count}
+              label={t("viewer.favorite")}
+              icon="heart"
+              color={palette.text}
+              haptic="success"
+              onTap={() => {
+                const selectedIds = [...store.selectedIds];
+                const before = new Map<string, boolean>();
+                let anyUnfavourited = false;
+                for (const id of selectedIds) {
+                  const item = store.getItem(id);
+                  if (!item) continue;
+                  before.set(id, item.favourite);
+                  if (!item.favourite) anyUnfavourited = true;
+                }
+                const target = anyUnfavourited;
+                const applied = store.batchToggleFavourite();
+                if (applied && before.size > 0) {
+                  undo.show(t(target ? "batch.favorite" : "batch.remove_favorite"), () => {
+                    store.editMany([...before.keys()], (item) => {
+                      const prev = before.get(item.id);
+                      return prev === undefined || item.favourite === prev ? undefined : { favourite: prev };
+                    });
+                  });
+                }
+              }}
+            />
             <BarIcon disabled={!count} label={t("grid.add_tag")} caption={t("grid.bar_tag")} icon="tag" color={palette.text} onTap={() => toggle("tag")} />
             <BarIcon disabled={!count} label={t("grid.add_to_folder")} caption={t("grid.bar_folder")} icon="folder" color={palette.text} onTap={() => toggle("folder")} />
             <BarIcon disabled={!count} label={t("viewer.move_to_trash")} caption={t("grid.bar_trash")} icon="trash" color={palette.danger} onTap={async () => { if (count && await choose(tr("grid.confirm_trash_title", { count: formatCount(count) }), [tr("viewer.move_to_trash")], tr("viewer.move_to_trash"), tr("grid.confirm_trash_message"))) moveToTrash(); }} />

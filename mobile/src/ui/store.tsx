@@ -15,6 +15,7 @@ import {
   runReadOnlyGuardedWrite,
 } from "./readOnly.ts";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Application } from "nitro-ui-renderer";
 import type { ImageLoader } from "nitro-ui-renderer/hybrids";
 import { PhoenixClient, SuzakuApiError, NetworkError, clearImageLoaders, createMemoryImageLoader, deleteCachedThumbnails, evictImageLoaders, evictThumbnailLoader, flushRecentThumbnailCache, invalidateResetThumbnail, mediaPath, pinnedFolderSubtreeIds, prefetchThumbnailBytes, resetRecentThumbnailCache, setMediaDiskHints, type CaptureFrameResult, type ItemUpdate, type PendingUpload, type ResetThumbnailResult } from "./api.ts";
 import type { CaptureFrameMode } from "./videoPowerTools.ts";
@@ -31,10 +32,11 @@ import {
 } from "./connectionHealth.ts";
 import { SAMPLE_ITEMS as DEMO_ITEMS, SAMPLE_FOLDERS as DEMO_FOLDERS, SAMPLE_TRASH, SAMPLE_MOVIES } from "./sample.ts";
 import { demoAssistant, applyDemoChanges, undoDemoChanges, type DemoChange } from "./demo.ts";
-import { browseItems, clampColumns, clampCompactColumns, clampWideColumns, retainNewest, nextSort, pairingSettings, withStar, withTag, itemsInFolder, legacySortFrom, sortFromLegacy,
+import { browseItems, clampColumns, clampCompactColumns, clampWideColumns, folderSubtreeIds, retainNewest, nextSort, pairingSettings, withStar, withTag, itemsInFolder, legacySortFrom, sortFromLegacy,
   type BrowseOptions, type ConnectionSettings, type DisplayMode, type DisplayPrefs, type FilterId, type Orientation, type ColorFamily, type SortId, type ThumbnailAspect } from "./logic.ts";
 import {
   addLibraryItemsToBoard,
+  createBoardSaveQueue,
   isBoardItemCurrentlyLocked,
   isBoardItemProtectedForCache,
   loadCachedBoards,
@@ -47,12 +49,13 @@ import {
   syncLoadBoards,
   syncSaveBoard,
   type BoardDeleteResult,
+  type BoardSaveQueue,
   type BoardWriteResult,
   type LiveBoardsEditPrep,
   type Moodboard,
 } from "./boards.ts";
 import {
-  ITEM_PAGE_SIZE, classifyDeepLink, drainRelockedTrackedItems, lockedFolderSubtreeIds, normalizeServerUrl, parsePairingUri, type AssistantReply, type DeepLinkNoticeKey, type LibraryStats,
+  ITEM_PAGE_SIZE, blockingLockedFolder, classifyDeepLink, drainRelockedTrackedItems, isFolderPasswordProtectedInTree, lockedFolderSubtreeIds, normalizeServerUrl, parsePairingUri, type AssistantReply, type DeepLinkNoticeKey, type LibraryStats,
   type PairingTicket, type PhoenixFolder, type PhoenixItem, type PhoenixPlugin } from "./protocol.ts";
 import {
   anchorFromComment,
@@ -70,6 +73,12 @@ import { sameImageEdit } from "./imageEdit.ts";
 import { listPage } from "./listPaging.ts";
 import { wifiOnly, rollbackTransfer, waitingForWifi, demoVideo, clearCache, getCacheFileUri, subscribeBackground } from "./nativeBridge.ts";
 import { subscribeToOpenURL } from "./linking.ts";
+import {
+  beginSessionConnect,
+  forgetDesktopProfile,
+  resetSessionConnectRefs,
+  type SessionConnectRefs,
+} from "./sessionLifecycle.ts";
 import {
   checkLibraryFingerprint,
   loadBearerToken,
@@ -257,7 +266,7 @@ export interface PhoenixActions {
   selectAllVisible(ids?: readonly string[]): void;
   clearSelection(): void;
   batchSetRating(star: number): void;
-  batchToggleFavourite(): void;
+  batchToggleFavourite(): boolean;
   batchAddTag(tag: string): void;
   /** Adds every selected item to `folderId` (items already in it are left alone). */
   batchAddToFolder(folderId: string): void;
@@ -279,10 +288,12 @@ export interface PhoenixActions {
   markSeen(id: string): void;
   loadComments(itemId: string): Promise<readonly ItemComment[]>;
   loadItemExif(itemId: string): Promise<import("./protocol.ts").CameraExifInfo | null>;
+  loadItemOcrText?(itemId: string): Promise<string | null>;
   addComment(itemId: string, annotation: string, anchor?: CommentAnchor): Promise<ItemComment | null>;
   updateComment(itemId: string, commentId: string, change: { readonly annotation?: string; readonly anchor?: CommentAnchor }): Promise<ItemComment | null>;
   removeComment(itemId: string, commentId: string): Promise<boolean>;
   sendAssistantPrompt(text: string): Promise<void>;
+  stopAssistantReply?(): void;
   applyAssistantProposal(proposalId: string): Promise<void>;
   dismissAssistantProposal(proposalId: string): void;
   newAssistantChat(): void;
@@ -564,7 +575,13 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
   const [pinProgress, setProgress] = useState<PinProgress | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState(0);
   const [commentsRevision, setCommentsRevision] = useState(0);
-  const [folderLockRevision, bumpFolderLocks] = useState(0);
+  const [folderLockRevision, setFolderLockRevision] = useState(0);
+  const folderLockRevisionRef = useRef(0);
+  const bumpFolderLocks = useCallback((update: number | ((n: number) => number)) => {
+    const next = typeof update === "function" ? update(folderLockRevisionRef.current) : update;
+    folderLockRevisionRef.current = next;
+    setFolderLockRevision(next);
+  }, []);
   // Moodboards state (scoped cleanly for offline cache, library switch, and Read-Only 423 parity).
   const [boards, setBoards] = useState<readonly Moodboard[]>([]);
   const boardsRef = useRef<readonly Moodboard[]>(boards);
@@ -574,6 +591,10 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
   const boardsOfflineRef = useRef(false);
   boardsOfflineRef.current = boardsOffline;
   const boardsRequestSeq = useRef(0);
+  const boardSaveQueueRef = useRef<BoardSaveQueue | null>(null);
+  if (!boardSaveQueueRef.current) boardSaveQueueRef.current = createBoardSaveQueue();
+  const ephemeralProtectedItemsRef = useRef<Map<string, PhoenixItem>>(new Map());
+  const lastAutoRefreshRef = useRef(0);
   const commentsStorage = useMemo(
     () => ({
       getItem: (key: string) => storage.getString(key) ?? null,
@@ -589,25 +610,50 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
   const commentsFetchedRef = useRef(new Map<string, readonly ItemComment[]>());
   const exifCacheRef = useRef<ExifInfoCache | null>(null);
   if (!exifCacheRef.current) exifCacheRef.current = new ExifInfoCache();
+  const ocrTextCacheRef = useRef(new Map<string, string | null>());
   const seq = useRef(0);
   const trashVersion = useRef(0);
   const chatEpoch = useRef(0);
+  const assistantAbortRef = useRef<AbortController | null>(null);
+  const beginAssistantSignal = useCallback(() => {
+    assistantAbortRef.current?.abort();
+    const controller = new AbortController();
+    assistantAbortRef.current = controller;
+    return controller;
+  }, []);
   /** The chat the user landed in after deleting the open one, so Undo can tell whether they have moved on. */
   const deleteFallback = useRef<{ readonly id: string; readonly messages: readonly AssistantMessage[] } | null>(null);
   const [activity] = useState(assistantActivity);
   const leaveChat = useCallback(() => {
     chatEpoch.current++;
+    assistantAbortRef.current?.abort();
+    assistantAbortRef.current = null;
     activity.leave();
     setBusy(activity.busy(chatLibrary.current));
   }, [activity]);
   const active = useRef<Session | null>(null);
   const connecting = useRef<Session | null>(null);
   const connectAbortRef = useRef<AbortController | null>(null);
+  const switchAbortRef = useRef<AbortController | null>(null);
   const lastIndex = useRef<OfflineLibrary | null>(null);
   const paired = useRef<ConnectionSettings | null>(null);
   const healthGateRef = useRef<HealthReachabilityGate | null>(null);
   if (healthGateRef.current === null) healthGateRef.current = new HealthReachabilityGate();
   const retryDeferredDirectoryRef = useRef<((s: Session) => void) | null>(null);
+  const sessionConnectRefs = useMemo<SessionConnectRefs<Session>>(() => ({
+    get seq() { return seq.current; },
+    set seq(v) { seq.current = v; },
+    get active() { return active.current; },
+    set active(v) { active.current = v; },
+    get connecting() { return connecting.current; },
+    set connecting(v) { connecting.current = v; },
+    get connectAbort() { return connectAbortRef.current; },
+    set connectAbort(v) { connectAbortRef.current = v; },
+    get switchAbort() { return switchAbortRef.current; },
+    set switchAbort(v) { switchAbortRef.current = v; },
+    get retryDeferredDirectory() { return retryDeferredDirectoryRef.current; },
+    set retryDeferredDirectory(v) { retryDeferredDirectoryRef.current = v; },
+  }), []);
   const clearDirectoryRetry = useCallback((s: Session | null | undefined) => {
     if (s?.directoryRetryTimer !== undefined) {
       clearTimeout(s.directoryRetryTimer);
@@ -731,20 +777,16 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
   const reset = useCallback((demo: boolean, library: string | null = null) => {
     if (!library) stopCameraBackup();
     setBackupDestination(null);
-    seq.current++;
     clearDirectoryRetry(active.current);
     clearDirectoryRetry(connecting.current);
     offlineGraceRef.current?.cancel();
     healthGateRef.current?.cancel();
-    connectAbortRef.current?.abort();
-    connectAbortRef.current = null;
     if (active.current) {
       active.current.probeAbort?.abort();
       active.current.probeAbort = undefined;
       active.current.probing = false;
     }
-    active.current = null;
-    connecting.current = null;
+    resetSessionConnectRefs(sessionConnectRefs);
     setRestoringSaved(false);
     setDirectoryAwaitingReadOnly(false);
     setPairingNotSaved(false);
@@ -762,9 +804,12 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
     commentsInFlightRef.current.clear();
     commentsFetchedRef.current.clear();
     exifCacheRef.current?.invalidate();
+    ocrTextCacheRef.current.clear();
     sequencesRef.current?.clear();
     setLibraryFingerprintChanged(null);
     bumpFolderLocks(0);
+    ephemeralProtectedItemsRef.current.clear();
+    boardSaveQueueRef.current?.reset();
     boardsRequestSeq.current++;
     boardsRef.current = [];
     boardsOfflineRef.current = false;
@@ -774,7 +819,7 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
     clearSelection(); selectFolder(null); setAnyTags(false);setRefine({}); setSearchQuery(""); setSearchFolderScope(null); setHasMore(false);
     setOrientation(null); setColorFamily(null);
     setStatus(demo ? "demo" : "connecting"); setMessage("");
-  }, [publish, clearSelection, clearDirectoryRetry, setTrash, switchChatLibrary]);
+  }, [bumpFolderLocks, clearDirectoryRetry, clearSelection, publish, sessionConnectRefs, setTrash, switchChatLibrary]);
 
   const failureRef = useRef<(s: Session, e: unknown, elapsedMs?: number) => void>(() => {});
   const probeRecovery = useCallback(async (s: Session, restore = false) => {
@@ -1001,6 +1046,7 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(async (s: Session) => {
     const current = () => active.current === s;
     const attemptStartedAt = Date.now();
+    lastAutoRefreshRef.current = attemptStartedAt;
     try {
       void recoverHistory(s);
       await retryTransientNetwork(
@@ -1022,6 +1068,7 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       noteOnlineSuccess(s);
       commentsFetchedRef.current.clear();
       exifCacheRef.current?.invalidate();
+      ocrTextCacheRef.current.clear();
       setLastSyncedAt(s.index.lastSyncedAt);
       const nextPins = s.index.pinnedFolderIds;
       setPins(prev => (prev.length === nextPins.length && prev.every((id, i) => id === nextPins[i]) ? prev : nextPins));
@@ -1218,47 +1265,68 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
     if (pending?.baseUrl === url && pending.token === token) return;
     const reconnect = previous && previous.client.baseUrl === url && previous.client.token === token
       && paired.current?.serverUrl === url && paired.current.bearerToken === token;
-    if (reconnect) {
-      // Leave the current window, selection and image loaders in place on Retry.
-      seq.current++;
-      clearDirectoryRetry(previous);
-      offlineGraceRef.current?.cancel();
-      healthGateRef.current?.cancel();
-      connectAbortRef.current?.abort();
-      previous.probeAbort?.abort();
-      previous.probeAbort = undefined;
-      previous.probing = false;
-      paging.current = false;
-      setLoadingMore(false);
-      setStatus("connecting");
-      setMessage("");
-    } else reset(false, restore ? url : null);
-    const generation = seq.current;
-    const connectAbort = new AbortController();
-    connectAbortRef.current = connectAbort;
+    // When switching to a different desktop while an active session already exists, keep the
+    // active session intact until the new target actually responds so unreachable desktops never
+    // wipe out the user's current working session.
+    const switching = Boolean(previous && !reconnect && !restore);
     const client = reconnect ? previous.client : new PhoenixClient(url, token, storage);
     const settled = { serverUrl: url, bearerToken: client.token, demoMode: false };
-    setSettings(settled);
-    if (lastIndex.current?.serverUrl !== url) lastIndex.current = new OfflineLibrary(url);
-    const session: Session = { client, index: lastIndex.current, offset: 0, online: false, connecting: true };
-    connecting.current = session;
+    const index = lastIndex.current?.serverUrl === url ? lastIndex.current : new OfflineLibrary(url);
+    const session: Session = { client, index, offset: 0, online: false, connecting: true };
+    const registerDeferredRetry = (target: Session) => {
+      if (target === session && session.directoryPending) {
+        scheduleDirectoryRetry(session, seq.current, url, restore, false);
+      }
+    };
+    const handle = beginSessionConnect(sessionConnectRefs, {
+      session,
+      switching,
+      reconnect: Boolean(reconnect),
+      registerDeferredRetry,
+      onPrepareReconnect: () => {
+        // Leave the current window, selection and image loaders in place on Retry.
+        seq.current++;
+        clearDirectoryRetry(previous);
+        offlineGraceRef.current?.cancel();
+        healthGateRef.current?.cancel();
+        connectAbortRef.current?.abort();
+        if (previous) {
+          previous.probeAbort?.abort();
+          previous.probeAbort = undefined;
+          previous.probing = false;
+        }
+        paging.current = false;
+        setLoadingMore(false);
+        setStatus("connecting");
+        setMessage("");
+      },
+      onReset: () => reset(false, switching || restore ? url : null),
+      onBeforeSwitchReset: () => {
+        stopCameraBackup();
+        setBackupDestination(null);
+      },
+      onAfterSwitchReset: () => {
+        lastIndex.current = index;
+        setSettings(settled);
+      },
+    });
+    const { connectAbort, isCurrent } = handle;
+    if (!switching) {
+      setSettings(settled);
+      lastIndex.current = index;
+    }
     const attach = () => {
       active.current = session;
       setRestoringSaved(false);
       switchChatLibrary(url);
       setQueue(session.index.queue); setPins(session.index.pinnedFolderIds); setPendingPins(session.index.pendingPins);
     };
-    retryDeferredDirectoryRef.current = (target) => {
-      if (target === session && session.directoryPending) {
-        scheduleDirectoryRetry(session, generation, url, restore, false);
-      }
-    };
     // Only a previously confirmed pairing may browse its private cached library before auth.
     const known = restore || (paired.current?.serverUrl === url && paired.current.bearerToken === client.token);
     if (reconnect) {
       session.offset = previous.offset;
       attach();
-    } else if (known) {
+    } else if (known && !switching) {
       paired.current = settled;
       attach();
       const snap = session.index.snapshot();
@@ -1268,7 +1336,6 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       void scanTrash(session);
     }
     const attemptStartedAt = Date.now();
-    const isCurrent = () => seq.current === generation && !connectAbort.signal.aborted;
     try {
       const retryOpts = {
         delaysMs: TRANSIENT_RETRY_DELAYS_MS,
@@ -1290,11 +1357,13 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         signal: connectAbort.signal,
         onFastOnline: ({ health, items: page }) => {
           if (!isCurrent()) return;
+          if (!handle.isCommitted()) handle.commitSwitch();
           // On a fresh pairing (`!known`), wait for `onDirectory` before committing `paired.current`
           // and `rememberDesktop()` so a 500/401 on `/api/library/info` never leaves a broken pairing saved.
           if (known) paired.current = settled;
           attach();
           noteOnlineSuccess(session);
+          lastAutoRefreshRef.current = Date.now();
           session.online = true;
           session.connecting = false;
           session.offset = Math.max(session.offset, page.length);
@@ -1309,7 +1378,8 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
           setMessage({ key: "store.server_version", params: { version: health.version } });
         },
         onDirectory: async ({ items: page, stats: nextStats, folders: nextFolders }) => {
-          await applyDirectorySnapshot(session, generation, url, restore, {
+          if (!handle.isCommitted()) handle.commitSwitch();
+          await applyDirectorySnapshot(session, handle.activeGeneration(), url, restore, {
             stats: nextStats,
             folders: nextFolders,
             items: page,
@@ -1318,11 +1388,15 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         onDirectoryDeferred: () => {
           if (!isCurrent() || active.current !== session) return;
           session.directoryPending = true;
-          scheduleDirectoryRetry(session, generation, url, restore, false);
+          scheduleDirectoryRetry(session, handle.activeGeneration(), url, restore, false);
         },
       });
     } catch (error) {
-      if (seq.current !== generation) return;
+      if (!handle.isCommitted()) {
+        if (connecting.current === session) throw error;
+        return;
+      }
+      if (seq.current !== handle.activeGeneration()) return;
       if (known) {
         failure(session, error, Date.now() - attemptStartedAt, restore);
       } else {
@@ -1331,11 +1405,10 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         setMessage(describe(error));
       }
     } finally {
-      if (connecting.current === session) connecting.current = null;
-      if (connectAbortRef.current === connectAbort) connectAbortRef.current = null;
+      handle.finish();
       session.connecting = false;
     }
-  }, [applyDirectorySnapshot, clearDirectoryRetry, failure, merge, noteOnlineSuccess, publish, reset, scanTrash, scheduleDirectoryRetry, switchChatLibrary]);
+  }, [applyDirectorySnapshot, clearDirectoryRetry, failure, merge, noteOnlineSuccess, publish, reset, scanTrash, scheduleDirectoryRetry, sessionConnectRefs, switchChatLibrary]);
 
   useEffect(() => {
     const generation = seq.current;
@@ -1362,6 +1435,9 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       offlineGraceRef.current?.cancel();
       healthGateRef.current?.cancel();
       connectAbortRef.current?.abort();
+      switchAbortRef.current?.abort();
+      assistantAbortRef.current?.abort();
+      assistantAbortRef.current = null;
       active.current?.probeAbort?.abort();
       active.current = null;
       connecting.current = null;
@@ -1408,7 +1484,8 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       if (s?.online && s.directoryPending && !s.directoryRetryTimer && !polling) {
         retryDeferredDirectoryRef.current?.(s);
       }
-      if (!s || s.connecting || s.needsAccessCode || polling || s.probing || (!settled && s.online && !s.failed && !readOnlyRef.current && !s.index.queue.some(e => !e.error) && !pendingComments)) return;
+      const duePeriodicRefresh = Boolean(s?.online && Date.now() - lastAutoRefreshRef.current >= 60_000);
+      if (!s || s.connecting || s.needsAccessCode || polling || s.probing || (!settled && !duePeriodicRefresh && s.online && !s.failed && !readOnlyRef.current && !s.index.queue.some(e => !e.error) && !pendingComments)) return;
       polling = true;
       try {
         if (!s.online) {
@@ -1459,6 +1536,26 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(timer);
   }, [applyDirectorySnapshot, refresh, merge, failure, noteOnlineSuccess, resumePins, recoverHistory, scheduleDirectoryRetry]);
 
+  // Sync automatically whenever the app returns to the foreground so desktop edits appear promptly,
+  // throttled so rapid app-switch/control-center bounces do not hammer the desktop.
+  useEffect(() => {
+    let subscription: { remove(): void } | null = null;
+    try {
+      subscription = Application.addOnStateChangedListener((state) => {
+        if (state !== "active") return;
+        const s = active.current;
+        if (!s || !s.online || s.connecting || s.needsAccessCode || s.probing) return;
+        if (Date.now() - lastAutoRefreshRef.current < 15_000) return;
+        void refreshRef.current(s);
+      });
+    } catch {
+      // Application lifecycle events are only available in the native runtime.
+    }
+    return () => {
+      subscription?.remove();
+    };
+  }, []);
+
   const statsRef = useRef(stats);
   statsRef.current = stats;
   const selectedIdsRef = useRef(selectedIds);
@@ -1472,7 +1569,7 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
   const browseRef = useRef<BrowseOptions>({ filter, sort, query: searchQuery, folderId: selectedFolderId, orientation, colorFamily });
   browseRef.current = { filter, sort, query: searchQuery, folderId: selectedFolderId, orientation, colorFamily };
   const getItem = useCallback((id: string) =>
-    itemMapRef.current.get(id) ?? active.current?.index.projectedItem(id), []);
+    itemMapRef.current.get(id) ?? ephemeralProtectedItemsRef.current.get(id) ?? active.current?.index.projectedItem(id), []);
 
   const flush = useCallback(async () => {
     const s = active.current;
@@ -1570,12 +1667,33 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         const info = await s.client.item(itemId);
         if (active.current !== s || demoRef.current) return null;
         noteOnlineSuccess(s);
+        ocrTextCacheRef.current.set(memoKey, info?.ocrText ?? null);
         return info?.exif ?? null;
       } catch (error) {
         if (error instanceof NetworkError && active.current === s) failure(s, error);
         throw error;
       }
     });
+  }, [failure, getItem, noteOnlineSuccess]);
+
+  const loadItemOcrText = useCallback(async (itemId: string): Promise<string | null> => {
+    const known = getItem(itemId);
+    if (known?.ocrText) return known.ocrText;
+    const s = active.current;
+    if (!s || demoRef.current || !s.online) return null;
+    const memoKey = `${s.client.baseUrl}\u0000${itemId}`;
+    if (ocrTextCacheRef.current.has(memoKey)) return ocrTextCacheRef.current.get(memoKey) ?? null;
+    try {
+      const info = await s.client.item(itemId);
+      if (active.current !== s || demoRef.current) return null;
+      noteOnlineSuccess(s);
+      const text = info?.ocrText ?? null;
+      ocrTextCacheRef.current.set(memoKey, text);
+      return text;
+    } catch (error) {
+      if (error instanceof NetworkError && active.current === s) failure(s, error);
+      return null;
+    }
   }, [failure, getItem, noteOnlineSuccess]);
 
   const addComment = useCallback(async (itemId: string, annotation: string, anchor: CommentAnchor = { kind: "item" }): Promise<ItemComment | null> => {
@@ -1758,6 +1876,12 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       }
       setQueue(s.index.enqueueEdits(edits));
     }
+    for (const [id, next] of changed) {
+      if (ephemeralProtectedItemsRef.current.has(id)) {
+        if (next.trashed) ephemeralProtectedItemsRef.current.delete(id);
+        else ephemeralProtectedItemsRef.current.set(id, next);
+      }
+    }
     bumpEdits(n=>n+1);
     publish([...additions, ...currentItems.current.map(i=>changed.get(i.id)??i).filter(i=>!i.trashed)]);
     if (removed.length || additions.length) {
@@ -1922,7 +2046,7 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
   const seenProtectedItemsRef = useRef<Map<string, ReadonlySet<string>>>(new Map());
 
   const resolveKnownItem = useCallback(
-    (id: string) => itemMapRef.current.get(id) ?? active.current?.index.projectedItem(id),
+    (id: string) => itemMapRef.current.get(id) ?? ephemeralProtectedItemsRef.current.get(id) ?? active.current?.index.projectedItem(id),
     [],
   );
 
@@ -1980,6 +2104,12 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
     setFolders(committed);
     const lockedIds = lockedFolderSubtreeIds(committed);
     const removedIds: string[] = drainRelockedTrackedItems(seenProtectedItemsRef.current, lockedIds);
+    for (const [id, item] of ephemeralProtectedItemsRef.current) {
+      if (item.folders.some(fid => lockedIds.has(fid))) {
+        ephemeralProtectedItemsRef.current.delete(id);
+        removedIds.push(id);
+      }
+    }
     const filtered = currentItems.current.filter(item => {
       const hit = item.folders.some(fid => lockedIds.has(fid));
       if (hit) removedIds.push(item.id);
@@ -1990,13 +2120,14 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
     purgeLockedItemsFromCachedBoards(activeLibraryKeyRef.current, isBoardItemProtectedForDisk);
     setBoards((prev) => stripLockedItemsFromBoards(prev, isItemIdLocked));
     exifCacheRef.current?.invalidate();
+    ocrTextCacheRef.current.clear();
     sequencesRef.current?.clear();
     clearImageLoaders();
     bumpFolderLocks(n => n + 1);
     for (const folder of unlockedRoots) {
       void s.client.lockFolder(folder.id).catch(() => {});
     }
-  }), [publish]);
+  }), [bumpFolderLocks, isBoardItemProtectedForDisk, isItemIdLocked, publish]);
 
   const itemThumbRevision = useCallback((id: string): number | undefined => {
     const mod = (itemMapRef.current.get(id) ?? active.current?.index.projectedItem(id))?.modifiedAt;
@@ -2034,12 +2165,23 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       if (boardsRequestSeq.current !== requestId) {
         return { boards: boardsRef.current, fromCache: boardsOfflineRef.current };
       }
-      boardsRef.current = result.boards;
+      if (!result.fromCache || isDemo) {
+        boardSaveQueueRef.current?.noteServerBoards(result.boards);
+      }
+      // Preserve in-flight optimistic edits for any board currently flushing through the save queue.
+      const mergedBoards = result.boards.map((remoteBoard) => {
+        if (boardSaveQueueRef.current?.hasPending(remoteBoard.id)) {
+          const local = boardsRef.current.find((entry) => entry.id === remoteBoard.id);
+          if (local) return local;
+        }
+        return remoteBoard;
+      });
+      boardsRef.current = mergedBoards;
       const offline = result.fromCache && !isDemo;
       boardsOfflineRef.current = offline;
-      setBoards(result.boards);
+      setBoards(mergedBoards);
       setBoardsOffline(offline);
-      return result;
+      return { ...result, boards: mergedBoards };
     } finally {
       if (boardsRequestSeq.current === requestId) setBoardsLoading(false);
     }
@@ -2145,9 +2287,100 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         if (compiled.empty) {
           return { key: collectionQueryKey(s.client.baseUrl, query), items: [], previousCursor: null, nextCursor: null, total: 0, source: "index", loading: false, error: null };
         }
+        // Password-protected folders never persist items into offline SQLite. When locked, return
+        // empty; when unlocked, always read live from the daemon without writing to SQLite.
+        const protectedFolderQuery =
+          query.base.kind === "folder" &&
+          (isFolderPasswordProtectedInTree(foldersRef.current, query.base.folderId) ||
+            (query.base.recursive &&
+              [...folderSubtreeIds(foldersRef.current, query.base.folderId)].some((fid) =>
+                protectedFolderIdsRef.current.has(fid),
+              )));
+        if (query.base.kind === "folder" && blockingLockedFolder(foldersRef.current, query.base.folderId) !== null) {
+          return { key: collectionQueryKey(s.client.baseUrl, query), items: [], previousCursor: null, nextCursor: null, total: 0, source: "live", loading: false, error: null };
+        }
+        if (protectedFolderQuery) {
+          if (!s.online) {
+            return { key: collectionQueryKey(s.client.baseUrl, query), items: [], previousCursor: null, nextCursor: null, total: 0, source: "live", loading: false, error: null };
+          }
+          const folderBase = query.base as { readonly kind: "folder"; readonly folderId: string; readonly recursive: boolean };
+          const wire =
+            compiled.toItemListQuery(offset, limit, liveStats.mobileSearchVersion ?? 0) ?? {
+              folderId: folderBase.folderId,
+              includeSubfolders: folderBase.recursive,
+              limit: Math.max(limit, ITEM_PAGE_SIZE),
+              offset,
+            };
+          const attemptStartedAt = Date.now();
+          const startLockRev = folderLockRevisionRef.current;
+          try {
+            const { items: rows, hasMore } = await retryTransientNetwork(
+              () => listPage(s.client, wire),
+              {
+                delaysMs: TRANSIENT_RETRY_DELAYS_MS,
+                maxElapsedMs: OFFLINE_GRACE_MS,
+                isCurrent: current,
+              },
+            );
+            if (
+              !current() ||
+              folderLockRevisionRef.current !== startLockRev ||
+              blockingLockedFolder(foldersRef.current, folderBase.folderId) !== null
+            ) {
+              return { key: collectionQueryKey(s.client.baseUrl, query), items: [], previousCursor: null, nextCursor: null, total: null, source: "live", loading: false, error: null };
+            }
+            noteOnlineSuccess(s);
+            const edits = new Map<string, ItemUpdate[]>();
+            for (const entry of s.index.queue) if (entry.type === "edit" && !entry.error) {
+              edits.set(entry.id, [...(edits.get(entry.id) ?? []), entry.update]);
+            }
+            const overlaid = rows
+              .map((item) => edits.get(item.id)?.reduce(applyItemUpdate, item) ?? item)
+              .filter((item) => !item.folders.some((fid) => lockedFolderIdsRef.current.has(fid)))
+              .map((projected) => {
+                if (isItemInProtectedFolder(projected)) {
+                  ephemeralProtectedItemsRef.current.set(projected.id, projected);
+                }
+                return projected;
+              })
+              .filter((item) => (compiled.localOnlyReason ? compiled.matches(item) : compiled.trash ? item.trashed : !item.trashed));
+            const unfiltered =
+              !query.kinds?.length &&
+              !query.extensions?.length &&
+              !query.tagFilter &&
+              !query.rating &&
+              !query.shape &&
+              !query.colorFamily &&
+              !query.unseenOnly &&
+              !query.favoritesOnly &&
+              query.dateFromMs == null &&
+              query.dateToMs == null &&
+              !query.searchText?.trim();
+            const targetFolder = foldersRef.current.find((f) => f.id === folderBase.folderId);
+            const liveTotal =
+              unfiltered && targetFolder
+                ? folderBase.recursive
+                  ? targetFolder.recursiveItemCount
+                  : targetFolder.itemCount
+                : null;
+            return {
+              key: collectionQueryKey(s.client.baseUrl, query),
+              items: overlaid,
+              previousCursor: offset > 0 ? String(Math.max(0, offset - limit)) : null,
+              nextCursor: hasMore ? String(offset + rows.length) : null,
+              total: liveTotal,
+              source: "live",
+              loading: false,
+              error: null,
+            };
+          } catch (error) {
+            if (error instanceof NetworkError) failure(s, error, Date.now() - attemptStartedAt);
+            return { key: collectionQueryKey(s.client.baseUrl, query), items: [], previousCursor: null, nextCursor: null, total: null, source: "live", loading: false, error: null };
+          }
+        }
         // When initial sync is complete and SQLite is healthy, serve directly from SQLite index with pending edits overlaid.
         if ((s.index.initialSyncComplete && !s.index.indexRebuilding) || !s.online || compiled.localOnlyReason !== null) {
-          return s.index.readCollectionPage(query, offset, limit, current, presets);
+          return s.index.readCollectionPage(query, offset, limit, current, presets, offset > 0);
         }
         // During initial sync or index rebuild, serve exact supported queries from verified server and overlay pending edits.
         const wire = compiled.toItemListQuery(offset, limit, liveStats.mobileSearchVersion ?? 0);
@@ -2302,23 +2535,32 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         const list = loadProfiles();
         const target = list.find((p) => p.id === profileId);
         if (!target) throw localizedError("error.profile_not_found");
-        if (active.current?.client.baseUrl !== target.serverUrl) {
-          stopCameraBackup();
-          setBackupDestination(null);
-        }
         const token = await loadProfileToken(profileId);
         await connectWith({ serverUrl: target.serverUrl, bearerToken: token, demoMode: false });
         setProfiles(loadProfiles());
       },
       removeProfile: async (profileId) => {
-        const removed = loadProfiles().find((p) => p.id === profileId);
-        if (removed) {
-          forgetCameraBackup(removed.serverUrl);
-          if (active.current?.client.baseUrl === removed.serverUrl) setBackupDestination(null);
-        }
-        const next = await removeStoredProfile(profileId);
-        if (removed?.serverUrl) purgeCachedBoards(removed.serverUrl);
-        setProfiles(next);
+        await forgetDesktopProfile({
+          profileId,
+          activeServerUrl: active.current?.client.baseUrl ?? null,
+          pairedServerUrl: paired.current?.serverUrl ?? null,
+          currentSettingsServerUrl: settingsRef.current.serverUrl,
+          loadProfiles,
+          removeStoredProfile,
+          loadProfileToken,
+          onForgetBackup: forgetCameraBackup,
+          onClearActiveBackup: () => setBackupDestination(null),
+          onPurgeBoards: purgeCachedBoards,
+          onProfilesUpdated: setProfiles,
+          onDisconnectActive: (fallbackUrl, demo) => {
+            paired.current = null;
+            reset(demo, fallbackUrl);
+          },
+          onApplySettings: setSettings,
+          saveSettings,
+          connectFallback: (fallbackSettings) => connectWith(fallbackSettings, true),
+          onError: (error) => setMessage(describe(error)),
+        });
       },
       confirmLibraryFingerprintChange: async () => {
         const s = active.current;
@@ -2377,7 +2619,8 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       confirmPairing: async () => {
         const ticket = pendingPairingRef.current;
         if (!ticket) return;
-        setPendingPairing(null); await applyPairing(ticket);
+        await applyPairing(ticket);
+        if (pendingPairingRef.current === ticket) setPendingPairing(null);
       },
       cancelPairing: () => setPendingPairing(null),
       dismissLinkNotice: () => setLinkNotice(null),
@@ -2544,7 +2787,24 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         const fields={star:Math.min(5,Math.max(0,Math.round(star)))};
         editMany(selectedIdsRef.current,()=>fields);
       },
-      batchToggleFavourite: () => editMany(selectedIdsRef.current,i=>({favourite:!i.favourite})),
+      batchToggleFavourite: () => {
+        const ids = selectedIdsRef.current;
+        if (!ids.length) return false;
+        let anyUnfavourited = false;
+        let anyKnown = false;
+        for (const id of ids) {
+          const item = getItem(id);
+          if (!item) continue;
+          anyKnown = true;
+          if (!item.favourite) {
+            anyUnfavourited = true;
+            break;
+          }
+        }
+        if (!anyKnown) return false;
+        const target = anyUnfavourited;
+        return editMany(ids, (i) => (i.favourite === target ? undefined : { favourite: target }));
+      },
       batchAddTag: tag => editMany(selectedIdsRef.current,i=>{
         const next=withTag(i,tag);
         return next===i?undefined:{tags:next.tags};
@@ -2767,27 +3027,48 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       lockFolder: async folderId => {
         const s = active.current;
         if (!s) throw localizedError("error.pair_to_lock_folder");
-        exifCacheRef.current?.invalidate();
+        const purgeLocalLocked = (committed: readonly PhoenixFolder[]) => {
+          const lockedIds = lockedFolderSubtreeIds(committed);
+          const removedIds: string[] = drainRelockedTrackedItems(seenProtectedItemsRef.current, lockedIds);
+          for (const [id, item] of ephemeralProtectedItemsRef.current) {
+            if (item.folders.some(fid => lockedIds.has(fid))) {
+              ephemeralProtectedItemsRef.current.delete(id);
+              removedIds.push(id);
+            }
+          }
+          const filtered = currentItems.current.filter(item => {
+            const hit = item.folders.some(fid => lockedIds.has(fid));
+            if (hit) removedIds.push(item.id);
+            return !hit;
+          });
+          if (filtered.length !== currentItems.current.length) publish(filtered);
+          if (removedIds.length > 0) void deleteCachedThumbnails(s.client.baseUrl, removedIds);
+          purgeCachedBoards(activeLibraryKeyRef.current);
+          setBoards((prev) => stripLockedItemsFromBoards(prev, (id) => isBoardItemCurrentlyLocked(id, lockedIds, resolveKnownItem, seenProtectedItemsRef.current)));
+          exifCacheRef.current?.invalidate();
+          ocrTextCacheRef.current.clear();
+          sequencesRef.current?.clear();
+          clearImageLoaders();
+          bumpFolderLocks(n => n + 1);
+        };
+        // Purge locked items locally BEFORE awaiting network lock/refresh so flaky networks never
+        // leave protected items visible or cached locally.
+        const lockingSubtree = folderSubtreeIds(foldersRef.current, folderId);
+        const locallyLocked = foldersRef.current.map(f =>
+          lockingSubtree.has(f.id)
+            ? { ...f, isLocked: true, isPasswordProtected: true, itemCount: 0, recursiveItemCount: 0, ...(f.unseenCount !== undefined ? { unseenCount: 0 } : {}), coverItemId: undefined }
+            : f,
+        );
+        const localCommitted = s.index.setFolders(locallyLocked);
+        setFolders(localCommitted);
+        purgeLocalLocked(localCommitted);
+
         await s.client.lockFolder(folderId);
         const nextFolders = await s.client.folders();
         if (active.current !== s) return;
         const committed = s.index.setFolders(nextFolders);
         setFolders(committed);
-        const lockedIds = lockedFolderSubtreeIds(committed);
-        const removedIds: string[] = drainRelockedTrackedItems(seenProtectedItemsRef.current, lockedIds);
-        const filtered = currentItems.current.filter(item => {
-          const hit = item.folders.some(fid => lockedIds.has(fid));
-          if (hit) removedIds.push(item.id);
-          return !hit;
-        });
-        if (filtered.length !== currentItems.current.length) publish(filtered);
-        if (removedIds.length > 0) void deleteCachedThumbnails(s.client.baseUrl, removedIds);
-        purgeCachedBoards(activeLibraryKeyRef.current);
-        setBoards((prev) => stripLockedItemsFromBoards(prev, isItemIdLocked));
-        exifCacheRef.current?.invalidate();
-        sequencesRef.current?.clear();
-        clearImageLoaders();
-        bumpFolderLocks(n => n + 1);
+        purgeLocalLocked(committed);
       },
       loadBoards: async () => (await refreshBoardsInternal()).boards,
       prepareBoardsForEdit: async () =>
@@ -2802,37 +3083,96 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         const key = activeLibraryKeyRef.current;
         const isDemo = demoRef.current;
         const isStillCurrent = () => (isDemo ? demoRef.current : active.current === s && activeLibraryKeyRef.current === key);
-        const result = latchIfReadOnlyResult(
-          await syncSaveBoard({
-            board,
-            libraryKey: key,
-            demoMode: isDemo,
-            online: Boolean(s?.online),
-            readOnlyMode: readOnlyRef.current,
-            client: s?.client ?? null,
-            isProtectedItemId: isBoardItemProtectedForDisk,
-          }),
-          () => {
-            if (isStillCurrent()) setReadOnlyLatched(true);
-          },
-        );
-        if (result.ok && result.board && isStillCurrent()) {
-          const saved = result.board;
+        const canOptimistic = Boolean(board.id && (isDemo || (s?.online && !readOnlyRef.current)));
+        const fallbackBoard = board.id ? boardsRef.current.find((entry) => entry.id === board.id) : undefined;
+        // Apply board edits optimistically in local state immediately so rapid edits layer cleanly
+        // without waiting on the previous HTTP round-trip.
+        if (canOptimistic && isStillCurrent()) {
           setBoards((prev) => {
-            const idx = prev.findIndex((entry) => entry.id === saved.id);
-            const next = idx >= 0 ? prev.map((entry, i) => (i === idx ? saved : entry)) : [...prev, saved];
+            const idx = prev.findIndex((entry) => entry.id === board.id);
+            const next = idx >= 0 ? prev.map((entry, i) => (i === idx ? board : entry)) : [...prev, board];
             boardsRef.current = next;
             return next;
           });
-          if (result.synced) setReadOnlyLatched(false);
         }
-        return result;
+        return boardSaveQueueRef.current!.enqueue(
+          board,
+          async (latestBoard, expectedUpdatedAtMs) =>
+            latchIfReadOnlyResult(
+              await syncSaveBoard({
+                board: latestBoard,
+                libraryKey: key,
+                demoMode: isDemo,
+                online: Boolean(s?.online),
+                readOnlyMode: readOnlyRef.current,
+                client: s?.client ?? null,
+                expectedUpdatedAtMs,
+                isProtectedItemId: isBoardItemProtectedForDisk,
+              }),
+              () => {
+                if (isStillCurrent()) setReadOnlyLatched(true);
+              },
+            ),
+          {
+            refreshServerBoard: async (boardId) => {
+              if (!s?.online || isDemo) return undefined;
+              const remote = await s.client.boards();
+              boardSaveQueueRef.current?.noteServerBoards(remote);
+              return remote.find((entry) => entry.id === boardId);
+            },
+            onConflictMerged: (merged) => {
+              if (!isStillCurrent()) return;
+              setBoards((prev) => {
+                const idx = prev.findIndex((entry) => entry.id === merged.id);
+                const next = idx >= 0 ? prev.map((entry, i) => (i === idx ? merged : entry)) : [...prev, merged];
+                boardsRef.current = next;
+                return next;
+              });
+            },
+            onSettled: (result, sentBoard, hasNewerLocalEdit) => {
+              if (!isStillCurrent()) return;
+              if (result.ok && result.board) {
+                const saved = result.board;
+                if (!hasNewerLocalEdit) {
+                  setBoards((prev) => {
+                    const idx = prev.findIndex((entry) => entry.id === saved.id);
+                    const next = idx >= 0 ? prev.map((entry, i) => (i === idx ? saved : entry)) : [...prev, saved];
+                    boardsRef.current = next;
+                    return next;
+                  });
+                }
+                if (result.synced) setReadOnlyLatched(false);
+              } else if (!result.ok && !result.conflict && !hasNewerLocalEdit && canOptimistic) {
+                // Roll back to the last server-confirmed board (not an unsaved intermediate edit)
+                // when an unpermitted write (423 Read-Only / 403 Locked / offline) fails.
+                const rollbackTarget =
+                  (sentBoard.id ? boardSaveQueueRef.current?.lastConfirmedBoard(sentBoard.id) : undefined) ??
+                  fallbackBoard;
+                if (rollbackTarget) {
+                  setBoards((prev) => {
+                    const idx = prev.findIndex((entry) => entry.id === rollbackTarget.id);
+                    if (idx < 0) return prev;
+                    const next = prev.map((entry, i) => (i === idx ? rollbackTarget : entry));
+                    boardsRef.current = next;
+                    return next;
+                  });
+                }
+              }
+            },
+          },
+        );
       },
       deleteBoard: async (boardId) => {
         const s = active.current;
         const key = activeLibraryKeyRef.current;
         const isDemo = demoRef.current;
         const isStillCurrent = () => (isDemo ? demoRef.current : active.current === s && activeLibraryKeyRef.current === key);
+        // Drop any queued edits and await any in-flight save for this board before deleting so a
+        // racing save can never recreate the deleted board on the daemon.
+        await boardSaveQueueRef.current!.cancelAndDrain(boardId);
+        if (!isStillCurrent()) {
+          return { ok: false, synced: false };
+        }
         const result = latchIfReadOnlyResult(
           await syncDeleteBoard({
             boardId,
@@ -2999,7 +3339,12 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         setMessages([...base, { id: id + "-user", role: "user", text, itemIds: [], createdAt: Date.now() }]);
         let reply: AssistantReply;
         if (s) {
-          reply = await s.client.assistantChat(text, selectedIdsRef.current);
+          const controller = beginAssistantSignal();
+          try {
+            reply = await s.client.assistantChat(text, selectedIdsRef.current, controller.signal);
+          } finally {
+            if (assistantAbortRef.current === controller) assistantAbortRef.current = null;
+          }
           if (active.current !== s || chatEpoch.current !== epoch) return;
           if (reply.items?.length) { s.index.upsert(reply.items); merge(reply.items, s); }
         } else {
@@ -3019,7 +3364,12 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         const id = String(++serial.current);
         let reply: AssistantReply;
         if (s) {
-          reply = await s.client.assistantChat(userPrompt, selectedIdsRef.current);
+          const controller = beginAssistantSignal();
+          try {
+            reply = await s.client.assistantChat(userPrompt, selectedIdsRef.current, controller.signal);
+          } finally {
+            if (assistantAbortRef.current === controller) assistantAbortRef.current = null;
+          }
           if (active.current !== s || chatEpoch.current !== epoch) return;
           if (reply.items?.length) { s.index.upsert(reply.items); merge(reply.items, s); }
         } else {
@@ -3070,7 +3420,12 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         setMessages(messages => [...messages, { id: id + "-user", role: "user", text, itemIds: [], createdAt: Date.now() }]);
         let reply: AssistantReply;
         if (s) {
-          reply = await s.client.assistantChat(text, selectedIdsRef.current);
+          const controller = beginAssistantSignal();
+          try {
+            reply = await s.client.assistantChat(text, selectedIdsRef.current, controller.signal);
+          } finally {
+            if (assistantAbortRef.current === controller) assistantAbortRef.current = null;
+          }
           if (active.current !== s || chatEpoch.current !== epoch) return;
           if (reply.items?.length) { s.index.upsert(reply.items); merge(reply.items, s); }
         }
@@ -3125,8 +3480,12 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         try { await undoProposal(s, chatLibrary.current, id, last.applied); }
         finally { if (s && active.current === s) await refresh(s); }
       }, true),
+      stopAssistantReply: () => {
+        leaveChat();
+      },
       loadComments,
       loadItemExif,
+      loadItemOcrText,
       addComment,
       updateComment,
       removeComment,
@@ -3137,9 +3496,11 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
     applyPairing,
     assistantAction,
     activity,
+    beginAssistantSignal,
     leaveChat,
     loadComments,
     loadItemExif,
+    loadItemOcrText,
     undoProposal,
     updateComment,
     clearSelection,

@@ -74,6 +74,7 @@ const SEARCH_FIELD_KEYS: Record<SearchField, TranslationKey> = {
   extension: "smartui.field_extension",
   folderName: "smartui.field_folder_name",
   folderDescription: "smartui.field_folder_description",
+  ocrText: "smartui.text",
 };
 
 /** Splits a base into its folder scope and its scope tokens (`is:unsorted`, free search words). */

@@ -786,6 +786,80 @@ export function breadcrumbFor(folders: readonly PhoenixFolder[], folderId: strin
   return chain.reverse();
 }
 
+export interface DisambiguatedFolderChoice {
+  readonly folder: PhoenixFolder;
+  readonly label: string;
+}
+
+/**
+ * Produces strictly unique, human-readable labels for `targetFolders`.
+ * Folders with unique names keep their bare name; same-named folders (or names colliding with
+ * `reservedLabels`, such as "Library root") expand with their parent path (`Parent / Folder`),
+ * and identical sibling paths receive a stable numeric suffix so label -> folder ID lookup is exact.
+ */
+export function disambiguateFolderLabels(
+  targetFolders: readonly PhoenixFolder[],
+  allFolders: readonly PhoenixFolder[],
+  reservedLabels?: ReadonlySet<string>,
+): {
+  readonly choices: readonly DisambiguatedFolderChoice[];
+  readonly byLabel: ReadonlyMap<string, PhoenixFolder>;
+} {
+  const nameCounts = new Map<string, number>();
+  for (const folder of targetFolders) {
+    nameCounts.set(folder.name, (nameCounts.get(folder.name) ?? 0) + 1);
+  }
+  const chains = targetFolders.map((folder) => {
+    const chain = breadcrumbFor(allFolders, folder.id);
+    return chain.length > 0 ? chain.map((entry) => entry.name) : [folder.name];
+  });
+  const depths = targetFolders.map((folder, index) => {
+    const collides = (nameCounts.get(folder.name) ?? 0) > 1 || (reservedLabels?.has(folder.name) ?? false);
+    return collides ? Math.min(2, chains[index]!.length) : 1;
+  });
+  const labelAt = (index: number) => chains[index]!.slice(-depths[index]!).join(" / ");
+
+  // Expand parent path depth whenever two labels still collide (up to full breadcrumb).
+  let grew = true;
+  while (grew) {
+    grew = false;
+    const seen = new Map<string, number[]>();
+    for (let i = 0; i < targetFolders.length; i++) {
+      const label = labelAt(i);
+      const group = seen.get(label);
+      if (group) group.push(i);
+      else seen.set(label, [i]);
+    }
+    for (const [label, indices] of seen) {
+      if (indices.length <= 1 && !reservedLabels?.has(label)) continue;
+      for (const idx of indices) {
+        if (depths[idx]! < chains[idx]!.length) {
+          depths[idx] = depths[idx]! + 1;
+          grew = true;
+        }
+      }
+    }
+  }
+
+  const used = new Set<string>(reservedLabels ?? []);
+  const choices: DisambiguatedFolderChoice[] = [];
+  const byLabel = new Map<string, PhoenixFolder>();
+  for (let i = 0; i < targetFolders.length; i++) {
+    const folder = targetFolders[i]!;
+    const base = labelAt(i);
+    let label = base;
+    if (used.has(label)) {
+      let suffix = 2;
+      while (used.has(`${base} (${suffix})`)) suffix++;
+      label = `${base} (${suffix})`;
+    }
+    used.add(label);
+    choices.push({ folder, label });
+    byLabel.set(label, folder);
+  }
+  return { choices, byLabel };
+}
+
 
 export function folderSubtreeIds(folders: readonly PhoenixFolder[], folderId: string): Set<string> {
   const { children } = folderIndex(folders);

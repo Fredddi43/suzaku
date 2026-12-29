@@ -51,6 +51,7 @@ internal object CameraBackup {
   private const val KEY_CONFIG = "config_json"
   private const val KEY_BINDING = "binding"
   private const val KEY_PERMISSION_REQUESTED = "permission_requested"
+  private const val KEY_MEDIA_LOCATION_REQUESTED = "media_location_requested"
   internal const val TRIGGER_WORK_NAME = "suzaku-camera-backup-trigger"
   internal const val PERIODIC_WORK_NAME = "suzaku-camera-backup-periodic"
   internal const val PAGE_SIZE = 256
@@ -192,6 +193,17 @@ internal object CameraBackup {
       .apply()
   }
 
+  internal fun markMediaLocationRequested(context: Context = SuzakuNativeModule.context, requested: Boolean = true) {
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(KEY_MEDIA_LOCATION_REQUESTED, requested)
+      .apply()
+  }
+
+  internal fun wasMediaLocationRequested(context: Context = SuzakuNativeModule.context): Boolean =
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .getBoolean(KEY_MEDIA_LOCATION_REQUESTED, false)
+
   fun currentPermissionStatus(context: Context = SuzakuNativeModule.context): String {
     val wasRequested = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .getBoolean(KEY_PERMISSION_REQUESTED, false)
@@ -217,17 +229,48 @@ internal object CameraBackup {
     }
   }
 
+  internal fun originalMediaUri(context: Context, uri: Uri): Uri {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+      ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED
+    ) {
+      return try {
+        MediaStore.setRequireOriginal(uri)
+      } catch (_: UnsupportedOperationException) {
+        uri
+      } catch (_: SecurityException) {
+        uri
+      }
+    }
+    return uri
+  }
+
   suspend fun permission(request: Boolean): String {
     val current = currentPermissionStatus()
-    if (!request || current == "authorized") return current
-    val perms = if (Build.VERSION.SDK_INT >= 34) {
-      arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
-    } else {
-      arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-    }
-    markPermissionRequested()
+    if (!request) return current
+    val needsMediaLocation = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+      ContextCompat.checkSelfPermission(SuzakuNativeModule.context, Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED &&
+      !wasMediaLocationRequested()
+    if (current == "authorized" && !needsMediaLocation) return current
+    val perms = buildList {
+      if (current != "authorized") {
+        if (Build.VERSION.SDK_INT >= 34) {
+          add(Manifest.permission.READ_MEDIA_IMAGES)
+          add(Manifest.permission.READ_MEDIA_VIDEO)
+          add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          add(Manifest.permission.READ_MEDIA_IMAGES)
+          add(Manifest.permission.READ_MEDIA_VIDEO)
+        } else {
+          add(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+      }
+      if (needsMediaLocation) {
+        add(Manifest.permission.ACCESS_MEDIA_LOCATION)
+      }
+    }.toTypedArray()
+    if (perms.isEmpty()) return current
+    if (current != "authorized") markPermissionRequested()
+    if (needsMediaLocation) markMediaLocationRequested()
     withContext(Dispatchers.Main) {
       if (permissionContinuation != null) return@withContext
       val activity = SuzakuNativeModule.activity()
@@ -689,16 +732,18 @@ internal object CameraBackup {
   }
 
   private fun upload(config: Config, token: String, asset: Asset, digest: String, check: () -> Unit) {
-    val resolver = SuzakuNativeModule.context.contentResolver
+    val context = SuzakuNativeModule.context
+    val resolver = context.contentResolver
     val uri = assetUri(asset.id) ?: throw BackupException(FailureReason.READ_ERROR, "Invalid asset URI")
     resolver.query(uri, arrayOf(MediaStore.MediaColumns.BUCKET_ID), null, null, null).use {
       if (it == null || !it.moveToFirst() || it.getString(0) != asset.albumId) {
         throw BackupException(FailureReason.READ_ERROR, "Album changed")
       }
     }
+    val streamUri = originalMediaUri(context, uri)
     val data = post(config, token, buildStreamUrl(config, asset.filename, asset.mimeType), digest, asset.sizeBytes, check) { out ->
       val stream = try {
-        resolver.openInputStream(uri)
+        resolver.openInputStream(streamUri)
       } catch (error: Exception) {
         throw BackupException(FailureReason.READ_ERROR, "Asset unreadable", error)
       } ?: throw BackupException(FailureReason.READ_ERROR, "Asset unavailable")
@@ -770,7 +815,8 @@ internal object CameraBackup {
             }
             val digest = try {
               val uri = assetUri(asset.id) ?: throw BackupException(FailureReason.READ_ERROR, "Invalid asset URI")
-              context.contentResolver.openInputStream(uri)?.use {
+              val streamUri = originalMediaUri(context, uri)
+              context.contentResolver.openInputStream(streamUri)?.use {
                 ImportPayload.hashStream(it, ::current)
               } ?: throw BackupException(FailureReason.READ_ERROR, "Asset unavailable")
             } catch (error: Exception) {

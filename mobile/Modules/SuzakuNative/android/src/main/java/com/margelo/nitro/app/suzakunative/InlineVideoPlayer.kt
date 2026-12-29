@@ -951,12 +951,22 @@ internal object InlineVideoPlayer {
   private fun requestAudioFocus(s: ActiveSession) {
     if (s.hasAudioFocus) return
     val audioManager = s.appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+    if (s.focusRequest != null) {
+      abandonAudioFocus(s)
+    }
+    lateinit var req: AudioFocusRequest
     val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+      if (s.focusRequest !== req) return@OnAudioFocusChangeListener
       if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-        mainHandler.post { systemPause(s) }
+        mainHandler.post {
+          if (s.focusRequest !== req) return@post
+          if (change == AudioManager.AUDIOFOCUS_LOSS) abandonAudioFocus(s)
+          else s.hasAudioFocus = false
+          systemPause(s)
+        }
       }
     }
-    val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+    req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
       .setAudioAttributes(
         AudioAttributes.Builder()
           .setUsage(AudioAttributes.USAGE_MEDIA)

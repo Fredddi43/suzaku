@@ -12,6 +12,7 @@ export const fields = {
   extension: "refine.field_extension",
   folder_name: "searchui.folder",
   folder_description: "refine.field_folder_description",
+  ocr_text: "smartui.text",
 } satisfies Record<string, TranslationKey>;
 export type FieldName = keyof typeof fields;
 
@@ -138,6 +139,12 @@ export function boundsOf(x: Refine, now: number) {
   }
   return bounds;
 }
+export function isOcrOnlyScope(scope: Partial<Record<FieldName, boolean>> | undefined): boolean {
+  if (!scope) return false;
+  const enabled = (Object.keys(scope) as FieldName[]).filter((k) => scope[k] === true);
+  return enabled.length === 1 && enabled[0] === "ocr_text";
+}
+
 export function activeRefine(x: Refine) {
   return !!(
     x.digest ||
@@ -219,6 +226,7 @@ export function resolveRefine(x: Refine, folders: readonly PhoenixFolder[], term
             i.ext.toLowerCase().includes(term.replace(/^\./, ""))) ||
           (scope.notes && i.annotation.toLowerCase().includes(term)) ||
           (scope.url && i.url.toLowerCase().includes(term)) ||
+          (scope.ocr_text && !!i.ocrText && i.ocrText.toLowerCase().includes(term)) ||
           i.folders.some((id) => ids.has(id)),
       )
     );
@@ -227,6 +235,7 @@ export function resolveRefine(x: Refine, folders: readonly PhoenixFolder[], term
 }
 
 export const FONT_EXTENSIONS = ["ttf", "otf", "woff", "woff2", "ttc"] as const;
+export const MODEL_3D_EXTENSIONS = ["glb", "gltf", "obj", "fbx", "stl"] as const;
 
 /** Every `extra` key that `resolveRefine` on mobile can actually evaluate. */
 const SUPPORTED_REFINE_KEYS = new Set<string>([
@@ -385,7 +394,7 @@ export function smartFolder(raw: unknown): Saved | undefined {
     .join(" ");
   const s = extra.scope;
   const defaultScope =
-    s?.name && s.url && s.notes && s.tags && !s.folder_name && !s.folder_description && !s.extension;
+    s?.name && s.url && s.notes && s.tags && s.ocr_text !== false && !s.folder_name && !s.folder_description && !s.extension;
   return {
     query,
     name: p.name,

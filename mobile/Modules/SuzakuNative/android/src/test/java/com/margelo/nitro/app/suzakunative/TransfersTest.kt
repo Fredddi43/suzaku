@@ -295,4 +295,43 @@ class TransfersTest {
       Unit
     } finally { WorkManagerTestInitHelper.closeWorkDatabase() }
   }
+
+  @Test fun tlsAndUnknownErrorsArePermanentAndRetryAttemptsAreCapped() = runBlocking {
+    assertEquals(-1200, Transfers.errorCode(javax.net.ssl.SSLHandshakeException("cert mismatch")))
+    assertFalse(Transfers.isTransientFailureMessage("Transfer interrupted (-1200)."))
+    assertEquals(-1, Transfers.errorCode(IllegalStateException("unexpected")))
+    assertFalse(Transfers.isTransientFailureMessage("Transfer interrupted (-1)."))
+    assertEquals(-1001, Transfers.errorCode(java.net.SocketTimeoutException("timed out")))
+    assertTrue(Transfers.isTransientFailureMessage("Transfer interrupted (-1001)."))
+
+    SuzakuNativeModule.initialize(app)
+    payload(1024)
+    // Closed local port causes ConnectException (-1004, transient).
+    val data = Transfers.input("http://127.0.0.1:1$endpoint", "", path)
+    val firstAttempt = TestListenableWorkerBuilder<UploadWorker>(app, inputData = data)
+      .setRunAttemptCount(0)
+      .build()
+    assertEquals(ListenableWorker.Result.retry(), firstAttempt.doWork())
+
+    val exhaustedAttempt = TestListenableWorkerBuilder<UploadWorker>(app, inputData = data)
+      .setRunAttemptCount(Transfers.MAX_RETRY_ATTEMPTS)
+      .build()
+    assertTrue(exhaustedAttempt.doWork() is ListenableWorker.Result.Failure)
+  }
+
+  @Test fun explicitReplaceReplacesExistingEnqueuedWork() = runBlocking {
+    SuzakuNativeModule.initialize(app)
+    payload(2048)
+    initializeWorkManager()
+    try {
+      val manager = WorkManager.getInstance(app)
+      val first = checkNotNull(Transfers.enqueue(manager, url, "", path, replace = false))
+      val kept = checkNotNull(Transfers.enqueue(manager, url, "", path, replace = false))
+      assertEquals(first.id, kept.id)
+      val replaced = checkNotNull(Transfers.enqueue(manager, url, "", path, replace = true))
+      assertNotEquals(first.id, replaced.id)
+      manager.cancelWorkById(replaced.id).result.get(3, TimeUnit.SECONDS)
+      Unit
+    } finally { WorkManagerTestInitHelper.closeWorkDatabase() }
+  }
 }

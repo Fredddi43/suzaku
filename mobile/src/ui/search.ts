@@ -1,6 +1,6 @@
 import { tr, type TranslationKey } from "../i18n/core.ts";
 import { mediaKindLabel, shapeFilterLabel } from "./filterLabels.ts";
-import { FONT_EXTENSIONS, activeRefine, isValidBboxValue, resolveRefine, validRefine, type Refine } from "./refine.ts";
+import { FONT_EXTENSIONS, MODEL_3D_EXTENSIONS, activeRefine, isOcrOnlyScope, isValidBboxValue, resolveRefine, validRefine, type Refine } from "./refine.ts";
 // Interactive grammar in phoenix-core/src/query.rs. Keep malformed terms searchable as text.
 import { isFavourite, SORTS, type BrowseOptions, type Orientation, type SortId } from "./logic.ts";
 import type { MediaKind, PhoenixFolder, PhoenixItem } from "./protocol.ts";
@@ -61,13 +61,21 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
       case "ext:": {
         const ext = value.replace(/^\.+/, "");
         if (!ext) return false;
-        extensions.add(ext); break;
+        if (ext === "jpg" || ext === "jpeg") {
+          extensions.add("jpg");
+          extensions.add("jpeg");
+        } else {
+          extensions.add(ext);
+        }
+        break;
       }
       case "kind:":
         if (value === "image" || value === "video" || value === "other") kinds.add(value);
-        else if (value === "gif" || value === "animated_image") kinds.add("animated_image");
+        else if (value === "gif" || value === "animated" || value === "animated_image") kinds.add("animated_image");
         else if (value === "font" || value === "fonts") {
           for (const ext of FONT_EXTENSIONS) extensions.add(ext);
+        } else if (value === "3d" || value === "model" || value === "models") {
+          for (const ext of MODEL_3D_EXTENSIONS) extensions.add(ext);
         } else return false;
         break;
       case "rating:": {
@@ -140,6 +148,10 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
   }
   const scope = folder ? folderScope(folders, folder) : undefined;
   const terms = words.map(word => word.toLowerCase());
+  // Local SQLite does not index OCR text; an OCR-only custom scope requires the desktop server.
+  if (terms.length > 0 && isOcrOnlyScope(extra.scope)) {
+    serverOnly = true;
+  }
   const refine=activeRefine(extra)?resolveRefine(extra,folders,terms,now):undefined;
   function matches(item: PhoenixItem) {
     if(refine && !refine.matches(item))return false;
@@ -210,7 +222,7 @@ export function classifyFilterToken(raw: string):
     case "ext:":
       return value.replace(/^\.+/, "") ? { kind: "formats" } : null;
     case "kind:":
-      return value === "image" || value === "video" || value === "other" || value === "gif" || value === "animated_image" || value === "font" || value === "fonts"
+      return value === "image" || value === "video" || value === "other" || value === "gif" || value === "animated" || value === "animated_image" || value === "font" || value === "fonts" || value === "3d" || value === "model" || value === "models"
         ? { kind: "kind" }
         : null;
     case "rating:": {
@@ -381,7 +393,8 @@ export function humanQuery(query: string) {
       case "kind":
         if (cls?.kind !== "kind") return clean;
         if (lower === "font" || lower === "fonts") return tr("filter.fonts");
-        return mediaKindLabel(lower === "gif" ? "animated_image" : lower as MediaKind);
+        if (lower === "3d" || lower === "model" || lower === "models") return "3D";
+        return mediaKindLabel(lower === "gif" || lower === "animated" ? "animated_image" : lower as MediaKind);
       case "folder": return tr("searchui.in", { name: value });
       case "-tag": return tr("searchui.without", { name: value });
       case "tag": return value;

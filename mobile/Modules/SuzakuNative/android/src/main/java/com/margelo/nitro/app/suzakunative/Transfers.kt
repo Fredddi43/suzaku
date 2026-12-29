@@ -22,8 +22,10 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.margelo.nitroui.runtime.R
+import java.io.EOFException
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.io.RandomAccessFile
 import java.net.ConnectException
 import java.net.HttpURLConnection
@@ -32,6 +34,7 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import javax.net.ssl.SSLException
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -156,11 +159,22 @@ internal object Transfers {
     return resultOf(finished, receipt, confirmed)
   }
 
-  // KEEP can discard the new id. Wait for enqueue before observing the job Android kept,
-  // including a background job which finishes between enqueue and our first observation.
-  internal suspend fun enqueue(manager: WorkManager, url: String, token: String, path: String): WorkInfo? =
+  // KEEP preserves a running or freshly-enqueued job so re-attaching never duplicates an upload.
+  // REPLACE is used when the user retries a job stuck in WorkManager backoff (`runAttemptCount > 0`)
+  // or when explicitly requested so manual Retry starts immediately instead of waiting on backoff.
+  internal suspend fun enqueue(
+    manager: WorkManager,
+    url: String,
+    token: String,
+    path: String,
+    replace: Boolean = false,
+  ): WorkInfo? =
     withContext(Dispatchers.IO) {
       val name = workName(path)
+      val existing = manager.getWorkInfosForUniqueWork(name).get()
+      val active = existing.firstOrNull { !it.state.isFinished }
+      val backedOff = active?.state == WorkInfo.State.ENQUEUED && active.runAttemptCount > 0
+      val policy = if (replace || backedOff) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
       // Metered Wi-Fi is still Wi-Fi. The worker checks the actual transport at execution time.
       val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
       val request = OneTimeWorkRequestBuilder<UploadWorker>()
@@ -168,9 +182,13 @@ internal object Transfers {
         .setConstraints(constraints)
         .addTag("suzaku-upload")
         .build()
-      manager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, request).result.get()
+      manager.enqueueUniqueWork(name, policy, request).result.get()
       val jobs = manager.getWorkInfosForUniqueWork(name).get()
-      jobs.firstOrNull { !it.state.isFinished } ?: jobs.firstOrNull { it.id == request.id } ?: jobs.firstOrNull()
+      if (policy == ExistingWorkPolicy.REPLACE) {
+        jobs.firstOrNull { it.id == request.id } ?: jobs.firstOrNull { !it.state.isFinished } ?: jobs.firstOrNull()
+      } else {
+        jobs.firstOrNull { !it.state.isFinished } ?: jobs.firstOrNull { it.id == request.id } ?: jobs.firstOrNull()
+      }
     }
 
   private fun resultOf(info: WorkInfo?, receipt: File, confirmed: Long): String {
@@ -206,17 +224,34 @@ internal object Transfers {
 
   private const val PIECE = 32L * 1024 * 1024
   const val RESUMABLE_FROM = 16L * 1024 * 1024
+  internal const val MAX_RETRY_ATTEMPTS = 5
 
   private class Failure(val code: Int, message: String) : IOException(message)
 
-  /** Maps a network failure to the NSURLError codes the JavaScript queue already understands. */
+  internal fun isTransientFailureMessage(error: String?): Boolean {
+    if (error.isNullOrEmpty()) return false
+    if (error == "Waiting for Wi-Fi." || error.startsWith("Upload offset still changing.")) return true
+    val match = Regex("""Transfer interrupted \((-?\d+)\)\.""").find(error) ?: return false
+    return match.groupValues[1].toIntOrNull() in setOf(-1001, -1003, -1004, -1005, -1009)
+  }
+
+  /**
+   * Maps a network failure to the NSURLError codes the JavaScript queue already understands.
+   * TLS (`SSLException` -> `-1200`) and unknown errors (`-1`) are classified as permanent so
+   * WorkManager does not retry them indefinitely.
+   */
+  internal fun errorCode(error: Throwable): Int = code(error)
+
   private fun code(error: Throwable): Int = when (error) {
     is Failure -> error.code
+    is SSLException -> -1200
     is UnknownHostException -> -1003
     is ConnectException -> -1004
     is SocketTimeoutException -> -1001
+    is InterruptedIOException -> -1001
     is SocketException -> -1005
-    else -> -1009
+    is EOFException -> -1005
+    else -> -1
   }
 
   // JSONObject.getLong also accepts strings and truncates fractions. Neither is a byte offset.
@@ -432,7 +467,12 @@ class UploadWorker(private val appContext: Context, params: WorkerParameters) : 
       }
     }
     val output = Transfers.run(inputData, ::report)
-    return if (output.getString(Transfers.ERROR) != null) Result.failure(output) else Result.success(output)
+    val err = output.getString(Transfers.ERROR)
+    return when {
+      err == null -> Result.success(output)
+      Transfers.isTransientFailureMessage(err) && runAttemptCount < Transfers.MAX_RETRY_ATTEMPTS -> Result.retry()
+      else -> Result.failure(output)
+    }
   }
 
   /** Called from the transfer's I/O loop, which is not a coroutine suspension point. */

@@ -221,9 +221,13 @@ export function SearchWorkspaceBody() {
   const open = useCallback(
     (index: number) => {
       void dismissKeyboard();
-      navigation.push("Viewer", { ids: results.map((item) => item.id), index });
+      navigation.push("Viewer", {
+        ids: results.map((item) => item.id),
+        index,
+        total: more ? undefined : results.length,
+      });
     },
-    [navigation, results],
+    [navigation, results, more],
   );
 
   return (
@@ -661,7 +665,7 @@ function SearchBody({ contextFolderId, contextFolderName, folderOnly, onToggleFo
           <View layout={{ width: headerWidth, alignSelf: "center", paddingTop: 4, paddingBottom: 8 }}>
             <View layout={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 16, marginBottom: 6 }}>
               <Label role="meta" weight={600} oneLine color={palette.text2}>{t("searchui.choose_reference_image")}</Label>
-              <Tap label={t("searchui.close_reference_picker")} onTap={() => setPickingSimilar(false)} layout={{ height: 32, paddingHorizontal: 8, justifyContent: "center" }}>
+              <Tap label={t("searchui.close_reference_picker")} onTap={() => setPickingSimilar(false)} layout={{ height: 44, paddingHorizontal: 8, justifyContent: "center" }}>
                 <Label role="meta" weight={600} color={palette.accent}>{t("common.cancel")}</Label>
               </Tap>
             </View>
@@ -811,15 +815,7 @@ function SearchBody({ contextFolderId, contextFolderName, folderOnly, onToggleFo
           <View layout={{ flex: 1 }}>
             <SearchField
               value={query}
-              onChange={(q) => {
-                if (!q) {
-                  filters.clear();
-                  store.setRefine({});
-                  store.setColorFamily(null);
-                  store.setSearchFolderScope(null);
-                }
-                onQuery(q);
-              }}
+              onChange={onQuery}
               summary={!keyboard && humanQuery(text) !== text ? humanQuery(text) : undefined}
               placeholder={t("toolbar.search_full_placeholder")}
             />
@@ -949,7 +945,7 @@ function SearchBody({ contextFolderId, contextFolderName, folderOnly, onToggleFo
                 <View layout={{ paddingVertical: 8 }}>
                   <View layout={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 16, marginBottom: 6 }}>
                     <Label role="meta" weight={600} color={palette.text2}>{t("searchui.choose_reference_image")}</Label>
-                    <Tap label={t("searchui.close_reference_picker")} onTap={() => setPickingSimilar(false)} layout={{ height: 36, paddingLeft: 12, justifyContent: "center" }}>
+                    <Tap label={t("searchui.close_reference_picker")} onTap={() => setPickingSimilar(false)} layout={{ height: 44, paddingLeft: 12, justifyContent: "center" }}>
                       <Label role="meta" weight={600} color={palette.accent}>{t("common.cancel")}</Label>
                     </Tap>
                   </View>

@@ -44,18 +44,30 @@ export function createSearchPager(seed: readonly PhoenixItem[] = []) {
     publish({ ...state, loading: true, failed: false, more: false, needsDesktop: false });
     let pending = serverOnly ? 1 : (remote ? 2 : 1);
     let cached: readonly PhoenixItem[] = [], fresh: readonly PhoenixItem[] = [];
+    const serverIds = new Set<string>();
     let successes = 0;
     let desktopFailed = false;
+    const rankItems = (rows: readonly PhoenixItem[]) => {
+      if (serverIds.size === 0 || !options.matches) return browseItems(rows, options);
+      const baseMatches = options.matches;
+      return browseItems(rows, {
+        ...options,
+        matches: (item) => serverIds.has(item.id) || baseMatches(item),
+      });
+    };
     function commit() {
       if (!current()) return;
       pending--;
       const combined = new Map(serverOnly ? [] : cached.map(item => [item.id, item]));
-      for (const item of fresh) combined.set(item.id, item);
+      for (const item of fresh) {
+        serverIds.add(item.id);
+        combined.set(item.id, item);
+      }
       const failed = !pending && (!successes || desktopFailed);
       // The next offset is in source rows. Truncating the union here would
       // permanently skip desktop rows displaced by phone-only matches.
       const items = combined.size || (!pending && !failed)
-        ? browseItems([...combined.values()], options) : state.items;
+        ? rankItems([...combined.values()]) : state.items;
       const desktop = (serverOnly || (remotePaging && fresh.length > 0)) ? remote : undefined;
       const fetch = desktop || local;
       let offset = desktop ? fresh.length : cached.length;
@@ -69,8 +81,11 @@ export function createSearchPager(seed: readonly PhoenixItem[] = []) {
           if (!rows) { publish({ ...state, failed: true, loading: false }); return; }
           offset += rows.length;
           const all = new Map(state.items.map(item => [item.id, item]));
-          for (const item of rows) all.set(item.id, item);
-          publish({ items: browseItems([...all.values()], options), more: rows.length === LIMIT, loading: false, failed: false });
+          for (const item of rows) {
+            if (desktop) serverIds.add(item.id);
+            all.set(item.id, item);
+          }
+          publish({ items: rankItems([...all.values()]), more: rows.length === LIMIT, loading: false, failed: false });
         } catch {
           if (current()) publish({ ...state, failed: true, loading: false });
         }
