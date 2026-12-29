@@ -953,7 +953,11 @@ internal object InlineVideoPlayer {
     val audioManager = s.appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
     val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
       if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-        mainHandler.post { systemPause(s) }
+        mainHandler.post {
+          if (change == AudioManager.AUDIOFOCUS_LOSS) abandonAudioFocus(s)
+          else s.hasAudioFocus = false
+          systemPause(s)
+        }
       }
     }
     val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)

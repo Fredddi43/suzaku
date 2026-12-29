@@ -1001,8 +1001,8 @@ export function FilterPickerPopover({
                     <Tap
                       label={t("wall.any_rating")}
                       onTap={() => { void triggerHaptic("selection"); filters.setRating({ mode: "any" }); onClose(); }}
-                      layout={{ height: 36, paddingHorizontal: 12, justifyContent: "center" }}
-                      style={{ cornerRadius: 18, background: css(palette.ctl) }}
+                      layout={{ height: 44, paddingHorizontal: 12, justifyContent: "center" }}
+                      style={{ cornerRadius: 22, background: css(palette.ctl) }}
                     >
                       <Label role="meta" weight={600} oneLine color={palette.accent}>{t("filter.any")}</Label>
                     </Tap>
@@ -1017,7 +1017,7 @@ export function FilterPickerPopover({
                         label={t(tabKey === "min" ? "wall.at_least" : "wall.exactly")}
                         selected={selected}
                         onTap={() => { void triggerHaptic("selection"); setRatingTab(tabKey); }}
-                        layout={{ flex: 1, height: 36, justifyContent: "center", alignItems: "center" }}
+                        layout={{ flex: 1, height: 44, justifyContent: "center", alignItems: "center" }}
                         style={{ cornerRadius: 9, background: selected ? css(palette.panel) : "transparent" }}
                       >
                         <Label role="meta" weight={selected ? 600 : 500} oneLine color={selected ? palette.text : palette.text2}>
@@ -1083,8 +1083,8 @@ export function FilterPickerPopover({
                     <Tap
                       label={t("wall.reset_types")}
                       onTap={() => { void triggerHaptic("selection"); setDraftKinds([]); setDraftFormats([]); }}
-                      layout={{ height: 34, paddingHorizontal: 10, justifyContent: "center" }}
-                      style={{ cornerRadius: 17, background: css(palette.ctl) }}
+                      layout={{ height: 44, paddingHorizontal: 12, justifyContent: "center" }}
+                      style={{ cornerRadius: 22, background: css(palette.ctl) }}
                     >
                       <Label role="meta" weight={600} oneLine color={palette.text2}>{t("common.reset")}</Label>
                     </Tap>
@@ -1130,7 +1130,7 @@ export function FilterPickerPopover({
                         label={ext.toUpperCase()}
                         selected={selected}
                         onTap={() => toggleDraftFormat(ext)}
-                        layout={{ height: 36, paddingHorizontal: 10, marginRight: 6, marginBottom: 6, justifyContent: "center", borderWidth: 1 }}
+                        layout={{ height: 44, paddingHorizontal: 12, marginRight: 6, marginBottom: 6, justifyContent: "center", borderWidth: 1 }}
                         style={{
                           cornerRadius: 10,
                           background: selected ? css(palette.accentSoft) : css(palette.ctl),

@@ -120,11 +120,63 @@ internal object WorkspaceGestures {
     val host: View? get() = ref.get()
   }
 
+  internal class PinchEntry(
+    host: View,
+    val onPinch: Callback<(Double, Boolean, Double, Double) -> Unit>,
+  ) {
+    private val ref = WeakReference(host)
+    val host: View? get() = ref.get()
+    private var scale = 1.0
+    val detector = ScaleGestureDetector(
+      host.context,
+      object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+          scale = 1.0
+          return true
+        }
+
+        private fun emit(d: ScaleGestureDetector, ended: Boolean) {
+          val view = ref.get() ?: return
+          val density = view.resources.displayMetrics.density.coerceAtLeast(0.5f)
+          val fx = (d.focusX - view.width / 2.0) / density
+          val fy = (d.focusY - view.height / 2.0) / density
+          onPinch.callAndForget(scale, ended, fx, fy)
+        }
+
+        override fun onScale(d: ScaleGestureDetector): Boolean {
+          scale *= d.scaleFactor
+          emit(d, false)
+          return true
+        }
+
+        override fun onScaleEnd(d: ScaleGestureDetector) {
+          emit(d, true)
+        }
+      },
+    )
+  }
+
+  private val pinchHandlers = WeakHashMap<View, PinchEntry>()
   private val pointTaps = WeakHashMap<View, PointTapEntry>()
   private val edgeDrags = WeakHashMap<View, EdgeDragEntry>()
   private val timelines = WeakHashMap<View, TimelineEntry>()
   private val backStack = ArrayList<BackEntry>()
   private val keyCommandStack = ArrayList<KeyCommandEntry>()
+
+  /**
+   * Computes [view]'s clipped visible rect in **screen** coordinates (matching `MotionEvent.rawX/rawY`),
+   * avoiding window-vs-screen coordinate mismatches in split-screen, foldable, or dialog windows.
+   */
+  internal fun viewScreenRect(view: View, out: Rect): Boolean {
+    if (!view.isShown || view.width <= 0 || view.height <= 0) return false
+    if (!view.getGlobalVisibleRect(out)) return false
+    val winLoc = IntArray(2)
+    val scrLoc = IntArray(2)
+    view.getLocationInWindow(winLoc)
+    view.getLocationOnScreen(scrLoc)
+    out.offset(scrLoc[0] - winLoc[0], scrLoc[1] - winLoc[1])
+    return true
+  }
 
   private data class TouchStart(val viewIdentity: Int, val x: Double, val y: Double)
   @Volatile private var lastTouchStart: TouchStart? = null
@@ -156,44 +208,31 @@ internal object WorkspaceGestures {
   private var accessMotionObserver: ContentObserver? = null
   private var lastAccessJson: String? = null
 
-  // ---- Pinch Handler (normalized center-relative focus, exclusive OnTouchListener) ----
+  // ---- Pinch Handler (normalized center-relative focus, fed via WindowTracker) ----
 
   fun setPinchHandler(host: View, onPinch: Callback<(Double, Boolean, Double, Double) -> Unit>?) {
     if (onPinch == null) {
-      host.setOnTouchListener(null)
+      pinchHandlers.remove(host)
       return
     }
-    var scale = 1.0
-    val detector = ScaleGestureDetector(
-      host.context,
-      object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
-          scale = 1.0
-          return true
-        }
+    pinchHandlers[host] = PinchEntry(host, onPinch)
+  }
 
-        private fun emit(d: ScaleGestureDetector, ended: Boolean) {
-          val density = host.resources.displayMetrics.density.coerceAtLeast(0.5f)
-          val fx = (d.focusX - host.width / 2.0) / density
-          val fy = (d.focusY - host.height / 2.0) / density
-          onPinch.callAndForget(scale, ended, fx, fy)
-        }
-
-        override fun onScale(d: ScaleGestureDetector): Boolean {
-          scale *= d.scaleFactor
-          emit(d, false)
-          return true
-        }
-
-        override fun onScaleEnd(d: ScaleGestureDetector) {
-          emit(d, true)
-        }
-      },
-    )
-    host.setOnTouchListener { _, event ->
-      detector.onTouchEvent(event)
-      detector.isInProgress
+  internal fun findPinchHandler(rawX: Float, rawY: Float): PinchEntry? {
+    var best: PinchEntry? = null
+    var bestArea = Long.MAX_VALUE
+    val rect = Rect()
+    for (entry in pinchHandlers.values.toList()) {
+      val view = entry.host ?: continue
+      if (!viewScreenRect(view, rect)) continue
+      if (!rect.contains(rawX.toInt(), rawY.toInt())) continue
+      val area = rect.width().toLong() * rect.height()
+      if (area < bestArea) {
+        best = entry
+        bestArea = area
+      }
     }
+    return best
   }
 
   // ---- Point Tap ----
@@ -212,7 +251,7 @@ internal object WorkspaceGestures {
     val rect = Rect()
     for (entry in pointTaps.values.toList()) {
       val view = entry.host ?: continue
-      if (!view.isShown || !view.getGlobalVisibleRect(rect)) continue
+      if (!viewScreenRect(view, rect)) continue
       if (!rect.contains(rawX.toInt(), rawY.toInt())) continue
       if (hitsExcludedControl(view, rawX, rawY)) continue
       val area = rect.width().toLong() * rect.height()
@@ -229,7 +268,7 @@ internal object WorkspaceGestures {
     val rect = Rect()
     for (i in group.childCount - 1 downTo 0) {
       val child = group.getChildAt(i)
-      if (!child.isShown || !child.getGlobalVisibleRect(rect)) continue
+      if (!viewScreenRect(child, rect)) continue
       if (!rect.contains(rawX.toInt(), rawY.toInt())) continue
       if (child is EditText || timelines.containsKey(child) || child.isClickable) {
         return true
@@ -264,7 +303,7 @@ internal object WorkspaceGestures {
     val loc = IntArray(2)
     for (entry in edgeDrags.values.toList()) {
       val view = entry.host ?: continue
-      if (!view.isShown || view.width <= 0 || !view.getGlobalVisibleRect(rect)) continue
+      if (!viewScreenRect(view, rect)) continue
       if (!rect.contains(rawX.toInt(), rawY.toInt())) continue
       view.getLocationOnScreen(loc)
       val localX = rawX - loc[0]
@@ -299,14 +338,35 @@ internal object WorkspaceGestures {
     private var tapStartRawY = 0f
     private var tapDownTime = 0L
 
-    val isSwallowing: Boolean get() = edgeLocked
+    private var pinchEntry: PinchEntry? = null
+    private var pinchActive = false
+
+    val isSwallowing: Boolean get() = edgeLocked || pinchActive
 
     fun cancelPointTap() {
       tapEntry = null
     }
 
+    private fun feedPinch(entry: PinchEntry, event: MotionEvent): Boolean {
+      val host = entry.host ?: return false
+      if (!host.isShown) return false
+      val loc = IntArray(2)
+      host.getLocationOnScreen(loc)
+      val local = MotionEvent.obtain(event)
+      // Convert window-space coordinates to host-local coordinates via rawX/rawY delta.
+      val offsetX = (event.rawX - event.x) - loc[0]
+      val offsetY = (event.rawY - event.y) - loc[1]
+      local.offsetLocation(offsetX, offsetY)
+      return try {
+        entry.detector.onTouchEvent(local)
+        entry.detector.isInProgress
+      } finally {
+        local.recycle()
+      }
+    }
+
     /**
-     * Observes a window [MotionEvent]. Returns `true` when an edge drag has locked and owns
+     * Observes a window [MotionEvent]. Returns `true` when an edge drag or pinch has locked and owns
      * the event stream (having already delivered `ACTION_CANCEL` to previously targeted children).
      */
     fun onTouchEvent(event: MotionEvent, original: Window.Callback): Boolean {
@@ -318,7 +378,14 @@ internal object WorkspaceGestures {
         MotionEvent.ACTION_DOWN -> {
           resetEdge()
           tapEntry = null
+          pinchEntry = null
+          pinchActive = false
           if (event.pointerCount == 1) {
+            val foundPinch = findPinchHandler(event.rawX, event.rawY)
+            if (foundPinch != null) {
+              pinchEntry = foundPinch
+              feedPinch(foundPinch, event)
+            }
             val foundEdge = findEdgeDrag(event.rawX, event.rawY)
             if (foundEdge != null) {
               edgeEntry = foundEdge
@@ -354,10 +421,38 @@ internal object WorkspaceGestures {
             }
             resetEdge()
           }
-          return false
+          val activePinch = pinchEntry ?: findPinchHandler(event.rawX, event.rawY)?.also { pinchEntry = it }
+          if (activePinch != null) {
+            val inProgress = feedPinch(activePinch, event)
+            if (inProgress && !pinchActive) {
+              pinchActive = true
+              val cancel = MotionEvent.obtain(event)
+              cancel.action = MotionEvent.ACTION_CANCEL
+              original.dispatchTouchEvent(cancel)
+              cancel.recycle()
+              return true
+            }
+          }
+          return pinchActive
         }
 
         MotionEvent.ACTION_MOVE -> {
+          val activePinch = pinchEntry
+          if (activePinch != null && (pinchActive || event.pointerCount >= 2)) {
+            val inProgress = feedPinch(activePinch, event)
+            if (inProgress && !pinchActive) {
+              pinchActive = true
+              tapEntry = null
+              resetEdge()
+              val cancel = MotionEvent.obtain(event)
+              cancel.action = MotionEvent.ACTION_CANCEL
+              original.dispatchTouchEvent(cancel)
+              cancel.recycle()
+              return true
+            }
+            if (pinchActive) return true
+          }
+
           val activeTap = tapEntry
           if (activeTap != null) {
             val moved = hypot((event.rawX - tapStartRawX).toDouble(), (event.rawY - tapStartRawY).toDouble())
@@ -409,7 +504,29 @@ internal object WorkspaceGestures {
           }
         }
 
+        MotionEvent.ACTION_POINTER_UP -> {
+          val activePinch = pinchEntry
+          if (activePinch != null) {
+            feedPinch(activePinch, event)
+            if (pinchActive) return true
+          }
+          return false
+        }
+
         MotionEvent.ACTION_UP -> {
+          val activePinch = pinchEntry
+          val wasPinching = pinchActive
+          pinchEntry = null
+          pinchActive = false
+          if (activePinch != null) {
+            feedPinch(activePinch, event)
+            if (wasPinching) {
+              resetEdge()
+              tapEntry = null
+              return true
+            }
+          }
+
           val activeEdge = edgeEntry
           if (activeEdge != null && edgeLocked) {
             val vt = edgeVelocity
@@ -430,7 +547,7 @@ internal object WorkspaceGestures {
             val host = activeTap.host
             if (host != null && host.isShown) {
               val rect = Rect()
-              if (host.getGlobalVisibleRect(rect) && rect.contains(event.rawX.toInt(), event.rawY.toInt())) {
+              if (viewScreenRect(host, rect) && rect.contains(event.rawX.toInt(), event.rawY.toInt())) {
                 val moved = hypot((event.rawX - tapStartRawX).toDouble(), (event.rawY - tapStartRawY).toDouble())
                 if (moved <= slop) {
                   val loc = IntArray(2)
@@ -448,6 +565,17 @@ internal object WorkspaceGestures {
 
         MotionEvent.ACTION_CANCEL -> {
           tapEntry = null
+          val activePinch = pinchEntry
+          val wasPinching = pinchActive
+          pinchEntry = null
+          pinchActive = false
+          if (activePinch != null) {
+            feedPinch(activePinch, event)
+            if (wasPinching) {
+              resetEdge()
+              return true
+            }
+          }
           val activeEdge = edgeEntry
           val wasLocked = edgeLocked
           val rawDx = event.rawX - edgeStartRawX
@@ -815,6 +943,7 @@ internal object WorkspaceGestures {
 
   /** Resets all state for Robolectric unit tests. */
   internal fun resetForTests(context: Context? = null) {
+    pinchHandlers.clear()
     pointTaps.clear()
     edgeDrags.clear()
     timelines.clear()

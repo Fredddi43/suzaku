@@ -178,6 +178,7 @@ function useStudioPage(query: CollectionQuery | null) {
     activeWindowCursor,
     windowCursor.rev,
     store.editRevision,
+    store.folderLockRevision,
     store.lastSyncedAt,
     indexReady,
     desktopOnline,

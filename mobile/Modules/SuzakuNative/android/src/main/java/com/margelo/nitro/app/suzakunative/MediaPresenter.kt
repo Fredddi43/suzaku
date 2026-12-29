@@ -50,6 +50,7 @@ internal object PlayerFactory {
     return androidx.media3.exoplayer.ExoPlayer.Builder(context).setMediaSourceFactory(sources)
       // Plugins sync devices to the position, so seeks land on the requested frame.
       .setSeekParameters(androidx.media3.exoplayer.SeekParameters.EXACT)
+      .setHandleAudioBecomingNoisy(true)
       .build()
   }
 }
@@ -163,6 +164,10 @@ internal object MediaPresenter {
     // The dialog belongs to this Activity: close it cleanly before the Activity goes, and
     // remember the position when it goes because of a configuration change.
     val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_STOP && session === current && !activity.isChangingConfigurations) {
+        player.playWhenReady = false
+        player.pause()
+      }
       if (event == Lifecycle.Event.ON_DESTROY && session === current) {
         if (activity.isChangingConfigurations) {
           pendingResume = Resume(request, player.currentPosition, player.playWhenReady, player.playbackParameters.speed)

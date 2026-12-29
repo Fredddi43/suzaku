@@ -344,6 +344,7 @@ export function compactGlyphFontSize(text: string): number {
 }
 
 export interface FoldableMenuAction<E, Anchor = never> {
+  readonly id?: string;
   readonly label: string;
   readonly icon: string;
   readonly onPress?: () => void;
@@ -356,11 +357,13 @@ export interface FoldableMenuAction<E, Anchor = never> {
 /**
  * Converts folded rail/top-bar actions into overflow menu entries. Pure container menus
  * (like `More`, which have `menu` and no `onPress`) flatten inline; named picker actions that
- * provide an `onPress` fallback (like Playback speed) fold as a single labeled row.
+ * provide an `onPress` fallback (like Playback speed or Jump to folder) fold as a single labeled
+ * row. Deduplicates entries sharing the same explicit `id` so folding both a direct action and
+ * its mirror inside `More` never renders duplicate rows.
  * When `anchor` is supplied, folded actions defining `onPressWithAnchor` receive it.
  */
 export function foldedMenuEntries<
-  E extends { readonly label: string; readonly icon?: string; readonly onPress: () => void; readonly disabled?: boolean; readonly active?: boolean },
+  E extends { readonly id?: string; readonly label: string; readonly icon?: string; readonly onPress: () => void; readonly disabled?: boolean; readonly active?: boolean },
   A extends FoldableMenuAction<E, Anchor>,
   Anchor = never,
 >(
@@ -368,15 +371,27 @@ export function foldedMenuEntries<
   anchor?: Anchor,
 ): E[] {
   const entries: E[] = [];
+  const seenIds = new Set<string>();
   for (const action of folded) {
     if (action.menu !== undefined && action.onPress === undefined && action.onPressWithAnchor === undefined) {
-      entries.push(...action.menu);
+      for (const entry of action.menu) {
+        if (entry.id !== undefined) {
+          if (seenIds.has(entry.id)) continue;
+          seenIds.add(entry.id);
+        }
+        entries.push(entry);
+      }
     } else {
+      if (action.id !== undefined) {
+        if (seenIds.has(action.id)) continue;
+        seenIds.add(action.id);
+      }
       const onPress =
         anchor !== undefined && action.onPressWithAnchor !== undefined
           ? () => action.onPressWithAnchor?.(anchor)
           : (action.onPress ?? (() => undefined));
       entries.push({
+        ...(action.id !== undefined ? { id: action.id } : {}),
         label: action.label,
         icon: action.icon,
         onPress,

@@ -1,13 +1,20 @@
 internal import Foundation
 internal import NitroModules
 
-/// Files under `Library/Caches/SuzakuCache/`. Paths from JavaScript are relative; anything
-/// that could escape the root (absolute paths, `.`/`..` segments, empty segments, backslashes,
-/// NUL) is rejected before it touches the file system.
+/// Files under `Library/Application Support/SuzakuCache/` (excluded from iCloud/device backups
+/// and safe from OS Caches eviction so offline pins persist reliably). Paths from JavaScript are
+/// relative; anything that could escape the root (absolute paths, `.`/`..` segments, empty
+/// segments, backslashes, NUL) is rejected before it touches the file system.
 enum OfflineCache {
   static let root: URL = {
-    let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-    return caches.appendingPathComponent("SuzakuCache", isDirectory: true)
+    let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    let dir = support.appendingPathComponent("SuzakuCache", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    var mutableDir = dir
+    try? mutableDir.setResourceValues(values)
+    return dir
   }()
 
   private static let standardizedRoot: URL = root.standardizedFileURL
@@ -61,6 +68,10 @@ enum OfflineCache {
   static func ensureParent(of url: URL) throws {
     try FileManager.default.createDirectory(
       at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    var rootDir = root
+    try? rootDir.setResourceValues(values)
   }
 
   static func write(relPath: String, base64: String) throws -> Bool {

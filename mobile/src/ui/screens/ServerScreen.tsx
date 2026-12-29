@@ -40,7 +40,7 @@ import {
 } from "../cameraBackup.ts";
 import type { QueueEntry } from "../offline.ts";
 import { failureText } from "../errorText.ts";
-import { DISPLAY_MODES, THUMBNAIL_ASPECTS, folderIndex } from "../logic.ts";
+import { DISPLAY_MODES, THUMBNAIL_ASPECTS, disambiguateFolderLabels, folderIndex } from "../logic.ts";
 import { formatBytes, formatCount, normalizeServerUrl } from "../protocol.ts";
 import { Field, SearchField, SecretField } from "../inputs.tsx";
 import {
@@ -361,6 +361,7 @@ function Preferences({match}:{match:(key:keyof typeof settingTerms)=>boolean}) {
 interface Profiles {
   readonly profiles?: readonly DesktopProfileSummary[];
   switchProfile?(id:string):Promise<void>;
+  removeProfile?(id:string):Promise<void>;
 }
 
 export function ServerBody({ toast, show, queuePage, openQueue, initialPair }: {queuePage?:boolean; openQueue?:()=>void; initialPair?:boolean; readonly toast: ReturnType<typeof useToast>["toast"]; readonly show: (text: string) => void }) {
@@ -529,9 +530,45 @@ export function ServerBody({ toast, show, queuePage, openQueue, initialPair }: {
             {match("library") ? <>
             <SectionTitle title={desktopSyncLabel(t)}/>
             {profiles.profiles?.length && profiles.switchProfile ? <SettingsGroup>
-              {profiles.profiles.map((p, idx)=><SettingsRow key={p.id} last={idx === profiles.profiles!.length - 1} title={p.label || p.libraryName}
-                detail={(p.active ? t("syncui.current")+" · " : "")+p.serverUrl} disabled={p.active || connectionStatus==="connecting"}
-                onTap={()=>switchDesktop(p.id)} variant="subtitle"/>)}
+              {profiles.profiles.map((p, idx) => {
+                const name = p.label || p.libraryName || p.serverUrl;
+                const isLast = idx === profiles.profiles!.length - 1;
+                return (
+                  <View key={p.id} layout={{ minHeight: 52, flexDirection: "row", alignItems: "center" }}>
+                    <View layout={{ flex: 1, minWidth: 0 }}>
+                      <SettingsRow
+                        last
+                        title={name}
+                        detail={(p.active ? t("syncui.current") + " · " : "") + p.serverUrl}
+                        disabled={p.active || connectionStatus === "connecting"}
+                        onTap={() => switchDesktop(p.id)}
+                        variant="subtitle"
+                      />
+                    </View>
+                    {profiles.removeProfile ? (
+                      <Tap
+                        label={t("confirm.delete_title", { name })}
+                        haptic="warning"
+                        disabled={connectionStatus === "connecting"}
+                        onTap={async () => {
+                          const confirmed = await choose(
+                            t("confirm.delete_title", { name }),
+                            [t("common.delete")],
+                            t("common.delete"),
+                          );
+                          if (!confirmed) return;
+                          await profiles.removeProfile?.(p.id);
+                          show(t("toast.deleted_item", { name }));
+                        }}
+                        layout={{ width: 44, height: 44, marginRight: 8, alignItems: "center", justifyContent: "center" }}
+                      >
+                        <SvgIcon name="xmark" size={16} color={palette.text3} />
+                      </Tap>
+                    ) : null}
+                    {!isLast ? <View layout={{ position: "absolute", height: 1, left: 16, bottom: 0, right: 0 }} style={{ background: css(palette.hair) }} /> : null}
+                  </View>
+                );
+              })}
             </SettingsGroup> : null}
             {store.hasDesktop && !store.needsAccessCode && (connectionStatus==="error" || store.pairingNotSaved) ? <StatusBanner /> : null}
             {store.indexStatus ? (
@@ -904,14 +941,19 @@ function CameraBackupSection({
       ? config.albumIds.filter((id) => id !== albumId)
       : [...config.albumIds, albumId];
     const nextConfig = { ...config, albumIds: nextIds };
-    if (persist(nextConfig) && nextIds.length > 0) void runPass(false, nextConfig);
+    // Persist selection without immediately auto-starting backup before destination folder/tags are confirmed.
+    persist(nextConfig);
   };
 
   const folderOptions = useMemo(() => {
-    const names = [t("backup.library_root"), ...store.folders.map((f) => f.name)];
-    const ids: Array<string | null> = [null, ...store.folders.map((f) => f.id)];
+    const rootLabel = t("backup.library_root");
+    const { choices, byLabel } = disambiguateFolderLabels(store.folders, store.folders, new Set([rootLabel]));
+    const names = [rootLabel, ...choices.map((entry) => entry.label)];
+    const ids: Array<string | null> = [null, ...choices.map((entry) => entry.folder.id)];
+    const idByLabel = new Map<string, string | null>([[rootLabel, null]]);
+    for (const [label, folder] of byLabel) idByLabel.set(label, folder.id);
     const selectedIndex = Math.max(0, ids.indexOf(config.folderId));
-    return { names, ids, selectedIndex };
+    return { names, ids, idByLabel, selectedIndex };
   }, [store.folders, config.folderId, t]);
 
   const selectedAlbumNames = albums
@@ -1037,15 +1079,26 @@ function CameraBackupSection({
                 persist({ ...config, chargingOnly: next });
               }}
             />
-            <Choice
+            <Menu
               title={t("backup.destination_folder")}
-              names={folderOptions.names}
-              index={folderOptions.selectedIndex}
-              select={(idx) => {
-                const folderId = folderOptions.ids[idx] ?? null;
+              choices={folderOptions.names}
+              selected={folderOptions.names[folderOptions.selectedIndex]}
+              onPick={(label) => {
+                if (!folderOptions.idByLabel.has(label)) return;
+                const folderId = folderOptions.idByLabel.get(label) ?? null;
                 persist({ ...config, folderId });
               }}
-            />
+              layout={{ minHeight: 52, paddingHorizontal: 16, flexDirection: "row", alignItems: "center", gap: 6 }}
+            >
+              <View layout={{ flex: 1 }}>
+                <Label role="body" color={palette.text}>{t("backup.destination_folder")}</Label>
+              </View>
+              <Label role="meta" weight={500} color={palette.text2}>
+                {folderOptions.names[folderOptions.selectedIndex] ?? t("backup.library_root")}
+              </Label>
+              <SvgIcon name="chevron-down" size={13} color={palette.text3} />
+              <View layout={{ position: "absolute", height: 1, left: 16, bottom: 0, right: 0 }} style={{ background: css(palette.hair) }} />
+            </Menu>
             <SettingsRow
               title={t("backup.tags")}
               detail={config.tags.length > 0 ? config.tags.join(", ") : t("common.none")}

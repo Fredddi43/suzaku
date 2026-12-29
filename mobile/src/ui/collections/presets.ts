@@ -134,6 +134,7 @@ const REFINE_TO_SEARCH_FIELD: Record<FieldName, SearchField> = {
   extension: "extension",
   folder_name: "folderName",
   folder_description: "folderDescription",
+  ocr_text: "ocrText",
 };
 
 const SEARCH_FIELD_TO_REFINE_KEY: Record<SearchField, FieldName> = {
@@ -144,6 +145,7 @@ const SEARCH_FIELD_TO_REFINE_KEY: Record<SearchField, FieldName> = {
   extension: "extension",
   folderName: "folder_name",
   folderDescription: "folder_description",
+  ocrText: "ocr_text",
 };
 
 export type DesktopSmartFolderColor =
@@ -290,12 +292,13 @@ export function serializeDesktopSmartFolder(
       tags: false,
       url: false,
       notes: false,
+      ocr_text: false,
     };
     for (const field of query.searchFields) {
       scope[SEARCH_FIELD_TO_REFINE_KEY[field]] = true;
     }
     const isDefaultScope =
-      scope.name && scope.url && scope.notes && scope.tags &&
+      scope.name && scope.url && scope.notes && scope.tags && scope.ocr_text !== false &&
       !scope.folder_name && !scope.folder_description && !scope.extension;
     if (!isDefaultScope) extra.scope = scope;
   }

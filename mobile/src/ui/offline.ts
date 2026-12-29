@@ -901,6 +901,7 @@ export class OfflineLibrary {
     limit: number,
     current: () => boolean,
     presets: readonly SmartFolderPreset[] = [],
+    skipCount = offset > 0,
   ): Promise<CollectionPage> {
     const key = collectionQueryKey(this.serverUrl, query);
     const compiled = compileCollectionQuery(query, this.folders, presets);
@@ -938,7 +939,9 @@ export class OfflineLibrary {
         searchCatalog(browse, limit + 1, offset, compiled.trash, compiled.folderScope, (stmt) =>
           disk.catalog(this.serverUrl, [stmt]),
         ).catch(() => null),
-        disk.catalog(this.serverUrl, [countCatalog(browse, compiled.trash, compiled.folderScope)]).catch(() => null),
+        skipCount
+          ? Promise.resolve(null)
+          : disk.catalog(this.serverUrl, [countCatalog(browse, compiled.trash, compiled.folderScope)]).catch(() => null),
       ]);
       if (!current()) {
         return { key, items: [], previousCursor: null, nextCursor: null, total: null, source: "index", loading: false, error: null };
@@ -1012,8 +1015,8 @@ export class OfflineLibrary {
     return this.checkpoint().lastSyncedAt;
   }
   get summary() { return this.records.read<Omit<import("./protocol.ts").LibraryStats,"tagGroups"|"tagGroupCount"|"folderCount"> | null>("summary", null); }
-  setSummary({name,totalItems,totalTags,similarVersion,extendedImageEdits,imageEditVersion,actions,smartFolders,mobileSearchVersion,batchStatusVersion,listDeltaVersion,imageCopyFormats,removeLocation,discoveryName}: import("./protocol.ts").LibraryStats) {
-    this.records.write("summary", {name,totalItems,totalTags,similarVersion,extendedImageEdits,imageEditVersion,actions,smartFolders,mobileSearchVersion,batchStatusVersion,listDeltaVersion,imageCopyFormats,removeLocation,discoveryName});
+  setSummary({name,totalItems,totalTags,similarVersion,extendedImageEdits,imageEditVersion,actions,smartFolders,mobileSearchVersion,batchStatusVersion,listDeltaVersion,imageCopyFormats,removeLocation,discoveryName,readOnlyMode}: import("./protocol.ts").LibraryStats) {
+    this.records.write("summary", {name,totalItems,totalTags,similarVersion,extendedImageEdits,imageEditVersion,actions,smartFolders,mobileSearchVersion,batchStatusVersion,listDeltaVersion,imageCopyFormats,removeLocation,discoveryName,readOnlyMode});
   }
   get tagGroups() { return this.records.read<import("./protocol.ts").TagGroup[]>("tagGroups", []); }
   setTagGroups(groups: readonly import("./protocol.ts").TagGroup[]) { this.records.write("tagGroups", groups); }

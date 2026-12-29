@@ -439,6 +439,12 @@ private final class TouchHighlight: UIGestureRecognizer {
   private var start = CGPoint.zero
   private var original: Float?
   override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+    // A second finger (e.g. pinch) must cancel highlight without overwriting `original`,
+    // otherwise lifting both fingers leaves the view permanently stuck dimmed.
+    if original != nil || touches.count > 1 || (event.allTouches?.count ?? 0) > 1 {
+      finish()
+      return
+    }
     guard let view, let touch = touches.first else { return }
     start = touch.location(in: view)
     original = view.layer.opacity

@@ -28,6 +28,7 @@ import {
   focalZoom,
   isStickyNoteItem,
   moveBoardItem,
+  nextBoardItemOpacity,
   pinchFocusToCanvasPoint,
   removeBoardItem,
   renameBoard,
@@ -36,8 +37,10 @@ import {
   rotateBoardItem90,
   sanitizeBoardName,
   setBoardBackground,
+  setBoardItemOpacity,
   setBoardViewport,
   toggleBoardItemFlipH,
+  toggleBoardItemGrayscale,
   updateBoardItemNote,
   worldToScreen,
   type BoardItem,
@@ -97,15 +100,6 @@ const BoardCardContent = memo(function BoardCardContent({
   const t = useT();
   const { mode, palette } = useTheme();
   const isNote = isStickyNoteItem(item);
-  const flipRef = useRef<ViewRef>(null);
-
-  const showImage = Boolean(resolved && !isLockedOrHidden);
-  useLayoutEffect(() => {
-    const view = flipRef.current;
-    if (!view) return;
-    view.setScale(item.flip_h ? -1 : 1, 1, 1);
-  }, [item.flip_h, showImage]);
-
   const noteInk = mode === "dark" ? rgba(254, 243, 199, 0.96) : rgba(69, 44, 6, 0.95);
 
   return (
@@ -134,9 +128,23 @@ const BoardCardContent = memo(function BoardCardContent({
         </View>
       ) : resolved && !isLockedOrHidden ? (
         <View layout={{ width, height, overflow: "hidden" }}>
-          <View ref={flipRef} layout={{ width, height, overflow: "hidden" }}>
+          <View
+            layout={{ width, height, overflow: "hidden" }}
+            style={{
+              scaleX: item.flip_h ? -1 : 1,
+              rotate: item.rotation_deg,
+              opacity: item.grayscale ? 0.72 : 1,
+            }}
+          >
             <Thumb item={resolved} contain fullResolution={false} badges={false} cornerRadius={0} height={height} />
           </View>
+          {item.grayscale ? (
+            <View
+              isUserInteractionEnabled={false}
+              layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+              style={{ background: "rgba(128, 128, 128, 0.34)" }}
+            />
+          ) : null}
           {item.grayscale || item.rotation_deg !== 0 ? (
             <View
               isUserInteractionEnabled={false}
@@ -441,6 +449,10 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
     () => (activeBoardId ? boards.find((entry) => entry.id === activeBoardId) ?? null : null),
     [boards, activeBoardId],
   );
+  // Track the latest optimistic board synchronously so rapid edits in the same frame never overwrite each other.
+  const activeBoardRef = useRef<Moodboard | null>(activeBoard);
+  activeBoardRef.current = activeBoard;
+  const savingCountRef = useRef(0);
 
   // Reset viewport to board's saved viewport (or fit-all) when switching opened boards
   const lastOpenedBoardRef = useRef<string | null>(null);
@@ -554,6 +566,10 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
         notifyBlocked();
         return null;
       }
+      if (nextBoard.id && activeBoardRef.current?.id === nextBoard.id) {
+        activeBoardRef.current = nextBoard;
+      }
+      savingCountRef.current += 1;
       setSaving(true);
       try {
         const result = await store.saveBoard(nextBoard);
@@ -565,10 +581,11 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
         if (successToast) show(successToast);
         return result.board;
       } finally {
-        setSaving(false);
+        savingCountRef.current = Math.max(0, savingCountRef.current - 1);
+        if (savingCountRef.current === 0) setSaving(false);
       }
     },
-    [canEdit, notifyBlocked, store, show],
+    [canEdit, notifyBlocked, store, show, t],
   );
 
   const handleCreateOrRename = async () => {
@@ -688,11 +705,12 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
 
   const handleMoveEnd = useCallback(
     (placementId: string, nextX: number, nextY: number) => {
-      if (!activeBoard) return;
-      const moved = moveBoardItem(setBoardViewport(activeBoard, viewportRef.current), placementId, nextX, nextY);
+      const current = activeBoardRef.current;
+      if (!current) return;
+      const moved = moveBoardItem(setBoardViewport(current, viewportRef.current), placementId, nextX, nextY);
       void persistBoard(moved);
     },
-    [activeBoard, persistBoard],
+    [persistBoard],
   );
 
   // Stable callback refs so React.memo on BoardCanvasCard is never defeated by store/handler churn.
@@ -720,39 +738,60 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
   }, []);
 
   const handleBringToFront = () => {
-    if (!activeBoard || !selectedPlacement) return;
+    const current = activeBoardRef.current;
+    if (!current || !selectedPlacementId) return;
     void triggerHaptic("selection");
-    void persistBoard(bringItemToFront(activeBoard, selectedPlacement.id));
+    void persistBoard(bringItemToFront(current, selectedPlacementId));
   };
 
   const handleResizeSelected = (factor: number) => {
-    if (!activeBoard || !selectedPlacement) return;
+    const current = activeBoardRef.current;
+    const placement = current && selectedPlacementId ? current.items.find((i) => i.id === selectedPlacementId) : null;
+    if (!current || !placement) return;
     void triggerHaptic("selection");
     const next = resizeBoardItem(
-      activeBoard,
-      selectedPlacement.id,
-      Math.round(selectedPlacement.width * factor),
-      Math.round(selectedPlacement.height * factor),
+      current,
+      placement.id,
+      Math.round(placement.width * factor),
+      Math.round(placement.height * factor),
     );
     void persistBoard(next);
   };
 
   const handleFlipSelected = () => {
-    if (!activeBoard || !selectedPlacement) return;
+    const current = activeBoardRef.current;
+    if (!current || !selectedPlacementId) return;
     void triggerHaptic("selection");
-    void persistBoard(toggleBoardItemFlipH(activeBoard, selectedPlacement.id));
+    void persistBoard(toggleBoardItemFlipH(current, selectedPlacementId));
   };
 
   const handleRotateSelected = () => {
-    if (!activeBoard || !selectedPlacement) return;
+    const current = activeBoardRef.current;
+    if (!current || !selectedPlacementId) return;
     void triggerHaptic("selection");
-    void persistBoard(rotateBoardItem90(activeBoard, selectedPlacement.id));
+    void persistBoard(rotateBoardItem90(current, selectedPlacementId));
+  };
+
+  const handleGrayscaleSelected = () => {
+    const current = activeBoardRef.current;
+    if (!current || !selectedPlacementId) return;
+    void triggerHaptic("selection");
+    void persistBoard(toggleBoardItemGrayscale(current, selectedPlacementId));
+  };
+
+  const handleCycleOpacitySelected = () => {
+    const current = activeBoardRef.current;
+    const placement = current && selectedPlacementId ? current.items.find((i) => i.id === selectedPlacementId) : null;
+    if (!current || !placement) return;
+    void triggerHaptic("selection");
+    void persistBoard(setBoardItemOpacity(current, placement.id, nextBoardItemOpacity(placement.opacity)));
   };
 
   const handleRemoveSelected = async () => {
-    if (!activeBoard || !selectedPlacement) return;
+    const current = activeBoardRef.current;
+    if (!current || !selectedPlacementId) return;
     void triggerHaptic("selection");
-    const next = removeBoardItem(activeBoard, selectedPlacement.id);
+    const next = removeBoardItem(current, selectedPlacementId);
     const saved = await persistBoard(next);
     if (saved) setSelectedPlacementId(null);
   };
@@ -938,9 +977,9 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
               setPickerQuery("");
               setPickerOpen(true);
             }}
-            layout={{ height: 36, paddingHorizontal: 10, flexDirection: "row", alignItems: "center", gap: 5 }}
+            layout={{ height: 44, paddingHorizontal: 12, flexDirection: "row", alignItems: "center", gap: 5 }}
             style={{
-              cornerRadius: 18,
+              cornerRadius: 22,
               background: css(canEdit ? palette.accentSoft : palette.ctl),
               opacity: canEdit ? 1 : 0.55,
             }}
@@ -960,8 +999,8 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
               }
               setNoteModal({ mode: "new", value: "" });
             }}
-            layout={{ width: 40, height: 40, alignItems: "center", justifyContent: "center" }}
-            style={{ cornerRadius: 20, background: css(palette.ctl), opacity: canEdit ? 1 : 0.55 }}
+            layout={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
+            style={{ cornerRadius: 22, background: css(palette.ctl), opacity: canEdit ? 1 : 0.55 }}
           >
             <SvgIcon name="note" size={18} color={canEdit ? palette.text : palette.text3} />
           </Tap>
@@ -1076,20 +1115,20 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
             }}
           >
             <GlassSurface
-              radius={20}
-              layout={{ flexDirection: "row", alignItems: "center", height: 40, paddingHorizontal: 4, gap: 2 }}
+              radius={22}
+              layout={{ flexDirection: "row", alignItems: "center", height: 44, paddingHorizontal: 4, gap: 2 }}
             >
               <Tap
                 label={t("boards.zoom_out")}
                 onTap={() => handleZoomStep(0.8)}
-                layout={{ width: 36, height: 36, alignItems: "center", justifyContent: "center" }}
+                layout={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
               >
                 <SvgIcon name="minus" size={16} color={palette.text} />
               </Tap>
               <Tap
                 label={`${t("common.reset")} (${zoomPct})`}
                 onTap={handleResetZoom}
-                layout={{ height: 36, paddingHorizontal: 8, alignItems: "center", justifyContent: "center" }}
+                layout={{ minWidth: 44, height: 44, paddingHorizontal: 8, alignItems: "center", justifyContent: "center" }}
               >
                 <Label role="micro" weight={600} oneLine color={palette.text}>
                   {zoomPct}
@@ -1098,20 +1137,20 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
               <Tap
                 label={t("boards.zoom_in")}
                 onTap={() => handleZoomStep(1.25)}
-                layout={{ width: 36, height: 36, alignItems: "center", justifyContent: "center" }}
+                layout={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
               >
                 <SvgIcon name="plus" size={16} color={palette.text} />
               </Tap>
             </GlassSurface>
 
             <GlassSurface
-              radius={20}
-              layout={{ flexDirection: "row", alignItems: "center", height: 40, paddingHorizontal: 6, gap: 4 }}
+              radius={22}
+              layout={{ flexDirection: "row", alignItems: "center", height: 44, paddingHorizontal: 6, gap: 4 }}
             >
               <Tap
                 label={t("boards.fit_all")}
                 onTap={handleFitAll}
-                layout={{ height: 36, paddingHorizontal: 10, flexDirection: "row", alignItems: "center", gap: 5 }}
+                layout={{ height: 44, paddingHorizontal: 10, flexDirection: "row", alignItems: "center", gap: 5 }}
               >
                 <SvgIcon name="aspect" size={15} color={palette.text} />
                 <Label role="micro" weight={600} oneLine color={palette.text}>
@@ -1122,7 +1161,7 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
                 <Tap
                   label={t("boards.auto_arrange")}
                   onTap={() => void handleAutoArrange()}
-                  layout={{ height: 36, paddingHorizontal: 8, alignItems: "center", justifyContent: "center" }}
+                  layout={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
                 >
                   <SvgIcon name="grid" size={15} color={palette.accent} />
                 </Tap>
@@ -1149,13 +1188,13 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
                         label={t("boards.open_viewer")}
                         onTap={() => openItemInViewer(selectedPlacement.item_id)}
                         layout={{
-                          height: 36,
+                          height: 44,
                           paddingHorizontal: 12,
                           flexDirection: "row",
                           alignItems: "center",
                           gap: 6,
                         }}
-                        style={{ cornerRadius: 18, background: css(palette.accentSoft) }}
+                        style={{ cornerRadius: 22, background: css(palette.accentSoft) }}
                       >
                         <SvgIcon name="eye" size={15} color={palette.accent} />
                         <Label role="micro" weight={600} oneLine color={palette.accent}>
@@ -1179,13 +1218,13 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
                         });
                       }}
                       layout={{
-                        height: 36,
+                        height: 44,
                         paddingHorizontal: 10,
                         flexDirection: "row",
                         alignItems: "center",
                         gap: 5,
                       }}
-                      style={{ cornerRadius: 18, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
+                      style={{ cornerRadius: 22, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
                     >
                       <SvgIcon name="note" size={15} color={palette.text} />
                       <Label role="micro" weight={500} oneLine color={palette.text}>
@@ -1197,13 +1236,13 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
                       label={t("boards.bring_to_front")}
                       onTap={handleBringToFront}
                       layout={{
-                        height: 36,
+                        height: 44,
                         paddingHorizontal: 10,
                         flexDirection: "row",
                         alignItems: "center",
                         gap: 5,
                       }}
-                      style={{ cornerRadius: 18, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
+                      style={{ cornerRadius: 22, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
                     >
                       <SvgIcon name="arrow-up" size={15} color={palette.text} />
                       <Label role="micro" weight={500} oneLine color={palette.text}>
@@ -1214,35 +1253,75 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
                     <Tap
                       label={t("boards.shrink_card")}
                       onTap={() => handleResizeSelected(0.85)}
-                      layout={{ width: 36, height: 36, alignItems: "center", justifyContent: "center" }}
-                      style={{ cornerRadius: 18, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
+                      layout={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
+                      style={{ cornerRadius: 22, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
                     >
                       <SvgIcon name="minus" size={15} color={palette.text} />
                     </Tap>
                     <Tap
                       label={t("boards.enlarge_card")}
                       onTap={() => handleResizeSelected(1.18)}
-                      layout={{ width: 36, height: 36, alignItems: "center", justifyContent: "center" }}
-                      style={{ cornerRadius: 18, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
+                      layout={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
+                      style={{ cornerRadius: 22, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
                     >
                       <SvgIcon name="plus" size={15} color={palette.text} />
+                    </Tap>
+
+                    <Tap
+                      label={`${Math.round(selectedPlacement.opacity * 100)}%`}
+                      onTap={handleCycleOpacitySelected}
+                      layout={{ minWidth: 44, height: 44, paddingHorizontal: 10, alignItems: "center", justifyContent: "center" }}
+                      style={{
+                        cornerRadius: 22,
+                        background: css(selectedPlacement.opacity < 0.99 ? palette.accentSoft : palette.ctl),
+                        opacity: canEdit ? 1 : 0.5,
+                      }}
+                    >
+                      <Label
+                        role="micro"
+                        weight={600}
+                        oneLine
+                        color={selectedPlacement.opacity < 0.99 ? palette.accent : palette.text}
+                      >
+                        {`${Math.round(selectedPlacement.opacity * 100)}%`}
+                      </Label>
                     </Tap>
 
                     {!isStickyNoteItem(selectedPlacement) ? (
                       <>
                         <Tap
+                          label={t("viewer.grayscale")}
+                          selected={selectedPlacement.grayscale}
+                          onTap={handleGrayscaleSelected}
+                          layout={{ minWidth: 44, height: 44, paddingHorizontal: 10, alignItems: "center", justifyContent: "center" }}
+                          style={{
+                            cornerRadius: 22,
+                            background: css(selectedPlacement.grayscale ? palette.accentSoft : palette.ctl),
+                            opacity: canEdit ? 1 : 0.5,
+                          }}
+                        >
+                          <Label
+                            role="micro"
+                            weight={600}
+                            oneLine
+                            color={selectedPlacement.grayscale ? palette.accent : palette.text}
+                          >
+                            {t("viewer.grayscale")}
+                          </Label>
+                        </Tap>
+                        <Tap
                           label={t("viewer.flip_horizontal")}
                           onTap={handleFlipSelected}
-                          layout={{ width: 36, height: 36, alignItems: "center", justifyContent: "center" }}
-                          style={{ cornerRadius: 18, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
+                          layout={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
+                          style={{ cornerRadius: 22, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
                         >
                           <SvgIcon name="flip" size={15} color={palette.text} />
                         </Tap>
                         <Tap
                           label={t("viewer.rotate_right")}
                           onTap={handleRotateSelected}
-                          layout={{ width: 36, height: 36, alignItems: "center", justifyContent: "center" }}
-                          style={{ cornerRadius: 18, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
+                          layout={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
+                          style={{ cornerRadius: 22, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
                         >
                           <SvgIcon name="rotate" size={15} color={palette.text} />
                         </Tap>
@@ -1253,13 +1332,13 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
                       label={t("boards.remove_from_board")}
                       onTap={() => void handleRemoveSelected()}
                       layout={{
-                        height: 36,
+                        height: 44,
                         paddingHorizontal: 10,
                         flexDirection: "row",
                         alignItems: "center",
                         gap: 5,
                       }}
-                      style={{ cornerRadius: 18, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
+                      style={{ cornerRadius: 22, background: css(palette.ctl), opacity: canEdit ? 1 : 0.5 }}
                     >
                       <SvgIcon name="xmark" size={15} color={palette.text2} />
                       <Label role="micro" weight={500} oneLine color={palette.text}>
@@ -1299,7 +1378,7 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
                 <Tap
                   label={t("common.close")}
                   onTap={() => setPickerOpen(false)}
-                  layout={{ width: 40, height: 40, alignItems: "center", justifyContent: "center" }}
+                  layout={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
                 >
                   <SvgIcon name="xmark" size={18} color={palette.text2} />
                 </Tap>

@@ -553,11 +553,19 @@ export class PhoenixClient {
     return normalizeBoards(data);
   }
 
-  /** `POST /api/board/save`: creates or updates a moodboard atomically (respects 423 Read-Only Mode). */
-  async saveBoard(board: Moodboard): Promise<Moodboard> {
-    const data = await this.post(buildApiUrl(this.baseUrl, "/api/board/save"), {
+  /** `POST /api/board/save`: creates or updates a moodboard atomically (respects 423 Read-Only Mode & optimistic concurrency). */
+  async saveBoard(
+    board: Moodboard,
+    options?: { readonly expectedUpdatedAtMs?: number },
+  ): Promise<Moodboard> {
+    const expected = options?.expectedUpdatedAtMs;
+    const payload: Record<string, unknown> = {
       board: serializeBoardForSave(board),
-    });
+    };
+    if (expected !== undefined && Number.isFinite(expected) && expected > 0) {
+      payload.expectedUpdatedAtMs = Math.trunc(expected);
+    }
+    const data = await this.post(buildApiUrl(this.baseUrl, "/api/board/save"), payload);
     return normalizeBoardSaveReply(data);
   }
 

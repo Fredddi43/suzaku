@@ -266,14 +266,49 @@ internal object MediaMenus {
     }
   }
 
+  private fun coversPoint(view: View, rawX: Float, rawY: Float): Boolean {
+    if (!view.isShown || view.alpha <= 0f) return false
+    val rect = Rect()
+    if (!WorkspaceGestures.viewScreenRect(view, rect)) return false
+    if (!rect.contains(rawX.toInt(), rawY.toInt())) return false
+    if (view.isClickable || view.isFocusable || view.background != null || view is EditText) return true
+    val group = view as? ViewGroup ?: return false
+    for (i in group.childCount - 1 downTo 0) {
+      if (coversPoint(group.getChildAt(i), rawX, rawY)) return true
+    }
+    return false
+  }
+
+  /** True when a modal sheet, sidebar, or overlaying sibling covers [target] at screen `(rawX, rawY)`. */
+  private fun isOccludedAt(target: View, rawX: Float, rawY: Float): Boolean {
+    var current: View = target
+    while (true) {
+      if (current.importantForAccessibility == View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) {
+        return true
+      }
+      val parent = current.parent as? ViewGroup ?: break
+      val currentIndex = parent.indexOfChild(current)
+      val currentZ = current.z
+      for (i in 0 until parent.childCount) {
+        if (i == currentIndex) continue
+        val sibling = parent.getChildAt(i)
+        val drawnAbove = sibling.z > currentZ || (sibling.z == currentZ && i > currentIndex)
+        if (drawnAbove && coversPoint(sibling, rawX, rawY)) return true
+      }
+      current = parent
+    }
+    return false
+  }
+
   fun find(x: Float, y: Float): MediaEntry? {
     var best: MediaEntry? = null
     var bestArea = Long.MAX_VALUE
     val rect = Rect()
     for (entry in entries.values.toList()) {
       val view = entry.host ?: continue
-      if (!view.isShown || !view.getGlobalVisibleRect(rect)) continue
+      if (!WorkspaceGestures.viewScreenRect(view, rect)) continue
       if (!rect.contains(x.toInt(), y.toInt())) continue
+      if (isOccludedAt(view, x, y)) continue
       val area = rect.width().toLong() * rect.height()
       if (area < bestArea) { best = entry; bestArea = area }
     }

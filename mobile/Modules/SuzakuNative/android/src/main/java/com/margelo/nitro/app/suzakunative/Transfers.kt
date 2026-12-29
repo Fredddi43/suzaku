@@ -209,6 +209,13 @@ internal object Transfers {
 
   private class Failure(val code: Int, message: String) : IOException(message)
 
+  internal fun isTransientFailureMessage(error: String?): Boolean {
+    if (error.isNullOrEmpty()) return false
+    if (error == "Waiting for Wi-Fi." || error.startsWith("Upload offset still changing.")) return true
+    val match = Regex("""Transfer interrupted \((-?\d+)\)\.""").find(error) ?: return false
+    return match.groupValues[1].toIntOrNull() in setOf(-1001, -1003, -1004, -1005, -1009)
+  }
+
   /** Maps a network failure to the NSURLError codes the JavaScript queue already understands. */
   private fun code(error: Throwable): Int = when (error) {
     is Failure -> error.code
@@ -432,7 +439,12 @@ class UploadWorker(private val appContext: Context, params: WorkerParameters) : 
       }
     }
     val output = Transfers.run(inputData, ::report)
-    return if (output.getString(Transfers.ERROR) != null) Result.failure(output) else Result.success(output)
+    val err = output.getString(Transfers.ERROR)
+    return when {
+      err == null -> Result.success(output)
+      Transfers.isTransientFailureMessage(err) -> Result.retry()
+      else -> Result.failure(output)
+    }
   }
 
   /** Called from the transfer's I/O loop, which is not a coroutine suspension point. */

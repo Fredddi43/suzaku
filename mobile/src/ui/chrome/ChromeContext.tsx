@@ -18,6 +18,7 @@ import { goToSection, type SectionId, type SectionNavigation, type WorkspaceFold
 import { createFrameOverlayStore as createRawOverlayStore, createTransientRegistry, type Dismisser, type FrameOverlayStore as RawOverlayStore } from "./transient.ts";
 
 export interface ChromeMenuEntry {
+  readonly id?: string;
   readonly label: string;
   readonly icon?: IconName;
   readonly onPress: () => void;

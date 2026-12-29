@@ -96,11 +96,13 @@ function TagChip({ label, tint, icon, tone, onTap, onRemove }: { readonly label:
       }}
     >
       <View layout={{position:"absolute",left:0,right:0,top:6,bottom:6}} style={{cornerRadius:12,background:tint && /^#[a-f0-9]{6}$/i.test(tint)? "rgba("+[1,3,5].map(i=>parseInt(tint.slice(i,i+2),16)).join(",")+",0.21)":css(palette.ctl)}}/>
-      <Tap onTap={onTap} layout={{ flexShrink:1,height: 44, paddingLeft: 11, paddingRight: onRemove === undefined ? 11 : 2, flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <Tap onTap={onTap} layout={{ flexShrink: 1, minWidth: 0, height: 44, paddingLeft: 11, paddingRight: onRemove === undefined ? 11 : 2, flexDirection: "row", alignItems: "center", gap: 6 }}>
         {icon === undefined ? null : <SvgIcon name={icon} color={palette.text2} size={14} />}
-        <Label role="meta" weight={tone === "suggest" ? 600 : 500} oneLine color={fg}>
-          {label}
-        </Label>
+        <View layout={{ flexShrink: 1, minWidth: 0 }}>
+          <Label role="meta" weight={tone === "suggest" ? 600 : 500} oneLine color={fg}>
+            {label}
+          </Label>
+        </View>
       </Tap>
       {onRemove === undefined ? null : (
         <Tap label={t("info.remove_named",{name:label})} onTap={onRemove} layout={{ width: 44, height: 44, justifyContent: "center", alignItems: "center" }}>
@@ -224,6 +226,7 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
   const [comments, setComments] = useState<readonly ItemComment[]>([]);
   const [commentsLoaded, setCommentsLoaded] = useState(false);
   const [loadedExif, setLoadedExif] = useState<CameraExifInfo | null>(null);
+  const [loadedOcrText, setLoadedOcrText] = useState<string | null>(null);
   const [addingComment, setAddingComment] = useState(false);
   const [commentDraft, setCommentDraft] = useState("");
   const [commentTimeDraft, setCommentTimeDraft] = useState("");
@@ -233,7 +236,7 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
   const [commentBusy, setCommentBusy] = useState(false);
   const [resetThumbBusy, setResetThumbBusy] = useState(false);
   const loadedItemIdRef = useRef<string | null>(null);
-  const { loadComments, loadItemExif, commentsRevision } = store;
+  const { loadComments, loadItemExif, loadItemOcrText, commentsRevision } = store;
 
   useEffect(() => {
     let active = true;
@@ -258,11 +261,15 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
   useEffect(() => {
     let active = true;
     setLoadedExif(null);
+    setLoadedOcrText(null);
     void loadItemExif(itemId).then((exif) => {
       if (active) setLoadedExif(exif);
+      return loadItemOcrText?.(itemId);
+    }).then((ocr) => {
+      if (active && ocr) setLoadedOcrText(ocr);
     }).catch(() => {});
     return () => { active = false; };
-  }, [itemId, loadItemExif]);
+  }, [itemId, loadItemExif, loadItemOcrText]);
 
   const submitNewComment = async () => {
     const text = commentDraft.trim();
@@ -864,8 +871,8 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
                           <Tap
                             label={t("info.jump_to_time", { time: commentBadgeText(comment) })}
                             onTap={() => jumpToVideoTimestamp(anchorMs)}
-                            layout={{ minHeight: 28, paddingHorizontal: 9, flexDirection: "row", alignItems: "center", gap: 4 }}
-                            style={{ cornerRadius: 9, background: css(withAlpha(palette.accent, 0.16)) }}
+                            layout={{ minHeight: 44, paddingHorizontal: 10, flexDirection: "row", alignItems: "center", gap: 4 }}
+                            style={{ cornerRadius: 12, background: css(withAlpha(palette.accent, 0.16)) }}
                           >
                             <SvgIcon name="play" color={palette.accent} size={11} />
                             <Label role="meta" weight={600} oneLine color={palette.accent}>{commentBadgeText(comment)}</Label>
@@ -880,17 +887,17 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
                             setConfirmDeleteCommentId(null);
                             if (revising) { setReviseCommentId(null); }
                             else { setReviseCommentId(comment.id); setReviseCommentText(comment.annotation); }
-                          }} layout={{ minHeight: 32, paddingHorizontal: 6, justifyContent: "center" }}>
+                          }} layout={{ minHeight: 44, paddingHorizontal: 8, justifyContent: "center" }}>
                             <Label role="meta" weight={500} color={palette.accent}>{revising ? t("common.cancel") : t("viewer.edit")}</Label>
                           </Tap>
                           {confirmDeleteCommentId === comment.id ? (
                             <Tap label={t("info.cancel_delete_comment")} onTap={() => setConfirmDeleteCommentId(null)}
-                              layout={{ minHeight: 32, paddingHorizontal: 6, justifyContent: "center" }}>
+                              layout={{ minHeight: 44, paddingHorizontal: 8, justifyContent: "center" }}>
                               <Label role="meta" weight={500} color={palette.text2}>{t("info.keep_comment")}</Label>
                             </Tap>
                           ) : null}
                           <Tap label={confirmDeleteCommentId === comment.id ? t("info.confirm_delete_comment") : t("info.delete_comment")} onTap={() => void deleteComment(comment)}
-                            layout={{ minHeight: 32, paddingHorizontal: 6, justifyContent: "center" }}>
+                            layout={{ minHeight: 44, paddingHorizontal: 8, justifyContent: "center" }}>
                             <Label role="meta" weight={confirmDeleteCommentId === comment.id ? 600 : 500} color={palette.danger}>{confirmDeleteCommentId === comment.id ? t("common.confirm") : t("common.delete")}</Label>
                           </Tap>
                         </View>
@@ -899,8 +906,8 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
                         <View layout={{ gap: 6 }}>
                           <Field inset value={reviseCommentText} onChange={setReviseCommentText} placeholder={t("info.edit_comment_placeholder")} multiline minHeight={56} />
                           <Tap pulse onTap={() => void submitEditComment(comment.id)}
-                            layout={{ height: 38, paddingHorizontal: 14, alignSelf: "flex-end", justifyContent: "center" }}
-                            style={{ cornerRadius: 19, background: css(reviseCommentText.trim() === "" ? palette.ctlStrong : palette.accentFill) }}>
+                            layout={{ height: 44, paddingHorizontal: 16, alignSelf: "flex-end", justifyContent: "center" }}
+                            style={{ cornerRadius: 22, background: css(reviseCommentText.trim() === "" ? palette.ctlStrong : palette.accentFill) }}>
                             <Label role="meta" weight={600} color={reviseCommentText.trim() === "" ? palette.text3 : palette.onAccent}>{t("common.save")}</Label>
                           </Tap>
                         </View>
@@ -914,8 +921,8 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
                                   key={`${comment.id}-${stamp.ms}-${idx}`}
                                   label={t("info.jump_to_time", { time: stamp.text })}
                                   onTap={() => jumpToVideoTimestamp(stamp.ms)}
-                                  layout={{ minHeight: 30, paddingHorizontal: 9, flexDirection: "row", alignItems: "center", gap: 4 }}
-                                  style={{ cornerRadius: 9, background: css(withAlpha(palette.accent, 0.16)) }}
+                                  layout={{ minHeight: 44, paddingHorizontal: 10, flexDirection: "row", alignItems: "center", gap: 4 }}
+                                  style={{ cornerRadius: 12, background: css(withAlpha(palette.accent, 0.16)) }}
                                 >
                                   <SvgIcon name="play" color={palette.accent} size={11} />
                                   <Label role="meta" weight={600} oneLine color={palette.accent}>{stamp.text}</Label>
@@ -1014,6 +1021,37 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
                       </View>
                     </View>
                   ) : null}
+                </Section>
+              );
+            })()}
+            {(() => {
+              const ocrText = item.ocrText ?? loadedOcrText;
+              if (!ocrText) return null;
+              return (
+                <Section title={t("smartui.text")}>
+                  <View layout={{ padding: 10, gap: 6 }} style={{ cornerRadius: 12, background: css(palette.ctl) }}>
+                    <Label role="body" lines={12} color={palette.text}>{ocrText}</Label>
+                    <View layout={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                      <Tap
+                        label={t("common.copy")}
+                        haptic="selection"
+                        onTap={() => {
+                          void copyText(ocrText).then((ok) => {
+                            if (ok) {
+                              void triggerHaptic("selection");
+                              show(t("assistant.copied"));
+                            } else {
+                              show(t("assistant.copy_unavailable"));
+                            }
+                          });
+                        }}
+                        layout={{ minWidth: 44, minHeight: 44, paddingHorizontal: 10, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5 }}
+                      >
+                        <SvgIcon name="copy" color={palette.accent} size={14} />
+                        <Label role="meta" weight={600} oneLine color={palette.accent}>{t("common.copy")}</Label>
+                      </Tap>
+                    </View>
+                  </View>
                 </Section>
               );
             })()}

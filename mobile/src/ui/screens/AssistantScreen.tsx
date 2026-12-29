@@ -873,15 +873,27 @@ export function AssistantBody() {
                 <Field inset multiline value={draft} onChange={setDraft} placeholder={t("assistant.composer_placeholder")} minHeight={44}/>
               </View>
               <View layout={{ width: 44, height: 44, flexShrink: 0 }}>
-                <Tap
-                  label={t("assistant.send_message")}
-                  disabled={!canSend}
-                  onTap={() => send(draft)}
-                  layout={{ width: 44, height: 44, justifyContent: "center", alignItems: "center" }}
-                  style={{ cornerRadius: 22, background: css(canSend ? palette.accentFill : palette.ctlStrong), opacity: canSend ? 1 : 0.65 }}
-                >
-                  <SvgIcon name="arrow-up" color={canSend ? palette.onAccent : palette.text3} size={21} />
-                </Tap>
+                {assistantBusy && store.stopAssistantReply ? (
+                  <Tap
+                    label={t("common.cancel")}
+                    haptic="light"
+                    onTap={() => store.stopAssistantReply?.()}
+                    layout={{ width: 44, height: 44, justifyContent: "center", alignItems: "center" }}
+                    style={{ cornerRadius: 22, background: css(palette.danger) }}
+                  >
+                    <SvgIcon name="xmark" color={palette.onAccent} size={19} />
+                  </Tap>
+                ) : (
+                  <Tap
+                    label={t("assistant.send_message")}
+                    disabled={!canSend}
+                    onTap={() => send(draft)}
+                    layout={{ width: 44, height: 44, justifyContent: "center", alignItems: "center" }}
+                    style={{ cornerRadius: 22, background: css(canSend ? palette.accentFill : palette.ctlStrong), opacity: canSend ? 1 : 0.65 }}
+                  >
+                    <SvgIcon name="arrow-up" color={canSend ? palette.onAccent : palette.text3} size={21} />
+                  </Tap>
+                )}
               </View>
             </GlassSurface>
           </View>

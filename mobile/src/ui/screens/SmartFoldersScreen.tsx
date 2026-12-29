@@ -283,8 +283,8 @@ export function SmartFoldersBody({ onNavigate, initialDraftQuery }: SmartFolders
       label={a11y}
       selected={selected}
       onTap={onTap}
-      layout={{ height: 36, paddingHorizontal: 12, justifyContent: "center" }}
-      style={{ cornerRadius: 18, background: css(selected ? palette.accentSoft : palette.ctl) }}
+      layout={{ minHeight: 44, paddingHorizontal: 14, justifyContent: "center" }}
+      style={{ cornerRadius: 22, background: css(selected ? palette.accentSoft : palette.ctl) }}
     >
       <Label role="meta" weight={selected ? 600 : 500} color={selected ? palette.accent : palette.text}>
         {label}
@@ -310,8 +310,8 @@ export function SmartFoldersBody({ onNavigate, initialDraftQuery }: SmartFolders
               key={rule.id}
               label={t("smartui.remove_rule", { rule: rule.label })}
               onTap={() => updateDraftQuery((q) => removeSmartRule(q, rule.id))}
-              layout={{ height: 32, paddingLeft: 12, paddingRight: 8, flexDirection: "row", alignItems: "center", gap: 4 }}
-              style={{ cornerRadius: 16, background: css(palette.accentSoft) }}
+              layout={{ minHeight: 44, paddingLeft: 12, paddingRight: 10, flexDirection: "row", alignItems: "center", gap: 4 }}
+              style={{ cornerRadius: 22, background: css(palette.accentSoft) }}
             >
               <Label role="meta" weight={600} color={palette.accent}>{rule.label}</Label>
               <SvgIcon name="xmark" color={palette.accent} size={12} />
@@ -352,8 +352,8 @@ export function SmartFoldersBody({ onNavigate, initialDraftQuery }: SmartFolders
                 label={colorFamilyLabel(entry.id)}
                 selected={selected}
                 onTap={() => updateDraftQuery((q) => setSmartColorRule(q, selected ? null : entry.id))}
-                layout={{ width: 36, height: 36, justifyContent: "center", alignItems: "center" }}
-                style={{ cornerRadius: 18, background: css(selected ? palette.accentSoft : palette.ctl) }}
+                layout={{ width: 44, height: 44, justifyContent: "center", alignItems: "center" }}
+                style={{ cornerRadius: 22, background: css(selected ? palette.accentSoft : palette.ctl) }}
               >
                 <View layout={{ width: 18, height: 18 }} style={{ cornerRadius: 9, background: entry.rgb }} />
               </Tap>
@@ -420,11 +420,13 @@ export function SmartFoldersBody({ onNavigate, initialDraftQuery }: SmartFolders
             label={`${name}, ${summary}`}
             disabled={!preset.supported}
             onTap={() => openPreset(preset)}
-            layout={{ flex: 1, minHeight: 44, justifyContent: "center" }}
+            layout={{ flex: 1, minWidth: 0, minHeight: 44, justifyContent: "center" }}
             style={{ opacity: preset.supported ? 1 : 0.65 }}
           >
             <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Label role="body" weight={600} oneLine color={palette.text}>{name}</Label>
+              <View layout={{ flexShrink: 1, minWidth: 0 }}>
+                <Label role="body" weight={600} oneLine color={palette.text}>{name}</Label>
+              </View>
               {preset.origin === "desktop" ? <Pill small tone="neutral" label={t("smart.desktop_badge")} /> : null}
               {preset.origin === "builtin" ? <Pill small tone="accent" label={t("smart.built_in")} /> : null}
             </View>
@@ -493,7 +495,11 @@ export function SmartFoldersBody({ onNavigate, initialDraftQuery }: SmartFolders
 
   return (
     <View layout={{ flex: 1, paddingTop: frame.scrollTop }} style={{ background: css(palette.bg) }}>
-      <ScrollView contentInsetAdjustmentBehavior="never" layout={{ flex: 1 }}>
+      <ScrollView
+        key={editing ? `editor:${editing.id ?? "new"}` : "list"}
+        contentInsetAdjustmentBehavior="never"
+        layout={{ flex: 1 }}
+      >
         <ScrollViewContent layout={{ paddingHorizontal: 16, paddingBottom: keyboard > 0 ? keyboard + insets.bottom + 24 : frame.scrollBottom + 24 }}>
           <View layout={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", height: 48 }}>
             <Label role="meta" weight={600} color={palette.text2}>
@@ -504,8 +510,8 @@ export function SmartFoldersBody({ onNavigate, initialDraftQuery }: SmartFolders
                 label={t("smartui.new_smart_folder")}
                 haptic="selection"
                 onTap={startCreate}
-                layout={{ height: 36, paddingHorizontal: 14, flexDirection: "row", alignItems: "center", gap: 6 }}
-                style={{ cornerRadius: 18, background: css(palette.accentSoft) }}
+                layout={{ height: 44, paddingHorizontal: 14, flexDirection: "row", alignItems: "center", gap: 6 }}
+                style={{ cornerRadius: 22, background: css(palette.accentSoft) }}
               >
                 <SvgIcon name="plus" color={palette.accent} size={16} />
                 <Label role="meta" weight={600} color={palette.accent}>{t("smartui.new")}</Label>
@@ -549,8 +555,8 @@ export function SmartFoldersBody({ onNavigate, initialDraftQuery }: SmartFolders
                       label={optLabel}
                       selected={selected}
                       onTap={() => patchDraftQuery({ rating: opt.value.mode === "any" ? undefined : opt.value })}
-                      layout={{ height: 36, paddingHorizontal: 12, justifyContent: "center" }}
-                      style={{ cornerRadius: 18, background: css(selected ? palette.accentSoft : palette.ctl) }}
+                      layout={{ minHeight: 44, paddingHorizontal: 14, justifyContent: "center" }}
+                      style={{ cornerRadius: 22, background: css(selected ? palette.accentSoft : palette.ctl) }}
                     >
                       <Label role="meta" weight={selected ? 600 : 500} color={selected ? palette.accent : palette.text}>
                         {optLabel}
@@ -571,8 +577,8 @@ export function SmartFoldersBody({ onNavigate, initialDraftQuery }: SmartFolders
                       label={optLabel}
                       selected={selected}
                       onTap={() => toggleDraftKind(opt.value)}
-                      layout={{ height: 36, paddingHorizontal: 12, justifyContent: "center" }}
-                      style={{ cornerRadius: 18, background: css(selected ? palette.accentSoft : palette.ctl) }}
+                      layout={{ minHeight: 44, paddingHorizontal: 14, justifyContent: "center" }}
+                      style={{ cornerRadius: 22, background: css(selected ? palette.accentSoft : palette.ctl) }}
                     >
                       <Label role="meta" weight={selected ? 600 : 500} color={selected ? palette.accent : palette.text}>
                         {optLabel}
@@ -593,8 +599,8 @@ export function SmartFoldersBody({ onNavigate, initialDraftQuery }: SmartFolders
                       label={optLabel}
                       selected={selected}
                       onTap={() => patchDraftQuery({ shape: opt.value ?? undefined })}
-                      layout={{ height: 36, paddingHorizontal: 12, justifyContent: "center" }}
-                      style={{ cornerRadius: 18, background: css(selected ? palette.accentSoft : palette.ctl) }}
+                      layout={{ minHeight: 44, paddingHorizontal: 14, justifyContent: "center" }}
+                      style={{ cornerRadius: 22, background: css(selected ? palette.accentSoft : palette.ctl) }}
                     >
                       <Label role="meta" weight={selected ? 600 : 500} color={selected ? palette.accent : palette.text}>
                         {optLabel}

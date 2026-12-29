@@ -237,7 +237,8 @@ test("search filter helpers recognize aliases, preserve malformed text, keep mul
   assert.match(refineSrc, /store\.setSearchFolderScope\(null\)/);
   assert.match(refineSrc, /refineRatingState\(/);
   assert.match(refineSrc, /toggleRefineRating\(/);
-  assert.match(searchSrc, /if \(!q\) \{[\s\S]*?store\.setSearchFolderScope\(null\)/);
+  assert.doesNotMatch(searchSrc, /if \(!q\) \{[\s\S]*?filters\.clear\(\)/);
+  assert.match(searchSrc, /<SearchField[\s\S]*?onChange=\{onQuery\}/);
   assert.match(jumpSrc, /searchFolderScope:\s*s\.folderId\s*\?/);
   assert.match(sidebarSrc, /!p\.id\.startsWith\("local:migrated-"\)/);
   assert.match(sidebarSrc, /setSearchFolderScope\(scope\)/);

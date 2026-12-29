@@ -9,10 +9,10 @@ import { useChromePrefs, useScreenChrome, type ChromeAction, type ChromeMenuEntr
 import { useActiveSheet, useSheet } from "../chrome/ContentSheet.tsx";
 import { collectionTitle, desktopSyncLabel } from "../chrome/sections.ts";
 import { breadcrumbFor, childFoldersOf, folderIndex, type SortId } from "../logic.ts";
-import { formatCount } from "../protocol.ts";
+import { blockingLockedFolder, formatCount, isFolderPasswordProtectedInTree } from "../protocol.ts";
 import { Label, Tap, useTheme, useImporter, useSafeFrame, useToast } from "../kit.tsx";
 import { ContentStage } from "../motion.tsx";
-import { sharedFiles } from "../nativeBridge.ts";
+import { dismissKeyboard, sharedFiles } from "../nativeBridge.ts";
 import { smartFolder } from "../refine.ts";
 import type { RootRoutes, WallPreset } from "../routes.ts";
 import { readSearches } from "../search.ts";
@@ -24,7 +24,7 @@ import { builtins, presetLabel, type StudioLibrary } from "../workspace/library.
 import { useSetThemeChoice, useThemeChoice, type PreferenceStore } from "../workspace/preferences.tsx";
 import { LoadedDuplicates, utilityBody } from "../workspace/utilities.tsx";
 import { AssistantBody, useAssistantChromeActions } from "./AssistantScreen.tsx";
-import { HomeBody, type DirectoryHistory } from "./FoldersScreen.tsx";
+import { HomeBody, LockedFolderPrompt, type DirectoryHistory } from "./FoldersScreen.tsx";
 import { trashMenu } from "./LibraryScreen.tsx";
 import { SearchWorkspaceBody } from "./SearchScreen.tsx";
 import { ServerBody } from "./ServerScreen.tsx";
@@ -132,6 +132,44 @@ export function WorkspaceScreen() {
   const activeFolder = folderStack[folderStack.length - 1];
   const folderId = activeFolder?.folderId;
   const folder = folderId ? folderIndex(folders).byId.get(folderId) : undefined;
+  const blocker = useMemo(() => (folderId ? blockingLockedFolder(folders, folderId) : null), [folders, folderId]);
+  const isProtected = useMemo(() => (folderId ? isFolderPasswordProtectedInTree(folders, folderId) : false), [folders, folderId]);
+  const [unlockPassword, setUnlockPassword] = useState("");
+  const [unlockError, setUnlockError] = useState("");
+  const [unlockBusy, setUnlockBusy] = useState(false);
+  useEffect(() => {
+    setUnlockPassword("");
+    setUnlockError("");
+    setUnlockBusy(false);
+  }, [folderId]);
+  const submitUnlock = useCallback(async () => {
+    if (unlockBusy || !blocker || !unlockPassword) return;
+    setUnlockBusy(true);
+    setUnlockError("");
+    void dismissKeyboard();
+    try {
+      await store.unlockFolder(blocker.id, unlockPassword);
+      setUnlockPassword("");
+      setUnlockError("");
+      show(t("foldersui.unlocked_named", { name: blocker.name }));
+    } catch (error) {
+      setUnlockError(error instanceof Error ? error.message : t("foldersui.incorrect_password"));
+    } finally {
+      setUnlockBusy(false);
+    }
+  }, [unlockBusy, blocker, unlockPassword, store, show, t]);
+  const relockFolder = useCallback(async () => {
+    if (unlockBusy || !folderId) return;
+    setUnlockBusy(true);
+    try {
+      await store.lockFolder(folderId);
+      show(t("foldersui.locked_named", { name: folder?.name ?? activeFolder?.name ?? t("chrome.folder") }));
+    } catch (error) {
+      show(error instanceof Error ? error.message : t("foldersui.could_not_lock"));
+    } finally {
+      setUnlockBusy(false);
+    }
+  }, [unlockBusy, folderId, store, show, t, folder?.name, activeFolder?.name]);
   const path = useMemo(() => (folderId ? breadcrumbFor(folders, folderId) : []), [folders, folderId]);
   const parent =
     path
@@ -152,13 +190,13 @@ export function WorkspaceScreen() {
   const query = useMemo<CollectionQuery | null>(() => {
     const sort = collectionSort(store.sort);
     if (view.kind === "collection") return view.query;
-    if (folderId) return { base: { kind: "folder", folderId, recursive }, sort };
+    if (folderId) return blocker ? null : { base: { kind: "folder", folderId, recursive }, sort };
     if (preset === "trash") return { base: { kind: "trash" }, sort };
     if (preset === "favourites") return { base: { kind: "favorites" }, sort };
     if (preset === "videos") return { base: { kind: "all" }, kinds: ["video"], sort };
     if (preset || (view.kind === "section" && view.section === "files")) return { base: { kind: "all" }, sort };
     return null;
-  }, [view, folderId, recursive, preset, store.sort]);
+  }, [view, folderId, blocker, recursive, preset, store.sort]);
   const gallery = useGallery(query, filters);
   const { trashedItems, loadTrash } = store;
   const trashLegacy = gallery.trash && !gallery.page.enabled;
@@ -474,7 +512,10 @@ export function WorkspaceScreen() {
     title = t("nav.assistant");
     actions = [...assistantActions];
   } else if (utility) title = t(titleKeys[utility]);
-  else if (query) {
+  else if (folderId && blocker) {
+    title = folder?.name ?? activeFolder?.name ?? blocker.name;
+    actions = [];
+  } else if (query) {
     title = folder?.name ?? activeFolder?.name ?? (view.kind === "collection" ? shownTitle(view.query, view.title) : t(titleKeys[preset ?? "all"]));
     actions = gallery.trash
       ? [
@@ -486,7 +527,19 @@ export function WorkspaceScreen() {
             menu: trashMenu(trashLegacy ? store : { ...store, trashedItems: [...gallery.visible] }),
           },
         ]
-      : [display, { id: "select", label: t("chrome.select"), icon: "select", onPress: () => store.setSelectionMode(true) }];
+      : [
+          display,
+          ...(folderId && isProtected
+            ? [{
+                id: "lock",
+                label: t("foldersui.lock_folder"),
+                icon: "lock" as const,
+                disabled: unlockBusy || store.connectionStatus !== "connected",
+                onPress: () => void relockFolder(),
+              }]
+            : []),
+          { id: "select", label: t("chrome.select"), icon: "select", onPress: () => store.setSelectionMode(true) },
+        ];
   }
   const selecting = selectionMode && (!!query || view.kind === "search");
   if (selecting) {
@@ -586,6 +639,19 @@ export function WorkspaceScreen() {
           />
         ) : utility === "duplicates" ? (
           <LoadedDuplicates />
+        ) : folderId && blocker ? (
+          <LockedFolderPrompt
+            blocker={blocker}
+            password={unlockPassword}
+            onChangePassword={(next) => {
+              setUnlockPassword(next);
+              if (unlockError) setUnlockError("");
+            }}
+            error={unlockError}
+            busy={unlockBusy}
+            online={store.connectionStatus === "connected"}
+            onSubmit={() => void submitUnlock()}
+          />
         ) : query ? (
           <Gallery key={viewKey} gallery={gallery} openTags={openTags} toggleRecursive={toggleRecursive} />
         ) : (

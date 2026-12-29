@@ -6,13 +6,14 @@ import java.io.File
 import java.io.IOException
 
 /**
- * Files under `cacheDir/SuzakuCache/`. Relative paths from JavaScript are validated (no
- * absolute paths, `.`/`..` or empty segments, backslashes or NUL) and the canonical result must
- * stay inside the cache root.
+ * Files under `filesDir/SuzakuCache/` (excluded from Android cloud backup & device transfer via
+ * `data_extraction_rules.xml`, and safe from OS cache eviction so offline pins persist reliably).
+ * Relative paths from JavaScript are validated (no absolute paths, `.`/`..` or empty segments,
+ * backslashes or NUL) and the canonical result must stay inside the cache root.
  */
 internal object OfflineCache {
   val root: File
-    get() = File(SuzakuNativeModule.context.cacheDir, "SuzakuCache")
+    get() = File(SuzakuNativeModule.context.filesDir, "SuzakuCache")
 
   fun file(relPath: String): File {
     fun invalid(): Nothing = throw IllegalArgumentException("Invalid cache path \"$relPath\".")
