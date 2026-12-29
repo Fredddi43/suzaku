@@ -2580,8 +2580,8 @@ html[data-page-theme="light"] .hero-ambient {
   --d-text: #f4f1ec;
   --d-text-2: #c9c4bc;
   --d-text-3: #a49e96;
-  --d-accent: #e85d3f;
-  --d-accent-soft: rgba(232, 93, 63, 0.16);
+  --d-accent: #f27457;
+  --d-accent-soft: rgba(242, 116, 87, 0.16);
   --d-accent-btn: #be3318;
   --d-border: rgba(244, 241, 236, 0.10);
   --d-ctl-border: rgba(244, 241, 236, 0.44);
@@ -2608,8 +2608,8 @@ html[data-page-theme="light"] .hero-ambient {
   --d-text: #181614;
   --d-text-2: #443f39;
   --d-text-3: #5d5750;
-  --d-accent: #c93b1d;
-  --d-accent-soft: rgba(201, 59, 29, 0.12);
+  --d-accent: #a82a12;
+  --d-accent-soft: rgba(168, 42, 18, 0.12);
   --d-accent-btn: #be3318;
   --d-border: rgba(24, 22, 20, 0.11);
   --d-ctl-border: rgba(24, 22, 20, 0.52);
@@ -3036,24 +3036,39 @@ html[data-page-theme="light"] .hero-ambient {
 .d-color-swatches {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 6px;
+  gap: 0;
+  padding: 1px 4px;
   border-radius: 999px;
   background: var(--d-well);
   border: 1px solid var(--d-border);
 }
 
 .d-swatch-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  padding: 0;
+}
+
+.d-swatch-btn::before {
+  content: "";
   width: 16px;
   height: 16px;
   border-radius: 50%;
+  background: var(--swatch-color);
   border: 1.5px solid rgba(255, 255, 255, 0.28);
-  cursor: pointer;
-  padding: 0;
-  transition: transform 140ms var(--ease-out);
+  transition: transform 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
 }
 
-.d-swatch-btn.is-active {
+.d-swatch-btn.is-active::before {
   transform: scale(1.22);
   box-shadow: 0 0 0 2px var(--d-win), 0 0 0 3.5px var(--d-accent);
 }
@@ -3347,18 +3362,26 @@ html[data-page-theme="light"] .hero-ambient {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
 .d-stars-group {
   display: inline-flex;
-  gap: 2px;
+  align-items: center;
+  gap: 0;
 }
 
 .d-star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
   border: none;
+  border-radius: 6px;
   background: transparent;
-  padding: 2px;
+  padding: 0;
   font-size: 1rem;
   color: var(--d-text-3);
   cursor: pointer;
