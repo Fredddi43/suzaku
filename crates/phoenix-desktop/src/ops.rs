@@ -653,12 +653,14 @@ impl DesktopState {
                     return EditOutcome::Failed;
                 }
                 self.sync_selected_detail();
+                self.refresh_tag_recursive_counts();
             }
             Edit::RemoveTag { ids, tag } => {
                 if !self.persist(|lib| lib.batch_remove_tag(ids, *tag)) {
                     return EditOutcome::Failed;
                 }
                 self.sync_selected_detail();
+                self.refresh_tag_recursive_counts();
             }
             Edit::AddToFolder { ids, folder } => {
                 let present = self
@@ -1331,9 +1333,13 @@ impl DesktopState {
                 Edit::AddTag { ids: added, tag },
             );
         }
+        if known.is_none() {
+            self.touch_tag_tree();
+        }
         self.sync_selected_detail_tags(ids, tag);
         crate::inspector::invalidate_multi_tags();
         self.note_recent_tag(tag);
+        self.refresh_tag_recursive_counts();
         Some(tag)
     }
 

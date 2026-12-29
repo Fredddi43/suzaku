@@ -337,115 +337,105 @@ impl BitmapStore {
 
     /// Same as [`BitmapStore::rebuild_recursive_tags`], taking only `(tag_id, parent_id)` links
     /// so streaming hydration does not have to materialize full [`Tag`] rows.
+    ///
+    /// Runs iteratively (leaf-peeling topological fold + cycle-collapsing pass) so arbitrarily
+    /// deep parent chains never overflow the call stack while malformed cycles still produce the
+    /// exact union of their connected component.
     pub fn rebuild_recursive_tag_links(&mut self, tags: &[(TagId, Option<TagId>)]) {
-        #[allow(clippy::too_many_arguments)]
-        fn visit(
-            id: TagId,
-            children: &HashMap<TagId, Vec<TagId>>,
-            index: &mut HashMap<TagId, u32>,
-            low: &mut HashMap<TagId, u32>,
-            on_stack: &mut HashSet<TagId>,
-            stack: &mut Vec<TagId>,
-            next_index: &mut u32,
-            scc_of: &mut HashMap<TagId, u32>,
-            scc_totals: &mut Vec<RoaringBitmap>,
-            direct: &HashMap<TagId, RoaringBitmap>,
-            out: &mut HashMap<TagId, RoaringBitmap>,
-        ) {
-            let idx = *next_index;
-            *next_index += 1;
-            index.insert(id, idx);
-            low.insert(id, idx);
-            stack.push(id);
-            on_stack.insert(id);
-
-            if let Some(kids) = children.get(&id) {
-                for &kid in kids {
-                    if !index.contains_key(&kid) {
-                        visit(
-                            kid, children, index, low, on_stack, stack, next_index, scc_of,
-                            scc_totals, direct, out,
-                        );
-                        let smallest = low[&id].min(low[&kid]);
-                        low.insert(id, smallest);
-                    } else if on_stack.contains(&kid) {
-                        let smallest = low[&id].min(index[&kid]);
-                        low.insert(id, smallest);
-                    }
+        let mut tag_parent: HashMap<TagId, TagId> = HashMap::new();
+        for &(id, parent_id) in tags {
+            match parent_id {
+                Some(parent) => {
+                    tag_parent.insert(id, parent);
                 }
-            }
-
-            if low[&id] == index[&id] {
-                let scc_id = scc_totals.len() as u32;
-                let mut total = RoaringBitmap::new();
-                let mut members = Vec::new();
-                loop {
-                    let member = stack.pop().expect("tarjan stack underflow");
-                    on_stack.remove(&member);
-                    scc_of.insert(member, scc_id);
-                    members.push(member);
-                    if let Some(bitmap) = direct.get(&member) {
-                        total |= bitmap;
-                    }
-                    if let Some(kids) = children.get(&member) {
-                        for &kid in kids {
-                            if let Some(&child_scc) = scc_of.get(&kid)
-                                && child_scc != scc_id
-                            {
-                                total |= &scc_totals[child_scc as usize];
-                            }
-                        }
-                    }
-                    if member == id {
-                        break;
-                    }
-                }
-                scc_totals.push(total.clone());
-                for member in members {
-                    if !total.is_empty() {
-                        out.insert(member, total.clone());
-                    }
+                None => {
+                    tag_parent.remove(&id);
                 }
             }
         }
-
-        let mut tag_parent: HashMap<TagId, TagId> = HashMap::new();
         let mut children: HashMap<TagId, Vec<TagId>> = HashMap::new();
-        for &(id, parent_id) in tags {
-            if let Some(parent) = parent_id {
-                tag_parent.insert(id, parent);
-                children.entry(parent).or_default().push(id);
-            }
+        for (&id, &parent) in &tag_parent {
+            children.entry(parent).or_default().push(id);
         }
 
         let mut tag_ids: Vec<TagId> = self.by_tag.keys().copied().collect();
-        tag_ids.extend(tags.iter().map(|&(id, _)| id));
+        for &(id, parent_id) in tags {
+            tag_ids.push(id);
+            if let Some(parent) = parent_id {
+                tag_ids.push(parent);
+            }
+        }
         tag_ids.sort_unstable();
         tag_ids.dedup();
 
-        let mut index = HashMap::new();
-        let mut low = HashMap::new();
-        let mut on_stack = HashSet::new();
-        let mut stack = Vec::new();
-        let mut next_index = 0u32;
-        let mut scc_of = HashMap::new();
-        let mut scc_totals = Vec::new();
-        let mut out = HashMap::with_capacity(tag_ids.len());
-        for id in tag_ids {
-            if !index.contains_key(&id) {
-                visit(
-                    id,
-                    &children,
-                    &mut index,
-                    &mut low,
-                    &mut on_stack,
-                    &mut stack,
-                    &mut next_index,
-                    &mut scc_of,
-                    &mut scc_totals,
-                    &self.by_tag,
-                    &mut out,
-                );
+        let n = tag_ids.len();
+        let index: HashMap<TagId, usize> =
+            tag_ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let parent_idx: Vec<Option<usize>> = tag_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                tag_parent
+                    .get(id)
+                    .and_then(|pid| index.get(pid).copied())
+                    .filter(|&pi| pi != i)
+            })
+            .collect();
+        let mut pending = vec![0u32; n];
+        for p in parent_idx.iter().flatten() {
+            pending[*p] += 1;
+        }
+        let mut bitmaps: Vec<RoaringBitmap> = tag_ids
+            .iter()
+            .map(|id| self.by_tag.get(id).cloned().unwrap_or_default())
+            .collect();
+
+        // Bottom-up iterative fold from leaves toward roots.
+        let mut ready: Vec<usize> = (0..n).filter(|&i| pending[i] == 0).collect();
+        while let Some(i) = ready.pop() {
+            if let Some(p) = parent_idx[i] {
+                if !bitmaps[i].is_empty() {
+                    let child_bm = bitmaps[i].clone();
+                    bitmaps[p] |= &child_bm;
+                }
+                pending[p] -= 1;
+                if pending[p] == 0 {
+                    ready.push(p);
+                }
+            }
+        }
+
+        // Because every tag has at most one parent, every node left with `pending > 0` lies on a
+        // malformed directed cycle (with any tree branches already folded into its cycle nodes).
+        let mut cycle_done = vec![false; n];
+        for start in 0..n {
+            if pending[start] == 0 || cycle_done[start] {
+                continue;
+            }
+            let mut members = Vec::new();
+            let mut cur = Some(start);
+            let mut seen = HashSet::new();
+            while let Some(node) = cur {
+                if !seen.insert(node) {
+                    break;
+                }
+                members.push(node);
+                cur = parent_idx[node];
+            }
+            let mut union = RoaringBitmap::new();
+            for &m in &members {
+                union |= &bitmaps[m];
+            }
+            for &m in &members {
+                bitmaps[m] = union.clone();
+                cycle_done[m] = true;
+            }
+        }
+
+        let mut out = HashMap::with_capacity(n);
+        for (i, bm) in bitmaps.into_iter().enumerate() {
+            if !bm.is_empty() {
+                out.insert(tag_ids[i], bm);
             }
         }
         self.by_tag_recursive = out;
@@ -1306,5 +1296,24 @@ mod tests {
         store.remove_item(ItemId(1));
         assert_eq!(store.tagged, union_of_confirmed(&store));
         assert!(store.tagged.is_empty());
+    }
+
+    #[test]
+    fn rebuild_recursive_tag_links_handles_deep_chain_without_stack_overflow() {
+        const DEPTH: u32 = 15_000;
+        let mut store = BitmapStore::default();
+        let mut leaf_item = item(42);
+        leaf_item.tags = vec![confirmed(DEPTH)];
+        store.upsert_item(&leaf_item);
+
+        let links: Vec<(TagId, Option<TagId>)> = (1..=DEPTH)
+            .map(|id| (TagId(id), (id > 1).then_some(TagId(id - 1))))
+            .collect();
+        store.rebuild_recursive_tag_links(&links);
+
+        assert!(store.by_tag_recursive[&TagId(1)].contains(42));
+        assert!(store.by_tag_recursive[&TagId(DEPTH / 2)].contains(42));
+        assert!(store.by_tag_recursive[&TagId(DEPTH)].contains(42));
+        assert_eq!(store.by_tag_recursive.len(), DEPTH as usize);
     }
 }

@@ -4205,6 +4205,7 @@ fn confirm_suggested_tag(state: &mut DesktopState, item_id: ItemId, tag_id: TagI
         if !state.persist(|lib| lib.add_tag(item_id, &name, now_ms)) {
             return;
         }
+        state.refresh_tag_recursive_counts();
     }
     if let Some(item) = state
         .selected_item_detail
