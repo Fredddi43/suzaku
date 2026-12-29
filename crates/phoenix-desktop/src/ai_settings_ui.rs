@@ -7,8 +7,8 @@ use phoenix_ai::providers::{ProviderGroup, REGISTRY, Verification};
 use rune::{Tx, col, el, icon, row, text, text_input};
 
 use crate::ai_settings::{
-    AiTask, DlPhase, LocalSelection, ServerPhase, catalog_summary, human_bytes, provider_host,
-    provider_is_remote,
+    AiPendingDelete, AiTask, DlPhase, LocalSelection, ServerPhase, catalog_summary, human_bytes,
+    provider_host, provider_is_remote,
 };
 use crate::assets;
 use crate::prefs_ext::AiProvider;
@@ -51,6 +51,49 @@ fn note(label: impl Into<String>, color: rune::Color) -> rune::El {
         .color(color)
         .w_full()
         .wrap()
+}
+
+fn delete_confirm_bar(
+    bar_key: String,
+    message: String,
+    confirm_key: String,
+    confirm_label: &'static str,
+    cancel_key: String,
+    on_confirm: impl Fn(&mut DesktopState) + 'static,
+    theme: &PhoenixTheme,
+) -> rune::El {
+    col()
+        .key(bar_key)
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .radius(7.0)
+        .fill(rgba(239, 68, 68, 0.10))
+        .border(1.0, rgba(239, 68, 68, 0.35))
+        .child(
+            text(message)
+                .font(TYPE_META)
+                .color(theme.text_primary)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(ui::GAP_INLINE)
+                .child(
+                    small_button(confirm_key, confirm_label, &assets::TRASH, theme)
+                        .on_press(on_confirm),
+                )
+                .child(
+                    small_button(cancel_key, "Keep", &assets::X_MARK, theme)
+                        .on_press(|s: &mut DesktopState| s.cancel_pending_ai_delete()),
+                ),
+        )
 }
 
 fn badge(label: impl Into<String>, theme: &PhoenixTheme) -> rune::El {
@@ -263,9 +306,42 @@ pub fn providers_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                     &assets::LOCK_OPEN,
                     theme,
                 )
-                .on_press(move |s: &mut DesktopState| s.delete_ai_key(&id4)),
+                .on_press(move |s: &mut DesktopState| s.request_delete_ai_key(&id4)),
             );
         }
+        let confirm_bar = match state.ai_ui.pending_delete.as_ref() {
+            Some(AiPendingDelete::Provider(pid)) if pid == &p.id => {
+                let confirm_id = p.id.clone();
+                Some(delete_confirm_bar(
+                    format!("set-ai-remove-confirm-bar-{}", p.id),
+                    format!(
+                        "Remove {}? Its saved key and any task assignments using it will be cleared.",
+                        p.name
+                    ),
+                    format!("set-ai-remove-confirm-{}", p.id),
+                    "Confirm remove",
+                    format!("set-ai-remove-cancel-{}", p.id),
+                    move |s: &mut DesktopState| s.confirm_remove_ai_provider(&confirm_id),
+                    theme,
+                ))
+            }
+            Some(AiPendingDelete::ProviderKey(pid)) if pid == &p.id && !p.key_hint.is_empty() => {
+                let confirm_id = p.id.clone();
+                Some(delete_confirm_bar(
+                    format!("set-ai-delkey-confirm-bar-{}", p.id),
+                    format!(
+                        "Remove the saved keychain key ({}) for {}?",
+                        p.key_hint, p.name
+                    ),
+                    format!("set-ai-delkey-confirm-{}", p.id),
+                    "Confirm remove key",
+                    format!("set-ai-delkey-cancel-{}", p.id),
+                    move |s: &mut DesktopState| s.confirm_delete_ai_key(&confirm_id),
+                    theme,
+                ))
+            }
+            _ => None,
+        };
         card_el = card_el.child(
             col()
                 .key(format!("set-ai-provider-{}", p.id))
@@ -296,7 +372,9 @@ pub fn providers_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                                 .label(format!("Remove provider {}", p.name))
                                 .focusable(true)
                                 .hover_fill(theme.hover)
-                                .on_press(move |s: &mut DesktopState| s.remove_ai_provider(&id5))
+                                .on_press(move |s: &mut DesktopState| {
+                                    s.request_remove_ai_provider(&id5)
+                                })
                                 .child(icon(&assets::X_MARK, 12.0).color(theme.text_secondary)),
                         ),
                 )
@@ -308,7 +386,8 @@ pub fn providers_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                         .wrap(),
                 )
                 .children(status)
-                .child(actions),
+                .child(actions)
+                .children(confirm_bar),
         );
     }
     card_el
@@ -684,10 +763,10 @@ pub fn tasks_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
         .key("settings-ai-defaults")
         .child(card_title("Models for Each Task", theme))
         .child(note(
-            "Chat answers in the sidebar assistant (with none picked it stays on this computer). Vision writes image descriptions from the inspector. Embeddings is recorded only: nothing in Suzaku uses embeddings yet. Local stays the default: library images go only to the account chosen for vision, after you confirm when it is not this computer.",
+            "Chat answers in the sidebar assistant (with none picked it stays on this computer). Vision writes image descriptions from the inspector. Local stays the default: library images go only to the account chosen for vision, after you confirm when it is not this computer.",
             theme.text_tertiary,
         ));
-    for (i, task) in AiTask::ALL.into_iter().enumerate() {
+    for (i, task) in AiTask::ACTIVE.into_iter().enumerate() {
         if i > 0 {
             card_el = card_el.child(divider(theme));
         }
@@ -1392,7 +1471,10 @@ fn custom_model_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
     }
     for (index, c) in state.prefs.ai_models.local.custom.iter().enumerate() {
         let running = matches!(&state.ai_rt.lock().server_phase, ServerPhase::Running { label, .. } if label == &c.name);
+        let stopping_server = state.ai_running_selection() == Some(LocalSelection::Custom(index));
         let vision = !c.mmproj_path.is_empty();
+        let confirming_remove =
+            state.ai_ui.pending_delete == Some(AiPendingDelete::CustomModel(index));
         card_el = card_el.child(divider(theme)).child(
             row()
                 .key(format!("set-ai-custom-{index}"))
@@ -1449,10 +1531,34 @@ fn custom_model_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                         .label(format!("Remove {}", c.name))
                         .focusable(true)
                         .hover_fill(theme.hover)
-                        .on_press(move |s: &mut DesktopState| s.remove_custom_ai_model(index))
+                        .on_press(move |s: &mut DesktopState| {
+                            s.request_remove_custom_ai_model(index)
+                        })
                         .child(icon(&assets::X_MARK, 12.0).color(theme.text_secondary)),
                 ),
         );
+        if confirming_remove {
+            let message = if stopping_server {
+                format!(
+                    "Remove {}? Confirming will stop its running local server before removing the entry. The file on disk is not deleted.",
+                    c.name
+                )
+            } else {
+                format!(
+                    "Remove {} from this list? The file on disk is not deleted.",
+                    c.name
+                )
+            };
+            card_el = card_el.child(delete_confirm_bar(
+                format!("set-ai-custom-remove-confirm-bar-{index}"),
+                message,
+                format!("set-ai-custom-remove-confirm-{index}"),
+                "Confirm remove",
+                format!("set-ai-custom-remove-cancel-{index}"),
+                move |s: &mut DesktopState| s.confirm_remove_custom_ai_model(index),
+                theme,
+            ));
+        }
     }
     card_el
 }

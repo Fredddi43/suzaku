@@ -486,6 +486,41 @@ mod tests {
     }
 
     #[test]
+    fn ai_model_prefs_preserves_legacy_default_embeddings_round_trip() {
+        let raw = r#"{
+            "ai_models": {
+                "providers": [{
+                    "id": "openai",
+                    "name": "OpenAI",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key_env": "",
+                    "models": ["gpt-4o", "text-embedding-3-small"],
+                    "kind": "openai",
+                    "key_hint": "…1234"
+                }],
+                "default_language": { "provider": "openai", "model": "gpt-4o" },
+                "default_embeddings": { "provider": "openai", "model": "text-embedding-3-small" }
+            }
+        }"#;
+        let prefs: crate::state::DesktopPreferences =
+            serde_json::from_str(raw).expect("prefs with default_embeddings deserialize");
+        assert_eq!(
+            prefs.ai_models.default_embeddings,
+            Some(ModelRef {
+                provider: "openai".into(),
+                model: "text-embedding-3-small".into(),
+            })
+        );
+        let serialized = serde_json::to_string(&prefs).expect("prefs re-serialize");
+        let reparsed: crate::state::DesktopPreferences =
+            serde_json::from_str(&serialized).expect("reparsed prefs deserialize");
+        assert_eq!(
+            reparsed.ai_models.default_embeddings,
+            prefs.ai_models.default_embeddings
+        );
+    }
+
+    #[test]
     fn wheel_speed_is_clamped() {
         let speed = |v: f32| {
             ControlPrefs {

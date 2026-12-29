@@ -1157,3 +1157,131 @@ fn ai_settings_ocr_card_toggles_and_shows_platform_status() {
         );
     }
 }
+
+#[test]
+fn ai_models_tasks_tab_hides_unused_embeddings_picker_and_disclaimer() {
+    let mut state = demo();
+    state.open_settings(SettingsTab::AiModels);
+    state.set_ai_section(crate::ai_settings::AiSection::Tasks);
+    let mut rt = Runtime::new(state, crate::view, (1440.0, 1400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    assert!(live(&rt, "set-ai-task-chat"), "Chat task slot is shown");
+    assert!(live(&rt, "set-ai-task-vision"), "Vision task slot is shown");
+    assert!(
+        !live(&rt, "set-ai-task-embed"),
+        "unused Embeddings task picker must not render"
+    );
+    assert!(
+        !shows_text(&rt, "Embeddings"),
+        "Embeddings heading/note must not appear in Task models"
+    );
+    assert!(
+        !shows_text(&rt, "nothing in Suzaku uses embeddings"),
+        "unused embeddings disclaimer must be removed"
+    );
+}
+
+#[test]
+fn ai_models_inline_delete_confirmations_require_two_clicks_and_clear_on_subtab_switch() {
+    use crate::ai_keys::{KeyStore, MemoryKeyStore, key_account};
+    use crate::ai_settings::{AiSection, AiTask, ServerPhase};
+    use crate::prefs_ext::{AiProvider, CustomLocalModel};
+
+    let store = std::sync::Arc::new(MemoryKeyStore::default());
+    let mut state = demo();
+    state.ai_ui.key_store = store.clone();
+    state.prefs.ai_models.providers.push(AiProvider {
+        id: "openai".into(),
+        name: "OpenAI".into(),
+        base_url: "https://api.openai.com/v1".into(),
+        api_key_env: String::new(),
+        models: vec!["gpt-4o".into()],
+        kind: "openai".into(),
+        key_hint: String::new(),
+    });
+    state.save_ai_key("openai", "sk-test-NOT-A-REAL-KEY-1234".into());
+    state.set_ai_task_model(AiTask::Chat, "openai", "gpt-4o");
+    let account = key_account("openai", "https://api.openai.com/v1");
+    state.open_settings(SettingsTab::AiModels);
+    state.set_ai_section(AiSection::Providers);
+
+    let mut rt = Runtime::new(state, crate::view, (1440.0, 1600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    // Provider remove: first click opens inline bar; Keep leaves provider & keychain intact.
+    click(&mut rt, "set-ai-remove-openai");
+    assert!(
+        rt.state.ai_provider("openai").is_some(),
+        "single click must not remove provider"
+    );
+    assert!(live(&rt, "set-ai-remove-confirm-bar-openai"));
+    assert!(shows_text(&rt, "Remove OpenAI?"));
+    click(&mut rt, "set-ai-remove-cancel-openai");
+    assert!(!live(&rt, "set-ai-remove-confirm-bar-openai"));
+    assert!(rt.state.ai_provider("openai").is_some());
+    assert!(store.get(&account).unwrap().is_some());
+
+    // Saved key remove: first click opens inline bar; switching sub-tabs clears confirmation.
+    click(&mut rt, "set-ai-delkey-openai");
+    assert!(live(&rt, "set-ai-delkey-confirm-bar-openai"));
+    assert!(
+        store.get(&account).unwrap().is_some(),
+        "single click must not delete keychain key"
+    );
+    click(&mut rt, "set-ai-section-Task models");
+    assert!(rt.state.ai_ui.pending_delete.is_none());
+
+    // Back to Providers: confirmation stays cleared, then confirm saved key deletion.
+    click(&mut rt, "set-ai-section-Providers");
+    assert!(!live(&rt, "set-ai-delkey-confirm-bar-openai"));
+    click(&mut rt, "set-ai-delkey-openai");
+    assert!(live(&rt, "set-ai-delkey-confirm-bar-openai"));
+    click(&mut rt, "set-ai-delkey-confirm-openai");
+    assert!(!live(&rt, "set-ai-delkey-confirm-bar-openai"));
+    assert_eq!(rt.state.ai_provider("openai").unwrap().key_hint, "");
+    assert!(store.get(&account).unwrap().is_none());
+
+    // Confirm provider removal.
+    click(&mut rt, "set-ai-remove-openai");
+    assert!(live(&rt, "set-ai-remove-confirm-bar-openai"));
+    click(&mut rt, "set-ai-remove-confirm-openai");
+    assert!(rt.state.ai_provider("openai").is_none());
+
+    // Custom local model removal while server is running: first click shows warning without
+    // stopping server; Keep leaves both intact; Confirm stops server and removes model.
+    rt.state
+        .prefs
+        .ai_models
+        .local
+        .custom
+        .push(CustomLocalModel {
+            name: "Gemma Local".into(),
+            model_path: "/tmp/gemma.gguf".into(),
+            mmproj_path: String::new(),
+        });
+    rt.state.ai_rt.lock().server_phase = ServerPhase::Running {
+        label: "Gemma Local".into(),
+        url: "http://127.0.0.1:40213/v1".into(),
+    };
+    click(&mut rt, "set-ai-section-Files & servers");
+
+    click(&mut rt, "set-ai-custom-remove-0");
+    assert_eq!(rt.state.prefs.ai_models.local.custom.len(), 1);
+    assert!(matches!(
+        rt.state.ai_rt.lock().server_phase,
+        ServerPhase::Running { .. }
+    ));
+    assert!(live(&rt, "set-ai-custom-remove-confirm-bar-0"));
+    assert!(shows_text(&rt, "stop its running local server"));
+    click(&mut rt, "set-ai-custom-remove-cancel-0");
+    assert!(!live(&rt, "set-ai-custom-remove-confirm-bar-0"));
+    assert_eq!(rt.state.prefs.ai_models.local.custom.len(), 1);
+
+    click(&mut rt, "set-ai-custom-remove-0");
+    click(&mut rt, "set-ai-custom-remove-confirm-0");
+    assert!(rt.state.prefs.ai_models.local.custom.is_empty());
+    assert_eq!(rt.state.ai_rt.lock().server_phase, ServerPhase::Idle);
+}
