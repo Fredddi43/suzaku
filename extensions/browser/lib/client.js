@@ -15,11 +15,12 @@ import {
 export const DEFAULT_UPLOAD_CONCURRENCY = 3;
 
 export class SuzakuApiError extends Error {
-  constructor(message, { status = 0, code = "HTTP_ERROR" } = {}) {
+  constructor(message, { status = 0, code = "HTTP_ERROR", params = null } = {}) {
     super(message);
     this.name = "SuzakuApiError";
     this.status = status;
     this.code = code;
+    this.params = params;
   }
 }
 
@@ -56,7 +57,7 @@ function extractErrorMessage(body, status, token) {
  *
  * When `allowTokenless` is `true` and the normalized `serverUrl` is a loopback address, requests
  * omit the `Authorization` header (matching `phoenixd`'s zero-config local extension policy).
- * Remote / non-loopback servers always require a bearer token.
+ * Remote / non-loopback servers always require an access code.
  */
 export class SuzakuClient {
   constructor({
@@ -76,9 +77,10 @@ export class SuzakuClient {
   async _request(path, { method = "GET", body, requireAuth = true, signal } = {}) {
     const canSendTokenless = this.allowTokenless && !this.token;
     if (requireAuth && !this.token && !canSendTokenless) {
-      throw new SuzakuApiError("Bearer token is not configured.", {
+      throw new SuzakuApiError("Access code is not configured.", {
         status: 401,
         code: "AUTH_REQUIRED",
+        params: { reason: "missing" },
       });
     }
     const headers = {};
@@ -127,7 +129,8 @@ export class SuzakuClient {
     if (!response.ok) {
       const code = classifyStatusCode(response.status);
       const message = extractErrorMessage(parsed, response.status, this.token);
-      throw new SuzakuApiError(message, { status: response.status, code });
+      const params = code === "AUTH_REQUIRED" ? { reason: "invalid" } : null;
+      throw new SuzakuApiError(message, { status: response.status, code, params });
     }
     return parsed;
   }

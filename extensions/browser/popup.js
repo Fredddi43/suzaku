@@ -4,7 +4,14 @@ import {
   getBatchSelectionCounts,
   getUploadableBatchItems,
 } from "./lib/batch-save.js";
-import { getMessagesForLanguage, t } from "./lib/i18n.js";
+import {
+  formatAccessCodeToggleLabel,
+  formatConnectionStatus,
+  getMessagesForLanguage,
+  localizeErrorResponse,
+  localizeServerUrlError,
+  t,
+} from "./lib/i18n.js";
 import { normalizeScannedMedia, scanDocumentMedia } from "./lib/page-scanner.js";
 import {
   bindRadioGroup,
@@ -15,6 +22,7 @@ import {
 import {
   ACTION_TO_COMMAND_NAME,
   BROWSER_COMMAND_ONLY_ACTIONS,
+  DEFAULT_SERVER_URL,
   DEFAULT_SETTINGS,
   DEFAULT_SHORTCUTS,
   SHORTCUT_ACTIONS,
@@ -22,7 +30,6 @@ import {
   eventToShortcut,
   isLocalCorsServerUrl,
   normalizeServerUrl,
-  redactSecret,
   resolveSelectedFolderId,
   serverOriginMatchPattern,
 } from "./lib/suzaku-core.js";
@@ -98,7 +105,7 @@ const els = {
   connLocalReconnect: document.getElementById("conn-local-reconnect"),
   connRemoteForm: document.getElementById("conn-remote-form"),
   prefServerUrl: document.getElementById("pref-server-url"),
-  prefBearerToken: document.getElementById("pref-bearer-token"),
+  prefAccessCode: document.getElementById("pref-access-code"),
   toggleTokenBtn: document.getElementById("toggle-token-btn"),
   saveRemoteBtn: document.getElementById("save-remote-btn"),
   prefsConnFeedback: document.getElementById("prefs-conn-feedback"),
@@ -122,10 +129,13 @@ const state = {
   shortcutCapabilities: getShortcutCapabilities(),
   lang: "en",
   connected: false,
+  connectionState: { kind: "checking", serverUrl: DEFAULT_SERVER_URL },
+  accessCodeVisible: false,
   folders: [],
   batchTabId: null,
   batchPageUrl: "",
   batchItems: [],
+  batchSkippedBlobVideos: 0,
   batchFilter: "all",
   batchMinEdge: 0,
   batchBusy: false,
@@ -193,21 +203,72 @@ const filterToggleGroup = bindToggleGroup({
 });
 
 const shortcutRows = new Map();
+const activeFeedback = new Map();
 
 function showView(name, options) {
   viewFocusManager.showView(name, options);
   document.body.classList.toggle("wide-view", name !== "main");
 }
 
-function showFeedback(el, tone, message) {
+function showLocalizedFeedback(el, tone, key, vars) {
+  activeFeedback.set(el, { tone, render: (lang) => t(lang, key, vars) });
   el.dataset.tone = tone;
-  el.textContent = message;
+  el.textContent = t(state.lang, key, vars);
+  el.hidden = false;
+}
+
+function showDynamicFeedback(el, tone, render) {
+  activeFeedback.set(el, { tone, render });
+  el.dataset.tone = tone;
+  el.textContent = render(state.lang);
   el.hidden = false;
 }
 
 function clearFeedback(el) {
+  activeFeedback.delete(el);
   el.hidden = true;
   el.textContent = "";
+}
+
+function renderActiveFeedback() {
+  for (const [el, entry] of activeFeedback) {
+    if (!el.hidden) {
+      el.dataset.tone = entry.tone;
+      el.textContent = entry.render(state.lang);
+    }
+  }
+}
+
+function renderAccessCodeVisibility() {
+  els.prefAccessCode.type = state.accessCodeVisible ? "text" : "password";
+  els.toggleTokenBtn.textContent = formatAccessCodeToggleLabel(
+    state.lang,
+    state.accessCodeVisible,
+  );
+  els.toggleTokenBtn.setAttribute("aria-pressed", String(state.accessCodeVisible));
+}
+
+function renderConnectionStatus() {
+  const view = formatConnectionStatus(state.lang, state.connectionState);
+  setStatus(view.pillState, view.pillText);
+  els.offlineBanner.hidden = !view.showBanner;
+  if (view.showBanner) {
+    els.offlineBannerText.textContent = view.bannerText;
+  }
+  if (view.localStatusText) {
+    els.connLocalStatus.textContent = view.localStatusText;
+  }
+}
+
+function renderBatchBlobNote() {
+  if (state.batchSkippedBlobVideos > 0) {
+    els.batchBlobNote.textContent = t(state.lang, "batch.skippedBlobVideos", {
+      count: state.batchSkippedBlobVideos,
+    });
+    els.batchBlobNote.hidden = false;
+  } else {
+    els.batchBlobNote.hidden = true;
+  }
 }
 
 function applyTheme(theme) {
@@ -247,7 +308,11 @@ function applyLanguage(languagePref) {
       node.setAttribute("aria-label", t(lang, key));
     }
   }
+  renderConnectionStatus();
+  renderAccessCodeVisibility();
+  renderActiveFeedback();
   syncFolderSelects(state.folders);
+  renderBatchBlobNote();
   renderBatchGrid();
   renderShortcutsList();
 }
@@ -326,45 +391,32 @@ function setStatus(kind, message) {
 }
 
 async function refreshConnection() {
-  setStatus("checking", t(state.lang, "status.checking"));
-  els.connLocalStatus.textContent = "Probing http://127.0.0.1:47120…";
   state.connected = false;
+  state.connectionState = { kind: "checking", serverUrl: DEFAULT_SERVER_URL };
+  renderConnectionStatus();
 
   const res = await sendRuntimeMessage({ type: "suzaku:check-connection" });
   if (res && res.ok) {
     state.connected = true;
-    els.offlineBanner.hidden = true;
-    const libName = res.libraryInfo?.discoveryName || res.libraryInfo?.name || "Library";
-    const total = Number.isFinite(res.libraryInfo?.totalItems)
-      ? ` · ${res.libraryInfo.totalItems.toLocaleString()}`
-      : "";
-    setStatus("connected", `${libName}${total}`);
-    els.connLocalStatus.textContent = `Connected to ${libName} (${res.serverUrl})`;
+    state.connectionState = {
+      kind: "connected",
+      mode: res.mode || state.settings.connectionMode,
+      serverUrl: res.serverUrl || DEFAULT_SERVER_URL,
+      libraryName: res.libraryInfo?.discoveryName || res.libraryInfo?.name || "",
+      totalItems: res.libraryInfo?.totalItems,
+    };
+    renderConnectionStatus();
     syncFolderSelects(res.folders || []);
   } else {
     state.connected = false;
-    const mode = state.settings.connectionMode;
-    if (mode === "local") {
-      const offline = res?.code === "LOCAL_OFFLINE";
-      const label = t(state.lang, offline ? "status.localOfflineLabel" : "status.connectionError");
-      const detail = offline ? t(state.lang, "status.localOffline") : res?.error || label;
-      setStatus("error", label);
-      els.offlineBannerText.textContent = detail;
-      els.offlineBanner.hidden = false;
-      els.connLocalStatus.textContent = detail;
-    } else if (res?.code === "AUTH_REQUIRED") {
-      setStatus("warn", t(state.lang, "status.remoteTokenRequired"));
-      els.offlineBannerText.textContent = res.error || t(state.lang, "status.remoteTokenRequired");
-      els.offlineBanner.hidden = false;
-    } else if (res?.code === "PERMISSION_REQUIRED") {
-      setStatus("warn", t(state.lang, "status.permissionNeeded"));
-      els.offlineBannerText.textContent = res.error || t(state.lang, "status.permissionNeeded");
-      els.offlineBanner.hidden = false;
-    } else {
-      setStatus("error", "Offline");
-      els.offlineBannerText.textContent = res?.error || t(state.lang, "status.remoteOffline");
-      els.offlineBanner.hidden = false;
-    }
+    state.connectionState = {
+      kind: "error",
+      mode: state.settings.connectionMode,
+      code: res?.code || "ERROR",
+      params: res?.params || null,
+      hasToken: Boolean(state.settings.token.trim()),
+    };
+    renderConnectionStatus();
   }
 }
 
@@ -380,7 +432,8 @@ async function handleSaveUrl() {
   try {
     const tab = await getActiveTab();
     if (!tab?.url) {
-      throw new Error("No active tab found.");
+      showLocalizedFeedback(els.mainFeedback, "error", "feedback.noActiveTab");
+      return;
     }
     const res = await sendRuntimeMessage({
       type: "suzaku:save-bookmark",
@@ -392,15 +445,19 @@ async function handleSaveUrl() {
     });
     if (res && res.ok) {
       if (res.data?.duplicate) {
-        showFeedback(els.mainFeedback, "warn", "Bookmark is already in your Suzaku library.");
+        showLocalizedFeedback(els.mainFeedback, "warn", "feedback.bookmarkDuplicate");
       } else {
-        showFeedback(els.mainFeedback, "ok", `Saved "${tab.title || tab.url}".`);
+        showLocalizedFeedback(els.mainFeedback, "ok", "feedback.bookmarkSaved", {
+          title: tab.title || tab.url,
+        });
       }
     } else {
-      showFeedback(els.mainFeedback, "error", res?.error || "Failed to save bookmark.");
+      showDynamicFeedback(els.mainFeedback, "error", (lang) =>
+        localizeErrorResponse(lang, res, "feedback.bookmarkSaveFailed"),
+      );
     }
-  } catch (err) {
-    showFeedback(els.mainFeedback, "error", err?.message || "Failed to save bookmark.");
+  } catch {
+    showLocalizedFeedback(els.mainFeedback, "error", "feedback.bookmarkSaveFailed");
   } finally {
     els.actSaveUrl.disabled = false;
   }
@@ -410,11 +467,11 @@ async function triggerTabCapture(action) {
   clearFeedback(els.mainFeedback);
   const tab = await getActiveTab();
   if (!tab || typeof tab.id !== "number") {
-    showFeedback(els.mainFeedback, "error", "No active tab found.");
+    showLocalizedFeedback(els.mainFeedback, "error", "feedback.noActiveTab");
     return;
   }
   if (!tab.url || (!tab.url.startsWith("http://") && !tab.url.startsWith("https://"))) {
-    showFeedback(els.mainFeedback, "warn", "Screenshots work on http:// and https:// pages.");
+    showLocalizedFeedback(els.mainFeedback, "warn", "feedback.screenshotHttpOnly");
     return;
   }
   const res = await sendRuntimeMessage({
@@ -425,7 +482,9 @@ async function triggerTabCapture(action) {
   if (res && res.ok) {
     window.close();
   } else {
-    showFeedback(els.mainFeedback, "error", res?.error || "Could not start capture on this page.");
+    showDynamicFeedback(els.mainFeedback, "error", (lang) =>
+      localizeErrorResponse(lang, res, "feedback.captureStartFailed"),
+    );
   }
 }
 
@@ -532,7 +591,9 @@ function renderBatchGrid() {
     const dimsEl = document.createElement("span");
     dimsEl.className = "media-dims";
     dimsEl.textContent =
-      item.width > 0 && item.height > 0 ? `${item.width}×${item.height}` : item.kind;
+      item.width > 0 && item.height > 0
+        ? `${item.width}×${item.height}`
+        : t(state.lang, item.kind === "video" ? "batch.kindVideo" : "batch.kindImage");
     meta.append(nameEl, dimsEl);
 
     card.append(thumbWrap, meta);
@@ -555,10 +616,12 @@ async function scanActiveTabForBatch() {
   try {
     const tab = await getActiveTab();
     if (!tab || typeof tab.id !== "number") {
-      throw new Error(t(state.lang, "batch.errNoActiveTab"));
+      showLocalizedFeedback(els.batchFeedback, "error", "batch.errNoActiveTab");
+      return;
     }
     if (!tab.url || (!tab.url.startsWith("http://") && !tab.url.startsWith("https://"))) {
-      throw new Error(t(state.lang, "batch.errHttpOnly"));
+      showLocalizedFeedback(els.batchFeedback, "error", "batch.errHttpOnly");
+      return;
     }
     const executions = await ext.scripting.executeScript({
       target: { tabId: tab.id },
@@ -581,21 +644,15 @@ async function scanActiveTabForBatch() {
       resultError: null,
     }));
 
-    if (normalized.skippedBlobVideos > 0) {
-      els.batchBlobNote.textContent = t(state.lang, "batch.skippedBlobVideos", {
-        count: normalized.skippedBlobVideos,
-      });
-      els.batchBlobNote.hidden = false;
-    } else {
-      els.batchBlobNote.hidden = true;
-    }
+    state.batchSkippedBlobVideos = normalized.skippedBlobVideos;
+    renderBatchBlobNote();
 
     if (state.batchItems.length === 0) {
-      showFeedback(els.batchFeedback, "warn", t(state.lang, "batch.emptyPage"));
+      showLocalizedFeedback(els.batchFeedback, "warn", "batch.emptyPage");
     }
     renderBatchGrid();
-  } catch (err) {
-    showFeedback(els.batchFeedback, "error", err?.message || t(state.lang, "batch.errScanFailed"));
+  } catch {
+    showLocalizedFeedback(els.batchFeedback, "error", "batch.errScanFailed");
   }
 }
 
@@ -623,7 +680,10 @@ async function handleBatchSubmit() {
       },
     });
     if (!res || !res.ok) {
-      throw new Error(res?.error || t(state.lang, "batch.errSaveFailed"));
+      showDynamicFeedback(els.batchFeedback, "error", (lang) =>
+        localizeErrorResponse(lang, res, "batch.errSaveFailed"),
+      );
+      return;
     }
     const outcome = res.outcome;
     for (const entry of outcome.results) {
@@ -639,23 +699,20 @@ async function handleBatchSubmit() {
       }
     }
     const tone = outcome.failed === 0 ? "ok" : outcome.succeeded > 0 ? "warn" : "error";
-    const statusText = outcome.failed
-      ? t(state.lang, "batch.statusSavedWithFailures", {
-          succeeded: outcome.succeeded,
-          total: outcome.total,
-          failed: outcome.failed,
-        })
-      : t(state.lang, "batch.statusSaved", {
-          succeeded: outcome.succeeded,
-          total: outcome.total,
-        });
-    showFeedback(els.batchFeedback, tone, statusText);
-  } catch (err) {
-    showFeedback(
-      els.batchFeedback,
-      "error",
-      redactSecret(err?.message || t(state.lang, "batch.errSaveFailed"), state.settings.token),
-    );
+    if (outcome.failed) {
+      showLocalizedFeedback(els.batchFeedback, tone, "batch.statusSavedWithFailures", {
+        succeeded: outcome.succeeded,
+        total: outcome.total,
+        failed: outcome.failed,
+      });
+    } else {
+      showLocalizedFeedback(els.batchFeedback, tone, "batch.statusSaved", {
+        succeeded: outcome.succeeded,
+        total: outcome.total,
+      });
+    }
+  } catch {
+    showLocalizedFeedback(els.batchFeedback, "error", "batch.errSaveFailed");
   } finally {
     state.batchBusy = false;
     renderBatchGrid();
@@ -679,9 +736,11 @@ async function createInlineFolder(inputEl, rowEl, selectEl, feedbackEl, parentId
     }
     inputEl.value = "";
     rowEl.hidden = true;
-    showFeedback(feedbackEl, "ok", t(state.lang, "batch.folderCreated", { name: res.folder.name }));
+    showLocalizedFeedback(feedbackEl, "ok", "batch.folderCreated", { name: res.folder.name });
   } else {
-    showFeedback(feedbackEl, "error", res?.error || t(state.lang, "batch.errCreateFolder"));
+    showDynamicFeedback(feedbackEl, "error", (lang) =>
+      localizeErrorResponse(lang, res, "batch.errCreateFolder"),
+    );
   }
 }
 
@@ -694,13 +753,15 @@ async function handleSaveRemote(event) {
   try {
     normalizedUrl = normalizeServerUrl(els.prefServerUrl.value);
   } catch (err) {
-    showFeedback(els.prefsConnFeedback, "error", err.message);
+    showDynamicFeedback(els.prefsConnFeedback, "error", (lang) =>
+      localizeServerUrlError(lang, err),
+    );
     return;
   }
 
-  const token = els.prefBearerToken.value.trim();
+  const token = els.prefAccessCode.value.trim();
   if (!token) {
-    showFeedback(els.prefsConnFeedback, "warn", "Bearer token is required for remote servers.");
+    showLocalizedFeedback(els.prefsConnFeedback, "warn", "prefs.accessCodeRequired");
     return;
   }
 
@@ -708,11 +769,9 @@ async function handleSaveRemote(event) {
     const pattern = serverOriginMatchPattern(normalizedUrl);
     const granted = await requestOriginPermission(pattern);
     if (!granted) {
-      showFeedback(
-        els.prefsConnFeedback,
-        "warn",
-        `Host permission for ${pattern} was denied. Grant it to connect.`,
-      );
+      showLocalizedFeedback(els.prefsConnFeedback, "warn", "prefs.permissionDenied", {
+        origin: pattern,
+      });
       return;
     }
   }
@@ -728,12 +787,14 @@ async function handleSaveRemote(event) {
   try {
     await refreshConnection();
     if (state.connected) {
-      showFeedback(els.prefsConnFeedback, "ok", "Connected to remote Suzaku server.");
+      showLocalizedFeedback(els.prefsConnFeedback, "ok", "prefs.remoteConnected");
     } else {
-      showFeedback(
+      showDynamicFeedback(
         els.prefsConnFeedback,
         "error",
-        els.offlineBannerText.textContent || "Could not connect to remote server.",
+        (lang) =>
+          formatConnectionStatus(lang, state.connectionState).bannerText ||
+          t(lang, "status.remoteOffline"),
       );
     }
   } finally {
@@ -744,21 +805,17 @@ async function handleSaveRemote(event) {
 async function handleOpenBrowserShortcuts() {
   const caps = state.shortcutCapabilities || getShortcutCapabilities();
   if (caps.browser === "safari") {
-    showFeedback(els.prefsShortcutsFeedback, "warn", t(state.lang, "prefs.shortcutsSafariGuide"));
+    showLocalizedFeedback(els.prefsShortcutsFeedback, "warn", "prefs.shortcutsSafariGuide");
     return;
   }
   if (!caps.canOpenShortcutsPage) {
-    showFeedback(els.prefsShortcutsFeedback, "error", t(state.lang, "prefs.shortcutsOpenFailed"));
+    showLocalizedFeedback(els.prefsShortcutsFeedback, "error", "prefs.shortcutsOpenFailed");
     return;
   }
   clearFeedback(els.prefsShortcutsFeedback);
   const res = await sendRuntimeMessage({ type: "suzaku:open-shortcuts" });
   if (!res || !res.ok) {
-    showFeedback(
-      els.prefsShortcutsFeedback,
-      "error",
-      t(state.lang, "prefs.shortcutsOpenFailed"),
-    );
+    showLocalizedFeedback(els.prefsShortcutsFeedback, "error", "prefs.shortcutsOpenFailed");
   }
 }
 
@@ -853,11 +910,7 @@ document.addEventListener("keydown", async (event) => {
       if (res?.commands) {
         state.browserCommands = res.commands;
       }
-      showFeedback(
-        els.prefsShortcutsFeedback,
-        "error",
-        res?.error || t(state.lang, "prefs.shortcutUpdateFailed"),
-      );
+      showLocalizedFeedback(els.prefsShortcutsFeedback, "error", "prefs.shortcutUpdateFailed");
     }
     renderShortcutsList();
     return;
@@ -872,7 +925,7 @@ document.addEventListener("keydown", async (event) => {
 async function handleDownloadDebugReport() {
   const res = await sendRuntimeMessage({ type: "suzaku:get-debug-report" });
   if (!res || !res.ok || !res.report) {
-    showFeedback(els.prefsConnFeedback, "error", "Could not generate debug report.");
+    showLocalizedFeedback(els.prefsConnFeedback, "error", "prefs.debugReportFailed");
     return;
   }
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -919,7 +972,7 @@ async function init() {
   els.prefRetina.checked = state.settings.retinaCapture;
   els.prefScrollDelay.value = String(state.settings.scrollDelaySec);
   els.prefServerUrl.value = state.settings.serverUrl;
-  els.prefBearerToken.value = state.settings.token;
+  els.prefAccessCode.value = state.settings.token;
   els.prefDefaultTags.value = state.settings.defaultTags;
 
   // Main menu listeners
@@ -1016,9 +1069,8 @@ async function init() {
   els.connRemoteForm.addEventListener("submit", (e) => void handleSaveRemote(e));
 
   els.toggleTokenBtn.addEventListener("click", () => {
-    const showing = els.prefBearerToken.type === "text";
-    els.prefBearerToken.type = showing ? "password" : "text";
-    els.toggleTokenBtn.textContent = showing ? "Show" : "Hide";
+    state.accessCodeVisible = !state.accessCodeVisible;
+    renderAccessCodeVisibility();
   });
 
   els.prefFolderSelect.addEventListener("change", () => {
@@ -1057,11 +1109,7 @@ async function init() {
         if (res?.commands) {
           state.browserCommands = res.commands;
         }
-        showFeedback(
-          els.prefsShortcutsFeedback,
-          "error",
-          res?.error || t(state.lang, "prefs.shortcutResetFailed"),
-        );
+        showLocalizedFeedback(els.prefsShortcutsFeedback, "error", "prefs.shortcutResetFailed");
       }
     }
     renderShortcutsList();

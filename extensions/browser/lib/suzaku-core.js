@@ -409,38 +409,44 @@ export function matchShortcutAction(eventLike, shortcuts = DEFAULT_SHORTCUTS) {
   return null;
 }
 
+function serverUrlError(message, code) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
 /**
  * Validates and normalizes a Suzaku daemon base URL (e.g. `http://127.0.0.1:47120` or
  * `https://media.example.ts.net`). Rejects credentials, non-root paths, queries, and fragments.
  */
 export function normalizeServerUrl(raw) {
   if (typeof raw !== "string") {
-    throw new Error("Server URL must be a string.");
+    throw serverUrlError("Server URL must be a string.", "SERVER_URL_INVALID");
   }
   const trimmed = raw.trim();
   if (!trimmed) {
-    throw new Error("Server URL is required.");
+    throw serverUrlError("Server URL is required.", "SERVER_URL_REQUIRED");
   }
   let parsed;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error("Server URL is not a valid URL.");
+    throw serverUrlError("Server URL is not a valid URL.", "SERVER_URL_INVALID");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Server URL must use http:// or https://.");
+    throw serverUrlError("Server URL must use http:// or https://.", "SERVER_URL_INVALID");
   }
   if (parsed.username || parsed.password) {
-    throw new Error("Server URL must not include embedded credentials.");
+    throw serverUrlError("Server URL must not include embedded credentials.", "SERVER_URL_CREDENTIALS");
   }
   if (!parsed.hostname) {
-    throw new Error("Server URL must include a hostname.");
+    throw serverUrlError("Server URL must include a hostname.", "SERVER_URL_INVALID");
   }
   if (parsed.pathname && parsed.pathname !== "/") {
-    throw new Error("Server URL must point to the daemon root (no path).");
+    throw serverUrlError("Server URL must point to the daemon root (no path).", "SERVER_URL_ROOT_ONLY");
   }
   if (parsed.search || parsed.hash) {
-    throw new Error("Server URL must not include a query string or fragment.");
+    throw serverUrlError("Server URL must not include a query string or fragment.", "SERVER_URL_ROOT_ONLY");
   }
   return `${parsed.protocol}//${parsed.host}`;
 }
