@@ -234,6 +234,35 @@ test("runBatchSavePipeline aborts cleanly on fatal 401 and external AbortSignal"
       }),
     (err) => err instanceof SuzakuApiError && err.code === "ABORTED",
   );
+
+  // L4: Mid-batch cancel preserves partial succeeded/failed counts on ABORTED error.
+  const midController = new AbortController();
+  await assert.rejects(
+    () =>
+      runBatchSavePipeline({
+        items: items.slice(0, 4),
+        useBrowserDownload: true,
+        fetchConcurrency: 1,
+        uploadConcurrency: 1,
+        maxChunkItems: 1,
+        signal: midController.signal,
+        fetchMedia: async (_url, { index }) => {
+          if (index === 1) {
+            midController.abort();
+          }
+          return "data:image/png;base64,iVBORw0KGgo=";
+        },
+        uploadChunk: async (chunkItems) => ({
+          results: chunkItems.map((_, i) => ({ index: i, status: "success", data: { id: "saved" } })),
+        }),
+      }),
+    (err) =>
+      err instanceof SuzakuApiError &&
+      err.code === "ABORTED" &&
+      err.partialOutcome?.succeeded === 1 &&
+      err.partialOutcome?.total === 4 &&
+      err.params?.succeeded === 1,
+  );
 });
 
 // ---------- Finding 2: Filtered Batch Save selection & i18n completeness ----------

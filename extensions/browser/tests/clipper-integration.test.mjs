@@ -94,3 +94,88 @@ test("Firefox command updates and resets leave native bookmark and batch overrid
     else globalThis.browser = previous;
   }
 });
+
+test("Alt+right-click resolves relative and protocol-relative lazy URLs and ignores junk data-src (H1, M2)", async () => {
+  class Element {
+    constructor(tagName, attrs = {}) {
+      this.tagName = tagName;
+      this._attrs = attrs;
+    }
+    closest() { return null; }
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this._attrs, name) ? this._attrs[name] : null;
+    }
+  }
+  const relImg = Object.assign(
+    new Element("IMG", { "data-original": "/uploads/full.png" }),
+    { currentSrc: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" },
+  );
+  const protoRelImg = Object.assign(
+    new Element("IMG", { "data-src": "//cdn.example.org/art/hd.webp" }),
+    { currentSrc: "https://example.org/lqip.jpg" },
+  );
+  const junkLazyImg = Object.assign(
+    new Element("IMG", { "data-src": "photo-123" }),
+    { currentSrc: "https://example.org/fallback.jpg" },
+  );
+
+  let currentHit = relImg;
+  let contextMenu;
+  const saves = [];
+  const sandbox = {
+    Element,
+    URL,
+    window: { location: { href: "https://example.org/posts/42" } },
+    document: {
+      baseURI: "https://example.org/posts/42",
+      addEventListener(type, callback) { if (type === "contextmenu") contextMenu = callback; },
+      elementsFromPoint: () => [currentHit],
+    },
+    browser: {
+      storage: { onChanged: { addListener() {} } },
+      runtime: {
+        getURL: () => "",
+        onMessage: { addListener() {} },
+        sendMessage(message) {
+          if (message.type === "suzaku:save-media") {
+            saves.push(message.payload);
+            return new Promise(() => {});
+          }
+          return Promise.resolve({ ok: true });
+        },
+      },
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(new URL("../content.js", import.meta.url), "utf8"), sandbox);
+
+  const fire = (target) => {
+    currentHit = target;
+    let prevented = false;
+    contextMenu({
+      isTrusted: true,
+      button: 2,
+      altKey: true,
+      clientX: 12,
+      clientY: 12,
+      target,
+      composedPath: () => [target],
+      preventDefault() { prevented = true; },
+      stopPropagation() {},
+    });
+    return prevented;
+  };
+
+  assert.equal(fire(relImg), true);
+  assert.equal(fire(protoRelImg), true);
+  assert.equal(fire(junkLazyImg), true);
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(
+    saves.map((s) => s.url),
+    [
+      "https://example.org/uploads/full.png",
+      "https://cdn.example.org/art/hd.webp",
+      "https://example.org/fallback.jpg",
+    ],
+  );
+});

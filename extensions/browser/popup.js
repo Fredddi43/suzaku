@@ -363,7 +363,11 @@ function applyConnectionModeUI(mode) {
 }
 
 function populateFolderSelect(selectEl, folders, selectedId, query = "") {
-  const { folders: filtered } = filterFoldersForPicker(folders, query, selectedId);
+  const { folders: filtered, totalMatches, truncated } = filterFoldersForPicker(
+    folders,
+    query,
+    selectedId,
+  );
   selectEl.replaceChildren();
   const rootOpt = document.createElement("option");
   rootOpt.value = "";
@@ -375,6 +379,16 @@ function populateFolderSelect(selectEl, folders, selectedId, query = "") {
     opt.textContent = folder.label || folder.name;
     if (folder.isLocked) opt.disabled = true;
     selectEl.appendChild(opt);
+  }
+  if (truncated) {
+    const hintOpt = document.createElement("option");
+    hintOpt.value = "";
+    hintOpt.disabled = true;
+    hintOpt.textContent = t(state.lang, "folder.truncatedHint", {
+      shown: filtered.length,
+      total: totalMatches,
+    });
+    selectEl.appendChild(hintOpt);
   }
   selectEl.value = selectedId || "";
 }
@@ -458,8 +472,9 @@ async function handleSaveUrl() {
       type: "suzaku:save-bookmark",
       payload: {
         url: tab.url,
-        name: tab.title || "",
+        tabTitle: tab.title || "",
         windowId: tab.windowId,
+        tabId: tab.id,
       },
     });
     if (res && res.ok) {
@@ -467,7 +482,7 @@ async function handleSaveUrl() {
         showLocalizedFeedback(els.mainFeedback, "warn", "feedback.bookmarkDuplicate");
       } else {
         showLocalizedFeedback(els.mainFeedback, "ok", "feedback.bookmarkSaved", {
-          title: tab.title || tab.url,
+          title: res.title || tab.title || tab.url,
         });
       }
     } else {
@@ -667,7 +682,8 @@ async function scanActiveTabForBatch() {
       func: scanDocumentMedia,
     });
     const scanResult = executions?.[0]?.result;
-    const normalized = normalizeScannedMedia(scanResult?.items ?? [], scanResult?.pageUrl || tab.url);
+    const baseUrl = scanResult?.baseUrl || scanResult?.pageUrl || tab.url;
+    const normalized = normalizeScannedMedia(scanResult?.items ?? [], baseUrl);
 
     state.batchTabId = tab.id;
     state.batchPageUrl = scanResult?.pageUrl || tab.url;
@@ -725,7 +741,39 @@ async function handleBatchSubmit() {
     });
     if (!res || !res.ok) {
       if (res?.code === "ABORTED") {
-        showLocalizedFeedback(els.batchFeedback, "warn", "batch.statusCancelled");
+        const partial = res.outcome;
+        if (partial && Array.isArray(partial.results)) {
+          for (const entry of partial.results) {
+            if (!entry) continue;
+            const target = chosen[entry.index];
+            if (!target) continue;
+            if (entry.status === "success") {
+              target.resultStatus = entry.data?.duplicate ? "duplicate" : "success";
+              target.resultError = null;
+              target.selected = false;
+            } else if (entry.status === "error") {
+              target.resultStatus = "error";
+              target.resultError = entry.error || t(state.lang, "batch.resultError");
+            }
+          }
+        }
+        const savedCount = partial?.succeeded ?? res.params?.succeeded ?? 0;
+        const failedCount = partial?.failed ?? res.params?.failed ?? 0;
+        const totalCount = partial?.total ?? res.params?.total ?? chosen.length;
+        if (failedCount > 0) {
+          showLocalizedFeedback(els.batchFeedback, "warn", "batch.statusCancelledPartial", {
+            succeeded: savedCount,
+            failed: failedCount,
+            total: totalCount,
+          });
+        } else if (savedCount > 0) {
+          showLocalizedFeedback(els.batchFeedback, "warn", "batch.statusCancelledSaved", {
+            succeeded: savedCount,
+            total: totalCount,
+          });
+        } else {
+          showLocalizedFeedback(els.batchFeedback, "warn", "batch.statusCancelled");
+        }
       } else {
         showDynamicFeedback(els.batchFeedback, "error", (lang) =>
           localizeErrorResponse(lang, res, "batch.errSaveFailed"),
@@ -797,12 +845,19 @@ async function createInlineFolder(inputEl, rowEl, selectEl, feedbackEl, parentId
     parent: parentId || undefined,
   });
   if (res && res.ok) {
-    syncFolderSelects(res.folders || []);
     const createdId = String(res.folder.id);
-    selectEl.value = createdId;
     if (selectEl === els.prefFolderSelect) {
+      state.prefFolderQuery = "";
+      els.prefFolderFilter.value = "";
+      state.settings.folderId = createdId;
       await updatePreference({ folderId: createdId });
+    } else if (selectEl === els.batchFolderSelect) {
+      state.batchFolderQuery = "";
+      els.batchFolderFilter.value = "";
     }
+    syncFolderSelects(res.folders || []);
+    populateFolderSelect(selectEl, state.folders, createdId, "");
+    selectEl.value = createdId;
     inputEl.value = "";
     rowEl.hidden = true;
     showLocalizedFeedback(feedbackEl, "ok", "batch.folderCreated", { name: res.folder.name });

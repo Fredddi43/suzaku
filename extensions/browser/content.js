@@ -1152,32 +1152,112 @@
     "data-src",
   ];
   const LAZY_SRCSET_ATTRS = ["data-srcset", "data-lazy-srcset", "srcset"];
+  const MEDIA_EXT_RE =
+    /\.(png|jpe?g|webp|gif|avif|svg|bmp|ico|tiff?|heic|heif|mp4|webm|mov)(\?[^#]*)?(#.*)?$/i;
   const BG_URL_REGEX = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi;
 
-  function firstNonEmptyAttr(el, attrs) {
+  function isValidLazyImageCandidate(raw) {
+    if (typeof raw !== "string") return false;
+    const trimmed = raw.trim();
+    if (!trimmed || /[\r\n\t]/.test(trimmed)) return false;
+    const hasSpace = /\s/.test(trimmed);
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith("data:image/")) {
+      return !hasSpace;
+    }
+    if (
+      lower.startsWith("http://") ||
+      lower.startsWith("https://") ||
+      trimmed.startsWith("//")
+    ) {
+      return true;
+    }
+    if (
+      trimmed.startsWith("/") ||
+      trimmed.startsWith("./") ||
+      trimmed.startsWith("../")
+    ) {
+      return !hasSpace || MEDIA_EXT_RE.test(trimmed) || !/\s\/\s/.test(trimmed);
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      return false;
+    }
+    if (hasSpace) {
+      return MEDIA_EXT_RE.test(trimmed);
+    }
+    return trimmed.includes("/") || MEDIA_EXT_RE.test(trimmed);
+  }
+
+  function resolveCandidateUrl(raw) {
+    if (!isValidLazyImageCandidate(raw)) return null;
+    const trimmed = raw.trim();
+    if (trimmed.toLowerCase().startsWith("data:image/")) {
+      return trimmed;
+    }
+    if (typeof URL !== "function") {
+      return isAllowedImageOrHttpUrl(trimmed) ? trimmed : null;
+    }
+    try {
+      const base = document.baseURI || window.location.href;
+      const resolved = new URL(trimmed, base).toString();
+      return isAllowedImageOrHttpUrl(resolved) ? resolved : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function firstNonEmptyAttr(el, attrs, validator = null) {
     for (const attr of attrs) {
       const val = el.getAttribute(attr);
-      if (val && val.trim()) return { attr, value: val.trim() };
+      if (val && val.trim() && (!validator || validator(val))) {
+        return { attr, value: val.trim() };
+      }
     }
     return null;
   }
 
   function resolveImageMediaAttrs(img, picture = null) {
-    const lazyHit = firstNonEmptyAttr(img, LAZY_IMAGE_URL_ATTRS);
+    const lazyHit = firstNonEmptyAttr(img, LAZY_IMAGE_URL_ATTRS, isValidLazyImageCandidate);
     const pictureSource = picture
       ? picture.querySelector("source[data-srcset], source[data-lazy-srcset], source[srcset]")
       : null;
     const pictureSrcsetHit = pictureSource ? firstNonEmptyAttr(pictureSource, LAZY_SRCSET_ATTRS) : null;
     const imgSrcsetHit = firstNonEmptyAttr(img, LAZY_SRCSET_ATTRS);
-    const url =
-      (lazyHit && lazyHit.value) ||
-      img.currentSrc ||
-      img.getAttribute("src") ||
-      img.src ||
+
+    const lazyResolved = lazyHit ? resolveCandidateUrl(lazyHit.value) : null;
+    const currentFallback =
+      resolveCandidateUrl(img.currentSrc) ||
+      resolveCandidateUrl(img.getAttribute("src")) ||
+      resolveCandidateUrl(img.src) ||
       "";
-    const preferUrl = Boolean(lazyHit && HIGH_RES_IMAGE_ATTRS.includes(lazyHit.attr));
+    const url = lazyResolved || currentFallback;
+    const preferUrl = Boolean(lazyResolved && HIGH_RES_IMAGE_ATTRS.includes(lazyHit.attr));
     const srcset = preferUrl ? "" : pictureSrcsetHit?.value || imgSrcsetHit?.value || "";
-    return { url, srcset, preferUrl };
+
+    let width = img.naturalWidth || img.width || 0;
+    let height = img.naturalHeight || img.height || 0;
+    const overridesPlaceholder = Boolean(lazyResolved && lazyResolved !== currentFallback);
+    if (overridesPlaceholder && Math.max(width, height) < 32) {
+      const rect = typeof img.getBoundingClientRect === "function" ? img.getBoundingClientRect() : null;
+      const rw = Math.round(img.clientWidth || rect?.width || 0);
+      const rh = Math.round(img.clientHeight || rect?.height || 0);
+      if (Math.max(rw, rh) >= 32) {
+        width = rw;
+        height = rh;
+      } else {
+        width = 0;
+        height = 0;
+      }
+    }
+
+    return {
+      url,
+      fallbackUrl: lazyResolved ? currentFallback : "",
+      srcset,
+      preferUrl,
+      width,
+      height,
+    };
   }
 
   function extractCssBgImageUrls(bgValue) {
@@ -1852,7 +1932,8 @@
         matched.push(f);
       }
       const limit = q ? 500 : 200;
-      const visible = matched.length > limit ? matched.slice(0, limit) : matched;
+      const truncated = matched.length > limit;
+      const visible = truncated ? matched.slice(0, limit) : matched;
       if (selectedId && !visible.some((f) => f.id === selectedId)) {
         const selected = cachedFolders.find((f) => f.id === selectedId);
         if (selected) visible.unshift(selected);
@@ -1868,6 +1949,17 @@
         opt.textContent = f.label || f.name;
         if (f.isLocked) opt.disabled = true;
         folderSelect.appendChild(opt);
+      }
+      if (truncated) {
+        const hintOpt = document.createElement("option");
+        hintOpt.value = "";
+        hintOpt.disabled = true;
+        hintOpt.textContent = msg(
+          "folder.truncatedHint",
+          "Showing {shown} of {total} — type to filter more…",
+          { shown: visible.length, total: matched.length },
+        );
+        folderSelect.appendChild(hintOpt);
       }
       folderSelect.value = selectedId || "";
     };
@@ -2013,22 +2105,11 @@
 
     const foot = document.createElement("div");
     foot.className = "sz-modal-foot";
-    let activeBatchId = null;
-    let batchSaving = false;
-
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.className = "sz-btn";
     cancelBtn.textContent = msg("modal.cancel", "Cancel");
-    cancelBtn.addEventListener("click", () => {
-      if (batchSaving && activeBatchId) {
-        cancelBtn.disabled = true;
-        cancelBtn.textContent = msg("batch.cancelling", "Cancelling…");
-        void sendRuntime({ type: "suzaku:cancel-batch-save", batchId: activeBatchId });
-        return;
-      }
-      closeModal();
-    });
+    cancelBtn.addEventListener("click", closeModal);
 
     const saveBtn = document.createElement("button");
     saveBtn.type = "button";
@@ -2063,7 +2144,7 @@
   }
 
   // ---------- In-Page Batch Save Modal (delegates to shared lib/page-scanner.js in background) ----------
-  let activeInPageBatchProgressHandler = null;
+  let activeInPageBatchProgress = null;
 
   function collectFallbackDocumentMedia() {
     const results = [];
@@ -2084,19 +2165,21 @@
       "SOURCE",
       "PICTURE",
     ]);
-    let inspected = 0;
+    let bgInspected = 0;
+    const MAX_BG_INSPECTED = 6000;
+    const MAX_SHADOW_ROOTS = 200;
 
-    while (queue.length > 0 && inspected < 12000) {
+    while (queue.length > 0 && visitedRoots.size < MAX_SHADOW_ROOTS) {
       const root = queue.shift();
       if (!root || visitedRoots.has(root)) continue;
       visitedRoots.add(root);
 
       for (const picture of root.querySelectorAll("picture")) {
         const img = picture.querySelector("img");
-        const width = img ? img.naturalWidth || img.width || 0 : 0;
-        const height = img ? img.naturalHeight || img.height || 0 : 0;
         const alt = img ? img.alt || img.title || "" : "";
-        const imgAttrs = img ? resolveImageMediaAttrs(img, picture) : { url: "", preferUrl: false };
+        const imgAttrs = img
+          ? resolveImageMediaAttrs(img, picture)
+          : { url: "", fallbackUrl: "", preferUrl: false, width: 0, height: 0 };
         for (const source of picture.querySelectorAll("source[srcset], source[data-srcset], source[data-lazy-srcset]")) {
           const hit = firstNonEmptyAttr(source, LAZY_SRCSET_ATTRS);
           if (hit) {
@@ -2104,9 +2187,10 @@
               kind: "image",
               srcset: hit.value,
               url: imgAttrs.url,
+              fallbackUrl: imgAttrs.fallbackUrl,
               preferUrl: imgAttrs.preferUrl,
-              width,
-              height,
+              width: imgAttrs.width,
+              height: imgAttrs.height,
               alt,
             });
           }
@@ -2114,15 +2198,16 @@
       }
 
       for (const img of root.querySelectorAll("img")) {
-        const { url, srcset, preferUrl } = resolveImageMediaAttrs(img);
+        const { url, fallbackUrl, srcset, preferUrl, width, height } = resolveImageMediaAttrs(img);
         if (!url && !srcset) continue;
         results.push({
           kind: "image",
           url,
+          fallbackUrl,
           srcset,
           preferUrl,
-          width: img.naturalWidth || img.width || 0,
-          height: img.naturalHeight || img.height || 0,
+          width,
+          height,
           alt: img.alt || img.title || "",
         });
       }
@@ -2145,18 +2230,19 @@
       }
 
       for (const el of root.querySelectorAll("*")) {
-        inspected += 1;
-        if (inspected > 12000) break;
-        if (el.shadowRoot && !visitedRoots.has(el.shadowRoot)) {
+        if (el.shadowRoot && !visitedRoots.has(el.shadowRoot) && visitedRoots.size + queue.length < MAX_SHADOW_ROOTS) {
           queue.push(el.shadowRoot);
         }
-        if (skipBgTags.has(el.tagName) || isSuzakuHostTarget(el)) continue;
+        if (bgInspected >= MAX_BG_INSPECTED) continue;
+        const tag = String(el.tagName || "").toUpperCase();
+        if (skipBgTags.has(tag) || isSuzakuHostTarget(el)) continue;
         const w = el.clientWidth || 0;
         const h = el.clientHeight || 0;
         const inlineBg = el.style?.backgroundImage || "";
         if (w < 32 || h < 32) {
           if (!inlineBg || !inlineBg.includes("url(")) continue;
         }
+        bgInspected += 1;
         let bgValue = inlineBg;
         if (!bgValue || !bgValue.includes("url(")) {
           try {
@@ -2330,7 +2416,8 @@
         matched.push(f);
       }
       const limit = q ? 500 : 200;
-      const visible = matched.length > limit ? matched.slice(0, limit) : matched;
+      const truncated = matched.length > limit;
+      const visible = truncated ? matched.slice(0, limit) : matched;
       if (selectedId && !visible.some((f) => f.id === selectedId)) {
         const selected = cachedFolders.find((f) => f.id === selectedId);
         if (selected) visible.unshift(selected);
@@ -2346,6 +2433,17 @@
         opt.textContent = f.label || f.name;
         if (f.isLocked) opt.disabled = true;
         folderSelect.appendChild(opt);
+      }
+      if (truncated) {
+        const hintOpt = document.createElement("option");
+        hintOpt.value = "";
+        hintOpt.disabled = true;
+        hintOpt.textContent = msg(
+          "folder.truncatedHint",
+          "Showing {shown} of {total} — type to filter more…",
+          { shown: visible.length, total: matched.length },
+        );
+        folderSelect.appendChild(hintOpt);
       }
       folderSelect.value = selectedId || "";
     };
@@ -2494,21 +2592,25 @@
       const chosen = uploadableItems();
       if (chosen.length === 0 || batchSaving) return;
       batchSaving = true;
-      activeBatchId = `page-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const myBatchId = `page-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      activeBatchId = myBatchId;
       saveBtn.disabled = true;
       saveBtn.textContent = msg("batch.savingCount", "Saving {count}…", { count: chosen.length });
-      activeInPageBatchProgressHandler = (evt) => {
-        if (evt.batchId === activeBatchId && evt.total > 0) {
-          saveBtn.textContent = msg("batch.savingProgress", "Saving {uploaded}/{total}…", {
-            uploaded: evt.uploaded ?? 0,
-            total: evt.total,
-          });
-        }
+      activeInPageBatchProgress = {
+        batchId: myBatchId,
+        handler: (evt) => {
+          if (evt.batchId === myBatchId && evt.total > 0) {
+            saveBtn.textContent = msg("batch.savingProgress", "Saving {uploaded}/{total}…", {
+              uploaded: evt.uploaded ?? 0,
+              total: evt.total,
+            });
+          }
+        },
       };
       const res = await sendRuntime({
         type: "suzaku:batch-save",
         payload: {
-          batchId: activeBatchId,
+          batchId: myBatchId,
           notifyTabProgress: true,
           items: chosen,
           folderId: folderSelect.value,
@@ -2516,7 +2618,9 @@
           pageUrl: window.location.href,
         },
       });
-      activeInPageBatchProgressHandler = null;
+      if (activeInPageBatchProgress?.batchId === myBatchId) {
+        activeInPageBatchProgress = null;
+      }
       batchSaving = false;
       activeBatchId = null;
       closeModal();
@@ -2531,7 +2635,23 @@
           : msg("batch.statusSaved", "Saved {succeeded}/{total}.", { succeeded, total });
         showToast(toastMsg, failed === 0 ? "ok" : succeeded > 0 ? "warn" : "error");
       } else if (res?.code === "ABORTED") {
-        showToast(msg("batch.statusCancelled", "Batch save cancelled."), "warn");
+        const savedCount = res.outcome?.succeeded ?? res.params?.succeeded ?? 0;
+        const failedCount = res.outcome?.failed ?? res.params?.failed ?? 0;
+        const totalCount = res.outcome?.total ?? res.params?.total ?? chosen.length;
+        const cancelMsg =
+          failedCount > 0
+            ? msg(
+                "batch.statusCancelledPartial",
+                "Cancelled ({succeeded} saved, {failed} failed of {total}).",
+                { succeeded: savedCount, failed: failedCount, total: totalCount },
+              )
+            : savedCount > 0
+              ? msg("batch.statusCancelledSaved", "Cancelled ({succeeded} of {total} saved).", {
+                  succeeded: savedCount,
+                  total: totalCount,
+                })
+              : msg("batch.statusCancelled", "Batch save cancelled.");
+        showToast(cancelMsg, "warn");
       } else {
         showToast(res?.error || msg("batch.errSaveFailed", "Batch save failed."), "error");
       }
@@ -2550,6 +2670,17 @@
       backdropEl: backdrop,
       initialFocusEl: firstFilterChip || closeBtn,
       previousFocus,
+      onClose: () => {
+        if (batchSaving && activeBatchId) {
+          const toCancel = activeBatchId;
+          batchSaving = false;
+          activeBatchId = null;
+          if (activeInPageBatchProgress?.batchId === toCancel) {
+            activeInPageBatchProgress = null;
+          }
+          void sendRuntime({ type: "suzaku:cancel-batch-save", batchId: toCancel });
+        }
+      },
     });
   }
 
@@ -2576,18 +2707,20 @@
   }
 
   function encodeCanvasWithFormat(canvas, format) {
+    const isValidImageDataUrl = (val) =>
+      typeof val === "string" && val.startsWith("data:image/") && val.length <= MAX_CANVAS_DATA_URL_LEN;
     const preferJpeg = format && format.mime === "image/jpeg";
     const quality = format?.canvasQuality ?? 0.92;
     let encoded = preferJpeg
       ? canvas.toDataURL("image/jpeg", quality)
       : canvas.toDataURL("image/png");
-    if (encoded.length > MAX_CANVAS_DATA_URL_LEN) {
+    if (!isValidImageDataUrl(encoded)) {
       encoded = canvas.toDataURL("image/jpeg", 0.9);
     }
-    if (encoded.length > MAX_CANVAS_DATA_URL_LEN) {
+    if (!isValidImageDataUrl(encoded)) {
       encoded = canvas.toDataURL("image/jpeg", 0.78);
     }
-    if (encoded.length > MAX_CANVAS_DATA_URL_LEN) {
+    if (!isValidImageDataUrl(encoded)) {
       throw new Error(msg("capture.errTooLarge", "Captured image exceeds the upload size limit."));
     }
     return encoded;
@@ -3033,67 +3166,55 @@
     setRect(rectLeft, rectTop, rectWidth, rectHeight, { announce: true, immediate: true });
   }
 
-  function findFixedOrStickyElements() {
-    const seen = new Set();
-    const list = [];
-    const inspect = (el) => {
-      if (!el || !(el instanceof Element) || el === hostEl || seen.has(el)) return;
-      seen.add(el);
-      try {
-        const style = window.getComputedStyle(el);
-        if (style.position === "fixed" || style.position === "sticky") {
-          list.push({ el, prevVisibility: el.style.visibility });
+  async function findFixedOrStickyElements(existingMap = null) {
+    const fixedMap = existingMap || new Map();
+    const skipTags = new Set([
+      "SCRIPT",
+      "STYLE",
+      "NOSCRIPT",
+      "META",
+      "LINK",
+      "HEAD",
+      "TITLE",
+      "BR",
+      "OPTION",
+    ]);
+    const visitedRoots = new Set();
+    const roots = [document];
+    let processed = 0;
+
+    while (roots.length > 0 && visitedRoots.size < 200) {
+      const root = roots.shift();
+      if (!root || visitedRoots.has(root)) continue;
+      visitedRoots.add(root);
+
+      const elements = root.querySelectorAll ? root.querySelectorAll("*") : [];
+      for (const el of elements) {
+        if (el === hostEl) continue;
+        if (el.shadowRoot && !visitedRoots.has(el.shadowRoot)) {
+          roots.push(el.shadowRoot);
         }
-      } catch {
-        // Ignore inaccessible nodes.
-      }
-    };
+        const tag = String(el.tagName || "").toUpperCase();
+        if (skipTags.has(tag)) continue;
 
-    // 1. Targeted semantic landmarks, inline-styled nodes, and direct body children (avoids full-DOM freeze).
-    const targeted = document.querySelectorAll(
-      'header, nav, footer, aside, [role="banner"], [role="navigation"], [role="complementary"], [role="dialog"], [style*="fixed"], [style*="sticky"]',
-    );
-    for (const el of targeted) inspect(el);
-    if (document.body) {
-      for (const child of document.body.children) inspect(child);
-    }
+        processed += 1;
+        if (processed % 400 === 0) {
+          await new Promise((r) => setTimeout(r, 0));
+        }
 
-    // 2. Sample viewport edge points (including open Shadow DOM) to catch arbitrary fixed/sticky widgets.
-    if (typeof document.elementsFromPoint === "function") {
-      const vw = Math.max(1, window.innerWidth);
-      const vh = Math.max(1, window.innerHeight);
-      const xs = [8, Math.round(vw * 0.25), Math.round(vw * 0.5), Math.round(vw * 0.75), Math.max(8, vw - 8)];
-      const ys = [4, 28, 60, Math.max(4, vh - 28), Math.max(4, vh - 4)];
-      const probeRoot = (root, x, y) => {
-        if (!root || typeof root.elementsFromPoint !== "function") return;
-        let hits = [];
+        if (fixedMap.has(el)) continue;
         try {
-          hits = root.elementsFromPoint(x, y) || [];
-        } catch {
-          hits = [];
-        }
-        for (const hit of hits) {
-          if (hit === hostEl) continue;
-          let node = hit;
-          let depth = 0;
-          while (node instanceof Element && depth < 12) {
-            inspect(node);
-            if (node.shadowRoot) {
-              probeRoot(node.shadowRoot, x, y);
-            }
-            node = node.parentElement;
-            depth += 1;
+          const style = window.getComputedStyle(el);
+          if (style.position === "fixed" || style.position === "sticky") {
+            fixedMap.set(el, el.style.visibility);
           }
-        }
-      };
-      for (const y of ys) {
-        for (const x of xs) {
-          probeRoot(document, x, y);
+        } catch {
+          // Ignore inaccessible nodes.
         }
       }
     }
 
-    return list;
+    return fixedMap;
   }
 
   async function captureFullPage() {
@@ -3130,7 +3251,7 @@
 
     const { plan, format, name, scrollDelaySec } = planRes;
     const delayMs = Math.max(100, Math.min(5000, Math.round((scrollDelaySec || 0.5) * 1000)));
-    const fixedEls = findFixedOrStickyElements();
+    const fixedEls = await findFixedOrStickyElements();
     let fixedHidden = false;
 
     const canvas = document.createElement("canvas");
@@ -3141,14 +3262,15 @@
     try {
       await withHostHidden(async () => {
         for (const step of plan.steps) {
-          if (step.hideFixed && !fixedHidden) {
-            for (const item of fixedEls) {
-              item.el.style.visibility = "hidden";
+          window.scrollTo({ left: origX, top: step.scrollY, behavior: "instant" });
+          await new Promise((r) => setTimeout(r, delayMs));
+          if (step.hideFixed) {
+            await findFixedOrStickyElements(fixedEls);
+            for (const el of fixedEls.keys()) {
+              el.style.visibility = "hidden";
             }
             fixedHidden = true;
           }
-          window.scrollTo({ left: origX, top: step.scrollY, behavior: "instant" });
-          await new Promise((r) => setTimeout(r, delayMs));
           await nextFrames(2);
 
           const actualScrollY = window.scrollY;
@@ -3203,8 +3325,8 @@
       );
     } finally {
       if (fixedHidden) {
-        for (const item of fixedEls) {
-          item.el.style.visibility = item.prevVisibility;
+        for (const [el, prevVisibility] of fixedEls.entries()) {
+          el.style.visibility = prevVisibility;
         }
       }
       window.scrollTo({ left: origX, top: origY, behavior: "instant" });
@@ -3321,8 +3443,12 @@
     }
 
     if (message.type === "suzaku:batch-progress") {
-      if (typeof activeInPageBatchProgressHandler === "function") {
-        activeInPageBatchProgressHandler(message);
+      if (
+        activeInPageBatchProgress &&
+        typeof activeInPageBatchProgress.handler === "function" &&
+        message.batchId === activeInPageBatchProgress.batchId
+      ) {
+        activeInPageBatchProgress.handler(message);
       }
       sendResponse({ ok: true });
       return false;

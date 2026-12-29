@@ -331,4 +331,12 @@ test("popup.html, popup.css, and i18n.js satisfy static accessibility contracts"
   assert.equal(/outline\s*:\s*none\b/.test(css), false, "popup.css must not contain outline: none");
   assert.match(css, /:focus-visible[\s\S]*?outline:\s*2px solid var\(--accent-text\)/);
   assert.match(css, /:focus-visible[\s\S]*?outline-offset:\s*2px/);
+
+  // L2 & M3: popup.js renders truncated folder hint and clears folder filter when creating a new folder.
+  const popupJs = fs.readFileSync(path.join(EXT_ROOT, "popup.js"), "utf8");
+  assert.match(popupJs, /folder\.truncatedHint/);
+  assert.match(
+    popupJs,
+    /async function createInlineFolder[\s\S]*?batchFolderQuery = ""[\s\S]*?populateFolderSelect\(selectEl,\s*state\.folders,\s*createdId,\s*""\)/,
+  );
 });

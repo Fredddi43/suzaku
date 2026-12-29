@@ -4,8 +4,11 @@ import test from "node:test";
 import {
   buildBookmarkEnrichment,
   extractCssBackgroundImageUrls,
+  extractPageBookmarkMetadata,
+  isValidLazyImageCandidate,
   normalizeScannedMedia,
   parseSrcsetBestUrl,
+  resolveImageCandidateUrl,
   scanDocumentMedia,
 } from "../lib/page-scanner.js";
 
@@ -301,20 +304,290 @@ test("buildBookmarkEnrichment merges Open Graph description, site name, selectio
       tags: ["lighting", "composition"],
       selection: "Key light stays 45 degrees off axis.",
     },
-    { defaultTags: "reference, lighting" },
+    { fallbackTitle: "Raw Browser Tab Title — Site", defaultTags: "reference, lighting" },
   );
+  // L3: og:title wins over raw tab title fallback.
   assert.equal(enriched.name, "OG Artwork Breakdown");
   assert.ok(enriched.annotation.includes("Key light stays 45 degrees off axis."));
   assert.ok(enriched.annotation.includes("Lighting and composition notes."));
   assert.ok(enriched.annotation.includes("Studio Blog"));
   assert.deepEqual(enriched.tags, ["reference", "lighting", "composition"]);
 
-  // Explicit annotation and tags take precedence without injecting meta overrides.
+  // L3: When og:title is absent, fallbackTitle is used cleanly.
+  const noOg = buildBookmarkEnrichment(
+    { title: "Doc Title", ogTitle: "" },
+    { fallbackTitle: "Raw Browser Tab Title" },
+  );
+  assert.equal(noOg.name, "Raw Browser Tab Title");
+
+  // Explicit name, annotation, and tags take precedence without injecting meta overrides.
   const explicit = buildBookmarkEnrichment(
-    { description: "Ignored", tags: ["meta-tag"] },
-    { explicitName: "Custom", explicitAnnotation: "My note", explicitTags: "only-mine" },
+    { ogTitle: "Ignored OG", description: "Ignored", tags: ["meta-tag"] },
+    {
+      explicitName: "Custom",
+      fallbackTitle: "Ignored Tab",
+      explicitAnnotation: "My note",
+      explicitTags: "only-mine",
+    },
   );
   assert.equal(explicit.name, "Custom");
   assert.equal(explicit.annotation, "My note");
   assert.deepEqual(explicit.tags, ["only-mine"]);
+});
+
+test("isValidLazyImageCandidate and resolveImageCandidateUrl handle relative, protocol-relative, and non-URL junk (H1, M2)", () => {
+  assert.equal(isValidLazyImageCandidate("photo-123"), false);
+  assert.equal(isValidLazyImageCandidate("true"), false);
+  assert.equal(isValidLazyImageCandidate("javascript:alert(1)"), false);
+  assert.equal(isValidLazyImageCandidate("/img/full.jpg"), true);
+  assert.equal(isValidLazyImageCandidate("//cdn.example.com/hd.webp"), true);
+  assert.equal(isValidLazyImageCandidate("gallery/shot.png"), true);
+  assert.equal(isValidLazyImageCandidate("shot.jpg?v=2"), true);
+
+  assert.equal(
+    resolveImageCandidateUrl("/img/full.jpg", "https://example.com/post/1"),
+    "https://example.com/img/full.jpg",
+  );
+  assert.equal(
+    resolveImageCandidateUrl("//cdn.example.com/hd.webp", "https://example.com/post/1"),
+    "https://cdn.example.com/hd.webp",
+  );
+  assert.equal(resolveImageCandidateUrl("photo-123", "https://example.com/post/1"), null);
+});
+
+test("scanDocumentMedia rescues 1x1 placeholder lazy images (M1), skips junk data-src (M2), handles lowercase svg tagName (N1), and discovers shadow roots on >12k node pages (N3)", () => {
+  const makeEl = ({
+    tagName = "DIV",
+    attrs = {},
+    currentSrc = "",
+    naturalWidth = 0,
+    naturalHeight = 0,
+    clientWidth = 0,
+    clientHeight = 0,
+    computedBg = "none",
+    shadowRoot = null,
+  } = {}) => ({
+    tagName,
+    currentSrc,
+    src: attrs.src || "",
+    alt: attrs.alt || "",
+    title: attrs.title || "",
+    naturalWidth,
+    naturalHeight,
+    width: naturalWidth,
+    height: naturalHeight,
+    clientWidth,
+    clientHeight,
+    style: {},
+    shadowRoot,
+    _computedBg: computedBg,
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null;
+    },
+  });
+
+  // M1: 1x1 placeholder with data-original and 0x0 unmeasured layout -> must NOT be dropped
+  const oneByOneUnmeasured = makeEl({
+    tagName: "IMG",
+    currentSrc: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+    attrs: { "data-original": "/img/rescued-unmeasured.png", alt: "Rescued 1" },
+    naturalWidth: 1,
+    naturalHeight: 1,
+    clientWidth: 0,
+    clientHeight: 0,
+  });
+
+  // M1: 20x13 LQIP placeholder with rendered 400x300 box -> reports rendered dimensions
+  const lqipMeasured = makeEl({
+    tagName: "IMG",
+    currentSrc: "https://cdn.example.com/lqip-20x13.jpg",
+    attrs: { "data-src": "//cdn.example.com/full-400x300.jpg", alt: "Rescued 2" },
+    naturalWidth: 20,
+    naturalHeight: 13,
+    clientWidth: 400,
+    clientHeight: 300,
+  });
+
+  // M2: non-URL junk in data-src="photo-123" must fall back to currentSrc
+  const junkLazy = makeEl({
+    tagName: "IMG",
+    currentSrc: "https://cdn.example.com/real-current.webp",
+    attrs: { "data-src": "photo-123", alt: "Fallback Real" },
+    naturalWidth: 800,
+    naturalHeight: 600,
+  });
+
+  // N1: lowercase svg element with background-image should still be skipped
+  const lowercaseSvg = makeEl({
+    tagName: "svg",
+    clientWidth: 100,
+    clientHeight: 100,
+    computedBg: 'url("https://cdn.example.com/should-skip-svg.png")',
+  });
+
+  // N3: shadow host positioned past 12,000 filler elements must still be discovered
+  const lateShadowImg = makeEl({
+    tagName: "IMG",
+    attrs: { "data-original": "https://cdn.example.com/late-shadow.jpg", alt: "Late Shadow" },
+    naturalWidth: 1,
+    naturalHeight: 1,
+  });
+  const lateShadowHost = makeEl({
+    tagName: "LATE-GALLERY",
+    shadowRoot: {
+      querySelectorAll(sel) {
+        if (sel === "img") return [lateShadowImg];
+        if (sel === "*") return [lateShadowImg];
+        return [];
+      },
+    },
+  });
+  const filler = Array.from({ length: 6500 }, () => makeEl({ tagName: "SPAN", clientWidth: 40, clientHeight: 40 }));
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = {
+    baseURI: "https://example.com/gallery/page.html",
+    title: "Test",
+    querySelectorAll(sel) {
+      if (sel === "picture") return [];
+      if (sel === "img") return [oneByOneUnmeasured, lqipMeasured, junkLazy];
+      if (sel === "video") return [];
+      if (sel === "*") return [...filler, lowercaseSvg, lateShadowHost];
+      return [];
+    },
+  };
+  globalThis.window = {
+    location: { href: "https://example.com/gallery/page.html" },
+    getComputedStyle(el) {
+      return { backgroundImage: el._computedBg || "none" };
+    },
+  };
+
+  try {
+    const raw = scanDocumentMedia();
+    const normalized = normalizeScannedMedia(raw.items, raw.baseUrl);
+    assert.equal(raw.pageUrl, "https://example.com/gallery/page.html");
+    assert.equal(raw.baseUrl, "https://example.com/gallery/page.html");
+    assert.deepEqual(
+      normalized.items.map((i) => [i.url, i.width, i.height]),
+      [
+        ["https://example.com/img/rescued-unmeasured.png", 0, 0],
+        ["https://cdn.example.com/full-400x300.jpg", 400, 300],
+        ["https://cdn.example.com/real-current.webp", 800, 600],
+        ["https://cdn.example.com/late-shadow.jpg", 0, 0],
+      ],
+    );
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
+test("scanDocumentMedia separates window.location.href pageUrl from document.baseURI baseUrl", () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const img = {
+    tagName: "IMG",
+    currentSrc: "",
+    naturalWidth: 800,
+    naturalHeight: 600,
+    width: 800,
+    height: 600,
+    clientWidth: 800,
+    clientHeight: 600,
+    style: {},
+    getAttribute(name) {
+      if (name === "data-src") return "assets/my photo.jpg";
+      return null;
+    },
+  };
+  globalThis.document = {
+    baseURI: "https://site.example/",
+    title: "Gallery Page",
+    querySelectorAll(sel) {
+      if (sel === "img") return [img];
+      return [];
+    },
+  };
+  globalThis.window = {
+    location: { href: "https://site.example/gallery/page.html" },
+    getComputedStyle() {
+      return { backgroundImage: "none" };
+    },
+  };
+
+  try {
+    const raw = scanDocumentMedia();
+    assert.equal(raw.pageUrl, "https://site.example/gallery/page.html");
+    assert.equal(raw.baseUrl, "https://site.example/");
+    const normalized = normalizeScannedMedia(raw.items, raw.baseUrl);
+    assert.deepEqual(
+      normalized.items.map((i) => i.url),
+      ["https://site.example/assets/my%20photo.jpg"],
+    );
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
+test("isValidLazyImageCandidate accepts paths with spaces while still rejecting non-URL prose", () => {
+  assert.equal(isValidLazyImageCandidate("/img/my photo.jpg"), true);
+  assert.equal(isValidLazyImageCandidate("gallery/my photo.webp"), true);
+  assert.equal(isValidLazyImageCandidate("https://cdn.example.com/my photo.png"), true);
+  assert.equal(isValidLazyImageCandidate("hello world"), false);
+  assert.equal(isValidLazyImageCandidate("foo / bar"), false);
+  assert.equal(isValidLazyImageCandidate("photo-123"), false);
+  assert.equal(
+    resolveImageCandidateUrl("/img/my photo.jpg", "https://example.com/gallery/"),
+    "https://example.com/img/my%20photo.jpg",
+  );
+});
+
+test("extractPageBookmarkMetadata ignores stale og:title when og:url or canonical mismatches current SPA URL", () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const makeDoc = (metaMap) => ({
+    baseURI: "https://spa.example/",
+    title: "Current SPA Route",
+    querySelector(sel) {
+      if (Object.prototype.hasOwnProperty.call(metaMap, sel)) {
+        const val = metaMap[sel];
+        return {
+          getAttribute(attr) {
+            return attr === "content" || attr === "href" ? val : null;
+          },
+        };
+      }
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+  });
+
+  try {
+    globalThis.window = {
+      location: { href: "https://spa.example/post/2" },
+      getSelection: () => ({ toString: () => "" }),
+    };
+
+    // Stale og:url from previous route -> ogTitle dropped
+    globalThis.document = makeDoc({
+      'meta[property="og:title"]': "Previous Route Title",
+      'meta[property="og:url"]': "https://spa.example/post/1",
+    });
+    assert.equal(extractPageBookmarkMetadata().ogTitle, "");
+
+    // Matching og:url -> ogTitle preserved
+    globalThis.document = makeDoc({
+      'meta[property="og:title"]': "Current OG Title",
+      'meta[property="og:url"]': "https://spa.example/post/2/",
+    });
+    assert.equal(extractPageBookmarkMetadata().ogTitle, "Current OG Title");
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
 });

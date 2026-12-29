@@ -75,7 +75,7 @@ struct ContentView: View {
 
                 Spacer()
 
-                Text("Free Companion for Suzaku Desktop")
+                Text("Free & Open Source (AGPL-3.0)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

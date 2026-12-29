@@ -2,6 +2,9 @@ import { inferItemName, parseTagsInput, sanitizeCaptureUrl } from "./suzaku-core
 
 const MIN_IMAGE_DIMENSION = 32;
 
+const MEDIA_EXT_RE =
+  /\.(png|jpe?g|webp|gif|avif|svg|bmp|ico|tiff?|heic|heif|mp4|webm|mov)(\?[^#]*)?(#.*)?$/i;
+
 /**
  * Lazy-load attributes that explicitly point to a high-resolution original image.
  * Checked ahead of `img.currentSrc` / `src` so blurred LQIP or 1x1 placeholders do not win.
@@ -32,6 +35,65 @@ export const LAZY_SRCSET_ATTRS = Object.freeze([
 ]);
 
 /**
+ * Returns true if `raw` looks like a real image/media URL or relative path rather than
+ * non-URL junk such as an opaque ID (`"photo-123"`), boolean (`"true"`), or label.
+ */
+export function isValidLazyImageCandidate(raw) {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\t]/.test(trimmed)) return false;
+  const hasSpace = /\s/.test(trimmed);
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("data:image/")) {
+    return !hasSpace;
+  }
+  if (
+    lower.startsWith("http://") ||
+    lower.startsWith("https://") ||
+    trimmed.startsWith("//")
+  ) {
+    return true;
+  }
+  if (
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("./") ||
+    trimmed.startsWith("../")
+  ) {
+    return !hasSpace || MEDIA_EXT_RE.test(trimmed) || !/\s\/\s/.test(trimmed);
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    return false;
+  }
+  if (hasSpace) {
+    return MEDIA_EXT_RE.test(trimmed);
+  }
+  return trimmed.includes("/") || MEDIA_EXT_RE.test(trimmed);
+}
+
+/**
+ * Resolves a lazy-load or `src` image candidate against `baseUrl`, returning an allowed
+ * absolute `http(s):` or `data:image/` URL or `null` if invalid/disallowed.
+ */
+export function resolveImageCandidateUrl(raw, baseUrl = "") {
+  if (!isValidLazyImageCandidate(raw)) return null;
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("data:image/")) {
+    return trimmed;
+  }
+  try {
+    const resolved = baseUrl ? new URL(trimmed, baseUrl).toString() : new URL(trimmed).toString();
+    const resLower = resolved.toLowerCase();
+    if (resLower.startsWith("http://") || resLower.startsWith("https://")) {
+      return resolved;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
  * Extracts all `url(...)` image references from a CSS `background-image` property value,
  * ignoring gradients and `none`.
  */
@@ -54,15 +116,19 @@ export function extractCssBackgroundImageUrls(bgValue) {
 /**
  * Combines extracted page metadata (Open Graph, `<meta name="description">`, `article:tag`,
  * and highlighted selection text) with caller overrides into bookmark fields.
+ *
+ * `explicitName` overrides `og:title` (for user-edited titles); `fallbackTitle` (e.g. raw
+ * `tab.title`) is only used when `og:title` is absent.
  */
 export function buildBookmarkEnrichment(
   meta,
-  { explicitName = "", explicitAnnotation, explicitTags, defaultTags = "" } = {},
+  { explicitName = "", fallbackTitle = "", explicitAnnotation, explicitTags, defaultTags = "" } = {},
 ) {
   const safeMeta = meta && typeof meta === "object" ? meta : {};
   const title =
     (typeof explicitName === "string" && explicitName.trim()) ||
     (typeof safeMeta.ogTitle === "string" && safeMeta.ogTitle.trim()) ||
+    (typeof fallbackTitle === "string" && fallbackTitle.trim()) ||
     (typeof safeMeta.title === "string" && safeMeta.title.trim()) ||
     "";
 
@@ -115,10 +181,30 @@ export function extractPageBookmarkMetadata() {
     return "";
   };
 
-  const ogTitle = readMeta([
+  const rawOgTitle = readMeta([
     'meta[property="og:title"]',
     'meta[name="twitter:title"]',
   ]);
+  const ogUrl = readMeta(['meta[property="og:url"]']);
+  const canonicalUrl =
+    document.querySelector('link[rel="canonical"]')?.getAttribute("href")?.trim() || "";
+  const normalizeComparableUrl = (raw) => {
+    if (!raw) return "";
+    try {
+      const u = new URL(raw, document.baseURI || window.location.href);
+      const path = u.pathname.replace(/\/+$/, "") || "/";
+      return `${u.origin}${path}`;
+    } catch {
+      return "";
+    }
+  };
+  const currentComparable = normalizeComparableUrl(window.location?.href || "");
+  const declaredUrls = [ogUrl, canonicalUrl].map(normalizeComparableUrl).filter(Boolean);
+  const ogMatchesPage =
+    !currentComparable ||
+    declaredUrls.length === 0 ||
+    declaredUrls.includes(currentComparable);
+  const ogTitle = ogMatchesPage ? rawOgTitle : "";
   const description = readMeta([
     'meta[property="og:description"]',
     'meta[name="description"]',
@@ -259,6 +345,7 @@ export function normalizeScannedMedia(rawItems, pageUrl = "") {
     const candidates = [];
     const hasUrl = typeof raw.url === "string" && raw.url.trim();
     const hasSrcset = typeof raw.srcset === "string" && raw.srcset.trim();
+    const hasFallbackUrl = typeof raw.fallbackUrl === "string" && raw.fallbackUrl.trim();
 
     if (raw.preferUrl && hasUrl) {
       candidates.push(raw.url.trim());
@@ -269,6 +356,9 @@ export function normalizeScannedMedia(rawItems, pageUrl = "") {
     }
     if (!raw.preferUrl && hasUrl) {
       candidates.push(raw.url.trim());
+    }
+    if (hasFallbackUrl) {
+      candidates.push(raw.fallbackUrl.trim());
     }
 
     let resolvedUrl = null;
@@ -352,8 +442,9 @@ export function normalizeScannedMedia(rawItems, pageUrl = "") {
 
 /**
  * Self-contained DOM scanner injected into the active tab via `chrome.scripting.executeScript`.
- * Traverses open Shadow DOM trees, prioritizes high-res lazy-load attributes ahead of
- * `img.currentSrc` placeholders, and extracts CSS `background-image` URLs.
+ * Traverses open Shadow DOM trees, prioritizes validated high-res lazy-load attributes ahead of
+ * `img.currentSrc` placeholders (avoiding tiny placeholder dimensions and non-URL junk), and
+ * extracts CSS `background-image` URLs.
  * Must not reference any outer module bindings.
  */
 export function scanDocumentMedia() {
@@ -361,6 +452,8 @@ export function scanDocumentMedia() {
   const highResAttrs = ["data-original", "data-hi-res-src", "data-full-src", "data-zoom-image"];
   const lazyUrlAttrs = [...highResAttrs, "data-lazy-src", "data-src"];
   const srcsetAttrs = ["data-srcset", "data-lazy-srcset", "srcset"];
+  const mediaExtRe =
+    /\.(png|jpe?g|webp|gif|avif|svg|bmp|ico|tiff?|heic|heif|mp4|webm|mov)(\?[^#]*)?(#.*)?$/i;
   const skipBgTags = new Set([
     "SCRIPT",
     "STYLE",
@@ -378,27 +471,78 @@ export function scanDocumentMedia() {
   ]);
   const bgUrlRegex = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi;
 
-  const firstAttr = (el, attrs) => {
+  const isValidLazyUrl = (raw) => {
+    if (typeof raw !== "string") return false;
+    const trimmed = raw.trim();
+    if (!trimmed || /[\r\n\t]/.test(trimmed)) return false;
+    const hasSpace = /\s/.test(trimmed);
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith("data:image/")) {
+      return !hasSpace;
+    }
+    if (
+      lower.startsWith("http://") ||
+      lower.startsWith("https://") ||
+      trimmed.startsWith("//")
+    ) {
+      return true;
+    }
+    if (
+      trimmed.startsWith("/") ||
+      trimmed.startsWith("./") ||
+      trimmed.startsWith("../")
+    ) {
+      return !hasSpace || mediaExtRe.test(trimmed) || !/\s\/\s/.test(trimmed);
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      return false;
+    }
+    if (hasSpace) {
+      return mediaExtRe.test(trimmed);
+    }
+    return trimmed.includes("/") || mediaExtRe.test(trimmed);
+  };
+
+  const firstAttr = (el, attrs, validator = null) => {
     for (const attr of attrs) {
       const val = el.getAttribute(attr);
-      if (val && val.trim()) return { attr, value: val.trim() };
+      if (val && val.trim() && (!validator || validator(val))) {
+        return { attr, value: val.trim() };
+      }
     }
     return null;
   };
 
   const resolveImg = (img) => {
-    const lazyHit = firstAttr(img, lazyUrlAttrs);
+    const lazyHit = firstAttr(img, lazyUrlAttrs, isValidLazyUrl);
     const srcsetHit = firstAttr(img, srcsetAttrs);
-    const url =
-      (lazyHit && lazyHit.value) ||
-      img.currentSrc ||
-      img.getAttribute("src") ||
-      "";
+    const currentFallback = img.currentSrc || img.getAttribute("src") || "";
+    const url = (lazyHit && lazyHit.value) || currentFallback;
     const preferUrl = Boolean(lazyHit && highResAttrs.includes(lazyHit.attr));
+    const overridesPlaceholder = Boolean(lazyHit && lazyHit.value !== currentFallback);
+
+    let width = img.naturalWidth || img.width || 0;
+    let height = img.naturalHeight || img.height || 0;
+    if (overridesPlaceholder && Math.max(width, height) < 32) {
+      const rect = typeof img.getBoundingClientRect === "function" ? img.getBoundingClientRect() : null;
+      const rw = Math.round(img.clientWidth || rect?.width || 0);
+      const rh = Math.round(img.clientHeight || rect?.height || 0);
+      if (Math.max(rw, rh) >= 32) {
+        width = rw;
+        height = rh;
+      } else {
+        width = 0;
+        height = 0;
+      }
+    }
+
     return {
       url,
+      fallbackUrl: lazyHit ? currentFallback : "",
       srcset: srcsetHit ? srcsetHit.value : "",
       preferUrl,
+      width,
+      height,
     };
   };
 
@@ -416,20 +560,21 @@ export function scanDocumentMedia() {
 
   const visitedRoots = new Set();
   const rootQueue = [document];
-  let inspectedElements = 0;
-  const MAX_INSPECTED_ELEMENTS = 12000;
+  let bgInspected = 0;
+  const MAX_BG_INSPECTED = 6000;
+  const MAX_SHADOW_ROOTS = 200;
 
-  while (rootQueue.length > 0 && inspectedElements < MAX_INSPECTED_ELEMENTS) {
+  while (rootQueue.length > 0 && visitedRoots.size < MAX_SHADOW_ROOTS) {
     const root = rootQueue.shift();
     if (!root || visitedRoots.has(root)) continue;
     visitedRoots.add(root);
 
     for (const picture of root.querySelectorAll("picture")) {
       const img = picture.querySelector("img");
-      const width = img ? img.naturalWidth || img.width || 0 : 0;
-      const height = img ? img.naturalHeight || img.height || 0 : 0;
       const alt = img ? img.alt || img.title || "" : "";
-      const imgResolved = img ? resolveImg(img) : { url: "", srcset: "", preferUrl: false };
+      const imgResolved = img
+        ? resolveImg(img)
+        : { url: "", fallbackUrl: "", srcset: "", preferUrl: false, width: 0, height: 0 };
 
       for (const source of picture.querySelectorAll("source[srcset], source[data-srcset], source[data-lazy-srcset]")) {
         const hit = firstAttr(source, srcsetAttrs);
@@ -438,9 +583,10 @@ export function scanDocumentMedia() {
             kind: "image",
             srcset: hit.value,
             url: imgResolved.url,
+            fallbackUrl: imgResolved.fallbackUrl,
             preferUrl: imgResolved.preferUrl,
-            width,
-            height,
+            width: imgResolved.width,
+            height: imgResolved.height,
             alt,
           });
         }
@@ -448,17 +594,18 @@ export function scanDocumentMedia() {
     }
 
     for (const img of root.querySelectorAll("img")) {
-      const { url, srcset, preferUrl } = resolveImg(img);
+      const { url, fallbackUrl, srcset, preferUrl, width, height } = resolveImg(img);
       if (!url && !srcset) {
         continue;
       }
       results.push({
         kind: "image",
         url,
+        fallbackUrl,
         srcset,
         preferUrl,
-        width: img.naturalWidth || img.width || 0,
-        height: img.naturalHeight || img.height || 0,
+        width,
+        height,
         alt: img.alt || img.title || "",
       });
     }
@@ -487,17 +634,17 @@ export function scanDocumentMedia() {
       }
     }
 
-    // Traverse open Shadow DOM hosts and extract CSS background-image URLs on sized elements.
+    // Discover open Shadow DOM hosts (decoupled from bg-image inspection cap) and extract CSS background-image URLs.
     const allEls = root.querySelectorAll("*");
     for (const el of allEls) {
-      inspectedElements += 1;
-      if (inspectedElements > MAX_INSPECTED_ELEMENTS) break;
-
-      if (el.shadowRoot && !visitedRoots.has(el.shadowRoot)) {
+      if (el.shadowRoot && !visitedRoots.has(el.shadowRoot) && visitedRoots.size + rootQueue.length < MAX_SHADOW_ROOTS) {
         rootQueue.push(el.shadowRoot);
       }
 
-      if (skipBgTags.has(el.tagName)) continue;
+      if (bgInspected >= MAX_BG_INSPECTED) continue;
+      const tag = String(el.tagName || "").toUpperCase();
+      if (skipBgTags.has(tag)) continue;
+
       const w = el.clientWidth || 0;
       const h = el.clientHeight || 0;
       const inlineBg = el.style?.backgroundImage || "";
@@ -505,6 +652,7 @@ export function scanDocumentMedia() {
         if (!inlineBg || !inlineBg.includes("url(")) continue;
       }
 
+      bgInspected += 1;
       let bgValue = inlineBg;
       if (!bgValue || !bgValue.includes("url(")) {
         try {
@@ -531,6 +679,7 @@ export function scanDocumentMedia() {
 
   return {
     pageUrl: window.location.href,
+    baseUrl: document.baseURI || window.location.href,
     pageTitle: document.title || "",
     items: results,
   };

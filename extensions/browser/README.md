@@ -25,7 +25,7 @@ Zero-dependency Manifest V3 WebExtension for capturing images, videos, screensho
   - Hold `Alt` and right-click any webpage image, video, or media link to save it in one step — even when covered by transparent overlays (via `elementsFromPoint` hit-testing).
   - Honors **Ask where to save** and **Download through the browser**, and falls back to the native browser context menu on non-media targets, editable fields, or modifier chords.
 - **Action-First Toolbar Popup & Keyboard Shortcuts**:
-  - **Save URL** (`Alt+0`) — saves the active page as a `.url` bookmark with a visible-tab thumbnail.
+  - **Save URL** (`Alt+0`) — saves the active page as a `.url` bookmark with a visible-tab thumbnail, Open Graph / `<meta name="description">` metadata (title, description, site name, and `article:tag` tags), and any highlighted text on the page, stored strictly locally in your Suzaku library.
   - **Batch Save** (`Alt+1`) — scans all images & videos on the active tab with thumbnails, dimensions, type/size filters, select all/none, folder + inline `+ New` folder + tags picker, and chunked saving with per-item result badges.
   - **Capture Area** (`Alt+2`) — drag to capture immediately, or choose two corners in Two-click mode and press Capture. Arrow keys move the selection, Shift+Arrow keys resize it, and Esc cancels.
   - **Capture Visible** (`Alt+3`) — captures the visible viewport honoring Retina 2x and PNG/JPEG settings.

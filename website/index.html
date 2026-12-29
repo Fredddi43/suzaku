@@ -29,11 +29,20 @@
     "image": "https://fredddi43.github.io/suzaku/assets/screenshots/desktop-studio-dark.webp",
     "description": "Fast, local-first media organizer, viewer, and visual library built in Rust for large libraries (1.5M+ files) with local AI, on-device OCR, hierarchical tags, GPS EXIF search, PureRef-style moodboards, non-destructive Eagle .library adoption, browser clipper, and native iOS & Android apps.",
     "license": "https://www.gnu.org/licenses/agpl-3.0.en.html",
-    "offers": {
-      "@type": "Offer",
-      "price": "0",
-      "priceCurrency": "USD"
-    }
+    "offers": [
+      {
+        "@type": "Offer",
+        "name": "Desktop (Windows, macOS, Linux), Android, Browser Clipper & Source",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
+      {
+        "@type": "Offer",
+        "name": "iOS & iPadOS App Store (includes Safari Clipper)",
+        "price": "3.99",
+        "priceCurrency": "USD"
+      }
+    ]
   }
   </script>
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" media="(prefers-color-scheme: light)">
@@ -304,8 +313,8 @@
             <dd><strong>1.5M+</strong> files indexed smoothly</dd>
           </div>
           <div class="metric-card">
-            <dt>Query Speed</dt>
-            <dd><strong>~15 ms</strong> indexed queries at 1.5M items</dd>
+            <dt>Search Engine</dt>
+            <dd><strong>Roaring-bitmap</strong> in-RAM index</dd>
           </div>
           <div class="metric-card">
             <dt>File Ownership</dt>
@@ -653,14 +662,14 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
                 <tbody>
                   <tr>
                     <th scope="row">Core Engine &amp; Footprint</th>
-                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Native Rust + GPU (~68 MB idle; ~1.3 GiB for 1.5M hydrated index)</span></td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Native Rust + GPU (Metal / DX12 / Vulkan)</span></td>
                     <td data-label="Eagle">Electron (Chromium + Node RAM)</td>
                     <td data-label="PureRef">Native C++ (canvas only)</td>
                     <td data-label="Lightroom / Bridge">Heavy desktop suite / catalog</td>
                   </tr>
                   <tr>
                     <th scope="row">1M+ Asset Scale</th>
-                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> ~15 ms indexed search on 1.5M items</span></td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> SQLite WAL + in-RAM roaring bitmaps (1.5M+ tested)</span></td>
                     <td data-label="Eagle">Slows noticeably at huge libraries</td>
                     <td data-label="PureRef">Per-board file limit</td>
                     <td data-label="Lightroom / Bridge">Slows on large mixed-format libraries</td>
@@ -804,8 +813,8 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
               <p>
                 SQLite WAL storage paired with in-memory roaring bitmaps, hierarchical parent-child tags, on-device OCR
                 (Apple Vision, Windows OCR &amp; Linux Tesseract), GPS EXIF indexing, and perceptual OKLab color search.
-                Combine query syntax like <code>rating:&gt;=5 ext:psd,raw tag:kyoto -tag:draft has:gps bbox:35,135,36,136</code>
-                with visual color swatches and get exact results in ~15 ms even on a 1.5M-item library.
+                Combine query syntax like <code>rating:&gt;=5 ext:psd ext:dng tag:kyoto -tag:draft has:gps bbox:35,135,36,136</code>
+                with visual color swatches over an in-RAM roaring-bitmap index and SQLite WAL.
               </p>
               <div class="bento-tags">
                 <span>Rust Edition 2024</span>

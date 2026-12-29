@@ -239,20 +239,48 @@ async function readPageBookmarkMetadata(tabId, pageUrl) {
   }
 }
 
-async function fetchMediaViaTab(tabId, url) {
+async function fetchMediaViaTab(tabId, url, signal = null) {
   if (typeof tabId !== "number" || !url || url.toLowerCase().startsWith("data:")) {
     return null;
   }
+  if (signal?.aborted) {
+    const abortErr = new SuzakuApiError("Batch capture cancelled.", {
+      status: 0,
+      code: "ABORTED",
+    });
+    throw abortErr;
+  }
+  let onAbort = null;
   try {
-    const resp = await sendMessageToTab(tabId, {
+    const fetchPromise = sendMessageToTab(tabId, {
       type: "suzaku:fetch-media-data-url",
       url,
     });
+    const resp = signal
+      ? await new Promise((resolve, reject) => {
+          onAbort = () =>
+            reject(
+              new SuzakuApiError("Batch capture cancelled.", {
+                status: 0,
+                code: "ABORTED",
+              }),
+            );
+          signal.addEventListener("abort", onAbort, { once: true });
+          fetchPromise.then(resolve, reject);
+        })
+      : await fetchPromise;
     if (resp && resp.ok && typeof resp.dataUrl === "string" && resp.dataUrl.startsWith("data:")) {
       return resp.dataUrl;
     }
-  } catch {
+  } catch (err) {
+    if (signal?.aborted || (err instanceof SuzakuApiError && err.code === "ABORTED")) {
+      throw err;
+    }
     // Fallback to direct daemon fetch if tab fetch fails.
+  } finally {
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
   return null;
 }
@@ -453,8 +481,15 @@ async function performSaveBookmark(payload = {}) {
       typeof windowId === "number" ? captureVisibleTabThumbnail(windowId) : Promise.resolve(null),
       readPageBookmarkMetadata(tabId, pageUrl),
     ]);
+    const rawTabTitle =
+      (typeof payload.tabTitle === "string" && payload.tabTitle) || tab?.title || "";
+    const explicitName =
+      typeof payload.name === "string" && payload.name.trim() && payload.name !== rawTabTitle
+        ? payload.name
+        : "";
     const enriched = buildBookmarkEnrichment(pageMeta, {
-      explicitName: payload.name || tab?.title || "",
+      explicitName,
+      fallbackTitle: rawTabTitle,
       explicitAnnotation: typeof payload.annotation === "string" ? payload.annotation : undefined,
       explicitTags: payload.tags,
       defaultTags: settings.defaultTags,
@@ -464,7 +499,7 @@ async function performSaveBookmark(payload = {}) {
 
     const data = await resolved.client.addBookmark({
       url: pageUrl,
-      name: enriched.name || payload.name || tab?.title || "",
+      name: enriched.name || rawTabTitle || "",
       base64: thumbnail ?? undefined,
       tags: enriched.tags,
       folderId,
@@ -488,7 +523,7 @@ async function performSaveBookmark(payload = {}) {
       ok: true,
       data,
       pageUrl,
-      title: enriched.name || payload.name || tab?.title || "",
+      title: enriched.name || rawTabTitle || "",
     };
   } catch (error) {
     const message = redactSecret(error?.message || "Failed to save bookmark.", settings.token);
@@ -530,7 +565,6 @@ function broadcastBatchProgress(batchId, progress, tabId, notifyTabProgress) {
 }
 
 async function performBatchSave(payload, tabId) {
-  const settings = await loadSettings();
   const batchId =
     typeof payload.batchId === "string" && payload.batchId.trim()
       ? payload.batchId.trim()
@@ -539,8 +573,30 @@ async function performBatchSave(payload, tabId) {
   const controller = new AbortController();
   activeBatchSaves.set(batchId, controller);
 
+  let settings = null;
   try {
+    settings = await loadSettings();
+    if (controller.signal.aborted) {
+      const total = Array.isArray(payload.items) ? payload.items.length : 0;
+      const abortErr = new SuzakuApiError("Batch capture cancelled.", {
+        status: 0,
+        code: "ABORTED",
+        params: { succeeded: 0, failed: 0, total },
+      });
+      abortErr.partialOutcome = { total, succeeded: 0, failed: 0, results: [] };
+      throw abortErr;
+    }
     const resolved = await resolveConnection(settings);
+    if (controller.signal.aborted) {
+      const total = Array.isArray(payload.items) ? payload.items.length : 0;
+      const abortErr = new SuzakuApiError("Batch capture cancelled.", {
+        status: 0,
+        code: "ABORTED",
+        params: { succeeded: 0, failed: 0, total },
+      });
+      abortErr.partialOutcome = { total, succeeded: 0, failed: 0, results: [] };
+      throw abortErr;
+    }
     const useBrowserDownload =
       payload.downloadViaBrowser !== undefined
         ? Boolean(payload.downloadViaBrowser)
@@ -556,7 +612,10 @@ async function performBatchSave(payload, tabId) {
       tags,
       folderId,
       useBrowserDownload,
-      fetchMedia: typeof tabId === "number" ? (url) => fetchMediaViaTab(tabId, url) : null,
+      fetchMedia:
+        typeof tabId === "number"
+          ? (url, opts) => fetchMediaViaTab(tabId, url, opts?.signal ?? controller.signal)
+          : null,
       client: resolved.client,
       fetchConcurrency: DEFAULT_FETCH_CONCURRENCY,
       uploadConcurrency: DEFAULT_UPLOAD_CONCURRENCY,
@@ -578,12 +637,13 @@ async function performBatchSave(payload, tabId) {
     );
     return { ok: true, batchId, outcome };
   } catch (error) {
-    const message = redactSecret(error?.message || "Batch capture failed.", settings.token);
+    const token = settings?.token || "";
+    const message = redactSecret(error?.message || "Batch capture failed.", token);
     await recordDiagnosticLog(
       { level: "error", event: "capture.batch_failed", detail: message },
-      settings.token,
+      token,
     );
-    return {
+    const reply = {
       ok: false,
       batchId,
       code: error instanceof SuzakuApiError ? error.code : "ERROR",
@@ -591,6 +651,10 @@ async function performBatchSave(payload, tabId) {
       params: error instanceof SuzakuApiError && error.params ? error.params : undefined,
       error: message,
     };
+    if (error instanceof SuzakuApiError && error.partialOutcome) {
+      reply.outcome = error.partialOutcome;
+    }
+    return reply;
   } finally {
     if (activeBatchSaves.get(batchId) === controller) {
       activeBatchSaves.delete(batchId);
@@ -613,7 +677,7 @@ async function dispatchAction(action, explicitTabId = null) {
   if (action === "saveBookmark") {
     const result = await performSaveBookmark({
       url: tab.url,
-      name: tab.title,
+      tabTitle: tab.title,
       windowId: tab.windowId,
       tabId: tab.id,
     });
@@ -659,7 +723,7 @@ async function handleContextMenuClick(info, tab) {
     const pageUrl = tab?.url || info.pageUrl || "";
     const result = await performSaveBookmark({
       url: pageUrl,
-      name: tab?.title || "",
+      tabTitle: tab?.title || "",
       windowId: tab?.windowId,
       tabId,
     });
@@ -813,8 +877,9 @@ async function handleRuntimeMessage(message, sender) {
         });
         const scanResult = executions?.[0]?.result;
         const pageUrl = scanResult?.pageUrl || sender?.tab?.url || message.pageUrl || "";
-        const normalized = normalizeScannedMedia(scanResult?.items ?? [], pageUrl);
-        return { ok: true, pageUrl, ...normalized };
+        const baseUrl = scanResult?.baseUrl || pageUrl;
+        const normalized = normalizeScannedMedia(scanResult?.items ?? [], baseUrl);
+        return { ok: true, pageUrl, baseUrl, ...normalized };
       } catch (error) {
         return { ok: false, error: error?.message || "Failed to scan page media." };
       }

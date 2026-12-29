@@ -376,12 +376,19 @@ export class SuzakuClient {
       await Promise.all(workers);
 
       if (signal?.aborted && !fatalError) {
-        throw new SuzakuApiError("Batch capture cancelled.", {
+        const abortErr = new SuzakuApiError("Batch capture cancelled.", {
           status: 0,
           code: "ABORTED",
+          params: { succeeded, failed, total: items.length },
         });
+        abortErr.partialOutcome = { total: items.length, succeeded, failed, results };
+        throw abortErr;
       }
       if (fatalError) {
+        if (fatalError instanceof SuzakuApiError && fatalError.code === "ABORTED") {
+          fatalError.params = { succeeded, failed, total: items.length };
+          fatalError.partialOutcome = { total: items.length, succeeded, failed, results };
+        }
         throw fatalError;
       }
 

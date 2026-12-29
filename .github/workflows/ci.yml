@@ -117,8 +117,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/mobile-tools
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Bun cache
+        id: bun-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('mobile/bun.lock') }}
@@ -131,6 +132,12 @@ jobs:
           bun run lint
           bun run typecheck
           node --test tests/*.test.mjs
+      - name: Save Bun cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bun-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('mobile/bun.lock') }}
 
   android:
     name: Android
@@ -143,37 +150,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/mobile-tools
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Bun cache
+        id: bun-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('mobile/bun.lock') }}
           restore-keys: |
             bun-${{ runner.os }}-
-      - name: Resolve Android SDK cache path
-        id: android-sdk-info
-        run: |
-          set -euo pipefail
-          gradle=mobile/android/app/build.gradle.kts
-          api="$(sed -n 's/^ *compileSdk = \([0-9]*\)$/\1/p' "$gradle")"
-          ndk="$(sed -n 's/^ *ndkVersion = "\([0-9.]*\)"$/\1/p' "$gradle")"
-          test -n "$api"
-          test -n "$ndk"
-          {
-            echo "sdk_root=${ANDROID_HOME:?ANDROID_HOME is required}"
-            echo "api=$api"
-            echo "ndk=$ndk"
-          } >> "$GITHUB_OUTPUT"
-      - name: Cache Android SDK and NDK
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ steps.android-sdk-info.outputs.sdk_root }}/platforms/android-${{ steps.android-sdk-info.outputs.api }}
-            ${{ steps.android-sdk-info.outputs.sdk_root }}/ndk/${{ steps.android-sdk-info.outputs.ndk }}
-            ${{ steps.android-sdk-info.outputs.sdk_root }}/cmake/3.22.1
-          key: android-sdk-${{ runner.os }}-api${{ steps.android-sdk-info.outputs.api }}-ndk${{ steps.android-sdk-info.outputs.ndk }}-cmake3.22.1
-      - name: Cache Gradle
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.gradle/caches
@@ -189,6 +176,20 @@ jobs:
           cd android
           ./gradlew --no-daemon -PnitroUIAbis=arm64-v8a testDebugUnitTest :app:assembleDebug
           test -s app/build/outputs/apk/debug/app-debug.apk
+      - name: Save Bun cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bun-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('mobile/bun.lock') }}
+      - name: Save Gradle cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('mobile/android/**/*.gradle*', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/Modules/**/build.gradle*') }}
 
   web:
     name: Website, registry and extensions
