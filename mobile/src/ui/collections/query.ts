@@ -480,6 +480,9 @@ export function compileCollectionQuery(
   const compiledSearch = rawSearch
     ? compileSearch(rawSearch, folders, now, refine)
     : undefined;
+  if (compiledSearch?.serverOnly) {
+    return unsupportedQuery(normalized, tr("searchui.connect_to_search_location"));
+  }
   const searchConstraints = compiledSearch?.options.constraints;
   const searchOrientation = compiledSearch?.options.orientation;
 

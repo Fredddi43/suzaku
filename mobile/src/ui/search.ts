@@ -42,6 +42,7 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
   let min = 0, max = 5, fav = false, unseen = false, untagged = false, unsorted = false;
   let after = -Infinity, before = Infinity;
   let folder: string | undefined, orientation: Orientation | undefined, panoramic = false, sort: SortId = "newest";
+  const serverOnlyTerms: string[] = [];
   let serverOnly = false;
 
   let sorted = false;
@@ -117,10 +118,12 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
       case "has:": case "-has:":
         if (value !== "gps") return false;
         serverOnly = true;
+        serverOnlyTerms.push(token);
         break;
       case "bbox:":
         if (!isValidBboxValue(value)) return false;
         serverOnly = true;
+        serverOnlyTerms.push(token);
         break;
       default: return false;
     }
@@ -159,7 +162,7 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
     matches,
     constraints: { refine, include, exclude, kinds: [...kinds], extensions: [...extensions], terms, min, max, fav, unseen, untagged, unsorted, scope, after, before },
   };
-  return { options, keyword: words.join(" "), serverOnly };
+  return { options, keyword: words.join(" "), serverOnly, serverOnlyTerms };
 }
 
 export function savedQueries(raw?: string): string[] {

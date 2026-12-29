@@ -95,9 +95,12 @@ export function queryFromSaved(saved: Saved): CollectionQuery {
         ? ({ kind: "untagged" } as const)
         : ({ kind: "all" } as const);
   const shape = compiled.options.shape ?? compiled.options.orientation;
+  const preservedSearchText = [compiled.keyword, ...compiled.serverOnlyTerms]
+    .filter(Boolean)
+    .join(" ");
   return normalizeCollectionQuery({
     base,
-    ...(compiled.keyword ? { searchText: compiled.keyword } : {}),
+    ...(preservedSearchText ? { searchText: preservedSearchText } : {}),
     ...(tagFilter ? { tagFilter } : {}),
     ...(saved.color ? { colorFamily: saved.color } : {}),
     ...(shape ? { shape } : {}),

@@ -6,7 +6,9 @@ import {
   allSmartFolderPresets,
   parseDesktopSmartFolder,
   queryFromDesktopSaved,
+  queryFromSaved,
 } from "../src/ui/collections/presets.ts";
+import { compileCollectionQuery } from "../src/ui/collections/query.ts";
 import {
   buildGpsMapsUrl,
   formatGpsCoordinates,
@@ -83,6 +85,45 @@ test("smartFolder rejects every active EXIF camera rule so Search, Sidebar, and 
     assert.ok(parsed, "parseDesktopSmartFolder keeps the row visible as desktop-only");
     assert.equal(parsed.supported, false);
     assert.equal(parsed.unsupportedReason, "Open on desktop");
+  }
+});
+
+test("queryFromSaved preserves GPS operators and compileCollectionQuery fails closed instead of broadening", () => {
+  const plainItem = normalizeItem({
+    id: "PLAIN_1",
+    name: "studio",
+    ext: "jpg",
+    kind: "image",
+    size: 100,
+    width: 100,
+    height: 100,
+    star: 0,
+    tags: [],
+    folders: [],
+    url: "",
+    annotation: "",
+    palettes: [],
+  });
+  assert.ok(plainItem);
+
+  for (const query of ["has:gps", "-has:gps", "bbox:35,139,36,140", "tokyo has:gps"]) {
+    const converted = queryFromSaved({
+      id: "saved-gps",
+      name: "Saved GPS",
+      query,
+      any: false,
+    });
+    assert.ok(
+      converted.searchText && converted.searchText.includes(query.split(" ").pop()),
+      `queryFromSaved must preserve GPS operator in searchText for ${query}, got ${converted.searchText}`,
+    );
+    const compiled = compileCollectionQuery(converted, FOLDERS);
+    assert.equal(compiled.supported, false, `compileCollectionQuery must not broaden ${query}`);
+    assert.equal(
+      compiled.matches(plainItem),
+      false,
+      `compileCollectionQuery must not match non-GPS item locally for ${query}`,
+    );
   }
 });
 
@@ -453,5 +494,44 @@ test("smartFolder rejects desktop smart folders with GPS operators in search_que
     assert.ok(parsed);
     assert.equal(parsed.supported, false);
     assert.equal(parsed.unsupportedReason, "Open on desktop");
+  }
+});
+
+test("queryFromSaved preserves GPS operators and compileCollectionQuery fails closed instead of broadening", () => {
+  const plainItem = normalizeItem({
+    id: "PLAIN_1",
+    name: "studio",
+    ext: "jpg",
+    kind: "image",
+    size: 100,
+    width: 100,
+    height: 100,
+    star: 0,
+    tags: [],
+    folders: [],
+    url: "",
+    annotation: "",
+    palettes: [],
+  });
+  assert.ok(plainItem);
+
+  for (const query of ["has:gps", "-has:gps", "bbox:35,139,36,140", "tokyo has:gps"]) {
+    const converted = queryFromSaved({
+      id: "saved-gps",
+      name: "Saved GPS",
+      query,
+      any: false,
+    });
+    assert.ok(
+      converted.searchText && converted.searchText.includes(query.split(" ").pop()),
+      `queryFromSaved must preserve GPS operator in searchText for ${query}, got ${converted.searchText}`,
+    );
+    const compiled = compileCollectionQuery(converted, FOLDERS);
+    assert.equal(compiled.supported, false, `compileCollectionQuery must not broaden ${query}`);
+    assert.equal(
+      compiled.matches(plainItem),
+      false,
+      `compileCollectionQuery must not match non-GPS item locally for ${query}`,
+    );
   }
 });
