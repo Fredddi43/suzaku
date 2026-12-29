@@ -1,7 +1,7 @@
 use phoenix_core::{PhoenixError, Result};
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: u32 = 23;
+pub const SCHEMA_VERSION: u32 = 24;
 pub const MIGRATION_0001_INIT: &str = include_str!("../migrations/0001_init.sql");
 pub const MIGRATION_0002_SORT_INDEXES: &str = include_str!("../migrations/0002_sort_indexes.sql");
 pub const MIGRATION_0003_DELETED_ITEMS: &str = include_str!("../migrations/0003_deleted_items.sql");
@@ -36,6 +36,7 @@ const MIGRATION_0021_FOLDERS_COVER_ITEM_INDEX: &str =
     include_str!("../migrations/0021_folders_cover_item_index.sql");
 const MIGRATION_0022_ITEM_EXIF: &str = include_str!("../migrations/0022_item_exif.sql");
 const MIGRATION_0023_ITEM_OCR: &str = include_str!("../migrations/0023_item_ocr.sql");
+const MIGRATION_0024_ITEM_OCR_PERF: &str = include_str!("../migrations/0024_item_ocr_perf.sql");
 pub const ITEMS_FTS_TRIGGERS: &str = include_str!("items_fts_triggers.sql");
 
 /// A failed or interrupted cache import can leave a partial catalog with
@@ -500,6 +501,13 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
     if current < 23 {
         tx.execute_batch(MIGRATION_0023_ITEM_OCR)
             .map_err(|e| PhoenixError::Storage(format!("apply migration 0023_item_ocr: {e}")))?;
+    }
+
+    if current < 24 {
+        tx.execute_batch(MIGRATION_0024_ITEM_OCR_PERF)
+            .map_err(|e| {
+                PhoenixError::Storage(format!("apply migration 0024_item_ocr_perf: {e}"))
+            })?;
     }
 
     tx.execute(
@@ -2356,7 +2364,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .expect("version");
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 23);
+        const { assert!(SCHEMA_VERSION >= 23) };
 
         // Seed an item and simulate a v22 database (no item_ocr / item_ocr_fts).
         conn.execute(
@@ -2431,5 +2439,138 @@ mod tests {
         conn.execute("DELETE FROM item_ocr WHERE item_id = 1", [])
             .expect("delete ocr");
         assert_eq!(hits("Connection"), 0);
+    }
+
+    #[test]
+    fn migration_v24_item_ocr_perf_compacts_v23_fts_and_uses_partial_covering_index() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        configure_connection(&conn).expect("configure");
+        run_migrations(&mut conn).expect("migrate");
+
+        let version: u32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("version");
+        assert_eq!(version, SCHEMA_VERSION);
+        const { assert!(SCHEMA_VERSION >= 24) };
+
+        // Simulate a schema v23 database with unconditional triggers and no partial index.
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_item_ocr_has_text_cover;
+             DROP TRIGGER IF EXISTS item_ocr_fts_ai;
+             DROP TRIGGER IF EXISTS item_ocr_fts_ad;
+             DROP TRIGGER IF EXISTS item_ocr_fts_au;
+             DROP TABLE IF EXISTS item_ocr_fts;
+             DROP TABLE IF EXISTS item_ocr;
+             UPDATE schema_meta SET value = '23' WHERE key = 'schema_version';
+             PRAGMA user_version = 23;",
+        )
+        .expect("reset to v22 state for v23 replay");
+        conn.execute_batch(MIGRATION_0023_ITEM_OCR)
+            .expect("apply v23 schema");
+
+        // Seed 100 items under v23: 10 with text (Latin + CJK) and 90 textless negative markers.
+        let tx = conn.transaction().expect("seed tx");
+        for i in 1..=100i64 {
+            tx.execute(
+                "INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms)
+                 VALUES (?1, ?2, ?3, 'png', 'image', 4096, ?1, ?1)",
+                rusqlite::params![i, format!("V23OCR{i:04}"), format!("img_{i}")],
+            )
+            .expect("insert item");
+            let (has_text, text) = if i <= 10 {
+                (1i64, format!("ReceiptToken{i} AI 東京"))
+            } else {
+                (0i64, String::new())
+            };
+            tx.execute(
+                "INSERT INTO item_ocr (item_id, file_mtime_ns, file_size, catalog_size, has_text, ocr_text, engine, indexed_at_ms)
+                 VALUES (?1, 100, 4096, 4096, ?2, ?3, 'mock', 1000)",
+                rusqlite::params![i, has_text, text],
+            )
+            .expect("insert v23 ocr");
+        }
+        tx.commit().expect("commit seed");
+
+        // Under v23, unconditional triggers indexed all 100 rows into item_ocr_fts_docsize.
+        let docsize_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM item_ocr_fts_docsize", [], |r| {
+                r.get(0)
+            })
+            .expect("docsize before");
+        assert_eq!(docsize_before, 100);
+
+        // Upgrade v23 -> v24.
+        run_migrations(&mut conn).expect("upgrade v23 -> v24");
+        let upgraded: u32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("upgraded version");
+        assert_eq!(upgraded, SCHEMA_VERSION);
+
+        // Migration v24 compacts item_ocr_fts_docsize down to only the 10 positive rows.
+        let docsize_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM item_ocr_fts_docsize", [], |r| {
+                r.get(0)
+            })
+            .expect("docsize after");
+        assert_eq!(docsize_after, 10);
+
+        // All positive OCR text remains searchable via FTS5 (>= 3 chars) and LIKE (< 3 chars).
+        let fts_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM item_ocr_fts WHERE item_ocr_fts MATCH '\"ReceiptToken\"'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("fts hits");
+        assert_eq!(fts_hits, 10);
+        assert_eq!(
+            crate::ocr::search_item_ids(&conn, "東京", 50)
+                .unwrap()
+                .len(),
+            10
+        );
+        assert_eq!(
+            crate::ocr::search_item_ids(&conn, "AI", 50).unwrap().len(),
+            10
+        );
+
+        // Partial covering index is used for < 3-char OCR LIKE queries.
+        conn.execute_batch("ANALYZE;").expect("analyze");
+        let plan: String = {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::ocr::search_subquery(1, true).replace("?1", "'%AI%'")
+            );
+            let mut stmt = conn.prepare(&sql).expect("prepare explain");
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .expect("query explain")
+                .map(|r| r.expect("row"))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        assert!(
+            plan.contains("COVERING INDEX idx_item_ocr_has_text_cover"),
+            "expected covering partial index after v24 upgrade, got: {plan}"
+        );
+
+        // Subsequent negative-marker inserts under v24 add zero docsize rows.
+        conn.execute(
+            "INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms)
+             VALUES (101, 'V24NEG', 'blank', 'png', 'image', 4096, 101, 101)",
+            [],
+        )
+        .expect("insert item 101");
+        conn.execute(
+            "INSERT INTO item_ocr (item_id, file_mtime_ns, file_size, catalog_size, has_text, ocr_text, engine, indexed_at_ms)
+             VALUES (101, 100, 4096, 4096, 0, '', 'mock', 1000)",
+            [],
+        )
+        .expect("insert negative 101");
+        let docsize_final: i64 = conn
+            .query_row("SELECT COUNT(*) FROM item_ocr_fts_docsize", [], |r| {
+                r.get(0)
+            })
+            .expect("docsize final");
+        assert_eq!(docsize_final, 10);
     }
 }

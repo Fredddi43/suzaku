@@ -14,7 +14,7 @@
 //! Every change is one Undo step ([`crate::undo::Edit::Comment`]) and is written through
 //! [`crate::library::LiveLibrary::set_comment`], which marks the item for Sync to Eagle.
 
-use phoenix_core::{CommentAnchor, ItemComment, ItemId, MediaKind};
+use phoenix_core::{CommentAnchor, ItemComment, ItemId, MediaKind, now_ms};
 use phoenix_protocol::ItemSummary;
 use rune::{Align, Cursor, Drag, El, Phase, TextEdit, Tx, col, el, icon, row, text, text_input};
 
@@ -53,13 +53,6 @@ pub struct CommentsUi {
     pub drag: Option<DrawDrag>,
     /// Where the next new comment goes (a drawn region or a pinned time), until it is saved.
     pub pending: Option<(ItemId, CommentAnchor)>,
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// `m:ss` (or `h:mm:ss`) for a comment time.

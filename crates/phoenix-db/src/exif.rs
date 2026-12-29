@@ -170,8 +170,7 @@ impl<'a> ExifSqlFilter<'a> {
 
         let cam_q = self.camera_text.trim();
         if !cam_q.is_empty() {
-            let escaped = escape_like(cam_q);
-            let idx = bind(Value::Text(format!("%{escaped}%")), bind_vals);
+            let idx = bind(Value::Text(crate::search::like_pattern(cam_q)), bind_vals);
             clauses.push(format!(
                 "({alias}.camera_label IS NOT NULL AND {alias}.camera_label LIKE ?{idx} ESCAPE '\\')"
             ));
@@ -179,8 +178,7 @@ impl<'a> ExifSqlFilter<'a> {
 
         let lens_q = self.lens_text.trim();
         if !lens_q.is_empty() {
-            let escaped = escape_like(lens_q);
-            let idx = bind(Value::Text(format!("%{escaped}%")), bind_vals);
+            let idx = bind(Value::Text(crate::search::like_pattern(lens_q)), bind_vals);
             clauses.push(format!(
                 "({alias}.lens_model IS NOT NULL AND {alias}.lens_model LIKE ?{idx} ESCAPE '\\')"
             ));
@@ -262,12 +260,6 @@ impl<'a> ExifSqlFilter<'a> {
             clauses.join(" AND ")
         ));
     }
-}
-
-fn escape_like(raw: &str) -> String {
-    raw.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
 }
 
 fn sql_err(context: &'static str) -> impl FnOnce(rusqlite::Error) -> PhoenixError {

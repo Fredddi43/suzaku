@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use phoenix_core::comment::{CommentAnchor, ItemComment, validate_comment_id};
-use phoenix_core::{ItemId, PhoenixError, Result, eagle_style_id};
+use phoenix_core::{ItemId, PhoenixError, Result, eagle_style_id, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
@@ -301,13 +301,6 @@ pub fn delete_comment(
     Ok(previous)
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 /// Writes one row. `suzaku_edit_ms` is the time of a Suzaku edit, `None` for Eagle's comment.
 fn write_row(conn: &Connection, comment: &ItemComment, suzaku_edit_ms: Option<i64>) -> Result<()> {
     let (x, y, width, height, at_seconds) = match comment.anchor {
@@ -414,12 +407,12 @@ pub fn search_item_ids(conn: &Connection, text: &str) -> Result<Vec<u32>> {
             "SELECT DISTINCT c.item_id FROM item_comments_fts f
              JOIN item_comments c ON c.id = f.rowid
              WHERE item_comments_fts MATCH ?1",
-            fts_phrase(text),
+            crate::search::fts_phrase(text),
         )
     } else {
         (
             "SELECT DISTINCT item_id FROM item_comments WHERE body LIKE ?1 ESCAPE '\\'",
-            like_pattern(text),
+            crate::search::like_pattern(text),
         )
     };
     let mut stmt = conn
@@ -432,23 +425,9 @@ pub fn search_item_ids(conn: &Connection, text: &str) -> Result<Vec<u32>> {
         .map_err(storage("read comment search"))
 }
 
-/// The FTS5 phrase for `text` (quotes doubled).
-pub fn fts_phrase(text: &str) -> String {
-    format!("\"{}\"", text.replace('"', "\"\""))
-}
-
-/// A `LIKE … ESCAPE '\'` pattern matching `text` anywhere.
-pub fn like_pattern(text: &str) -> String {
-    let escaped = text
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("%{escaped}%")
-}
-
 /// SQL fragment (a subquery of item ids) matching items whose comments contain the FTS phrase or
 /// LIKE pattern bound at `?{param}`, for callers that build SQL search. `like` picks the short-text
-/// form ([`like_pattern`]) over the trigram form ([`fts_phrase`]).
+/// form ([`crate::search::like_pattern`]) over the trigram form ([`crate::search::fts_phrase`]).
 pub fn search_subquery(param: usize, like: bool) -> String {
     if like {
         format!("SELECT item_id FROM item_comments WHERE body LIKE ?{param} ESCAPE '\\'")

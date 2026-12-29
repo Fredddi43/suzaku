@@ -20,11 +20,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use phoenix_core::{
     ChangeOp, ChangeSet, ChangeSetId, ChangeSetState, FolderId, Item, ItemId, MediaKind, Query,
-    SortDir, SortKey, TagGroupId, TagId, TagPredicate,
+    SortDir, SortKey, TagGroupId, TagId, TagPredicate, now_ms,
 };
 use phoenix_db::items::ItemRepository;
 use phoenix_db::op_log::OpLogRepository;
@@ -425,13 +424,6 @@ fn change_set_count(h: &Harness) -> i64 {
         .conn()
         .query_row("SELECT COUNT(*) FROM change_sets", [], |row| row.get(0))
         .expect("count change sets")
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock after epoch")
-        .as_millis() as i64
 }
 
 /// Applies a one-op `MoveToTrash` change set stamped at `at_ms`.

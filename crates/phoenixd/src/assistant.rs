@@ -335,12 +335,7 @@ fn find_folder(db: &PhoenixDb, name: &str) -> Result<Option<(u32, String)>, ApiE
     if let Some((id, label)) = exact {
         return Ok(Some((id as u32, label)));
     }
-    let pattern = format!(
-        "%{}%",
-        name.replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-    );
+    let pattern = phoenix_db::search::like_pattern(name);
     let partial: Option<(i64, String)> = db
         .conn()
         .query_row(

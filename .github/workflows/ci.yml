@@ -94,6 +94,17 @@ jobs:
             done
             if (( ${#libs[@]} )); then cargo test "${libs[@]}" --locked --doc; fi
           fi
+      - name: Microsoft Store Clippy and tests
+        if: >-
+          runner.os == 'Windows' && (
+            needs.scope.outputs.cargo_args == '' ||
+            needs.scope.outputs.cargo_args == '--workspace' ||
+            contains(needs.scope.outputs.cargo_args, 'phoenix-desktop')
+          )
+        run: |
+          cargo clippy -p phoenix-desktop --features microsoft-store --all-targets --no-deps --locked -- -D warnings
+          nextest_dir="$(scripts/ci_ensure_nextest.sh)"
+          PATH="$nextest_dir:$PATH" cargo nextest run -p phoenix-desktop --features microsoft-store --locked --profile ci
 
   mobile:
     name: Mobile

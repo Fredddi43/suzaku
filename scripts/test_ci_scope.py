@@ -36,6 +36,7 @@ class ScopeTests(unittest.TestCase):
         for path, expected in [
             ("website/index.html", {"web"}),
             ("scripts/release_submit_stores.py", {"tooling"}),
+            ("scripts/windows/store/AppxManifest.xml", {"tooling"}),
             ("scripts/lib/mv3_manifest.mjs", {"tooling", "web"}),
             ("scripts/contact/projects.json", {"tooling", "web"}),
             ("mobile/src/App.tsx", {"mobile"}),
@@ -233,6 +234,25 @@ class HostedWorkflows(unittest.TestCase):
             text=True,
         )
         self.assertIn("eol: lf", eol)
+
+    def test_rust_ci_checks_microsoft_store_feature_on_windows(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        rust_job = ci.split("\n  rust:\n", 1)[1].split("\n  mobile:\n", 1)[0]
+        self.assertIn("- name: Microsoft Store Clippy and tests\n", rust_job)
+        store_step = rust_job.split("- name: Microsoft Store Clippy and tests\n", 1)[1]
+        self.assertIn("runner.os == 'Windows'", store_step)
+        self.assertIn("needs.scope.outputs.cargo_args == ''", store_step)
+        self.assertIn("needs.scope.outputs.cargo_args == '--workspace'", store_step)
+        self.assertIn("contains(needs.scope.outputs.cargo_args, 'phoenix-desktop')", store_step)
+        self.assertIn(
+            "cargo clippy -p phoenix-desktop --features microsoft-store --all-targets --no-deps --locked -- -D warnings",
+            store_step,
+        )
+        self.assertIn("scripts/ci_ensure_nextest.sh", store_step)
+        self.assertIn(
+            "cargo nextest run -p phoenix-desktop --features microsoft-store --locked --profile ci",
+            store_step,
+        )
 
 
 class SigningProfiles(unittest.TestCase):

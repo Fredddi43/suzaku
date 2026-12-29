@@ -38,6 +38,7 @@ pub use migrate::{
     MigrationReport, check_link_target, existing_library_db, inspect, link_library, new_library_db,
     prepare, prepare_with, set_pending_db_location,
 };
+pub(crate) use phoenix_core::now_ms;
 pub use snapshot::{SNAPSHOT_CHECK_INTERVAL, SnapshotSchedule, snapshot_is_stale, write_snapshot};
 
 /// Name of the per-library data folder inside the library.
@@ -405,13 +406,6 @@ pub fn write_manifest(root: &Path, origin: &str) -> std::io::Result<()> {
     };
     sync_directory(root)?;
     write_json_atomic(&dir.join(MANIFEST_FILE), &manifest)
-}
-
-pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {

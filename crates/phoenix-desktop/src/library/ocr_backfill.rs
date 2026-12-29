@@ -1,21 +1,23 @@
-//! Priority-scheduled, non-blocking background OCR indexing (`item_ocr`, schema v23).
+//! Priority-scheduled, non-blocking background OCR indexing (`item_ocr`, schema v23/v24).
 //!
 //! Uses [`phoenix_ai::scheduler::BackfillQueue`] with `ViewportNow` > `CurrentFolder` >
 //! `BackgroundIdle` priority tiers and retry caps. All image decoding and OS OCR inference run
-//! on a dedicated background worker thread outside any SQLite write transaction. Persisted rows
-//! store both positive extractions and negative markers keyed by `(file_mtime_ns, file_size)` and
-//! `catalog_size` so restarts never re-scan unchanged or textless images.
+//! on a dedicated background worker thread outside any SQLite write transaction. Background
+//! results are buffered into bounded batches and committed via `upsert_item_ocr_batch` inside a
+//! single bookkeeping transaction so restarts never re-scan unchanged or textless images while
+//! minimizing SQLite writer lock contention.
 //!
 //! Respects Read-Only Mode (skips all SQLite writes and background worker runs) and locked-folder
 //! privacy (excludes password-protected folders that are not unlocked this session).
 
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use phoenix_ai::ocr::{NativeOcrEngine, OcrAvailability, OcrEngine, OcrError, enqueue_ocr_job};
 use phoenix_ai::scheduler::{BackfillJob, BackfillPriority, BackfillQueue, SchedulerConfig};
-use phoenix_core::{Folder, FolderId, ItemId, MediaKind, Result};
+use phoenix_core::{FolderId, ItemId, MediaKind, Result};
 use phoenix_db::ocr::{ItemOcrRow, OCR_CAPABLE_EXTS_SQL, OCR_STALE_SQL, OcrProgressCounts};
 use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
@@ -25,9 +27,15 @@ use super::{LiveLibrary, now_ms, open_read_only, storage_err};
 
 /// Maximum background-idle candidates queued per scan pass.
 const OCR_SEED_BATCH: usize = 256;
+/// Maximum extracted background OCR rows buffered before committing in one writer transaction.
+pub(crate) const OCR_COMMIT_BATCH: usize = 16;
+/// Maximum time extracted background OCR rows stay buffered before flushing to SQLite.
+const OCR_COMMIT_MAX_AGE: Duration = Duration::from_secs(2);
+/// Number of quick commit retries before re-queuing a batch on transient SQLite writer errors.
+const OCR_COMMIT_RETRIES: usize = 2;
 /// Pause between OCR jobs so interactive scrolling, search, and imports stay responsive.
 const OCR_STEP_PAUSE: Duration = Duration::from_millis(25);
-/// Run a passive WAL checkpoint after this many OCR write commits.
+/// Run a passive WAL checkpoint after this many OCR rows are committed.
 const OCR_CHECKPOINT_EVERY: usize = 16;
 
 /// Snapshot of OCR backfill configuration, engine availability, and progress for Settings UI.
@@ -78,13 +86,14 @@ pub(crate) struct OcrBackfillState {
     running: bool,
     scan_requested: bool,
     wake_requested: bool,
+    flush_requested: bool,
 }
 
 impl Default for OcrBackfillState {
     fn default() -> Self {
         Self {
             queue: BackfillQueue::new(SchedulerConfig {
-                max_concurrency: 1,
+                max_concurrency: OCR_COMMIT_BATCH,
                 max_retries: 2,
                 idle_only: false,
                 paused: false,
@@ -95,6 +104,7 @@ impl Default for OcrBackfillState {
             running: false,
             scan_requested: false,
             wake_requested: false,
+            flush_requested: false,
         }
     }
 }
@@ -118,7 +128,24 @@ struct OcrSource {
     name: String,
     ext: String,
     size: i64,
-    modified_at: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PriorOcrMeta {
+    file_mtime_ns: i64,
+    file_size: u64,
+    catalog_size: Option<i64>,
+}
+
+struct PreparedOcrRow {
+    source: OcrSource,
+    path: PathBuf,
+    row: ItemOcrRow,
+}
+
+enum ExtractOutcome {
+    Ready(PreparedOcrRow),
+    Done(OcrJobOutcome),
 }
 
 impl LiveLibrary {
@@ -200,6 +227,9 @@ impl LiveLibrary {
             return;
         }
         let mut state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+        if priority == BackfillPriority::ViewportNow {
+            state.flush_requested = true;
+        }
         for &id in ids {
             enqueue_ocr_job(&mut state.queue, id, priority);
         }
@@ -309,6 +339,7 @@ impl LiveLibrary {
     }
 
     /// Claims and processes one job from the priority [`BackfillQueue`].
+    #[cfg(test)]
     pub(crate) fn run_next_ocr_job_on(
         &self,
         conn: &rusqlite::Connection,
@@ -350,102 +381,163 @@ impl LiveLibrary {
         Ok(Some((job, outcome)))
     }
 
-    /// Check only this item's ancestor chains. UNION terminates even on a folder cycle.
-    /// Re-evaluate on the writer transaction too, since a folder may relock during recognition.
-    fn unlocked_ocr_source(
-        &self,
+    fn ocr_unlocked_snapshot(&self) -> HashSet<FolderId> {
+        self.exif_unlocked_folders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn ocr_locked_folders(
+        conn: &rusqlite::Connection,
+        unlocked: &HashSet<FolderId>,
+    ) -> Result<Vec<FolderId>> {
+        Ok(
+            phoenix_db::folders::locked_folder_ids_in_conn(conn, unlocked)?
+                .into_iter()
+                .collect(),
+        )
+    }
+
+    /// Reads an item's source metadata alongside its existing `item_ocr` freshness state in one
+    /// query, skipping items that belong to any folder in `locked_folders`.
+    fn load_ocr_source_and_prior(
         conn: &rusqlite::Connection,
         item_id: ItemId,
-    ) -> Result<Option<OcrSource>> {
-        let mut stmt = conn
-            .prepare_cached(
-                "WITH RECURSIVE ancestors(id) AS (
-                SELECT folder_id FROM item_folders WHERE item_id = ?1
-                UNION
-                SELECT f.parent_id FROM folders f JOIN ancestors a ON f.id = a.id
-                WHERE f.parent_id IS NOT NULL
-             )
-             SELECT f.id, f.eagle_extra_json FROM folders f JOIN ancestors a ON f.id = a.id
-             WHERE f.eagle_extra_json IS NOT NULL",
-            )
-            .map_err(storage_err)?;
-        let mut rows = stmt.query([item_id.0]).map_err(storage_err)?;
-        while let Some(row) = rows.next().map_err(storage_err)? {
-            let extra: String = row.get(1).map_err(storage_err)?;
-            if Folder::password_verifier_from_extra_json(&extra).is_some() {
-                let id = FolderId(row.get(0).map_err(storage_err)?);
-                if !self
-                    .exif_unlocked_folders
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains(&id)
-                {
-                    return Ok(None);
-                }
-            }
+        locked_folders: &[FolderId],
+    ) -> Result<Option<(OcrSource, Option<PriorOcrMeta>)>> {
+        if !locked_folders.is_empty()
+            && !phoenix_db::folders::locked_item_ids_among_in_conn(
+                conn,
+                &[item_id],
+                locked_folders,
+            )?
+            .is_empty()
+        {
+            return Ok(None);
         }
         conn.prepare_cached(
-            "SELECT eagle_id, name, ext, size_bytes, modified_at_ms FROM items
-             WHERE id = ?1 AND trashed_at_ms IS NULL AND kind = 'image'",
+            "SELECT i.eagle_id, i.name, i.ext, i.size_bytes,
+                    io.file_mtime_ns, io.file_size, io.catalog_size
+             FROM items i
+             LEFT JOIN item_ocr io ON io.item_id = i.id
+             WHERE i.id = ?1 AND i.trashed_at_ms IS NULL AND i.kind = 'image'",
         )
         .map_err(storage_err)?
         .query_row([item_id.0], |r| {
-            Ok(OcrSource {
+            let source = OcrSource {
                 eagle_id: r.get(0)?,
                 name: r.get(1)?,
                 ext: r.get(2)?,
                 size: r.get(3)?,
-                modified_at: r.get(4)?,
-            })
+            };
+            let prior = match r.get::<_, Option<i64>>(4)? {
+                Some(file_mtime_ns) => Some(PriorOcrMeta {
+                    file_mtime_ns,
+                    file_size: r.get::<_, i64>(5)?.max(0) as u64,
+                    catalog_size: r.get(6)?,
+                }),
+                None => None,
+            };
+            Ok((source, prior))
         })
         .optional()
         .map_err(storage_err)
     }
 
-    fn process_ocr_item_on(
+    /// Loads current active image sources and existing `item_ocr` freshness flags for a batch of
+    /// unlocked `item_ids` in one query inside the commit transaction.
+    fn load_current_ocr_sources_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        item_ids: &[ItemId],
+    ) -> Result<HashMap<ItemId, (OcrSource, bool, bool)>> {
+        if item_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let raw_ids: Vec<u32> = item_ids.iter().map(|id| id.0).collect();
+        let ids_json = serde_json::to_string(&raw_ids).map_err(|e| {
+            phoenix_core::PhoenixError::Storage(format!("encode ocr item ids: {e}"))
+        })?;
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT i.id, i.eagle_id, i.name, i.ext, i.size_bytes,
+                        io.catalog_size, io.has_text
+                 FROM items i
+                 LEFT JOIN item_ocr io ON io.item_id = i.id
+                 WHERE i.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))
+                   AND i.trashed_at_ms IS NULL
+                   AND i.kind = 'image'",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([ids_json], |r| {
+                let size: i64 = r.get(4)?;
+                let catalog_size: Option<i64> = r.get(5)?;
+                let has_text: Option<i64> = r.get(6)?;
+                let prior_fresh_indexed = catalog_size == Some(size);
+                let prior_fresh_with_text = prior_fresh_indexed && has_text.is_some_and(|v| v != 0);
+                Ok((
+                    ItemId(r.get::<_, u32>(0)?),
+                    (
+                        OcrSource {
+                            eagle_id: r.get(1)?,
+                            name: r.get(2)?,
+                            ext: r.get(3)?,
+                            size,
+                        },
+                        prior_fresh_indexed,
+                        prior_fresh_with_text,
+                    ),
+                ))
+            })
+            .map_err(storage_err)?;
+        let mut map = HashMap::with_capacity(item_ids.len());
+        for row in rows {
+            let (id, entry) = row.map_err(storage_err)?;
+            map.insert(id, entry);
+        }
+        Ok(map)
+    }
+
+    /// Runs OCR extraction for one item outside any SQLite write transaction.
+    fn extract_ocr_item_on(
         &self,
         conn: &rusqlite::Connection,
         item_id: ItemId,
         engine: &dyn OcrEngine,
         force: bool,
-    ) -> Result<OcrJobOutcome> {
-        let Some(source) = self.unlocked_ocr_source(conn, item_id)? else {
-            return Ok(OcrJobOutcome::Skipped);
+        locked_folders: &[FolderId],
+    ) -> Result<ExtractOutcome> {
+        let Some((source, prior)) = Self::load_ocr_source_and_prior(conn, item_id, locked_folders)?
+        else {
+            return Ok(ExtractOutcome::Done(OcrJobOutcome::Skipped));
         };
         if !phoenix_db::ocr::is_ocr_capable_ext(&source.ext) {
-            return Ok(OcrJobOutcome::Skipped);
+            return Ok(ExtractOutcome::Done(OcrJobOutcome::Skipped));
         }
         let Some(path) =
             self.resolve_original_asset_only_on_disk(&source.eagle_id, &source.name, &source.ext)
         else {
-            return Ok(OcrJobOutcome::FailedTransient(format!(
-                "original file missing for item {}",
-                item_id.0
+            return Ok(ExtractOutcome::Done(OcrJobOutcome::FailedTransient(
+                format!("original file missing for item {}", item_id.0),
             )));
         };
         let Some((file_mtime_ns, file_size)) = file_mtime_and_size(&path) else {
-            return Ok(OcrJobOutcome::FailedTransient(format!(
-                "file metadata unavailable for {}",
-                path.display()
+            return Ok(ExtractOutcome::Done(OcrJobOutcome::FailedTransient(
+                format!("file metadata unavailable for {}", path.display()),
             )));
         };
 
-        let prior = phoenix_db::ocr::get_item_ocr(conn, item_id)?;
+        let prior_fresh_indexed = prior
+            .as_ref()
+            .is_some_and(|p| p.catalog_size == Some(source.size));
         if !force
+            && prior_fresh_indexed
             && prior
                 .as_ref()
-                .is_some_and(|existing| existing.matches_file(file_mtime_ns, file_size))
-            && conn
-                .query_row(
-                    "SELECT catalog_size IS ?2 FROM item_ocr WHERE item_id = ?1",
-                    rusqlite::params![item_id.0, source.size],
-                    |r| r.get::<_, bool>(0),
-                )
-                .optional()
-                .map_err(storage_err)?
-                .unwrap_or(false)
+                .is_some_and(|p| p.file_mtime_ns == file_mtime_ns && p.file_size == file_size)
         {
-            return Ok(OcrJobOutcome::Skipped);
+            return Ok(ExtractOutcome::Done(OcrJobOutcome::Skipped));
         }
 
         // Run native OS OCR outside any SQLite transaction.
@@ -467,13 +559,27 @@ impl LiveLibrary {
                 stamped_at,
             ),
             Err(OcrError::Transient(msg)) => {
-                return Ok(OcrJobOutcome::FailedTransient(msg));
+                return Ok(ExtractOutcome::Done(OcrJobOutcome::FailedTransient(msg)));
             }
             Err(OcrError::Unavailable(msg)) => {
-                return Ok(OcrJobOutcome::EngineUnavailable(msg));
+                return Ok(ExtractOutcome::Done(OcrJobOutcome::EngineUnavailable(msg)));
             }
         };
 
+        Ok(ExtractOutcome::Ready(PreparedOcrRow { source, path, row }))
+    }
+
+    /// Re-verifies read-only mode, file freshness, locked-folder privacy, and item state for a
+    /// batch of prepared OCR outputs, then commits all valid rows via `upsert_item_ocr_batch`
+    /// inside a single `with_backfill_pragmas` + `run_bookkeeping_tx` call.
+    fn commit_ocr_batch(
+        &self,
+        prepared: &[PreparedOcrRow],
+        force: bool,
+    ) -> Result<Vec<OcrJobOutcome>> {
+        if prepared.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut db = self.lock_writer_ready()?;
         if self.is_read_only()
             || (!force
@@ -483,48 +589,132 @@ impl LiveLibrary {
                     .unwrap_or_else(|e| e.into_inner())
                     .enabled)
         {
-            return Ok(OcrJobOutcome::Skipped);
+            return Ok(vec![OcrJobOutcome::Skipped; prepared.len()]);
         }
-        if file_mtime_and_size(&path) != Some((file_mtime_ns, file_size)) {
-            return Ok(OcrJobOutcome::FailedTransient(
-                "Image changed during OCR".into(),
-            ));
+
+        let mut outcomes: Vec<Option<OcrJobOutcome>> = vec![None; prepared.len()];
+        let mut live_indices = Vec::with_capacity(prepared.len());
+        for (idx, item) in prepared.iter().enumerate() {
+            if file_mtime_and_size(&item.path) != Some((item.row.file_mtime_ns, item.row.file_size))
+            {
+                outcomes[idx] = Some(OcrJobOutcome::FailedTransient(
+                    "Image changed during OCR".into(),
+                ));
+            } else {
+                live_indices.push(idx);
+            }
         }
-        let outcome = Self::with_backfill_pragmas(&mut db, |db| {
-            let (outcome, _) = self.run_bookkeeping_tx(db, |tx| {
-                let Some(current) = self.unlocked_ocr_source(tx, item_id)? else {
-                    return Ok((false, OcrJobOutcome::Skipped));
-                };
-                if current != source {
-                    return Ok((
-                        false,
-                        OcrJobOutcome::FailedTransient("Item changed during OCR".into()),
-                    ));
-                }
-                phoenix_db::ocr::upsert_item_ocr(tx, &row)?;
-                Ok((
-                    true,
-                    OcrJobOutcome::Indexed {
-                        item_id,
-                        text: row.ocr_text,
-                    },
-                ))
+
+        if !live_indices.is_empty() {
+            let (tx_outcomes, count_deltas) = Self::with_backfill_pragmas(&mut db, |db| {
+                let (res, _) = self.run_bookkeeping_tx(db, |tx| {
+                    let unlocked = self.ocr_unlocked_snapshot();
+                    let locked_folders = Self::ocr_locked_folders(tx, &unlocked)?;
+                    let candidate_ids: Vec<ItemId> = live_indices
+                        .iter()
+                        .map(|&idx| prepared[idx].row.item_id)
+                        .collect();
+                    let locked_items = phoenix_db::folders::locked_item_ids_among_in_conn(
+                        tx,
+                        &candidate_ids,
+                        &locked_folders,
+                    )?;
+                    let unlocked_ids: Vec<ItemId> = candidate_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !locked_items.contains(id))
+                        .collect();
+                    let current_sources = Self::load_current_ocr_sources_in_tx(tx, &unlocked_ids)?;
+
+                    let mut rows_to_upsert = Vec::with_capacity(unlocked_ids.len());
+                    let mut batch_outcomes = Vec::with_capacity(live_indices.len());
+                    let mut deltas: Vec<(bool, bool, bool)> =
+                        Vec::with_capacity(unlocked_ids.len());
+                    for &idx in &live_indices {
+                        let item = &prepared[idx];
+                        if locked_items.contains(&item.row.item_id) {
+                            batch_outcomes.push((idx, OcrJobOutcome::Skipped));
+                            continue;
+                        }
+                        let Some((current, prior_fresh_indexed, prior_fresh_with_text)) =
+                            current_sources.get(&item.row.item_id)
+                        else {
+                            batch_outcomes.push((idx, OcrJobOutcome::Skipped));
+                            continue;
+                        };
+                        if current != &item.source {
+                            batch_outcomes.push((
+                                idx,
+                                OcrJobOutcome::FailedTransient("Item changed during OCR".into()),
+                            ));
+                            continue;
+                        }
+                        rows_to_upsert.push(item.row.clone());
+                        deltas.push((
+                            *prior_fresh_indexed,
+                            *prior_fresh_with_text,
+                            !item.row.ocr_text.is_empty(),
+                        ));
+                        batch_outcomes.push((
+                            idx,
+                            OcrJobOutcome::Indexed {
+                                item_id: item.row.item_id,
+                                text: item.row.ocr_text.clone(),
+                            },
+                        ));
+                    }
+
+                    if rows_to_upsert.is_empty() {
+                        return Ok((false, (batch_outcomes, deltas)));
+                    }
+                    phoenix_db::ocr::upsert_item_ocr_batch(tx, &rows_to_upsert)?;
+                    Ok((true, (batch_outcomes, deltas)))
+                })?;
+                Ok::<_, phoenix_core::PhoenixError>(res)
             })?;
-            Ok::<_, phoenix_core::PhoenixError>(outcome)
-        })?;
-        // Initial and final pass counts are authoritative. Update progress in constant time
-        // between them, including while a long-running backfill is paused.
-        if let OcrJobOutcome::Indexed { text, .. } = &outcome {
+
+            for (idx, outcome) in tx_outcomes {
+                outcomes[idx] = Some(outcome);
+            }
+
+            // Initial and final pass counts are authoritative. Update progress in constant time
+            // from the transaction's observed prior state so concurrent single-item OCR runs
+            // cannot double-count.
             let mut state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
-            if prior.is_none() {
-                state.counts.indexed += 1;
+            for (prior_fresh_indexed, prior_fresh_with_text, now_has_text) in count_deltas {
+                if !prior_fresh_indexed {
+                    state.counts.indexed += 1;
+                }
+                if prior_fresh_with_text {
+                    state.counts.with_text = state.counts.with_text.saturating_sub(1);
+                }
+                state.counts.with_text += u64::from(now_has_text);
             }
-            if prior.is_some_and(|r| r.has_text) {
-                state.counts.with_text = state.counts.with_text.saturating_sub(1);
-            }
-            state.counts.with_text += u64::from(!text.is_empty());
         }
-        Ok(outcome)
+
+        Ok(outcomes
+            .into_iter()
+            .map(|o| o.unwrap_or(OcrJobOutcome::Skipped))
+            .collect())
+    }
+
+    fn process_ocr_item_on(
+        &self,
+        conn: &rusqlite::Connection,
+        item_id: ItemId,
+        engine: &dyn OcrEngine,
+        force: bool,
+    ) -> Result<OcrJobOutcome> {
+        let unlocked = self.ocr_unlocked_snapshot();
+        let locked_folders = Self::ocr_locked_folders(conn, &unlocked)?;
+        match self.extract_ocr_item_on(conn, item_id, engine, force, &locked_folders)? {
+            ExtractOutcome::Done(outcome) => Ok(outcome),
+            ExtractOutcome::Ready(prepared) => Ok(self
+                .commit_ocr_batch(&[prepared], force)?
+                .into_iter()
+                .next()
+                .unwrap_or(OcrJobOutcome::Skipped)),
+        }
     }
 
     /// Starts the non-blocking background OCR worker thread (at most one per library).
@@ -586,6 +776,75 @@ impl LiveLibrary {
         }
     }
 
+    fn flush_pending_ocr_batch(
+        lib: &Self,
+        pending: &mut Vec<(BackfillJob, PreparedOcrRow)>,
+        pending_since: &mut Option<Instant>,
+        on_update: &mut dyn FnMut(Option<(ItemId, String)>),
+        writes_since_checkpoint: &mut usize,
+        checkpointer: &Option<rusqlite::Connection>,
+    ) -> bool {
+        if pending.is_empty() {
+            *pending_since = None;
+            return false;
+        }
+        *pending_since = None;
+        let batch = std::mem::take(pending);
+        let (jobs, rows): (Vec<BackfillJob>, Vec<PreparedOcrRow>) = batch.into_iter().unzip();
+        let mut commit_res = lib.commit_ocr_batch(&rows, false);
+        for attempt in 0..OCR_COMMIT_RETRIES {
+            if commit_res.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50 * (attempt as u64 + 1)));
+            commit_res = lib.commit_ocr_batch(&rows, false);
+        }
+        match commit_res {
+            Ok(outcomes) => {
+                let mut updates = Vec::new();
+                {
+                    let mut state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+                    for (job, outcome) in jobs.into_iter().zip(outcomes) {
+                        match outcome {
+                            OcrJobOutcome::Indexed { item_id, text } => {
+                                state.queue.mark_succeeded(&job);
+                                updates.push((item_id, text));
+                            }
+                            OcrJobOutcome::Skipped => {
+                                state.queue.mark_succeeded(&job);
+                            }
+                            OcrJobOutcome::FailedTransient(_) => {
+                                state.queue.mark_failed(&job);
+                            }
+                            OcrJobOutcome::EngineUnavailable(_) => {
+                                state.queue.mark_failed(&job);
+                                state.queue.pause();
+                            }
+                        }
+                    }
+                }
+                for (item_id, text) in updates {
+                    *writes_since_checkpoint += 1;
+                    on_update(Some((item_id, text)));
+                }
+                if *writes_since_checkpoint >= OCR_CHECKPOINT_EVERY {
+                    *writes_since_checkpoint = 0;
+                    if let Some(cp) = checkpointer {
+                        let _ = cp.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                    }
+                }
+                false
+            }
+            Err(_) => {
+                let mut state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+                for job in &jobs {
+                    state.queue.mark_failed(job);
+                }
+                true
+            }
+        }
+    }
+
     fn run_ocr_backfill_loop(
         weak: &Weak<Self>,
         scan: bool,
@@ -611,48 +870,218 @@ impl LiveLibrary {
         // Each new scan includes lower IDs invalidated by Eagle or a folder unlock.
         let mut cursor = -1;
         let mut writes_since_checkpoint = 0usize;
+        let mut pending: Vec<(BackfillJob, PreparedOcrRow)> = Vec::with_capacity(OCR_COMMIT_BATCH);
+        let mut pending_since: Option<Instant> = None;
+        let mut cached_lock_state: Option<(HashSet<FolderId>, Vec<FolderId>)> = None;
         loop {
             let Some(lib) = weak.upgrade() else {
                 break;
             };
             if lib.is_read_only() {
+                Self::flush_pending_ocr_batch(
+                    &lib,
+                    &mut pending,
+                    &mut pending_since,
+                    on_update,
+                    &mut writes_since_checkpoint,
+                    &checkpointer,
+                );
                 break;
             }
-            let (enabled, paused, queue_empty) = {
-                let state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+            let (enabled, paused, queue_empty, flush_requested) = {
+                let mut state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     state.enabled,
                     state.queue.config().paused,
                     state.queue.is_empty(),
+                    std::mem::take(&mut state.flush_requested),
                 )
             };
-            if !enabled || paused || (queue_empty && !scan) {
+            if !enabled || paused {
+                Self::flush_pending_ocr_batch(
+                    &lib,
+                    &mut pending,
+                    &mut pending_since,
+                    on_update,
+                    &mut writes_since_checkpoint,
+                    &checkpointer,
+                );
                 break;
             }
-            if queue_empty {
-                match lib.seed_ocr_background_batch(&read_conn, &mut cursor, OCR_SEED_BATCH) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(_) => break,
+            if !pending.is_empty()
+                && (flush_requested
+                    || pending_since.is_some_and(|t| t.elapsed() >= OCR_COMMIT_MAX_AGE))
+            {
+                let had_commit_err = Self::flush_pending_ocr_batch(
+                    &lib,
+                    &mut pending,
+                    &mut pending_since,
+                    on_update,
+                    &mut writes_since_checkpoint,
+                    &checkpointer,
+                );
+                if had_commit_err {
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
-            match lib.run_next_ocr_job_on(&read_conn, true) {
-                Ok(Some((_, OcrJobOutcome::Indexed { item_id, text }))) => {
-                    writes_since_checkpoint += 1;
-                    on_update(Some((item_id, text)));
-                    if writes_since_checkpoint >= OCR_CHECKPOINT_EVERY {
-                        writes_since_checkpoint = 0;
-                        if let Some(ref cp) = checkpointer {
-                            let _ = cp.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            if queue_empty {
+                let seeded = if scan {
+                    matches!(
+                        lib.seed_ocr_background_batch(&read_conn, &mut cursor, OCR_SEED_BATCH),
+                        Ok(n) if n > 0
+                    )
+                } else {
+                    false
+                };
+                if !seeded {
+                    let had_commit_err = Self::flush_pending_ocr_batch(
+                        &lib,
+                        &mut pending,
+                        &mut pending_since,
+                        on_update,
+                        &mut writes_since_checkpoint,
+                        &checkpointer,
+                    );
+                    let still_empty = lib
+                        .ocr_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .queue
+                        .is_empty();
+                    if still_empty {
+                        break;
+                    }
+                    if had_commit_err {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    continue;
+                }
+            }
+
+            let (job, engine) = {
+                let mut state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.enabled || state.queue.config().paused {
+                    continue;
+                }
+                let Some(job) = state.queue.claim_batch(1, true).into_iter().next() else {
+                    drop(state);
+                    Self::flush_pending_ocr_batch(
+                        &lib,
+                        &mut pending,
+                        &mut pending_since,
+                        on_update,
+                        &mut writes_since_checkpoint,
+                        &checkpointer,
+                    );
+                    break;
+                };
+                (job, Arc::clone(&state.engine))
+            };
+
+            let current_unlocked = lib.ocr_unlocked_snapshot();
+            let needs_lock_refresh = pending.is_empty()
+                || cached_lock_state
+                    .as_ref()
+                    .is_none_or(|(unlocked, _)| unlocked != &current_unlocked);
+            if needs_lock_refresh {
+                match Self::ocr_locked_folders(&read_conn, &current_unlocked) {
+                    Ok(locked) => cached_lock_state = Some((current_unlocked, locked)),
+                    Err(_) => {
+                        lib.ocr_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .queue
+                            .mark_failed(&job);
+                        Self::flush_pending_ocr_batch(
+                            &lib,
+                            &mut pending,
+                            &mut pending_since,
+                            on_update,
+                            &mut writes_since_checkpoint,
+                            &checkpointer,
+                        );
+                        break;
+                    }
+                }
+            }
+            let locked_folders = cached_lock_state
+                .as_ref()
+                .map(|(_, locked)| locked.as_slice())
+                .unwrap_or(&[]);
+
+            let extract = lib
+                .extract_ocr_item_on(
+                    &read_conn,
+                    job.item_id,
+                    engine.as_ref(),
+                    false,
+                    locked_folders,
+                )
+                .unwrap_or_else(|err| {
+                    ExtractOutcome::Done(OcrJobOutcome::FailedTransient(err.to_string()))
+                });
+
+            match extract {
+                ExtractOutcome::Ready(prepared) => {
+                    if pending.is_empty() {
+                        pending_since = Some(Instant::now());
+                    }
+                    let flush_flagged = std::mem::take(
+                        &mut lib
+                            .ocr_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .flush_requested,
+                    );
+                    let flush_now = job.priority == BackfillPriority::ViewportNow
+                        || flush_flagged
+                        || pending.len() + 1 >= OCR_COMMIT_BATCH
+                        || pending_since.is_some_and(|t| t.elapsed() >= OCR_COMMIT_MAX_AGE);
+                    pending.push((job, prepared));
+                    if flush_now {
+                        let had_commit_err = Self::flush_pending_ocr_batch(
+                            &lib,
+                            &mut pending,
+                            &mut pending_since,
+                            on_update,
+                            &mut writes_since_checkpoint,
+                            &checkpointer,
+                        );
+                        if had_commit_err {
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
                         }
                     }
                     std::thread::sleep(OCR_STEP_PAUSE);
                 }
-                Ok(Some((_, OcrJobOutcome::Skipped))) => {}
-                Ok(Some((_, OcrJobOutcome::FailedTransient(_)))) => {
+                ExtractOutcome::Done(OcrJobOutcome::Skipped)
+                | ExtractOutcome::Done(OcrJobOutcome::Indexed { .. }) => {
+                    lib.ocr_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .queue
+                        .mark_succeeded(&job);
+                }
+                ExtractOutcome::Done(OcrJobOutcome::FailedTransient(_)) => {
+                    lib.ocr_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .queue
+                        .mark_failed(&job);
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Ok(Some((_, OcrJobOutcome::EngineUnavailable(_)))) | Ok(None) | Err(_) => {
+                ExtractOutcome::Done(OcrJobOutcome::EngineUnavailable(_)) => {
+                    Self::flush_pending_ocr_batch(
+                        &lib,
+                        &mut pending,
+                        &mut pending_since,
+                        on_update,
+                        &mut writes_since_checkpoint,
+                        &checkpointer,
+                    );
+                    let mut state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.queue.mark_failed(&job);
+                    state.queue.pause();
                     break;
                 }
             }
@@ -1121,6 +1550,281 @@ mod tests {
         let cat = FastCatalog::build_from_conn(&conn).expect("catalog");
         lib.install_fresh_catalog_for_test(cat);
         verify_both_paths("fast_catalog");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_backfill_batches_commits_keeps_fts_compact_and_counts_accurate() {
+        let total = 35u32;
+        let names: Vec<String> = (1..=total).map(|i| format!("frame_{i:02}")).collect();
+        let specs: Vec<(u32, &str, &str, &[u8])> = names
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| {
+                (
+                    (idx + 1) as u32,
+                    name.as_str(),
+                    "png",
+                    b"img-bytes".as_slice(),
+                )
+            })
+            .collect();
+        let (lib, dir) = make_ocr_fixture("batched-bulk", &specs);
+        let lib = Arc::new(lib);
+
+        // 7 positive images, 28 negative (textless) images.
+        let mut entries = Vec::new();
+        for i in 1..=total {
+            if i % 5 == 0 {
+                entries.push((
+                    format!("frame_{i:02}.png"),
+                    Ok(format!("Banner text {i} AI")),
+                ));
+            } else {
+                entries.push((format!("frame_{i:02}.png"), Ok(String::new())));
+            }
+        }
+        let mock = Arc::new(MockOcrEngine {
+            during_extraction: None,
+            responses: Mutex::new(entries.into_iter().collect()),
+            calls: AtomicUsize::new(0),
+        });
+        lib.set_ocr_engine_for_test(mock.clone());
+
+        let commits_before = lib.bookkeeping_commits.load(Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        LiveLibrary::spawn_ocr_backfill(&lib, true, move |update| {
+            if update.is_none() {
+                let _ = tx.send(());
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("backfill finish");
+
+        let commits_used = lib.bookkeeping_commits.load(Ordering::SeqCst) - commits_before;
+        let expected_batches = (total as u64).div_ceil(OCR_COMMIT_BATCH as u64);
+        assert_eq!(
+            commits_used, expected_batches,
+            "expected {expected_batches} batched writer commits for {total} items, got {commits_used}"
+        );
+        assert_eq!(mock.call_count(), total as usize);
+
+        let status = lib.ocr_status();
+        assert_eq!(status.total_eligible, u64::from(total));
+        assert_eq!(status.indexed, u64::from(total));
+        assert_eq!(status.with_text, 7);
+        assert_eq!(status.in_flight, 0);
+        assert_eq!(status.pending, 0);
+
+        // Verify FTS5 docsize only stores the 7 text-bearing rows (zero textless bloat).
+        let conn = open_read_only(&lib.db_path).expect("ro conn");
+        let docsize: i64 = conn
+            .query_row("SELECT COUNT(*) FROM item_ocr_fts_docsize", [], |r| {
+                r.get(0)
+            })
+            .expect("docsize");
+        assert_eq!(docsize, 7);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batched_commit_isolates_relocked_and_stale_items_without_dropping_valid_rows() {
+        let (lib, dir) = make_ocr_fixture(
+            "batch-safety",
+            &[
+                (1, "clean_a", "png", b"a"),
+                (2, "vault_b", "png", b"b"),
+                (3, "replaced_c", "png", b"c"),
+                (4, "clean_d", "png", b"d"),
+            ],
+        );
+        let lib = Arc::new(lib);
+        lib.exec_sql_for_test(
+            r#"INSERT INTO folders (id, name, eagle_extra_json) VALUES (50, 'Secret', '{"password":"hash"}');
+               INSERT INTO folders (id, name, parent_id) VALUES (51, 'Nested', 50);
+               INSERT INTO item_folders (item_id, folder_id) VALUES (2, 51);"#,
+        );
+        let grant = HashSet::from([FolderId(50)]);
+        lib.set_exif_unlocked_folders(&grant);
+
+        let replaced_path = dir
+            .join("Ocr.library")
+            .join("images")
+            .join("OCRTEST00003.info")
+            .join("replaced_c.png");
+        let weak = Arc::downgrade(&lib);
+        let replaced_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let replaced_once_hook = Arc::clone(&replaced_once);
+        let replaced_path_hook = replaced_path.clone();
+
+        let mut mock = MockOcrEngine::new(vec![
+            ("clean_a.png", Ok("Clean alpha")),
+            ("vault_b.png", Ok("Private vault text")),
+            ("replaced_c.png", Ok("Stale old text")),
+            ("clean_d.png", Ok("")),
+        ]);
+        mock.during_extraction = Some(Box::new(move |path| {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if name == "vault_b.png" {
+                // Relock folder 50 while vault_b is being extracted.
+                weak.upgrade()
+                    .unwrap()
+                    .set_exif_unlocked_folders(&HashSet::new());
+            } else if name == "replaced_c.png" && !replaced_once_hook.swap(true, Ordering::SeqCst) {
+                // Overwrite replaced_c.png on disk during its first extraction.
+                std::fs::write(&replaced_path_hook, b"c-updated-bytes").expect("overwrite");
+            }
+        }));
+        let mock = Arc::new(mock);
+        lib.set_ocr_engine_for_test(mock.clone());
+
+        // Enqueue all 4 in one background pass (all < OCR_COMMIT_BATCH, flushed together).
+        lib.enqueue_ocr_items(
+            &[ItemId(1), ItemId(2), ItemId(3), ItemId(4)],
+            BackfillPriority::BackgroundIdle,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        LiveLibrary::spawn_ocr_backfill(&lib, false, move |update| {
+            if update.is_none() {
+                let _ = tx.send(());
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("backfill finish");
+
+        // Clean items 1 & 4 persisted.
+        assert_eq!(
+            lib.item_ocr_for_test(ItemId(1)).expect("item 1").ocr_text,
+            "Clean alpha"
+        );
+        assert_eq!(
+            lib.item_ocr_for_test(ItemId(4)).expect("item 4").ocr_text,
+            ""
+        );
+        // Relocked item 2 was NEVER persisted.
+        assert!(lib.item_ocr_for_test(ItemId(2)).is_none());
+        // Item 3 failed transiently on its stale first attempt, was re-queued, and succeeded on
+        // retry with the updated file metadata (file_size == "c-updated-bytes".len()).
+        let row3 = lib.item_ocr_for_test(ItemId(3)).expect("item 3 retried");
+        assert_eq!(row3.file_size, b"c-updated-bytes".len() as u64);
+
+        let counts = lib.refresh_ocr_counts().expect("counts");
+        assert_eq!(
+            counts,
+            OcrProgressCounts {
+                total_eligible: 4,
+                indexed: 3,
+                with_text: 2,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewport_now_priority_flushes_immediately_without_waiting_for_full_batch() {
+        let (lib, dir) = make_ocr_fixture(
+            "viewport-flush",
+            &[
+                (1, "bg_1", "png", b"a"),
+                (2, "vp_2", "png", b"b"),
+                (3, "bg_3", "png", b"c"),
+            ],
+        );
+        let lib = Arc::new(lib);
+        let mock = Arc::new(MockOcrEngine::new(vec![
+            ("bg_1.png", Ok("bg one")),
+            ("vp_2.png", Ok("viewport two")),
+            ("bg_3.png", Ok("bg three")),
+        ]));
+        lib.set_ocr_engine_for_test(mock);
+
+        lib.enqueue_ocr_items(&[ItemId(1), ItemId(3)], BackfillPriority::BackgroundIdle);
+        lib.enqueue_ocr_items(&[ItemId(2)], BackfillPriority::ViewportNow);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_cb = Arc::clone(&observed);
+        LiveLibrary::spawn_ocr_backfill(&lib, false, move |update| match update {
+            Some((id, text)) => observed_cb.lock().unwrap().push((id, text)),
+            None => {
+                let _ = tx.send(());
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(10)).expect("finish");
+
+        // ViewportNow item 2 must be committed and delivered FIRST (flushed immediately),
+        // followed by the remaining background batch (items 1 and 3) in a second commit.
+        let updates = observed.lock().unwrap();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0].0, ItemId(2));
+        assert_eq!(lib.bookkeeping_commits.load(Ordering::SeqCst), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewport_now_request_for_buffered_item_flushes_and_metadata_edit_does_not_discard() {
+        let (lib, dir) = make_ocr_fixture(
+            "viewport-buffered-flush",
+            &[
+                (1, "item_1", "png", b"a"),
+                (2, "item_2", "png", b"b"),
+                (3, "item_3", "png", b"c"),
+            ],
+        );
+        let lib = Arc::new(lib);
+        let weak = Arc::downgrade(&lib);
+        let mut mock = MockOcrEngine::new(vec![
+            ("item_1.png", Ok("first buffered text")),
+            ("item_2.png", Ok("second text")),
+            ("item_3.png", Ok("third text")),
+        ]);
+        mock.during_extraction = Some(Box::new(move |path| {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if name == "item_2.png" {
+                let lib = weak.upgrade().unwrap();
+                // 1) Selecting already-buffered item 1 at ViewportNow must trigger an early flush.
+                lib.enqueue_ocr_items(&[ItemId(1)], BackfillPriority::ViewportNow);
+                // 2) Metadata-only modified_at_ms bump on buffered item 1 must NOT discard its OCR.
+                lib.exec_sql_for_test(
+                    "UPDATE items SET modified_at_ms = modified_at_ms + 5000 WHERE id = 1;",
+                );
+            }
+        }));
+        lib.set_ocr_engine_for_test(Arc::new(mock));
+
+        lib.enqueue_ocr_items(
+            &[ItemId(1), ItemId(2), ItemId(3)],
+            BackfillPriority::BackgroundIdle,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        LiveLibrary::spawn_ocr_backfill(&lib, false, move |update| {
+            if update.is_none() {
+                let _ = tx.send(());
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(10)).expect("finish");
+
+        // Item 1 was preserved despite modified_at_ms bump, and the ViewportNow request on
+        // buffered item 1 flushed early so total commits = 2 (flush after item 2 + final item 3).
+        assert_eq!(
+            lib.item_ocr_for_test(ItemId(1)).expect("item 1").ocr_text,
+            "first buffered text"
+        );
+        assert_eq!(
+            lib.bookkeeping_commits.load(Ordering::SeqCst),
+            2,
+            "ViewportNow on buffered item 1 should flush before the final batch"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

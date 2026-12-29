@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+pub use phoenix_core::now_ms;
 use phoenix_core::{FolderId, TagId};
 
 /// A closed range with optional ends (`None` = unbounded on that side).
@@ -195,7 +196,7 @@ impl SearchScope {
     /// The FTS5 `MATCH` expression for `text` restricted to this scope's columns. With all four
     /// columns checked it is the plain phrase (every column), exactly as before scopes.
     pub fn fts_expr(&self, text: &str) -> String {
-        let phrase = format!("\"{}\"", text.replace('"', "\"\""));
+        let phrase = phoenix_db::search::fts_phrase(text);
         let cols = self.fts_columns();
         if cols.len() == 4 || cols.is_empty() {
             phrase
@@ -296,13 +297,6 @@ pub fn format_date_ms(ms: i64) -> String {
 pub fn format_date_ms_in(ms: i64, offset: &dyn Fn(i64) -> i64) -> String {
     let (y, m, d) = civil_from_days(civil_day_of(ms, offset));
     format!("{y:04}-{m:02}-{d:02}")
-}
-
-/// The current instant in milliseconds since the Unix epoch.
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// The local civil day number of "now" (changes at local midnight).

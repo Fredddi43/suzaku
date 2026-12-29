@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use phoenix_core::{FolderId, ItemId, Result};
 use phoenix_db::exif::{EXIF_CAPABLE_EXTS_SQL, EXIF_STALE_SQL, ExifSqlFilter, ItemExifRow};
@@ -951,14 +951,6 @@ impl LiveLibrary {
         phoenix_db::exif::get_item_exif(db.conn(), item_id)
             .ok()
             .flatten()
-    }
-
-    /// Helper used by `transfer.rs` on import to compute current timestamp for `indexed_at_ms`.
-    #[allow(dead_code)]
-    pub(crate) fn system_now_ms() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
     }
 }
 

@@ -11,7 +11,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     Extension, Json,
@@ -21,11 +20,11 @@ use axum::{
 };
 use base64::Engine as _;
 use phoenix_core::ingest::kind_for;
-pub use phoenix_core::sanitize_filename;
 use phoenix_core::{
     ContentRating, EagleId, FolderId, Item, ItemId, MediaKind, PhoenixError, Provenance,
     TagAssignment, TagId, clamp_rating, normalize_ext,
 };
+pub use phoenix_core::{now_ms, sanitize_filename};
 use phoenix_db::PhoenixDb;
 use phoenix_db::folders::FolderRepository;
 use phoenix_db::items::{ItemMedia, ItemRepository};
@@ -140,13 +139,6 @@ pub(crate) fn read_db(state: &DaemonState) -> Result<MutexGuard<'_, PhoenixDb>, 
 pub(crate) fn snapshot(db: &PhoenixDb) -> Result<rusqlite::Transaction<'_>, ApiError> {
     rusqlite::Transaction::new_unchecked(db.conn(), rusqlite::TransactionBehavior::Deferred)
         .map_err(sql_err("start read snapshot"))
-}
-
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 tokio::task_local! {
@@ -728,20 +720,6 @@ pub(crate) fn placeholders(first: usize, count: usize) -> String {
         .map(|offset| format!("?{}", first + offset + 1))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Escapes `%`, `_` and `\` so SQL `LIKE` treats user input literally (paired with `ESCAPE '\'`).
-fn like_pattern(query: &str) -> String {
-    let mut pattern = String::with_capacity(query.len() + 2);
-    pattern.push('%');
-    for ch in query.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            pattern.push('\\');
-        }
-        pattern.push(ch);
-    }
-    pattern.push('%');
-    pattern
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2500,7 +2478,7 @@ fn plan_item_filter_in(
             // Trigram FTS: each token is a quoted phrase (so `"*-:` are literals), AND-ed.
             let expr = fts_tokens
                 .iter()
-                .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+                .map(|token| phoenix_db::search::fts_phrase(token))
                 .collect::<Vec<_>>()
                 .join(" ");
             // The item's own fields, its comments, or its extracted OCR text (each with its own trigram index).
@@ -2539,7 +2517,7 @@ fn plan_item_filter_in(
                 phoenix_db::comments::search_subquery(index, true),
                 phoenix_db::ocr::search_subquery(index, true),
             ));
-            args.push(SqlValue::Text(like_pattern(token)));
+            args.push(SqlValue::Text(phoenix_db::search::like_pattern(token)));
         }
     }
 

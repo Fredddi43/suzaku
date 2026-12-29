@@ -3757,7 +3757,6 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "tokio",
- "tracing",
  "windows",
  "windows-sys 0.61.2",
 ]
@@ -3773,7 +3772,6 @@ dependencies = [
  "phoenix-eagle",
  "phoenix-index",
  "phoenix-media",
- "phoenix-protocol",
  "phoenix-remote",
  "reqwest",
  "rusqlite",
@@ -3885,7 +3883,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tracing",
  "windows-sys 0.61.2",
  "zip",
 ]
@@ -3897,7 +3894,6 @@ dependencies = [
  "phoenix-core",
  "rayon",
  "roaring",
- "serde",
 ]
 
 [[package]]
@@ -3956,7 +3952,6 @@ dependencies = [
  "blake3",
  "phoenix-core",
  "phoenix-protocol",
- "serde",
  "serde_json",
 ]
 
@@ -3981,7 +3976,6 @@ dependencies = [
  "phoenix-core",
  "phoenix-protocol",
  "tempfile",
- "tracing",
 ]
 
 [[package]]
@@ -4011,7 +4005,6 @@ dependencies = [
  "phoenix-index",
  "phoenix-media",
  "phoenix-protocol",
- "phoenix-watch",
  "postcard",
  "reqwest",
  "roaring",

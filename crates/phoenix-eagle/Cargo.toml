@@ -15,7 +15,6 @@ serde_json.workspace = true
 phoenix-db.workspace = true
 rusqlite.workspace = true
 image.workspace = true
-tracing.workspace = true
 blake3.workspace = true
 tempfile.workspace = true
 zip.workspace = true

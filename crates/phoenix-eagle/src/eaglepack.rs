@@ -24,9 +24,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use phoenix_core::{Folder, FolderId, Item, ItemComment, PhoenixError, Result, TagId};
+use phoenix_core::{Folder, FolderId, Item, ItemComment, PhoenixError, Result, TagId, now_ms};
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -292,7 +291,7 @@ fn write_eaglepack_with_limits(
         folders: eagle_folders,
         images: Vec::with_capacity(exportable.len()),
         tags_groups: tag_groups.to_vec(),
-        modification_time: unix_millis(),
+        modification_time: now_ms(),
         application_version: "4.0.0".to_string(),
     };
 
@@ -899,13 +898,6 @@ fn find_thumbnail_sidecar(files: &[PathBuf], payload: &Path) -> Option<PathBuf> 
         let (stem, _) = name.rsplit_once('.')?;
         stem.eq_ignore_ascii_case(&expected).then(|| p.clone())
     })
-}
-
-fn unix_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 fn zip_write_err(e: zip::result::ZipError) -> PhoenixError {
