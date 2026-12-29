@@ -209,6 +209,7 @@ html[data-page-theme="light"] .brand-icon-dark { display: none; }
 
 .site-nav {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -224,8 +225,10 @@ html[data-page-theme="light"] .brand-icon-dark { display: none; }
 .nav-brand {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .nav-title {
@@ -248,8 +251,11 @@ html[data-page-theme="light"] .brand-icon-dark { display: none; }
 
 .nav-links {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .nav-links a {
@@ -270,8 +276,17 @@ html[data-page-theme="light"] .brand-icon-dark { display: none; }
 .nav-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.nav-actions .btn {
+  height: auto;
+  min-height: 36px;
+  padding-block: 6px;
+  max-width: 100%;
 }
 
 .theme-toggle-btn {
@@ -296,8 +311,10 @@ html[data-page-theme="light"] .theme-icon-moon { display: block; }
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 36px;
-  padding: 0 12px;
+  min-height: 36px;
+  height: auto;
+  padding: 6px 12px;
+  max-width: 100%;
   border-radius: 999px;
   border: 1px solid var(--border-control);
   background: var(--bg-pill);
@@ -422,8 +439,8 @@ html[data-page-theme="light"] .theme-icon-moon { display: block; }
 }
 .mobile-nav-drawer > a:hover { background: var(--bg-pill); }
 .mobile-nav-drawer-actions {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   align-items: center;
   margin-top: 10px;
@@ -432,9 +449,14 @@ html[data-page-theme="light"] .theme-icon-moon { display: block; }
 }
 .mobile-nav-drawer-actions .gh-star-btn,
 .mobile-nav-drawer-actions .btn {
+  flex: 1 1 auto;
   min-height: 44px;
-  height: 44px;
+  height: auto;
+  padding-block: 8px;
+  white-space: normal;
+  text-align: center;
   justify-content: center;
+  max-width: 100%;
 }
 
 /* Cards & Surfaces */
@@ -1182,9 +1204,17 @@ html[data-motion-paused="true"] *::after {
   transition: none !important;
 }
 
-@media (max-width: 1220px) {
+@media (max-width: 76.25em) {
+  .site-nav { border-radius: 28px; }
   .nav-links { display: none; }
   .nav-menu-btn { display: inline-flex; }
+  .mobile-nav-drawer { max-height: calc(100dvh - 110px); }
+  .nav-actions .btn,
+  .nav-actions .gh-star-btn {
+    white-space: normal;
+    text-align: center;
+    line-height: 1.2;
+  }
 }
 
 @media (max-width: 1020px) {
@@ -1337,6 +1367,9 @@ html[data-motion-paused="true"] *::after {
   }
   .site-nav {
     padding: 6px 8px 6px 12px;
+  }
+  .mobile-nav-drawer {
+    max-height: calc(100dvh - 148px);
   }
   .nav-actions .btn-ghost,
   .nav-actions .btn-primary { display: none; }

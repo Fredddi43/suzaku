@@ -974,6 +974,72 @@ test('nav.hero-platforms links satisfy WCAG 2.5.3 Label-in-Name', () => {
   }
 });
 
+test('all 26 install and store badge links in index.html satisfy WCAG 2.5.3 Label-in-Name', () => {
+  const indexHtml = fs.readFileSync(path.join(WEBSITE_DIR, 'index.html'), 'utf8');
+  const HTML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", nbsp: ' ' };
+  const decodeEntities = (text) =>
+    text.replace(/&(amp|lt|gt|quot|#39|nbsp);/g, (_, name) => HTML_ENTITIES[name]);
+  const normalize = (text) =>
+    decodeEntities(text)
+      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+
+  // Path-based SVGs and raster PNGs whose visible text cannot be read from <text> nodes
+  const GRAPHIC_BADGE_VISIBLE_TEXT = {
+    'download-microsoft-store.svg': 'Download from the Microsoft Store',
+    'download-app-store.svg': 'Download on the App Store',
+    'chrome-web-store.png': 'Available in the Chrome Web Store',
+    'edge-add-ons.png': 'Get it from Microsoft Edge',
+    'firefox-add-ons.png': 'Get the Add-on',
+  };
+
+  const badgeAnchors = [...indexHtml.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)].filter(([, , inner]) =>
+    /<img\b[^>]*\bsrc="\.\/assets\/install\/[^"]+"/.test(inner),
+  );
+  assert.equal(badgeAnchors.length, 26, `expected 26 install badge links in index.html, found ${badgeAnchors.length}`);
+
+  for (const [, attrs, innerHtml] of badgeAnchors) {
+    const imgMatch = innerHtml.match(/<img\b([^>]*)>/);
+    assert.ok(imgMatch, `badge anchor missing <img>: ${innerHtml}`);
+    const src = imgMatch[1].match(/\bsrc="\.\/assets\/install\/([^"]+)"/)?.[1];
+    const alt = imgMatch[1].match(/\balt="([^"]*)"/)?.[1];
+    assert.ok(src, `badge <img> missing install asset src: ${imgMatch[0]}`);
+    assert.ok(alt !== undefined && alt.trim().length > 0, `badge <img> missing non-empty alt: ${src}`);
+
+    let imgVisibleText = '';
+    if (src.endsWith('.svg')) {
+      const svgSource = fs.readFileSync(path.join(WEBSITE_DIR, 'assets/install', src), 'utf8');
+      const textNodes = [...svgSource.matchAll(/<text\b[^>]*>([\s\S]*?)<\/text>/gi)]
+        .map((m) => m[1].replace(/<[^>]+>/g, '').trim())
+        .filter(Boolean);
+      if (textNodes.length > 0) {
+        imgVisibleText = textNodes.join(' ');
+      }
+    }
+    if (!imgVisibleText) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(GRAPHIC_BADGE_VISIBLE_TEXT, src),
+        `unmapped non-text install badge asset "${src}" must be added to GRAPHIC_BADGE_VISIBLE_TEXT`,
+      );
+      imgVisibleText = GRAPHIC_BADGE_VISIBLE_TEXT[src];
+    }
+
+    const siblingText = innerHtml.replace(/<img\b[^>]*>/g, '').replace(/<[^>]+>/g, ' ').trim();
+    const ariaLabel = attrs.match(/\baria-label="([^"]*)"/)?.[1];
+    const visibleLabel = normalize([imgVisibleText, siblingText].filter(Boolean).join(' '));
+    const accessibleName = normalize(
+      ariaLabel !== undefined ? ariaLabel : [alt, siblingText].filter(Boolean).join(' '),
+    );
+
+    assert.ok(
+      accessibleName.includes(visibleLabel),
+      `WCAG 2.5.3 Label-in-Name violation for ${src}: accessible name "${accessibleName}" must contain visible label "${visibleLabel}" (alt="${alt}")`,
+    );
+  }
+});
+
 test('mountEl keydown handler does not hijack browser modifier shortcuts (Ctrl/Cmd+0, Ctrl/Cmd++, Alt+ArrowLeft)', () => {
   const fakeMount = {
     dataset: {},
@@ -1046,22 +1112,33 @@ test('mountEl keydown handler does not hijack browser modifier shortcuts (Ctrl/C
   assert.equal(demo.engine.state.viewer.panX, origViewerPanX);
 });
 
-test('live GitHub star counter formats counts cleanly and stays hidden on network/rate-limit errors', async () => {
+test('live GitHub star counter formats counts cleanly, syncs parent link aria-label, and stays hidden on network/rate-limit errors', async () => {
   assert.equal(formatStarCount(42), '42');
   assert.equal(formatStarCount(1250), '1.3k');
   assert.equal(formatStarCount(12400), '12k');
   assert.equal(formatStarCount(NaN), '');
   assert.equal(formatStarCount(-5), '');
 
-  const badge = { textContent: '', hidden: true };
+  const linkAttrs = new Map([['aria-label', 'GitHub repository for Suzaku']]);
+  const parentLink = {
+    getAttribute: (k) => linkAttrs.get(k) ?? null,
+    setAttribute: (k, v) => linkAttrs.set(k, String(v)),
+  };
+  const badge = {
+    textContent: '',
+    hidden: true,
+    closest: (sel) => (sel === 'a' ? parentLink : null),
+  };
+  // Plain object mock without closest() must also remain supported
+  const plainBadge = { textContent: '', hidden: true };
   const store = new Map();
   const mockStorage = {
     getItem: (k) => store.get(k) ?? null,
     setItem: (k, v) => store.set(k, v),
   };
-  const mockDoc = { querySelectorAll: () => [badge] };
+  const mockDoc = { querySelectorAll: () => [badge, plainBadge] };
 
-  // Failure leaves badge hidden with no NaN/undefined
+  // Failure leaves badge hidden and keeps static Label-in-Name aria-label intact
   const failed = await initGitHubStars({
     doc: mockDoc,
     fetchImpl: async () => ({ ok: false, status: 404 }),
@@ -1070,8 +1147,9 @@ test('live GitHub star counter formats counts cleanly and stays hidden on networ
   assert.equal(failed, null);
   assert.equal(badge.hidden, true);
   assert.equal(badge.textContent, '');
+  assert.equal(parentLink.getAttribute('aria-label'), 'GitHub repository for Suzaku');
 
-  // Success populates badge and caches in sessionStorage
+  // Success populates badge, updates parent link aria-label, and caches in sessionStorage
   let fetchCount = 0;
   const ok = await initGitHubStars({
     doc: mockDoc,
@@ -1085,6 +1163,9 @@ test('live GitHub star counter formats counts cleanly and stays hidden on networ
   assert.equal(ok, 1420);
   assert.equal(badge.hidden, false);
   assert.equal(badge.textContent, '1.4k');
+  assert.equal(plainBadge.hidden, false);
+  assert.equal(plainBadge.textContent, '1.4k');
+  assert.equal(parentLink.getAttribute('aria-label'), 'GitHub 1.4k stars for Suzaku');
   assert.equal(fetchCount, 1);
 
   // Subsequent call within 10-min TTL uses cache with zero fetch
@@ -1098,7 +1179,34 @@ test('live GitHub star counter formats counts cleanly and stays hidden on networ
     now: () => 60_000,
   });
   assert.equal(cached, 1420);
+  assert.equal(parentLink.getAttribute('aria-label'), 'GitHub 1.4k stars for Suzaku');
   assert.equal(fetchCount, 1);
+
+  // Singular (1 star) and zero (0 stars) counts use proper grammar and start with "GitHub <count>"
+  for (const [count, expectedLabel] of [
+    [1, 'GitHub 1 star for Suzaku'],
+    [0, 'GitHub 0 stars for Suzaku'],
+    [128, 'GitHub 128 stars for Suzaku'],
+  ]) {
+    const freshAttrs = new Map([['aria-label', 'GitHub repository for Suzaku']]);
+    const freshLink = {
+      getAttribute: (k) => freshAttrs.get(k) ?? null,
+      setAttribute: (k, v) => freshAttrs.set(k, String(v)),
+    };
+    const freshBadge = {
+      textContent: '',
+      hidden: true,
+      closest: (sel) => (sel === 'a' ? freshLink : null),
+    };
+    const res = await initGitHubStars({
+      doc: { querySelectorAll: () => [freshBadge] },
+      fetchImpl: async () => ({ ok: true, json: async () => ({ stargazers_count: count }) }),
+      storage: null,
+    });
+    assert.equal(res, count);
+    assert.equal(freshBadge.textContent, String(count));
+    assert.equal(freshLink.getAttribute('aria-label'), expectedLabel);
+  }
 });
 
 test('PR #242 Round-1 review regressions: [hidden] overrides, responsive inspector-closed specificity, and plugins reduced-motion', () => {
@@ -1186,7 +1294,8 @@ test('mobile overhaul: responsive layout rules, comparison cards, demo mobile dr
   // 1. Global img height: auto prevents aspect-ratio distortion on mobile viewports
   assert.match(stylesCss, /\bimg\s*\{\s*height:\s*auto;\s*\}/, 'styles.css must set img { height: auto; }');
 
-  // 2. Mobile nav drawer carries GitHub star counter on all 3 pages and uses >=44px tap targets
+  // 2. Mobile nav drawer carries GitHub star counter on all 3 pages, uses >=44px tap targets,
+  //    and all 6 .gh-star-btn anchors satisfy WCAG 2.5.3 Label-in-Name before hydration
   for (const [name, html] of [
     ['index.html', indexHtml],
     ['plugins.html', pluginsHtml],
@@ -1194,6 +1303,15 @@ test('mobile overhaul: responsive layout rules, comparison cards, demo mobile dr
   ]) {
     const drawer = html.match(/<nav id="mobile-nav-drawer"[\s\S]*?<\/nav>/)?.[0] ?? '';
     assert.ok(drawer.includes('data-gh-stars'), `${name} mobile nav drawer should expose live GitHub star badge`);
+    const ghStarLinks = [...html.matchAll(/<a\b[^>]*class="[^"]*\bgh-star-btn\b[^"]*"[^>]*>/g)].map((m) => m[0]);
+    assert.equal(ghStarLinks.length, 2, `${name} should contain 2 .gh-star-btn anchors (desktop header + mobile drawer)`);
+    for (const tag of ghStarLinks) {
+      assert.match(
+        tag,
+        /\baria-label="GitHub repository for Suzaku"/,
+        `${name} .gh-star-btn must start accessible name with visible "GitHub" label: ${tag}`,
+      );
+    }
   }
   assert.match(stylesCss, /\.mobile-nav-drawer\s*>\s*a\s*\{[\s\S]*?min-height:\s*44px;/);
   assert.match(pluginsCss, /\.mobile-nav-drawer\s*>\s*a\s*\{[\s\S]*?min-height:\s*44px;/);
@@ -1262,10 +1380,24 @@ test('mobile overhaul: responsive layout rules, comparison cards, demo mobile dr
   assert.equal(narrowDemo.engine.state.fullscreen, true, 'Escape should dismiss inspector drawer before exiting fullscreen');
   assert.equal(focusedButtons.at(-1), 'toggle-inspector', 'Escape closing inspector should restore focus to inspector toggle');
 
-  // 5. Plugins directory mobile SVG & 1220px navbar breakpoint
+  // 5. Plugins directory mobile SVG & 76.25em navbar breakpoint + wrapping rules for 200% text resize
   assert.match(pluginsCss, /\.source-feed-note\s+svg\s*\{[\s\S]*?flex-shrink:\s*0;/);
-  assert.ok(stylesCss.includes('@media (max-width: 1220px)'), 'styles.css must switch navbar to mobile drawer at <=1220px');
-  assert.ok(pluginsCss.includes('@media (max-width: 1220px)'), 'plugins-directory.css must switch navbar to mobile drawer at <=1220px');
+  for (const [label, css] of [
+    ['styles.css', stylesCss],
+    ['plugins-directory.css', pluginsCss],
+  ]) {
+    assert.ok(css.includes('@media (max-width: 76.25em)'), `${label} must switch navbar to mobile drawer at <=76.25em`);
+    assert.equal(css.includes('@media (max-width: 1220px)'), false, `${label} must use em breakpoint instead of 1220px for 200% text resize`);
+    assert.match(css, /\.site-nav\s*\{[\s\S]*?flex-wrap:\s*wrap;/, `${label} .site-nav must allow flex wrapping`);
+    assert.match(css, /\.nav-actions\s*\{[\s\S]*?flex-wrap:\s*wrap;/, `${label} .nav-actions must allow flex wrapping`);
+    assert.match(
+      css,
+      /\.mobile-nav-drawer-actions\s*\{[\s\S]*?flex-wrap:\s*wrap;/,
+      `${label} .mobile-nav-drawer-actions must allow flex wrapping`,
+    );
+    const media76 = css.match(/@media\s*\(max-width:\s*76\.25em\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    assert.match(media76, /\.site-nav\s*\{[\s\S]*?border-radius:\s*28px;/, `${label} <=76.25em must reduce .site-nav border-radius for wrapped rows`);
+  }
 
   // 6. Prominent "Missing something? Open a PR or issue" section with exact href matching
   const contributeSection = indexHtml.match(/<section id="contribute"[\s\S]*?<\/section>/)?.[0] ?? '';
