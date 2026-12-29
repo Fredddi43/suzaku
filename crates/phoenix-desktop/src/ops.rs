@@ -721,6 +721,7 @@ impl DesktopState {
                 if !self.persist(|lib| lib.rename_folder(*id, name)) {
                     return EditOutcome::Failed;
                 }
+                self.tree_generation = self.tree_generation.wrapping_add(1);
                 if let Some(folder) = self.folders.iter_mut().find(|f| f.id == *id) {
                     folder.name.clone_from(name);
                 }
@@ -1054,11 +1055,12 @@ impl DesktopState {
 
     /// Everything that shows tags follows a tag rename, merge, delete or restore.
     fn after_tag_structure_change(&mut self) {
-        self.reload_library_metadata();
+        self.reload_tag_catalog_async();
         crate::inspector::invalidate_multi_tags();
         self.annotations.clear();
         self.refresh_live_query();
         self.sync_selected_detail();
+        self.refresh_counts();
     }
 
     /// Mirrors folders that left the library in memory: they leave the sidebar's expanded set
@@ -1585,6 +1587,11 @@ impl DesktopState {
         if ids.is_empty() {
             return false;
         }
+        if self.reject_if_item_edit_blocked("move items to the Trash")
+            || self.reject_if_any_item_locked(ids, "move items to the Trash")
+        {
+            return false;
+        }
         let redo = Edit::Trash(ids.to_vec());
         if !self.exec_edit(&redo) {
             return false;
@@ -1925,6 +1932,7 @@ impl DesktopState {
         let parent = self.folder(id).and_then(|f| f.parent_id);
         let Some(lib) = self.live_library.clone() else {
             // Demo: drop it from the in-memory tree.
+            self.tree_generation = self.tree_generation.wrapping_add(1);
             self.folders.retain(|f| f.id != id);
             self.touch_folder_tree();
             return true;
@@ -2254,7 +2262,18 @@ impl DesktopState {
                 if let Some(pid) = tag.parent_id {
                     self.sidebar_tags_expanded.insert(pid);
                 }
-                self.reload_library_metadata();
+                self.tag_catalog.insert(
+                    tag.id,
+                    crate::state::TagDisplayInfo {
+                        name: tag.name.clone(),
+                        group: "General".to_string(),
+                    },
+                );
+                if let Some(pid) = tag.parent_id {
+                    self.tag_parents.insert(tag.id, pid);
+                }
+                self.touch_tag_tree();
+                self.reload_tag_catalog_async();
                 self.status_toast =
                     Some(match tag.parent_id.and_then(|p| self.tag_catalog.get(&p)) {
                         Some(parent_info) => {
@@ -2312,8 +2331,12 @@ impl DesktopState {
                 );
                 if let Some(pid) = new_parent {
                     self.sidebar_tags_expanded.insert(pid);
+                    self.tag_parents.insert(id, pid);
+                } else {
+                    self.tag_parents.remove(&id);
                 }
-                self.reload_library_metadata();
+                self.touch_tag_tree();
+                self.reload_tag_catalog_async();
                 self.refresh_live_query();
                 self.status_toast = Some(match new_parent.and_then(|p| self.tag_catalog.get(&p)) {
                     Some(parent_info) => format!("Moved “{name}” under “{}”", parent_info.name),
@@ -2350,7 +2373,13 @@ impl DesktopState {
                         Edit::RenameTag(id, new_name.trim().to_string()),
                     );
                 }
-                self.reload_library_metadata();
+                if let Some(entry) = self.tag_catalog.get_mut(&id) {
+                    entry.name = new_name.trim().to_string();
+                }
+                self.touch_tag_tree();
+                self.reload_tag_catalog_async();
+                crate::inspector::invalidate_multi_tags();
+                self.sync_selected_detail();
                 self.status_toast = Some(format!("Renamed tag to “{}”", new_name.trim()));
                 true
             }
@@ -2389,9 +2418,11 @@ impl DesktopState {
                     None => self.undo_cannot_follow_unrecorded_edit(),
                 }
                 self.drop_tag_from_filter(from);
-                self.reload_library_metadata();
+                self.reload_tag_catalog_async();
+                crate::inspector::invalidate_multi_tags();
                 self.refresh_live_query();
                 self.sync_selected_detail();
+                self.refresh_counts();
                 self.status_toast = Some(format!(
                     "Merged “{}” into “{}” ({})",
                     names.0.unwrap_or_default(),
@@ -2432,9 +2463,11 @@ impl DesktopState {
                     None => self.undo_cannot_follow_unrecorded_edit(),
                 }
                 self.drop_tag_from_filter(id);
-                self.reload_library_metadata();
+                self.reload_tag_catalog_async();
+                crate::inspector::invalidate_multi_tags();
                 self.refresh_live_query();
                 self.sync_selected_detail();
+                self.refresh_counts();
                 self.status_toast = Some(format!(
                     "Deleted tag “{name}” (removed from {})",
                     plural(items, "item", "items")
@@ -2458,7 +2491,7 @@ impl DesktopState {
         };
         match lib.set_tag_group(id, group, color) {
             Ok(()) => {
-                self.reload_library_metadata();
+                self.reload_tag_catalog_async();
                 if self.active_tag_group.is_some() {
                     self.refresh_live_query();
                 }
@@ -2522,7 +2555,7 @@ impl DesktopState {
         };
         match lib.create_tag_group(trimmed, color) {
             Ok(group) => {
-                self.reload_library_metadata();
+                self.reload_tag_catalog_async();
                 self.status_toast = Some(format!("Created tag group “{}”", group.name));
                 true
             }
@@ -2553,7 +2586,7 @@ impl DesktopState {
         };
         match lib.rename_tag_group(id, trimmed, color) {
             Ok(group) => {
-                self.reload_library_metadata();
+                self.reload_tag_catalog_async();
                 self.status_toast = Some(format!("Renamed tag group to “{}”", group.name));
                 true
             }
@@ -2580,7 +2613,7 @@ impl DesktopState {
                 if was_active {
                     self.active_tag_group = None;
                 }
-                self.reload_library_metadata();
+                self.reload_tag_catalog_async();
                 if was_active {
                     self.refresh_live_query();
                 }
@@ -2636,6 +2669,7 @@ impl DesktopState {
     /// rows takes seconds, so callers that change a folder's contents pass the new direct count
     /// through [`Self::set_direct_count`] instead.
     pub fn reload_library_metadata(&mut self) {
+        self.tree_generation = self.tree_generation.wrapping_add(1);
         let Some(lib) = self.live_library.clone() else {
             return;
         };
@@ -2657,6 +2691,7 @@ impl DesktopState {
     /// Swaps a freshly loaded folder tree and tag catalog in (keeping resolved covers) and
     /// refreshes everything derived from them.
     fn apply_folder_tree(&mut self, tree: crate::library::FolderTree) {
+        self.tag_catalog_generation = self.tag_catalog_generation.wrapping_add(1);
         let covers: HashMap<FolderId, PathBuf> = self
             .folder_meta
             .iter()
@@ -2723,6 +2758,8 @@ impl DesktopState {
     /// Re-reads only the tag catalog & tag groups (new tags or group edits, no folder changed),
     /// off the UI thread.
     pub fn reload_tag_catalog_async(&mut self) {
+        self.tag_catalog_generation = self.tag_catalog_generation.wrapping_add(1);
+        let generation = self.tag_catalog_generation;
         let (Some(lib), Some(waker)) = (self.live_library.clone(), self.waker.clone()) else {
             if let Some(lib) = self.live_library.clone()
                 && let Ok((catalog, groups, members, parents)) = lib.load_tag_catalog_off_thread()
@@ -2747,6 +2784,7 @@ impl DesktopState {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(AuxDelivery::TagCatalog {
+                        generation,
                         catalog,
                         groups,
                         members,
@@ -2813,27 +2851,30 @@ impl DesktopState {
         self.recent_count = counts.total_items.min(5_000);
     }
 
-    /// Re-reads the sidebar counters: on a worker thread in the interactive window (a COUNT over
-    /// 1.5 M rows never blocks a frame), inline otherwise.
+    /// Re-reads the sidebar counters (excluding currently locked folders): on a worker thread in
+    /// the interactive window (a COUNT over 1.5 M rows never blocks a frame), inline otherwise.
     pub fn refresh_counts(&mut self) {
         self.covers_empty.clear();
         self.invalidate_board_item_cache();
+        self.counts_generation = self.counts_generation.wrapping_add(1);
+        let generation = self.counts_generation;
         let Some(lib) = self.live_library.clone() else {
             return;
         };
+        let locked_folders = self.locked_folder_ids_set();
         let Some(waker) = self.waker.clone() else {
-            let counts = lib.library_counts();
+            let counts = lib.library_counts_excluding(&locked_folders);
             self.apply_counts(counts);
             self.refresh_tag_recursive_counts();
             return;
         };
         let inbox = Arc::clone(&self.aux_inbox);
         self.counts_worker.submit(move || {
-            let counts = lib.library_counts();
+            let counts = lib.library_counts_excluding(&locked_folders);
             inbox
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(AuxDelivery::Counts(counts));
+                .push(AuxDelivery::Counts { generation, counts });
             waker();
         });
         // Runs independently on `tag_counts_worker` so ordinary counters are never blocked or
@@ -3253,6 +3294,7 @@ impl DesktopState {
         };
         self.task_busy = true;
         self.progress_banner = Some(("Exporting…".to_string(), 0.0));
+        self.progress_cancellable = true;
         self.export_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel = Arc::clone(&self.export_cancel);
         let inbox = Arc::clone(&self.aux_inbox);
@@ -3284,16 +3326,33 @@ impl DesktopState {
         });
     }
 
+    /// Signals the active export worker to stop promptly.
+    pub fn cancel_active_export(&mut self) {
+        if !self.progress_cancellable {
+            return;
+        }
+        self.export_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.progress_cancellable = false;
+        if let Some((label, _)) = self.progress_banner.as_mut() {
+            *label = "Cancelling export…".to_string();
+        }
+    }
+
     /// Applies a finished background task (see [`AuxDelivery::Task`]).
     pub(crate) fn finish_task(&mut self, done: TaskDone) {
         match done {
-            TaskDone::Import { report, folder } => self.finish_import(report, folder),
+            TaskDone::Import { report, folder } => {
+                self.progress_cancellable = false;
+                self.finish_import(report, folder);
+            }
             TaskDone::Export { message } | TaskDone::Aborted { message } => {
                 if self.auto_import.import_in_flight {
                     self.auto_import.abort_batch();
                 }
                 self.task_busy = false;
                 self.progress_banner = None;
+                self.progress_cancellable = false;
                 self.status_toast = Some(message);
             }
             TaskDone::ThumbnailUpdated {
@@ -3305,6 +3364,7 @@ impl DesktopState {
             } => {
                 self.task_busy = false;
                 self.progress_banner = None;
+                self.progress_cancellable = false;
                 self.apply_thumbnail_ui_update(item_id, old_path.as_ref(), new_path);
                 if let Some(undo) = undo {
                     let (label, before, after) = *undo;
@@ -3366,17 +3426,20 @@ impl DesktopState {
         false
     }
 
-    /// Returns `true` (and sets a status toast) when `id` belongs to a currently locked folder.
-    /// Fails closed on storage errors or missing metadata when locked folders exist.
-    pub(crate) fn reject_if_item_locked(&mut self, id: ItemId, action: &str) -> bool {
+    /// Returns `true` (and sets a status toast) when any item in `ids` belongs to a currently
+    /// locked folder. Fails closed on storage errors or missing metadata when locked folders exist.
+    pub(crate) fn reject_if_any_item_locked(&mut self, ids: &[ItemId], action: &str) -> bool {
+        if ids.is_empty() {
+            return false;
+        }
         let locked_folders = self.locked_folder_ids_set();
         if locked_folders.is_empty() {
             return false;
         }
         let locked_set: HashSet<FolderId> = locked_folders.into_iter().collect();
-        let is_locked = if let Some(ref lib) = self.live_library {
-            match lib.locked_item_ids_among(&[id], &locked_set) {
-                Ok(locked_items) => locked_items.contains(&id),
+        let any_locked = if let Some(ref lib) = self.live_library {
+            match lib.locked_item_ids_among(ids, &locked_set) {
+                Ok(locked_items) => !locked_items.is_empty(),
                 Err(_) => true,
             }
         } else if self
@@ -3384,21 +3447,31 @@ impl DesktopState {
             .is_some_and(|fid| locked_set.contains(&fid))
         {
             true
-        } else if let Some(ref detail) = self.selected_item_detail
-            && detail.id == id
-        {
-            detail.folders.iter().any(|fid| locked_set.contains(fid))
-        } else if let Some(summary) = self.store.get_by_id(id) {
-            summary.folders.iter().any(|fid| locked_set.contains(fid))
         } else {
-            true
+            ids.iter().any(|&id| {
+                if let Some(ref detail) = self.selected_item_detail
+                    && detail.id == id
+                {
+                    detail.folders.iter().any(|fid| locked_set.contains(fid))
+                } else if let Some(summary) = self.store.get_by_id(id) {
+                    summary.folders.iter().any(|fid| locked_set.contains(fid))
+                } else {
+                    true
+                }
+            })
         };
-        if is_locked {
+        if any_locked {
             self.status_toast = Some(format!(
                 "Unlock the password-protected folder before trying to {action}"
             ));
         }
-        is_locked
+        any_locked
+    }
+
+    /// Returns `true` (and sets a status toast) when `id` belongs to a currently locked folder.
+    /// Fails closed on storage errors or missing metadata when locked folders exist.
+    pub(crate) fn reject_if_item_locked(&mut self, id: ItemId, action: &str) -> bool {
+        self.reject_if_any_item_locked(&[id], action)
     }
 
     /// Opens a file picker to choose a custom thumbnail image for `id` (works for any item,
@@ -3762,7 +3835,7 @@ fn export_now(
         },
         ExportKind::EagleLibrary => {
             let library = eagle_library_destination(dest);
-            match lib.export_eagle_library(ids, &library, progress) {
+            match lib.export_eagle_library_cancellable(ids, &library, cancel, progress) {
                 Ok(report) => {
                     let mut message = format!(
                         "Exported {} as a .library folder to {}",
@@ -3774,12 +3847,17 @@ fn export_now(
                     }
                     message
                 }
+                Err(e) if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) => {
+                    let _ = e;
+                    "Export cancelled".to_string()
+                }
                 Err(e) => format!("Could not export the .library folder: {e}"),
             }
         }
         ExportKind::EaglePack => {
             let archive = eaglepack_destination(dest);
-            match lib.export_eaglepack(ids, &archive, locked_folders, progress) {
+            match lib.export_eaglepack_cancellable(ids, &archive, locked_folders, cancel, progress)
+            {
                 Ok(report) => {
                     let mut message = format!(
                         "Exported {} as .eaglepack to {}",
@@ -3796,6 +3874,10 @@ fn export_now(
                         message.push_str(&format!(" · {} missing or unverified", report.missing));
                     }
                     message
+                }
+                Err(e) if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) => {
+                    let _ = e;
+                    "Export cancelled".to_string()
                 }
                 Err(e) => format!("Could not export .eaglepack archive: {e}"),
             }

@@ -435,10 +435,15 @@ pub struct LiveLibrary {
     catalog_building: Arc<AtomicBool>,
     /// `true` while a perceptual-hash backfill runs (at most one per library).
     phash_backfill_running: AtomicBool,
-    /// Cached MIH index keyed by `(data_version, bookkeeping_commits)` so sensitivity toggles
-    /// reuse the built index instead of rescanning SQLite and rebuilding all 4 band maps.
+    /// Cached MIH index keyed by `(data_version, bookkeeping_commits, excluded_folders)` so
+    /// sensitivity toggles reuse the built index without leaking locked folders across lock state.
     #[allow(clippy::type_complexity)]
-    phash_mih_cache: Mutex<Option<((i64, u64), Arc<phoenix_media::hash::MihIndex>)>>,
+    phash_mih_cache: Mutex<
+        Option<(
+            (i64, u64, Vec<FolderId>),
+            Arc<phoenix_media::hash::MihIndex>,
+        )>,
+    >,
     /// Items the pHash backfill could not hash this session (no readable thumbnail): skipped by
     /// later runs and left out of [`Self::count_unhashed_images`], so the Similar summary can
     /// settle and no scan decodes them again until the next launch.
@@ -1615,7 +1620,23 @@ impl LiveLibrary {
         batch: usize,
         budget: std::time::Duration,
     ) -> phoenix_core::Result<BackfillStep> {
+        if self.is_read_only() {
+            return Ok(BackfillStep {
+                filled: 0,
+                held: std::time::Duration::ZERO,
+                #[cfg(test)]
+                commit: std::time::Duration::ZERO,
+            });
+        }
         let mut db = self.lock_writer_ready()?;
+        if self.is_read_only() {
+            return Ok(BackfillStep {
+                filled: 0,
+                held: std::time::Duration::ZERO,
+                #[cfg(test)]
+                commit: std::time::Duration::ZERO,
+            });
+        }
         let locked_at = std::time::Instant::now();
         // SQLite checkpoints the WAL inside the commit that crosses its size threshold, with the
         // write lock held: on a big WAL that is a multi-second stall. The backfill commits skip
@@ -1683,6 +1704,9 @@ impl LiveLibrary {
     /// the daemon, the CLI, the Eagle sync) are picked up, and a finished library costs one
     /// indexed probe.
     pub fn spawn_palette_key_backfill(lib: &Arc<Self>) {
+        if lib.is_read_only() {
+            return;
+        }
         let lib = Arc::clone(lib);
         let _ = std::thread::Builder::new()
             .name("suzaku-palette-keys".into())
@@ -1709,6 +1733,9 @@ impl LiveLibrary {
     /// timeout) is retried with a growing pause; any other error ends the run, and so does a
     /// long unbroken streak of transient ones. `on_step` sees every transaction.
     pub(crate) fn run_palette_backfill(&self, idle: bool, mut on_step: impl FnMut(&BackfillStep)) {
+        if self.is_read_only() {
+            return;
+        }
         let checkpointer = rusqlite::Connection::open(&self.db_path)
             .ok()
             .inspect(|conn| {
@@ -1718,6 +1745,9 @@ impl LiveLibrary {
         let mut batches = 0usize;
         let mut failures = 0u32;
         loop {
+            if self.is_read_only() {
+                break;
+            }
             self.wait_while_catalog_builds();
             if idle && crate::assets::is_thumbnail_decode_busy() {
                 std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1869,7 +1899,10 @@ impl LiveLibrary {
     /// Non-blocking variant of [`Self::with_fresh_catalog`] for UI-thread hot paths
     /// (`cached_folder_covers`, `try_fast_snapshot_sync`): uses `try_lock` on `dv_conn` and
     /// `try_read` / `try_write` on `self.catalog` so the UI thread can never stall on contention.
-    fn with_fresh_catalog_nonblocking<R>(&self, f: impl FnOnce(&FastCatalog) -> R) -> Option<R> {
+    pub(crate) fn with_fresh_catalog_nonblocking<R>(
+        &self,
+        f: impl FnOnce(&FastCatalog) -> R,
+    ) -> Option<R> {
         let cur_dv = self.try_current_data_version()?;
         self.with_fresh_catalog_dv_inner(cur_dv, true, f)
     }
@@ -4079,10 +4112,34 @@ impl LiveLibrary {
         phoenix_db::folders::locked_item_ids_among_in_conn(db.conn(), item_ids, &locked_vec)
     }
 
+    /// Returns the authoritative folder IDs an item is currently filed in.
+    pub fn item_folder_ids(&self, id: ItemId) -> phoenix_core::Result<Vec<FolderId>> {
+        let db = self.aux();
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT folder_id FROM item_folders WHERE item_id = ?1 ORDER BY position")
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([id.0], |r| r.get::<_, u32>(0).map(FolderId))
+            .map_err(storage_err)?;
+        Ok(rows.flatten().collect())
+    }
+
     /// Loads full item metadata (tags, palettes, folders, annotation, url) for the Inspector.
     pub fn get_item_detail(
         &self,
         id: ItemId,
+    ) -> phoenix_core::Result<Option<(Item, InspectorExtraMeta)>> {
+        self.get_item_detail_excluding(id, &[])
+    }
+
+    /// Loads full item metadata for the Inspector, refusing items that belong to any folder in
+    /// `excluded_folders` and excluding items in `excluded_folders` from the "Similar" strip and
+    /// its `+N more` count.
+    pub fn get_item_detail_excluding(
+        &self,
+        id: ItemId,
+        excluded_folders: &[FolderId],
     ) -> phoenix_core::Result<Option<(Item, InspectorExtraMeta)>> {
         let db = self.aux();
         let conn = db.conn();
@@ -4141,6 +4198,14 @@ impl LiveLibrary {
             && let Ok(rows) = stmt.query_map([id.0], |r| r.get::<_, u32>(0))
         {
             item.folders = rows.flatten().map(FolderId).collect();
+        }
+        if !excluded_folders.is_empty()
+            && item
+                .folders
+                .iter()
+                .any(|fid| excluded_folders.contains(fid))
+        {
+            return Ok(None);
         }
 
         // Load tags.
@@ -4212,13 +4277,20 @@ impl LiveLibrary {
             }
         }
         // Quick palette-based similar thumbnails (up to 5) plus real `similar_more_count` and
-        // clickable `similar_items`.
+        // clickable `similar_items`, excluding locked folders.
         if let Some(dominant) = item.palettes.first() {
             // `dv_conn` has its own dedicated lock (independent of `aux_conn`), so reading
             // `current_data_version()` keeps the version stamp consistent with `FastCatalog`.
             let cur_dv = self.current_data_version();
             let fast_sim = self.with_fresh_catalog_dv(cur_dv, |cat| {
-                cat.similar_by_rgb(dominant.r, dominant.g, dominant.b, item.id, 12)
+                cat.similar_by_rgb(
+                    dominant.r,
+                    dominant.g,
+                    dominant.b,
+                    item.id,
+                    12,
+                    excluded_folders,
+                )
             });
             if let Some((sim_ids, more)) = fast_sim {
                 extra.similar_more_count = more;
@@ -4242,34 +4314,59 @@ impl LiveLibrary {
                         extra.similar_items.push((sim_id, p));
                     }
                 }
-            } else if let Ok(mut stmt) = conn.prepare(
-                "SELECT i.id, i.eagle_id, i.name, i.ext
-                 FROM item_palettes ip
-                 JOIN items i ON i.id = ip.item_id
-                 WHERE ip.oklab_bin = ?1 AND i.id != ?2 AND i.trashed_at_ms IS NULL
-                 LIMIT 24",
-            ) && let Ok(rows) =
-                stmt.query_map(params![dominant.oklab_bin, item.id.0], |r| {
-                    Ok((
-                        ItemId(r.get::<_, u32>(0)?),
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
-            {
-                let mut total_found = 0u32;
-                for (sim_id, eid, name, ext) in rows.flatten() {
-                    total_found += 1;
-                    if extra.similar_items.len() < 5
-                        && let Some(p) = self.resolve_thumb_on_disk(&eid, &name, &ext)
-                    {
-                        extra.similar_paths.push(p.clone());
-                        extra.similar_items.push((sim_id, p));
+            } else {
+                let locked_json = (!excluded_folders.is_empty()).then(|| {
+                    let ids: Vec<u32> = excluded_folders.iter().map(|f| f.0).collect();
+                    serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
+                });
+                let sql = if locked_json.is_some() {
+                    "SELECT i.id, i.eagle_id, i.name, i.ext
+                     FROM item_palettes ip
+                     JOIN items i ON i.id = ip.item_id
+                     WHERE ip.oklab_bin = ?1 AND i.id != ?2 AND i.trashed_at_ms IS NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM item_folders lif
+                           WHERE lif.item_id = i.id
+                             AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?3))
+                       )
+                     LIMIT 24"
+                } else {
+                    "SELECT i.id, i.eagle_id, i.name, i.ext
+                     FROM item_palettes ip
+                     JOIN items i ON i.id = ip.item_id
+                     WHERE ip.oklab_bin = ?1 AND i.id != ?2 AND i.trashed_at_ms IS NULL
+                     LIMIT 24"
+                };
+                if let Ok(mut stmt) = conn.prepare(sql) {
+                    let map_row = |r: &rusqlite::Row<'_>| {
+                        Ok((
+                            ItemId(r.get::<_, u32>(0)?),
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    };
+                    let rows_res = match locked_json.as_deref() {
+                        Some(json) => {
+                            stmt.query_map(params![dominant.oklab_bin, item.id.0, json], map_row)
+                        }
+                        None => stmt.query_map(params![dominant.oklab_bin, item.id.0], map_row),
+                    };
+                    if let Ok(rows) = rows_res {
+                        let mut total_found = 0u32;
+                        for (sim_id, eid, name, ext) in rows.flatten() {
+                            total_found += 1;
+                            if extra.similar_items.len() < 5
+                                && let Some(p) = self.resolve_thumb_on_disk(&eid, &name, &ext)
+                            {
+                                extra.similar_paths.push(p.clone());
+                                extra.similar_items.push((sim_id, p));
+                            }
+                        }
+                        extra.similar_more_count =
+                            total_found.saturating_sub(extra.similar_items.len() as u32);
                     }
                 }
-                extra.similar_more_count =
-                    total_found.saturating_sub(extra.similar_items.len() as u32);
             }
         }
 
@@ -6086,8 +6183,12 @@ impl LiveLibrary {
     /// alone: a handful of random slots are tried first (photos are most of a library), then the
     /// photo ∩ live bitmaps are indexed. Never touches SQLite; `None` while the catalog is cold
     /// or the library holds no photo.
-    pub(crate) fn random_live_image(&self, seed: u64) -> Option<ItemId> {
-        self.with_fresh_catalog(|cat| cat.random_live_image(seed))
+    pub(crate) fn random_live_image(
+        &self,
+        seed: u64,
+        excluded_folders: &[FolderId],
+    ) -> Option<ItemId> {
+        self.with_fresh_catalog(|cat| cat.random_live_image(seed, excluded_folders))
             .flatten()
     }
 
@@ -6430,6 +6531,16 @@ impl LiveLibrary {
     /// 2. For misses when `FastCatalog` is warm, accepts ONLY the top (#1) candidate if its
     ///    thumbnail path is already in `resolved_thumbs` (never skipping pinned/earlier items).
     pub fn cached_folder_covers(&self, ids: &[FolderId]) -> HashMap<FolderId, PathBuf> {
+        self.cached_folder_covers_excluding(ids, &[])
+    }
+
+    /// Same as [`Self::cached_folder_covers`], skipping `excluded_folders` and rejecting any
+    /// cached cover whose item belongs to a folder in `excluded_folders`.
+    pub fn cached_folder_covers_excluding(
+        &self,
+        ids: &[FolderId],
+        excluded_folders: &[FolderId],
+    ) -> HashMap<FolderId, PathBuf> {
         let mut out = HashMap::new();
         let mut stale_fids = Vec::new();
         let mut remaining = Vec::new();
@@ -6439,6 +6550,7 @@ impl LiveLibrary {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             ids.iter()
+                .filter(|fid| !excluded_folders.contains(fid))
                 .map(|&fid| (fid, cached.get(&fid).cloned()))
                 .collect()
         };
@@ -6448,7 +6560,7 @@ impl LiveLibrary {
                     .iter()
                     .map(|(fid, entry)| match entry {
                         Some((iid, path))
-                            if cat.is_cover_item_valid(*fid, *iid)
+                            if cat.is_cover_item_valid_excluding(*fid, *iid, excluded_folders)
                                 && !crate::assets::is_tile_backed_off(path) =>
                         {
                             (*fid, Some((*iid, path.clone())))
@@ -6459,11 +6571,19 @@ impl LiveLibrary {
                     .collect::<Vec<_>>()
             }) {
             for ((fid, orig), (_, valid)) in snapshot_entries.iter().zip(v.iter()) {
-                if orig.is_some() && valid.is_none() {
+                // Only evict from the persisted cache when no lock filter rejected a valid cover.
+                if excluded_folders.is_empty() && orig.is_some() && valid.is_none() {
                     stale_fids.push(*fid);
                 }
             }
             v
+        } else if !excluded_folders.is_empty() {
+            // Catalog is cold and locked folders exist: do not trust unverified persisted cover
+            // entries without proving the cover item lies outside every locked folder.
+            snapshot_entries
+                .into_iter()
+                .map(|(fid, _)| (fid, None))
+                .collect()
         } else {
             snapshot_entries
                 .into_iter()
@@ -6505,7 +6625,7 @@ impl LiveLibrary {
             remaining
                 .iter()
                 .filter_map(|&fid| {
-                    cat.cover_candidate_ids(fid, 1)
+                    cat.cover_candidate_ids_excluding(fid, 1, excluded_folders)
                         .into_iter()
                         .next()
                         .map(|cid| (fid, ItemId(cid)))
@@ -6554,7 +6674,17 @@ impl LiveLibrary {
 
     /// Resolves covers for many folders (non-cancellable convenience wrapper for tests/headless).
     pub fn folder_covers_batch(&self, ids: &[FolderId]) -> HashMap<FolderId, PathBuf> {
-        self.folder_covers_batch_cancellable(ids, &|| false)
+        self.folder_covers_batch_cancellable_excluding(ids, &[], &|| false)
+    }
+
+    /// Resolves covers for many folders, never traversing `excluded_folders` or picking items in
+    /// `excluded_folders`.
+    pub fn folder_covers_batch_excluding(
+        &self,
+        ids: &[FolderId],
+        excluded_folders: &[FolderId],
+    ) -> HashMap<FolderId, PathBuf> {
+        self.folder_covers_batch_cancellable_excluding(ids, excluded_folders, &|| false)
     }
 
     /// Cancellable high-speed cover resolver:
@@ -6568,12 +6698,26 @@ impl LiveLibrary {
         ids: &[FolderId],
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> HashMap<FolderId, PathBuf> {
+        self.folder_covers_batch_cancellable_excluding(ids, &[], cancelled)
+    }
+
+    /// Cancellable cover resolver excluding locked folders and any items inside them.
+    pub fn folder_covers_batch_cancellable_excluding(
+        &self,
+        ids: &[FolderId],
+        excluded_folders: &[FolderId],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> HashMap<FolderId, PathBuf> {
         let mut seen = HashSet::new();
-        let wanted: Vec<FolderId> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        let wanted: Vec<FolderId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !excluded_folders.contains(id) && seen.insert(*id))
+            .collect();
         if wanted.is_empty() || cancelled() {
             return HashMap::new();
         }
-        let mut out = self.cached_folder_covers(&wanted);
+        let mut out = self.cached_folder_covers_excluding(&wanted, excluded_folders);
         let missing: Vec<FolderId> = wanted
             .into_iter()
             .filter(|fid| !out.contains_key(fid))
@@ -6581,7 +6725,7 @@ impl LiveLibrary {
         if missing.is_empty() || cancelled() {
             return out;
         }
-        out.extend(self.resolve_uncached_folder_covers(&missing, cancelled));
+        out.extend(self.resolve_uncached_folder_covers(&missing, excluded_folders, cancelled));
         out
     }
 
@@ -6603,7 +6747,7 @@ impl LiveLibrary {
                 cached.remove(fid);
             }
         }
-        let resolved = self.resolve_uncached_folder_covers(&wanted, &|| false);
+        let resolved = self.resolve_uncached_folder_covers(&wanted, &[], &|| false);
         let cleared: Vec<FolderId> = wanted
             .into_iter()
             .filter(|fid| !resolved.contains_key(fid))
@@ -6618,6 +6762,7 @@ impl LiveLibrary {
     fn resolve_uncached_folder_covers(
         &self,
         missing: &[FolderId],
+        excluded_folders: &[FolderId],
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> HashMap<FolderId, PathBuf> {
         let mut out = HashMap::new();
@@ -6629,7 +6774,12 @@ impl LiveLibrary {
         if let Some(folder_cands) = self.with_fresh_catalog(|cat| {
             missing
                 .iter()
-                .map(|&fid| (fid, cat.cover_candidate_ids(fid, 4)))
+                .map(|&fid| {
+                    (
+                        fid,
+                        cat.cover_candidate_ids_excluding(fid, 4, excluded_folders),
+                    )
+                })
                 .collect::<Vec<_>>()
         }) {
             let mut unique_ids: Vec<u32> = Vec::new();
@@ -6725,7 +6875,7 @@ impl LiveLibrary {
             let conn = self.hydrate_conns[slot]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            rows.push((fid, find_cover_rows(&conn, fid)));
+            rows.push((fid, find_cover_rows_excluding(&conn, fid, excluded_folders)));
         }
         let resolved_pairs: Vec<(FolderId, Option<(ItemId, PathBuf)>)> = rows
             .par_iter()
@@ -7086,17 +7236,50 @@ impl LiveLibrary {
     /// items sharing `(size_bytes, width, height, ext)` with `size_bytes > 0` (a "likely
     /// duplicate" heuristic for libraries whose hashes are not populated yet).
     pub fn find_duplicate_groups(&self, limit: usize) -> Vec<DuplicateGroup> {
+        self.find_duplicate_groups_excluding(limit, &[])
+    }
+
+    /// Finds up to `limit` groups of duplicate items outside `excluded_folders` on a dedicated
+    /// read-only WAL connection so scans never contend with `aux_conn`. Groups left with fewer
+    /// than two unlocked members are dropped.
+    pub fn find_duplicate_groups_excluding(
+        &self,
+        limit: usize,
+        excluded_folders: &[FolderId],
+    ) -> Vec<DuplicateGroup> {
         if limit == 0 {
             return Vec::new();
         }
+        let Ok(conn) = open_read_only(&self.db_path) else {
+            return Vec::new();
+        };
+        let locked_json = (!excluded_folders.is_empty()).then(|| {
+            let ids: Vec<u32> = excluded_folders.iter().map(|f| f.0).collect();
+            serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
+        });
         let mut groups: Vec<(DuplicateReason, Vec<DuplicateRow>)> = Vec::new();
         {
-            let db = self.aux();
-            let conn = db.conn();
-
             // 1. Exact content hash.
-            let hashes: Vec<Vec<u8>> = conn
-                .prepare(
+            let hashes: Vec<Vec<u8>> = if let Some(ref json) = locked_json {
+                conn.prepare(
+                    "SELECT blake3_hash FROM items INDEXED BY idx_items_active_blake3
+                     WHERE trashed_at_ms IS NULL AND blake3_hash IS NOT NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM item_folders lif
+                           WHERE lif.item_id = items.id
+                             AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))
+                       )
+                     GROUP BY blake3_hash HAVING COUNT(*) >= 2
+                     ORDER BY COUNT(*) DESC
+                     LIMIT ?1",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![limit as i64, json], |r| r.get::<_, Vec<u8>>(0))
+                        .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default()
+            } else {
+                conn.prepare(
                     "SELECT blake3_hash FROM items INDEXED BY idx_items_active_blake3
                      WHERE trashed_at_ms IS NULL AND blake3_hash IS NOT NULL
                      GROUP BY blake3_hash HAVING COUNT(*) >= 2
@@ -7107,9 +7290,18 @@ impl LiveLibrary {
                     stmt.query_map([limit as i64], |r| r.get::<_, Vec<u8>>(0))
                         .map(|rows| rows.flatten().collect())
                 })
-                .unwrap_or_default();
+                .unwrap_or_default()
+            };
             for hash in hashes {
-                let members = member_rows(conn, HASH_MEMBERS, &[&hash as &dyn rusqlite::ToSql]);
+                let members = if let Some(ref json) = locked_json {
+                    member_rows(
+                        &conn,
+                        HASH_MEMBERS_EXCLUDING,
+                        &[&hash as &dyn rusqlite::ToSql, json],
+                    )
+                } else {
+                    member_rows(&conn, HASH_MEMBERS, &[&hash as &dyn rusqlite::ToSql])
+                };
                 if members.len() >= 2 {
                     groups.push((DuplicateReason::ExactHash, members));
                 }
@@ -7118,8 +7310,29 @@ impl LiveLibrary {
             // 2. Same size + dimensions + extension.
             let remaining = limit.saturating_sub(groups.len());
             if remaining > 0 {
-                let keys: Vec<(i64, i64, i64, String)> = conn
-                    .prepare(
+                let keys: Vec<(i64, i64, i64, String)> = if let Some(ref json) = locked_json {
+                    conn.prepare(
+                        "SELECT size_bytes, width, height, LOWER(ext) FROM items INDEXED BY idx_items_active_dup
+                         WHERE trashed_at_ms IS NULL AND size_bytes > 0
+                           AND NOT EXISTS (
+                               SELECT 1 FROM item_folders lif
+                               WHERE lif.item_id = items.id
+                                 AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))
+                           )
+                         GROUP BY size_bytes, width, height, LOWER(ext)
+                         HAVING COUNT(*) >= 2
+                         ORDER BY COUNT(*) DESC, size_bytes DESC
+                         LIMIT ?1",
+                    )
+                    .and_then(|mut stmt| {
+                        stmt.query_map(params![(remaining + groups.len()) as i64, json], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })
+                        .map(|rows| rows.flatten().collect())
+                    })
+                    .unwrap_or_default()
+                } else {
+                    conn.prepare(
                         "SELECT size_bytes, width, height, LOWER(ext) FROM items INDEXED BY idx_items_active_dup
                          WHERE trashed_at_ms IS NULL AND size_bytes > 0
                          GROUP BY size_bytes, width, height, LOWER(ext)
@@ -7133,18 +7346,24 @@ impl LiveLibrary {
                         })
                         .map(|rows| rows.flatten().collect())
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                };
                 for (size, w, h, ext) in keys {
                     if groups.len() >= limit {
                         break;
                     }
-                    let members = member_rows(conn, SIZE_MEMBERS, &[&size, &w, &h, &ext]);
+                    let members = if let Some(ref json) = locked_json {
+                        member_rows(&conn, SIZE_MEMBERS_EXCLUDING, &[&size, &w, &h, &ext, json])
+                    } else {
+                        member_rows(&conn, SIZE_MEMBERS, &[&size, &w, &h, &ext])
+                    };
                     if members.len() >= 2 {
                         groups.push((DuplicateReason::SameSizeAndDimensions, members));
                     }
                 }
             }
         }
+        drop(conn);
 
         groups
             .into_iter()
@@ -7175,13 +7394,35 @@ impl LiveLibrary {
     /// pixels, then most bytes) comes first, so "keep first" keeps the best copy. Images without
     /// a hash yet are not considered (see [`Self::count_unhashed_images`]).
     pub fn find_similar_groups(&self, max_distance: u32, limit: usize) -> Vec<DuplicateGroup> {
+        self.find_similar_groups_excluding(max_distance, limit, &[])
+    }
+
+    /// Same as [`Self::find_similar_groups`], excluding items in `excluded_folders` and running
+    /// on a dedicated read-only WAL connection so scans never block `aux_conn`.
+    pub fn find_similar_groups_excluding(
+        &self,
+        max_distance: u32,
+        limit: usize,
+        excluded_folders: &[FolderId],
+    ) -> Vec<DuplicateGroup> {
         use phoenix_media::hash::{MihIndex, cluster_near_duplicates};
         if limit == 0 {
             return Vec::new();
         }
+        let Ok(conn) = open_read_only(&self.db_path) else {
+            return Vec::new();
+        };
+        let mut locked_key = excluded_folders.to_vec();
+        locked_key.sort_unstable_by_key(|f| f.0);
+        locked_key.dedup();
+        let locked_json = (!locked_key.is_empty()).then(|| {
+            let ids: Vec<u32> = locked_key.iter().map(|f| f.0).collect();
+            serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
+        });
         let cache_key = (
             self.current_data_version(),
             self.bookkeeping_commits.load(Ordering::Acquire),
+            locked_key,
         );
         let index = {
             let guard = self
@@ -7197,23 +7438,36 @@ impl LiveLibrary {
             Some(idx) => idx,
             None => {
                 let mut built = MihIndex::default();
-                {
-                    let db = self.aux();
-                    let rows = db
-                        .conn()
-                        .prepare(
-                            "SELECT id, phash FROM items
-                             WHERE trashed_at_ms IS NULL AND phash IS NOT NULL
-                               AND kind IN ('image', 'animated_image')",
-                        )
-                        .and_then(|mut stmt| {
-                            stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?)))
-                                .map(|rows| rows.flatten().collect::<Vec<_>>())
-                        })
-                        .unwrap_or_default();
-                    for (id, hash) in rows {
-                        built.insert(ItemId(id), hash as u64);
-                    }
+                let rows: Vec<(u32, i64)> = if let Some(ref json) = locked_json {
+                    conn.prepare(
+                        "SELECT id, phash FROM items
+                         WHERE trashed_at_ms IS NULL AND phash IS NOT NULL
+                           AND kind IN ('image', 'animated_image')
+                           AND NOT EXISTS (
+                               SELECT 1 FROM item_folders lif
+                               WHERE lif.item_id = items.id
+                                 AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))
+                           )",
+                    )
+                    .and_then(|mut stmt| {
+                        stmt.query_map([json], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?)))
+                            .map(|rows| rows.flatten().collect::<Vec<_>>())
+                    })
+                    .unwrap_or_default()
+                } else {
+                    conn.prepare(
+                        "SELECT id, phash FROM items
+                         WHERE trashed_at_ms IS NULL AND phash IS NOT NULL
+                           AND kind IN ('image', 'animated_image')",
+                    )
+                    .and_then(|mut stmt| {
+                        stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?)))
+                            .map(|rows| rows.flatten().collect::<Vec<_>>())
+                    })
+                    .unwrap_or_default()
+                };
+                for (id, hash) in rows {
+                    built.insert(ItemId(id), hash as u64);
                 }
                 let arc = Arc::new(built);
                 *self
@@ -7248,18 +7502,37 @@ impl LiveLibrary {
 
         let mut by_id: HashMap<u32, DuplicateRow> = HashMap::with_capacity(all_ids.len());
         {
-            let db = self.aux();
-            let conn = db.conn();
             for chunk in all_ids.chunks(500) {
                 let marks = vec!["?"; chunk.len()].join(",");
-                let sql = format!(
-                    "SELECT id, eagle_id, name, ext, size_bytes, width, height, created_at_ms
-                     FROM items WHERE trashed_at_ms IS NULL AND id IN ({marks})"
-                );
+                let sql = if locked_json.is_some() {
+                    format!(
+                        "SELECT id, eagle_id, name, ext, size_bytes, width, height, created_at_ms
+                         FROM items
+                         WHERE trashed_at_ms IS NULL AND id IN ({marks})
+                           AND NOT EXISTS (
+                               SELECT 1 FROM item_folders lif
+                               WHERE lif.item_id = items.id
+                                 AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+                           )"
+                    )
+                } else {
+                    format!(
+                        "SELECT id, eagle_id, name, ext, size_bytes, width, height, created_at_ms
+                         FROM items WHERE trashed_at_ms IS NULL AND id IN ({marks})"
+                    )
+                };
                 let Ok(mut stmt) = conn.prepare(&sql) else {
                     continue;
                 };
-                let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                let mut sql_params: Vec<&dyn rusqlite::ToSql> =
+                    Vec::with_capacity(chunk.len() + usize::from(locked_json.is_some()));
+                for id in chunk {
+                    sql_params.push(id);
+                }
+                if let Some(ref json) = locked_json {
+                    sql_params.push(json);
+                }
+                let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(sql_params), |r| {
                     Ok((
                         r.get::<_, u32>(0)?,
                         r.get(1)?,
@@ -7278,6 +7551,7 @@ impl LiveLibrary {
                 }
             }
         }
+        drop(conn);
 
         let mut groups = Vec::with_capacity(clusters.len());
         for cluster in clusters {
@@ -7339,16 +7613,51 @@ impl LiveLibrary {
     /// File extensions present in the (non-trashed) library with item counts, most common first,
     /// for the filter bar's Types picker.
     pub fn list_extensions(&self) -> Vec<(String, u32)> {
+        self.list_extensions_excluding(&[])
+    }
+
+    /// File extensions present among active items outside `excluded_folders`.
+    pub fn list_extensions_excluding(&self, excluded_folders: &[FolderId]) -> Vec<(String, u32)> {
+        if let Some(exts) =
+            self.with_fresh_catalog(|cat| cat.list_extensions_excluding(excluded_folders))
+        {
+            return exts;
+        }
         let db = self.aux();
+        if excluded_folders.is_empty() {
+            return db
+                .conn()
+                .prepare(
+                    "SELECT LOWER(ext), COUNT(*) AS c FROM items
+                     WHERE trashed_at_ms IS NULL AND ext != ''
+                     GROUP BY LOWER(ext) ORDER BY c DESC, LOWER(ext) ASC",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))
+                        .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
+        }
+        let locked_ids: Vec<u32> = excluded_folders.iter().map(|f| f.0).collect();
+        let Ok(locked_json) = serde_json::to_string(&locked_ids) else {
+            return Vec::new();
+        };
         db.conn()
             .prepare(
                 "SELECT LOWER(ext), COUNT(*) AS c FROM items
                  WHERE trashed_at_ms IS NULL AND ext != ''
+                   AND NOT EXISTS (
+                       SELECT 1 FROM item_folders lif
+                       WHERE lif.item_id = items.id
+                         AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))
+                   )
                  GROUP BY LOWER(ext) ORDER BY c DESC, LOWER(ext) ASC",
             )
             .and_then(|mut stmt| {
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))
-                    .map(|rows| rows.flatten().collect())
+                stmt.query_map([locked_json], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+                })
+                .map(|rows| rows.flatten().collect())
             })
             .unwrap_or_default()
     }
@@ -8093,25 +8402,74 @@ fn read_subfolder_ids(
 type CoverCandidateRow = (u32, String, String, String);
 
 fn find_cover_rows(conn: &rusqlite::Connection, folder_id: FolderId) -> Vec<CoverCandidateRow> {
+    find_cover_rows_excluding(conn, folder_id, &[])
+}
+
+fn find_cover_rows_excluding(
+    conn: &rusqlite::Connection,
+    folder_id: FolderId,
+    excluded_folders: &[FolderId],
+) -> Vec<CoverCandidateRow> {
     const MAX_VISITED: usize = 64;
     const MAX_CANDIDATES: usize = 8;
+    if excluded_folders.contains(&folder_id) {
+        return Vec::new();
+    }
+    let locked_json = (!excluded_folders.is_empty()).then(|| {
+        let ids: Vec<u32> = excluded_folders.iter().map(|f| f.0).collect();
+        serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
+    });
     let mut queue = std::collections::VecDeque::from([folder_id]);
     let mut visited: HashSet<FolderId> = HashSet::new();
     let mut rows: Vec<CoverCandidateRow> = Vec::new();
     while let Some(fid) = queue.pop_front() {
-        if !visited.insert(fid) || visited.len() > MAX_VISITED {
+        if excluded_folders.contains(&fid) || !visited.insert(fid) || visited.len() > MAX_VISITED {
             continue;
         }
-        if let Ok(row) = conn.query_row(
-            "SELECT i.id, i.eagle_id, i.name, i.ext FROM folders f
-             JOIN items i ON i.id = f.cover_item_id
-             WHERE f.id = ?1 AND i.trashed_at_ms IS NULL",
-            [fid.0],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        ) {
+        let pinned_row = if let Some(ref json) = locked_json {
+            conn.query_row(
+                "SELECT i.id, i.eagle_id, i.name, i.ext FROM folders f
+                 JOIN items i ON i.id = f.cover_item_id
+                 WHERE f.id = ?1 AND i.trashed_at_ms IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM item_folders lif
+                       WHERE lif.item_id = i.id
+                         AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))
+                   )",
+                params![fid.0, json],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok()
+        } else {
+            conn.query_row(
+                "SELECT i.id, i.eagle_id, i.name, i.ext FROM folders f
+                 JOIN items i ON i.id = f.cover_item_id
+                 WHERE f.id = ?1 AND i.trashed_at_ms IS NULL",
+                [fid.0],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok()
+        };
+        if let Some(row) = pinned_row {
             rows.push(row);
         }
-        if let Ok(mut stmt) = conn.prepare(
+        if let Some(ref json) = locked_json {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT i.id, i.eagle_id, i.name, i.ext
+                 FROM item_folders ifo JOIN items i ON i.id = ifo.item_id
+                 WHERE ifo.folder_id = ?1 AND i.trashed_at_ms IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM item_folders lif
+                       WHERE lif.item_id = i.id
+                         AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))
+                   )
+                 ORDER BY i.id ASC LIMIT 3",
+            ) && let Ok(found) = stmt.query_map(params![fid.0, json], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            }) {
+                rows.extend(found.flatten());
+            }
+        } else if let Ok(mut stmt) = conn.prepare(
             "SELECT i.id, i.eagle_id, i.name, i.ext
              FROM item_folders ifo JOIN items i ON i.id = ifo.item_id
              WHERE ifo.folder_id = ?1 AND i.trashed_at_ms IS NULL
@@ -8124,7 +8482,11 @@ fn find_cover_rows(conn: &rusqlite::Connection, folder_id: FolderId) -> Vec<Cove
         if rows.len() >= MAX_CANDIDATES {
             break;
         }
-        queue.extend(direct_subfolder_ids(conn, Some(fid)));
+        for child in direct_subfolder_ids(conn, Some(fid)) {
+            if !excluded_folders.contains(&child) {
+                queue.push_back(child);
+            }
+        }
     }
     rows.truncate(MAX_CANDIDATES);
     rows
@@ -8135,6 +8497,13 @@ fn find_cover_rows(conn: &rusqlite::Connection, folder_id: FolderId) -> Vec<Cove
 // Keep case folding for older libraries containing mixed-case extensions.
 const HASH_MEMBERS: &str = "INDEXED BY idx_items_active_blake3
     WHERE trashed_at_ms IS NULL AND blake3_hash IS NOT NULL AND blake3_hash = ?1";
+const HASH_MEMBERS_EXCLUDING: &str = "INDEXED BY idx_items_active_blake3
+    WHERE trashed_at_ms IS NULL AND blake3_hash IS NOT NULL AND blake3_hash = ?1
+      AND NOT EXISTS (
+          SELECT 1 FROM item_folders lif
+          WHERE lif.item_id = items.id
+            AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))
+      )";
 const SIZE_MEMBERS: &str = "INDEXED BY idx_items_active_dup
     WHERE trashed_at_ms IS NULL AND size_bytes > 0 AND size_bytes = ?1
       AND width = ?2 AND height = ?3 AND LOWER(ext) = ?4
@@ -8142,6 +8511,24 @@ const SIZE_MEMBERS: &str = "INDEXED BY idx_items_active_dup
           SELECT 1 FROM items AS other INDEXED BY idx_items_active_blake3
           WHERE other.trashed_at_ms IS NULL AND other.blake3_hash IS NOT NULL
             AND other.blake3_hash = items.blake3_hash AND other.id != items.id
+      ))";
+const SIZE_MEMBERS_EXCLUDING: &str = "INDEXED BY idx_items_active_dup
+    WHERE trashed_at_ms IS NULL AND size_bytes > 0 AND size_bytes = ?1
+      AND width = ?2 AND height = ?3 AND LOWER(ext) = ?4
+      AND NOT EXISTS (
+          SELECT 1 FROM item_folders lif
+          WHERE lif.item_id = items.id
+            AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?5))
+      )
+      AND (items.blake3_hash IS NULL OR NOT EXISTS (
+          SELECT 1 FROM items AS other INDEXED BY idx_items_active_blake3
+          WHERE other.trashed_at_ms IS NULL AND other.blake3_hash IS NOT NULL
+            AND other.blake3_hash = items.blake3_hash AND other.id != items.id
+            AND NOT EXISTS (
+                SELECT 1 FROM item_folders olif
+                WHERE olif.item_id = other.id
+                  AND olif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?5))
+            )
       ))";
 
 fn member_sql(predicate: &str) -> String {
@@ -9189,14 +9576,14 @@ pub(crate) mod tests {
     fn a_random_image_is_a_live_photo_from_the_catalog_alone() {
         let (lib, dir) = seeded_library("random-image");
         assert!(
-            lib.random_live_image(1).is_none(),
+            lib.random_live_image(1, &[]).is_none(),
             "cold catalog: no SQL fallback"
         );
         install_catalog(&lib);
         let mut seen = std::collections::HashSet::new();
         for seed in 0..400u64 {
             let id = lib
-                .random_live_image(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                .random_live_image(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), &[])
                 .expect("a photo")
                 .0;
             seen.insert(id);
@@ -9212,14 +9599,14 @@ pub(crate) mod tests {
         install_catalog(&lib);
         for seed in 0..200u64 {
             let id = lib
-                .random_live_image(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                .random_live_image(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), &[])
                 .expect("a photo")
                 .0;
             assert!([4, 7].contains(&id), "{id}");
         }
         lib.exec_sql_for_test("UPDATE items SET trashed_at_ms = 5 WHERE id IN (4, 7)");
         install_catalog(&lib);
-        assert!(lib.random_live_image(9).is_none());
+        assert!(lib.random_live_image(9, &[]).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -12791,6 +13178,111 @@ pub(crate) mod tests {
         assert_eq!(cold_locked.get(&TagId(2)), Some(&2)); // items 2, 3
         assert_eq!(cold_locked.get(&TagId(3)), Some(&1)); // item 2
         assert_eq!(cold_locked.get(&TagId(4)), Some(&1)); // item 3
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn vault_privacy_filters_duplicates_similar_covers_counts_and_random_image() {
+        let dir = std::env::temp_dir().join(format!(
+            "phoenix-vault-privacy-lib-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).expect("open");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO folders (id, name, parent_id, modified_at_ms, eagle_extra_json)
+                     VALUES (1, 'Public', NULL, 1, NULL),
+                            (2, 'Vault', 1, 1, '{\"password\":\"pw\"}'),
+                            (3, 'OnlyVaultParent', NULL, 1, NULL),
+                            (4, 'VaultChild', 3, 1, '{\"password\":\"pw\"}');
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, width, height, blake3_hash, phash, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES (1, 'E1', 'pub1', 'jpg', 'image', 100, 10, 10, X'AAAA', 12345, 1, 1, NULL),
+                            (2, 'E2', 'vault_dup', 'jpg', 'image', 100, 10, 10, X'AAAA', 12345, 2, 2, NULL),
+                            (3, 'E3', 'pub_a', 'png', 'image', 200, 20, 20, X'BBBB', 99999, 3, 3, NULL),
+                            (4, 'E4', 'pub_b', 'png', 'image', 200, 20, 20, X'BBBB', 99999, 4, 4, NULL),
+                            (5, 'E5', 'vault_unhashed', 'webp', 'image', 300, 30, 30, NULL, NULL, 5, 5, NULL);
+                     INSERT INTO item_folders (item_id, folder_id)
+                     VALUES (1, 1), (2, 2), (3, 1), (4, 1), (5, 4);
+                     INSERT INTO item_palettes (item_id, rank, r, g, b, ratio, oklab_bin)
+                     VALUES (1, 0, 220, 40, 40, 1.0, 12),
+                            (2, 0, 220, 40, 40, 1.0, 12);",
+                )
+                .unwrap();
+        }
+        let lib = LiveLibrary::open(&db_path).expect("live");
+        let locked = [FolderId(2), FolderId(4)];
+
+        // 1. Exact duplicate scan drops pub1+vault_dup (< 2 unlocked), keeps pub_a+pub_b.
+        let exact = lib.find_duplicate_groups_excluding(50, &locked);
+        assert_eq!(exact.len(), 1);
+        let ids: Vec<u32> = exact[0].members.iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, vec![3, 4]);
+
+        // 2. Near-duplicate scan drops pub1+vault_dup, keeps pub_a+pub_b.
+        let similar = lib.find_similar_groups_excluding(4, 50, &locked);
+        assert_eq!(similar.len(), 1);
+        let sim_ids: Vec<u32> = similar[0].members.iter().map(|m| m.id.0).collect();
+        assert_eq!(sim_ids, vec![3, 4]);
+        assert_eq!(
+            lib.count_unhashed_images_excluding(&locked),
+            0,
+            "vault unhashed image excluded"
+        );
+        assert_eq!(lib.count_unhashed_images_excluding(&[]), 1);
+
+        // 3. Item detail refuses locked items and excludes locked similar matches (cold & warm).
+        assert!(
+            lib.get_item_detail_excluding(ItemId(2), &locked)
+                .unwrap()
+                .is_none()
+        );
+        let (_, cold_extra) = lib
+            .get_item_detail_excluding(ItemId(1), &locked)
+            .unwrap()
+            .expect("public item");
+        assert!(cold_extra.similar_items.is_empty());
+        assert_eq!(cold_extra.similar_more_count, 0);
+
+        install_catalog(&lib);
+        let (_, warm_extra) = lib
+            .get_item_detail_excluding(ItemId(1), &locked)
+            .unwrap()
+            .expect("public item");
+        assert!(warm_extra.similar_items.is_empty());
+        assert_eq!(warm_extra.similar_more_count, 0);
+
+        // 4. Counts & extensions exclude locked items.
+        let counts = lib.library_counts_excluding(&locked);
+        assert_eq!(counts.total_items, 3);
+        let exts = lib.list_extensions_excluding(&locked);
+        assert!(!exts.iter().any(|(ext, _)| ext == "webp"));
+
+        // 5. Random image never picks locked items (2 or 5).
+        for seed in 0..100u64 {
+            let picked = lib.random_live_image(seed, &locked).expect("public image");
+            assert!(
+                [ItemId(1), ItemId(3), ItemId(4)].contains(&picked),
+                "picked locked item {picked:?}"
+            );
+        }
+
+        // 6. Parent folder cover never borrows from locked child folder.
+        let parent_cands = lib
+            .with_fresh_catalog(|cat| cat.cover_candidate_ids_excluding(FolderId(3), 4, &locked))
+            .unwrap();
+        assert!(parent_cands.is_empty());
+
+        // 7. Read-only mode skips palette & phash backfill writes.
+        lib.set_read_only_mode(true);
+        assert_eq!(lib.backfill_palette_keys(100).unwrap(), 0);
+        assert!(lib.backfill_phash_step(0, 100).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(dir);
     }

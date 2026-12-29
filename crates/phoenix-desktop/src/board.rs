@@ -274,6 +274,10 @@ pub struct BoardUiState {
     drag: Option<BoardDrag>,
     /// Monotonic timestamp when a board was last dirtied (flushed after [`AUTOSAVE_DEBOUNCE_S`]).
     dirty_since_s: Option<f64>,
+    /// Consecutive autosave failures since the last successful save (drives exponential backoff).
+    autosave_retry_count: u32,
+    /// Earliest monotonic timestamp (`mono_s()`) at which a failed autosave may retry.
+    autosave_retry_after_s: Option<f64>,
     /// Board IDs edited locally since the last flush (merged per-board on disk).
     dirty_board_ids: HashSet<String>,
     /// Monotonic counter incremented on every local moodboard edit (`mark_boards_dirty`).
@@ -1557,7 +1561,7 @@ impl DesktopState {
                         PhoenixError::InvalidInput("moodboard changed elsewhere".into())
                     })?;
                 current.items = items.to_vec();
-                current.updated_at_ms = now;
+                current.updated_at_ms = now.max(current.updated_at_ms.saturating_add(1));
                 if self.board.dirty_board_ids.contains(board_id) {
                     current.viewport_x = board.viewport_x;
                     current.viewport_y = board.viewport_y;
@@ -1619,6 +1623,7 @@ impl DesktopState {
             self.board.dirty_board_ids.insert(id.clone());
             self.board.dirty_board_epochs.insert(id, epoch);
             self.board.dirty_since_s = Some(crate::tap_debounce::mono_s());
+            self.board.autosave_retry_after_s = None;
         }
     }
 
@@ -1633,8 +1638,13 @@ impl DesktopState {
             return None;
         }
         let since = self.board.dirty_since_s?;
-        let elapsed = (crate::tap_debounce::mono_s() - since).max(0.0);
-        let remaining = (AUTOSAVE_DEBOUNCE_S - elapsed).max(0.01);
+        let now = crate::tap_debounce::mono_s();
+        let debounce_rem = (AUTOSAVE_DEBOUNCE_S - (now - since).max(0.0)).max(0.0);
+        let retry_rem = self
+            .board
+            .autosave_retry_after_s
+            .map_or(0.0, |after| (after - now).max(0.0));
+        let remaining = debounce_rem.max(retry_rem).max(0.01);
         Some(std::time::Duration::from_secs_f64(remaining))
     }
 
@@ -1701,7 +1711,9 @@ impl DesktopState {
                 current.viewport_x = snap.viewport_x;
                 current.viewport_y = snap.viewport_y;
                 current.viewport_zoom = snap.viewport_zoom;
-                current.updated_at_ms = snap.updated_at_ms.max(current.updated_at_ms);
+                current.updated_at_ms = snap
+                    .updated_at_ms
+                    .max(current.updated_at_ms.saturating_add(1));
             }
             Ok(boards.clone())
         })
@@ -1852,6 +1864,8 @@ impl DesktopState {
                 delta_queried_refs,
                 delta_hydrated,
             }) => {
+                self.board.autosave_retry_count = 0;
+                self.board.autosave_retry_after_s = None;
                 #[cfg(test)]
                 if !delta_queried_refs.is_empty() {
                     self.board.meta_query_count += 1;
@@ -1867,9 +1881,27 @@ impl DesktopState {
             }
             Err(err) => {
                 self.status_toast = Some(format!("Could not save moodboards: {err}"));
+                self.arm_board_autosave_retry();
             }
         }
         true
+    }
+
+    fn arm_board_autosave_retry(&mut self) {
+        if self.board.dirty_board_ids.is_empty()
+            || self.prefs.read_only_mode
+            || self.board.load_failed
+        {
+            return;
+        }
+        const AUTOSAVE_RETRY_BASE_S: f64 = 2.0;
+        const AUTOSAVE_RETRY_MAX_S: f64 = 60.0;
+        self.board.autosave_retry_count = self.board.autosave_retry_count.saturating_add(1);
+        let exp = (self.board.autosave_retry_count - 1).min(5);
+        let delay = (AUTOSAVE_RETRY_BASE_S * f64::from(1u32 << exp)).min(AUTOSAVE_RETRY_MAX_S);
+        let now = crate::tap_debounce::mono_s();
+        self.board.dirty_since_s = Some(now);
+        self.board.autosave_retry_after_s = Some(now + delay);
     }
 
     /// Flushes ONLY locally dirtied moodboards via cross-process locked per-board upsert so
@@ -1912,6 +1944,8 @@ impl DesktopState {
         // layout. Apply the whole pending set atomically, preserving concurrent renames.
         match Self::run_boards_save_snapshots(&dir, &snapshots) {
             Ok(merged) => {
+                self.board.autosave_retry_count = 0;
+                self.board.autosave_retry_after_s = None;
                 let meta_gen = self.board.meta_generation;
                 let active_id = self.board.active_board_id.clone();
                 self.reconcile_saved_boards(
@@ -1925,6 +1959,7 @@ impl DesktopState {
             }
             Err(err) => {
                 self.status_toast = Some(format!("Could not save moodboards: {err}"));
+                self.arm_board_autosave_retry();
                 return false;
             }
         }
@@ -1941,10 +1976,17 @@ impl DesktopState {
         let Some(since) = self.board.dirty_since_s else {
             return false;
         };
-        if crate::tap_debounce::mono_s() - since < AUTOSAVE_DEBOUNCE_S {
+        let now = crate::tap_debounce::mono_s();
+        if let Some(retry_after) = self.board.autosave_retry_after_s
+            && now < retry_after
+        {
+            return false;
+        }
+        if now - since < AUTOSAVE_DEBOUNCE_S {
             return false;
         }
         self.board.dirty_since_s = None;
+        self.board.autosave_retry_after_s = None;
         if self.prefs.read_only_mode || self.board.load_failed {
             return false;
         }
@@ -2292,7 +2334,9 @@ impl DesktopState {
                         PhoenixError::InvalidInput("moodboard changed elsewhere".into())
                     })?;
                 current.items = updated_board.items;
-                current.updated_at_ms = updated_board.updated_at_ms;
+                current.updated_at_ms = updated_board
+                    .updated_at_ms
+                    .max(current.updated_at_ms.saturating_add(1));
                 Ok(boards.clone())
             }) {
                 Ok(merged) => self.board.boards = merged,
@@ -2358,7 +2402,8 @@ impl DesktopState {
                         && boards[i].name == expected.name =>
                 {
                     boards[i].name = name.into();
-                    boards[i].updated_at_ms = now_epoch_ms();
+                    boards[i].updated_at_ms =
+                        now_epoch_ms().max(boards[i].updated_at_ms.saturating_add(1));
                 }
                 (Some(i), BoardEdit::Delete) if boards[i] == *expected => {
                     boards.remove(i);
@@ -9560,6 +9605,97 @@ mod tests {
         assert!(
             saved.items[0].grayscale,
             "second edit must be persisted without being lost to a stale base"
+        );
+    }
+
+    #[test]
+    fn failed_board_save_arms_backoff_retry_and_read_only_toggle_flushes_dirty_boards() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = DesktopState::default();
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+        let board_id = state
+            .create_board(Some("Retry Board".into()), &[ItemId(1)])
+            .expect("board");
+        let item_id = state.active_board().unwrap().items[0].id.clone();
+        state.board.select_single(item_id);
+
+        // Make a dirty edit and toggle Read-Only Mode: dirty board must flush BEFORE read-only locks writes.
+        assert!(state.toggle_selected_board_item_flip_h());
+        assert!(!state.board.dirty_board_ids.is_empty());
+        state.toggle_read_only_mode();
+        assert!(state.prefs.read_only_mode);
+        assert!(state.board.dirty_board_ids.is_empty());
+        let disk = load_boards(dir.path()).expect("load boards");
+        assert!(
+            disk.iter()
+                .find(|b| b.id == board_id)
+                .expect("saved board")
+                .items[0]
+                .flip_h
+        );
+
+        // Re-enable writes, simulate a failed save target (file where dir expected) to verify retry backoff.
+        state.toggle_read_only_mode();
+        assert!(!state.prefs.read_only_mode);
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        state.board.data_dir_override = Some(blocker);
+        assert!(state.toggle_selected_board_item_grayscale());
+        assert!(!state.flush_dirty_boards_save());
+        assert_eq!(state.board.autosave_retry_count, 1);
+        assert!(state.board.dirty_since_s.is_some());
+        assert!(state.board.autosave_retry_after_s.is_some());
+        assert!(
+            !state.poll_board_autosave(),
+            "backoff window must delay immediate retry"
+        );
+    }
+
+    #[test]
+    fn board_save_snapshots_always_advance_updated_at_ms_past_disk_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = DesktopState::default();
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+        let board_id = state
+            .create_board(Some("Monotonic Stamp".into()), &[ItemId(1)])
+            .expect("board");
+
+        // Simulate a mobile save with a newer clock/timestamp on disk while desktop holds an older stamp.
+        let future_stamp = now_epoch_ms() + 60_000;
+        mutate_boards(dir.path(), |boards| {
+            let b = boards.iter_mut().find(|b| b.id == board_id).unwrap();
+            b.name = "Renamed on Mobile".into();
+            b.updated_at_ms = future_stamp;
+            Ok(())
+        })
+        .unwrap();
+
+        let board = state
+            .board
+            .boards
+            .iter()
+            .find(|b| b.id == board_id)
+            .unwrap()
+            .clone();
+        let snap = BoardSaveSnapshot {
+            id: board.id.clone(),
+            created_at_ms: board.created_at_ms,
+            epoch: 1,
+            items: board.items.clone(),
+            pending_item_base: None,
+            viewport_x: 42.0,
+            viewport_y: 24.0,
+            viewport_zoom: 1.5,
+            updated_at_ms: future_stamp - 5_000,
+        };
+        let merged = DesktopState::run_boards_save_snapshots(dir.path(), &[snap]).unwrap();
+        let saved = merged.iter().find(|b| b.id == board_id).unwrap();
+        assert_eq!(saved.name, "Renamed on Mobile");
+        assert_eq!(saved.viewport_x, 42.0);
+        assert_eq!(
+            saved.updated_at_ms,
+            future_stamp + 1,
+            "merged save must strictly advance updated_at_ms past disk timestamp"
         );
     }
 }

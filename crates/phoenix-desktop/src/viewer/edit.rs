@@ -831,8 +831,34 @@ impl DesktopState {
         let Some((item, path, edit)) = self.render_source() else {
             return;
         };
+        if self.reject_if_item_locked(item.id, "save a new item") {
+            return;
+        }
+        let source_id = item.id;
+        let fallback_folders = item.folders.clone();
+        let locked_folders: std::collections::HashSet<phoenix_core::FolderId> =
+            self.locked_folder_ids_set().into_iter().collect();
+        let protected_folders = self.all_protected_folder_ids();
         let (name, ext) = (item.name.clone(), item.ext.clone());
-        self.run_busy_task("Saving edited copy…", move |lib, folder| {
+        self.run_busy_task("Saving edited copy…", move |lib, _import_folder| {
+            let source_folders = lib.item_folder_ids(source_id).unwrap_or(fallback_folders);
+            if source_folders
+                .iter()
+                .any(|fid| locked_folders.contains(fid))
+            {
+                return TaskDone::Aborted {
+                    message: "Unlock the password-protected folder before saving an edited copy"
+                        .to_string(),
+                };
+            }
+            // Inherit the source item's folders (never `import_target_folder`, which is `None`
+            // outside folder views) and prefer a protected folder as the primary target so an
+            // edited copy of a vault photo never lands outside the vault even briefly.
+            let primary_folder = source_folders
+                .iter()
+                .copied()
+                .find(|fid| protected_folders.contains(fid))
+                .or_else(|| source_folders.first().copied());
             let temp = match edit_render::render_temp_for_import(&path, &edit, &name, &ext) {
                 Ok(temp) => temp,
                 Err(e) => {
@@ -841,12 +867,22 @@ impl DesktopState {
                     };
                 }
             };
-            let report = lib.import_files(std::slice::from_ref(&temp), folder, |_, _| {});
+            let report = lib.import_files(std::slice::from_ref(&temp), primary_folder, |_, _| {});
             let _ = std::fs::remove_file(&temp);
             if let Some(dir) = temp.parent() {
                 let _ = std::fs::remove_dir(dir);
             }
-            TaskDone::Import { report, folder }
+            if !report.imported.is_empty() {
+                for &fid in &source_folders {
+                    if Some(fid) != primary_folder {
+                        let _ = lib.add_items_to_folder(&report.imported, fid);
+                    }
+                }
+            }
+            TaskDone::Import {
+                report,
+                folder: primary_folder,
+            }
         });
     }
 
@@ -1771,9 +1807,19 @@ impl Drop for GrayscalePipeline {
     }
 }
 
-fn grayscale_pipeline() -> &'static GrayscalePipeline {
-    static PIPELINE: OnceLock<GrayscalePipeline> = OnceLock::new();
-    PIPELINE.get_or_init(GrayscalePipeline::default)
+fn with_grayscale_pipeline<R>(f: impl FnOnce(&GrayscalePipeline) -> R) -> R {
+    #[cfg(test)]
+    {
+        thread_local! {
+            static TEST_PIPELINE: GrayscalePipeline = GrayscalePipeline::default();
+        }
+        TEST_PIPELINE.with(f)
+    }
+    #[cfg(not(test))]
+    {
+        static PIPELINE: OnceLock<GrayscalePipeline> = OnceLock::new();
+        f(PIPELINE.get_or_init(GrayscalePipeline::default))
+    }
 }
 
 thread_local! {
@@ -1783,29 +1829,29 @@ thread_local! {
 /// Updates the active slide generation for off-thread grayscale conversion so navigating
 /// slides promptly cancels any in-flight conversion for the previous item.
 pub(crate) fn note_grayscale_active_items(primary: Option<ItemId>, compare: Option<ItemId>) {
-    grayscale_pipeline().note_active_items(primary, compare);
+    with_grayscale_pipeline(|p| p.note_active_items(primary, compare));
 }
 
 /// Drops all cached grayscale pixel buffers and cancels any in-flight background conversions
 /// (called when grayscale view is turned off, all viewers close, lock engages, or libraries switch).
 pub fn clear_grayscale_cache() {
-    grayscale_pipeline().clear();
+    with_grayscale_pipeline(GrayscalePipeline::clear);
 }
 
 /// Lock-free fast-path clear for periodic poll checks when no viewer is open.
 pub(crate) fn clear_grayscale_cache_if_active() {
-    grayscale_pipeline().clear_if_active();
+    with_grayscale_pipeline(GrayscalePipeline::clear_if_active);
 }
 
 /// Returns `true` when at least one background grayscale conversion completed since
 /// `last_seen`, prompting Rune's poll hook to trigger a view rebuild.
 pub fn poll_grayscale_epoch(last_seen: &mut u64) -> bool {
-    grayscale_pipeline().poll_completion_epoch(last_seen)
+    with_grayscale_pipeline(|p| p.poll_completion_epoch(last_seen))
 }
 
 #[cfg(test)]
 pub(crate) fn grayscale_cache_stats() -> (usize, usize) {
-    grayscale_pipeline().stats()
+    with_grayscale_pipeline(GrayscalePipeline::stats)
 }
 
 #[cfg(test)]
@@ -1816,14 +1862,16 @@ pub(crate) fn global_grayscale_test_lock() -> &'static Mutex<()> {
 
 #[cfg(test)]
 pub(crate) fn enqueue_grayscale_async_for_test(pixels: &Pixels) {
-    let _ = grayscale_pipeline().request_async(pixels, None, true);
+    with_grayscale_pipeline(|p| {
+        let _ = p.request_async(pixels, None, true);
+    });
 }
 
 /// Converts an RGBA8 `Pixels` buffer to Rec.709 luminance grayscale, preserving alpha,
 /// respecting the scalable byte-bounded LRU cache policy (>16 MP stills are proportionally
 /// downscaled so they always fit cleanly in cache).
 pub fn to_grayscale_pixels(pixels: &Pixels) -> Pixels {
-    grayscale_pipeline().get_or_convert_sync(pixels)
+    with_grayscale_pipeline(|p| p.get_or_convert_sync(pixels))
 }
 
 /// Applies viewer-only display filters (non-destructive Rec.709 grayscale) to `pixels`
@@ -1840,7 +1888,7 @@ pub(super) fn display_pixels_with_status(state: &DesktopState, pixels: &Pixels) 
     note_grayscale_active_items(state.selected_item, state.viewer_compare_item);
     if let Some(wake) = state.waker.clone() {
         let cb: GrayscaleWaker = Arc::new(move || wake());
-        match grayscale_pipeline().request_async(pixels, Some(cb), true) {
+        match with_grayscale_pipeline(|p| p.request_async(pixels, Some(cb), true)) {
             GrayscaleOutcome::Ready(gray) => (gray, false),
             GrayscaleOutcome::Pending => (pixels.clone(), true),
         }
@@ -1865,7 +1913,9 @@ pub(super) fn prefetch_grayscale_frame(state: &DesktopState, pixels: &Pixels) {
     };
     note_grayscale_active_items(state.selected_item, state.viewer_compare_item);
     let cb: GrayscaleWaker = Arc::new(move || wake());
-    let _ = grayscale_pipeline().request_async(pixels, Some(cb), false);
+    with_grayscale_pipeline(|p| {
+        let _ = p.request_async(pixels, Some(cb), false);
+    });
 }
 
 /// A one-texel-per-square checkerboard of `cols × rows`, scaled up without smoothing so the
@@ -4063,7 +4113,7 @@ mod tests {
             cv.notify_all();
         });
         assert!(matches!(
-            grayscale_pipeline().request_async(&src, Some(waker), true),
+            with_grayscale_pipeline(|p| p.request_async(&src, Some(waker), true)),
             GrayscaleOutcome::Pending
         ));
         {

@@ -821,18 +821,79 @@ impl FastCatalog {
         self.by_name_asc = p_name;
     }
 
-    /// A random live photo (`Image` or `AnimatedImage`, never trashed) from the bitmaps alone.
-    /// A few random slots are tried first; if they miss, the photo ∩ live set is indexed.
-    pub fn random_live_image(&self, seed: u64) -> Option<ItemId> {
+    /// Returns active item slots excluding any item filed in `excluded_folders` (or their
+    /// descendants).
+    pub fn visible_active(
+        &self,
+        excluded_folders: &[FolderId],
+    ) -> std::borrow::Cow<'_, RoaringBitmap> {
+        if excluded_folders.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.active);
+        }
+        let mut visible = self.active.clone();
+        for fid in excluded_folders {
+            if let Some(bm) = self.by_folder_recursive.get(fid) {
+                visible -= bm;
+            }
+            if let Some(bm) = self.by_folder_direct.get(fid) {
+                visible -= bm;
+            }
+        }
+        std::borrow::Cow::Owned(visible)
+    }
+
+    fn visible_trashed(
+        &self,
+        excluded_folders: &[FolderId],
+    ) -> std::borrow::Cow<'_, RoaringBitmap> {
+        if excluded_folders.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.trashed);
+        }
+        let mut visible = self.trashed.clone();
+        for fid in excluded_folders {
+            if let Some(bm) = self.by_folder_recursive.get(fid) {
+                visible -= bm;
+            }
+            if let Some(bm) = self.by_folder_direct.get(fid) {
+                visible -= bm;
+            }
+        }
+        std::borrow::Cow::Owned(visible)
+    }
+
+    /// Returns `true` when `id` is known to belong to any folder in `folders` (or its
+    /// descendants).
+    pub fn is_item_in_folders(&self, id: ItemId, folders: &[FolderId]) -> bool {
+        if folders.is_empty() {
+            return false;
+        }
+        let Some(slot) = self.slot_of(id.0) else {
+            return false;
+        };
+        folders.iter().any(|fid| {
+            self.by_folder_recursive
+                .get(fid)
+                .is_some_and(|bm| bm.contains(slot))
+                || self
+                    .by_folder_direct
+                    .get(fid)
+                    .is_some_and(|bm| bm.contains(slot))
+        })
+    }
+
+    /// A random live photo (`Image` or `AnimatedImage`, never trashed and never inside
+    /// `excluded_folders`) from the bitmaps alone. A few random slots are tried first; if they
+    /// miss, the photo ∩ visible set is indexed.
+    pub fn random_live_image(&self, seed: u64, excluded_folders: &[FolderId]) -> Option<ItemId> {
         let images: Vec<&RoaringBitmap> = [MediaKind::Image, MediaKind::AnimatedImage]
             .iter()
             .filter_map(|kind| self.by_kind.get(kind))
             .collect();
-        let is_live_image = |slot: u32| {
-            self.active.contains(slot) && images.iter().any(|bitmap| bitmap.contains(slot))
-        };
+        let visible = self.visible_active(excluded_folders);
+        let is_live_image =
+            |slot: u32| visible.contains(slot) && images.iter().any(|bitmap| bitmap.contains(slot));
         let slots = self.ids.len() as u64;
-        if slots == 0 || images.is_empty() {
+        if slots == 0 || images.is_empty() || visible.is_empty() {
             return None;
         }
         // xorshift64: cheap, and consecutive clock seeds do not walk the library in order.
@@ -850,7 +911,7 @@ impl FastCatalog {
         for bitmap in &images {
             live |= *bitmap;
         }
-        live &= &self.active;
+        live &= visible.as_ref();
         let n = live.len();
         if n == 0 {
             return None;
@@ -1527,21 +1588,37 @@ impl FastCatalog {
     /// (< 2 µs, zero SQLite queries) using the exact same breadth-first order as SQL
     /// `find_cover_rows`: pinned `cover_item_id` first, then up to 3 direct active items in
     /// ascending `id` order, then child folders breadth-first (ordered by `sort_order, name`).
+    #[cfg(test)]
     pub fn cover_candidate_ids(&self, fid: FolderId, max_candidates: usize) -> Vec<u32> {
+        self.cover_candidate_ids_excluding(fid, max_candidates, &[])
+    }
+
+    /// Same as [`Self::cover_candidate_ids`], never traversing into `excluded_folders` and never
+    /// picking an item that belongs to any folder in `excluded_folders`.
+    pub fn cover_candidate_ids_excluding(
+        &self,
+        fid: FolderId,
+        max_candidates: usize,
+        excluded_folders: &[FolderId],
+    ) -> Vec<u32> {
         const MAX_VISITED: usize = 64;
         let mut out = Vec::with_capacity(max_candidates);
-        if max_candidates == 0 {
+        if max_candidates == 0 || excluded_folders.contains(&fid) {
             return out;
         }
+        let visible = self.visible_active(excluded_folders);
         let mut queue = std::collections::VecDeque::from([fid]);
         let mut visited = HashSet::new();
         while let Some(cur) = queue.pop_front() {
-            if !visited.insert(cur) || visited.len() > MAX_VISITED {
+            if excluded_folders.contains(&cur)
+                || !visited.insert(cur)
+                || visited.len() > MAX_VISITED
+            {
                 continue;
             }
             if let Some(&cid) = self.folder_cover_item.get(&cur)
                 && let Some(slot) = self.slot_of(cid)
-                && self.active.contains(slot)
+                && visible.contains(slot)
                 && !out.contains(&cid)
             {
                 out.push(cid);
@@ -1552,7 +1629,7 @@ impl FastCatalog {
             if let Some(direct) = self.by_folder_direct.get(&cur) {
                 let mut taken = 0usize;
                 for slot in direct.iter() {
-                    if !self.active.contains(slot) {
+                    if !visible.contains(slot) {
                         continue;
                     }
                     let id = self.ids[slot as usize];
@@ -1570,7 +1647,9 @@ impl FastCatalog {
             }
             if let Some(children) = self.folder_children.get(&cur) {
                 for &child in children {
-                    queue.push_back(child);
+                    if !excluded_folders.contains(&child) {
+                        queue.push_back(child);
+                    }
                 }
             }
         }
@@ -1580,17 +1659,27 @@ impl FastCatalog {
     /// Verifies that a cached `(fid, item_id)` cover entry is still valid: `item_id` must be
     /// active, match any active pinned cover (even if that pinned item was moved out of `fid`,
     /// matching `cover_candidate_ids` and SQL `find_cover_rows`), or otherwise belong to `fid`
-    /// (direct or descendant).
-    pub fn is_cover_item_valid(&self, fid: FolderId, item_id: ItemId) -> bool {
+    /// (direct or descendant), rejecting `fid` if it is in `excluded_folders` or `item_id` if it
+    /// belongs to any folder in `excluded_folders`.
+    pub fn is_cover_item_valid_excluding(
+        &self,
+        fid: FolderId,
+        item_id: ItemId,
+        excluded_folders: &[FolderId],
+    ) -> bool {
+        if excluded_folders.contains(&fid) {
+            return false;
+        }
         let Some(slot) = self.slot_of(item_id.0) else {
             return false;
         };
-        if !self.active.contains(slot) {
+        if !self.active.contains(slot) || self.is_item_in_folders(item_id, excluded_folders) {
             return false;
         }
         if let Some(&pinned) = self.folder_cover_item.get(&fid)
             && let Some(pslot) = self.slot_of(pinned)
             && self.active.contains(pslot)
+            && !self.is_item_in_folders(ItemId(pinned), excluded_folders)
         {
             return pinned == item_id.0;
         }
@@ -1758,23 +1847,33 @@ impl FastCatalog {
     }
 
     /// Instant O(1) library counts directly from RoaringBitmap cardinalities.
+    #[cfg(test)]
     pub fn counts(&self) -> LibraryCounts {
+        self.counts_excluding(&[])
+    }
+
+    /// Library counts excluding items belonging to any folder in `excluded_folders`.
+    pub fn counts_excluding(&self, excluded_folders: &[FolderId]) -> LibraryCounts {
+        let active = self.visible_active(excluded_folders);
+        let trashed = self.visible_trashed(excluded_folders);
         LibraryCounts {
-            total_items: self.active.len() as u32,
-            unsorted: (&self.active & &self.unsorted).len() as u32,
-            untagged: (&self.active & &self.untagged).len() as u32,
-            favourites: (&self.active & &self.favorites).len() as u32,
-            trash: self.trashed.len() as u32,
+            total_items: active.len() as u32,
+            unsorted: active.intersection_len(&self.unsorted) as u32,
+            untagged: active.intersection_len(&self.untagged) as u32,
+            favourites: active.intersection_len(&self.favorites) as u32,
+            trash: trashed.len() as u32,
         }
     }
 
-    /// Distinct normalized extensions present among active items, sorted by descending frequency.
-    pub fn list_extensions(&self) -> Vec<(String, u32)> {
+    /// Distinct normalized extensions present among active non-locked items, sorted by descending
+    /// frequency.
+    pub fn list_extensions_excluding(&self, excluded_folders: &[FolderId]) -> Vec<(String, u32)> {
+        let visible = self.visible_active(excluded_folders);
         let mut out: Vec<(String, u32)> = self
             .by_ext
             .iter()
             .filter_map(|(ext, bm)| {
-                let c = (bm & &self.active).len() as u32;
+                let c = bm.intersection_len(&visible) as u32;
                 (c > 0).then(|| (ext.clone(), c))
             })
             .collect();
@@ -1783,7 +1882,7 @@ impl FastCatalog {
     }
 
     /// Returns `(similar_item_ids, more_count)` for items sharing the given dominant RGB color
-    /// bucket (excluding `exclude_id`), in < 0.2ms.
+    /// bucket (excluding `exclude_id` and any item in `excluded_folders`), in < 0.2ms.
     pub fn similar_by_rgb(
         &self,
         r: u8,
@@ -1791,9 +1890,11 @@ impl FastCatalog {
         b: u8,
         exclude_id: ItemId,
         limit: usize,
+        excluded_folders: &[FolderId],
     ) -> (Vec<ItemId>, u32) {
         let bucket = classify_rgb_color(r, g, b);
-        let bm = &self.by_color[color_bucket_index(bucket)] & &self.active;
+        let visible = self.visible_active(excluded_folders);
+        let bm = &self.by_color[color_bucket_index(bucket)] & visible.as_ref();
         let exclude_slot = self.slot_of(exclude_id.0);
         let total_matches = bm
             .len()

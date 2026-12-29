@@ -392,8 +392,14 @@ impl DesktopState {
         // "Any" only when the includes really are one any-of group. A mix of an any-of group
         // with required tags (`Has(a)` and `AnyOf(b, c)`) is not "any of a, b, c": reading it
         // as such would silently loosen the filter the next time it is rebuilt from these parts.
+        // Exact-match included tags (`HasExact`) cannot join `AnyOf`, so they always stay in All.
+        let has_exact_include = self
+            .filter
+            .tags
+            .iter()
+            .any(|p| matches!(p, TagPredicate::HasExact(_)));
         let mut any = any_groups == 1 && all_tags == 0;
-        if includes.len() < 2 {
+        if includes.len() < 2 && !has_exact_include {
             any = self.filter_ui.tag_any;
         }
         (includes, excludes, any)
@@ -490,7 +496,8 @@ impl DesktopState {
         exact_excludes: &std::collections::HashSet<TagId>,
         any: bool,
     ) {
-        self.filter_ui.tag_any = any;
+        let effective_any = any && exact_includes.is_empty();
+        self.filter_ui.tag_any = effective_any;
         let untagged = self
             .filter
             .tags
@@ -501,7 +508,7 @@ impl DesktopState {
             exact_includes,
             excludes,
             exact_excludes,
-            any,
+            effective_any,
             untagged,
         );
         self.apply_filter_change();
@@ -606,6 +613,14 @@ impl DesktopState {
             // Flattening would turn "a and (b or c)" into plain any / all of a, b, c.
             self.status_toast = Some(
                 "This tag filter mixes required and any-of tags: remove tags one by one, or clear it to switch between any and all"
+                    .to_string(),
+            );
+            return;
+        }
+        if any && !self.tag_filter_exact_sets().0.is_empty() {
+            self.filter_ui.tag_any = false;
+            self.status_toast = Some(
+                "Exact-match tags only support All mode — remove exact tags to switch to Any"
                     .to_string(),
             );
             return;
@@ -972,13 +987,16 @@ impl DesktopState {
         names.join(" / ")
     }
 
-    /// Caches the extension and media-kind counts for the Types popover (in-RAM catalog).
+    /// Caches the extension and media-kind counts for the Types popover (in-RAM catalog),
+    /// excluding items in currently locked folders.
     pub fn refresh_filter_types(&mut self) {
+        let locked_folders = self.locked_folder_ids_set();
         let (types, kinds) = self
             .live_library
             .as_ref()
             .and_then(|lib| {
                 lib.with_fresh_catalog(|cat| {
+                    let visible = cat.visible_active(&locked_folders);
                     let kinds = [
                         MediaKind::Image,
                         MediaKind::Video,
@@ -990,11 +1008,11 @@ impl DesktopState {
                         let n = cat
                             .by_kind
                             .get(&k)
-                            .map_or(0, |bm| bm.intersection_len(&cat.active) as u32);
+                            .map_or(0, |bm| bm.intersection_len(&visible) as u32);
                         (k, n)
                     })
                     .collect::<Vec<_>>();
-                    (cat.list_extensions(), kinds)
+                    (cat.list_extensions_excluding(&locked_folders), kinds)
                 })
             })
             .unwrap_or_else(|| {
@@ -1995,17 +2013,32 @@ fn color_page(base: El, state: &DesktopState, theme: &PhoenixTheme) -> El {
 
 fn tags_page(base: El, state: &DesktopState, theme: &PhoenixTheme) -> El {
     let (includes, excludes, any) = state.tag_filter_parts();
-    let mode = row()
-        .key("filter-tag-mode")
-        .gap(4.0)
-        .child(
-            pill("filter-tag-any".to_string(), "Any", any, "radio", theme)
-                .on_press(|s: &mut DesktopState| s.tag_filter_set_any(true)),
+    let has_exact_includes = !state.tag_filter_exact_sets().0.is_empty();
+    let mut any_pill = pill(
+        "filter-tag-any".to_string(),
+        "Any",
+        any && !has_exact_includes,
+        "radio",
+        theme,
+    );
+    if has_exact_includes {
+        any_pill = any_pill
+            .opacity(0.45)
+            .help("Exact-match tags only support All mode")
+            .on_press(|s: &mut DesktopState| s.tag_filter_set_any(true));
+    } else {
+        any_pill = any_pill.on_press(|s: &mut DesktopState| s.tag_filter_set_any(true));
+    }
+    let mode = row().key("filter-tag-mode").gap(4.0).child(any_pill).child(
+        pill(
+            "filter-tag-all".to_string(),
+            "All",
+            !any || has_exact_includes,
+            "radio",
+            theme,
         )
-        .child(
-            pill("filter-tag-all".to_string(), "All", !any, "radio", theme)
-                .on_press(|s: &mut DesktopState| s.tag_filter_set_any(false)),
-        );
+        .on_press(|s: &mut DesktopState| s.tag_filter_set_any(false)),
+    );
     let search = field(
         "filter-tag-search",
         "Search tags",
@@ -4482,5 +4515,30 @@ mod tests {
         s.refresh_filter_tag_rows();
         assert_eq!(s.filter_ui.tag_rows[0].id, TagId(1));
         assert_eq!(s.filter_ui.tag_rows[0].count, 9);
+
+        // Exact-match included tags refuse Any mode cleanly without leaving tag_any desynced.
+        s.filter.tags = vec![
+            TagPredicate::HasExact(TagId(1)),
+            TagPredicate::Has(TagId(2)),
+        ];
+        s.tag_filter_set_any(true);
+        assert!(
+            !s.filter_ui.tag_any,
+            "Any mode must stay off with exact tags"
+        );
+        assert!(
+            s.status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("Exact-match")),
+            "toast should explain why Any is unavailable: {:?}",
+            s.status_toast
+        );
+        assert_eq!(
+            s.filter.tags,
+            vec![
+                TagPredicate::HasExact(TagId(1)),
+                TagPredicate::Has(TagId(2))
+            ]
+        );
     }
 }

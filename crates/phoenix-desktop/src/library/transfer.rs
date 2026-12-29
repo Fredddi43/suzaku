@@ -1819,6 +1819,17 @@ impl LiveLibrary {
         &self,
         ids: &[ItemId],
         dest: &Path,
+        progress: impl FnMut(usize, usize),
+    ) -> phoenix_core::Result<EagleExportReport> {
+        self.export_eagle_library_cancellable(ids, dest, None, progress)
+    }
+
+    /// Like [`Self::export_eagle_library`], stopping promptly when `cancel` is raised.
+    pub fn export_eagle_library_cancellable(
+        &self,
+        ids: &[ItemId],
+        dest: &Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
         mut progress: impl FnMut(usize, usize),
     ) -> phoenix_core::Result<EagleExportReport> {
         use phoenix_db::folders::FolderRepository;
@@ -1826,6 +1837,12 @@ impl LiveLibrary {
         use phoenix_eagle::{DefaultEagleExporter, ExportMode};
         use rayon::prelude::*;
 
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        if is_cancelled() {
+            return Err(phoenix_core::PhoenixError::InvalidInput(
+                "Export cancelled".into(),
+            ));
+        }
         let total = ids.len();
         let selection = self.eagle_export_selection(ids)?;
         let ids = selection.ids.as_slice();
@@ -1905,6 +1922,11 @@ impl LiveLibrary {
 
             let mut specs = Vec::with_capacity(ids.len());
             for chunk in ids.chunks(EXPORT_CHUNK) {
+                if is_cancelled() {
+                    return Err(phoenix_core::PhoenixError::InvalidInput(
+                        "Export cancelled".into(),
+                    ));
+                }
                 let batch = db.get_items(chunk)?;
                 let present: Vec<_> = batch.iter().map(|item| item.id).collect();
                 let chunk_comments = phoenix_db::comments::comments_for_items(&snapshot, &present)?;
@@ -1952,6 +1974,11 @@ impl LiveLibrary {
         }
 
         let copy_one = |spec: &CopySpec| -> phoenix_core::Result<(usize, usize)> {
+            if is_cancelled() {
+                return Err(phoenix_core::PhoenixError::InvalidInput(
+                    "Export cancelled".into(),
+                ));
+            }
             let eagle_id = spec.eagle_id.as_str();
             let dest_info = dest.join("images").join(format!("{eagle_id}.info"));
             // Resolve only the true original asset (never falling back to a thumbnail sidecar),
@@ -2031,6 +2058,11 @@ impl LiveLibrary {
         // boundaries, using rayon for full chunks while keeping small tails sequential.
         let mut cursor = 0usize;
         while cursor < copy_specs.len() {
+            if is_cancelled() {
+                return Err(phoenix_core::PhoenixError::InvalidInput(
+                    "Export cancelled".into(),
+                ));
+            }
             let rem_to_boundary = EXPORT_CHUNK - (done % EXPORT_CHUNK);
             let take = rem_to_boundary.min(copy_specs.len() - cursor);
             let slice = &copy_specs[cursor..cursor + take];
@@ -2134,10 +2166,29 @@ impl LiveLibrary {
         locked_folders: &std::collections::HashSet<FolderId>,
         progress: impl FnMut(usize, usize),
     ) -> phoenix_core::Result<phoenix_eagle::eaglepack::EaglepackExportReport> {
+        self.export_eaglepack_cancellable(ids, dest, locked_folders, None, progress)
+    }
+
+    /// Like [`Self::export_eaglepack`], stopping promptly when `cancel` is raised.
+    pub fn export_eaglepack_cancellable(
+        &self,
+        ids: &[ItemId],
+        dest: &Path,
+        locked_folders: &std::collections::HashSet<FolderId>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        progress: impl FnMut(usize, usize),
+    ) -> phoenix_core::Result<phoenix_eagle::eaglepack::EaglepackExportReport> {
         use phoenix_db::folders::FolderRepository;
         use phoenix_db::tags::TagRepository;
         use phoenix_eagle::eaglepack::{EaglepackExportItem, write_eaglepack};
         use phoenix_eagle::root_meta::EagleTagGroupNode;
+
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        if is_cancelled() {
+            return Err(phoenix_core::PhoenixError::InvalidInput(
+                "Export cancelled".into(),
+            ));
+        }
 
         let dest_resolved = resolve_export_path(dest).map_err(storage_err)?;
         let uploads_resolved = resolve_export_path(&self.uploads_dir()).map_err(storage_err)?;
@@ -2180,6 +2231,11 @@ impl LiveLibrary {
             let mut items_out: Vec<EaglepackExportItem> = Vec::with_capacity(valid_ids.len());
 
             for chunk in valid_ids.chunks(EXPORT_CHUNK) {
+                if is_cancelled() {
+                    return Err(phoenix_core::PhoenixError::InvalidInput(
+                        "Export cancelled".into(),
+                    ));
+                }
                 let batch = db.get_items(chunk)?;
                 let present: Vec<_> = batch.iter().map(|i| i.id).collect();
                 let chunk_comments = phoenix_db::comments::comments_for_items(&snapshot, &present)?;
@@ -2238,6 +2294,11 @@ impl LiveLibrary {
             (folders, blocked, tag_names, tag_group_nodes, items_out)
         };
 
+        if is_cancelled() {
+            return Err(phoenix_core::PhoenixError::InvalidInput(
+                "Export cancelled".into(),
+            ));
+        }
         write_eaglepack(
             dest,
             &folders,

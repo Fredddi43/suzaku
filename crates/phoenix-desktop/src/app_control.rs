@@ -162,6 +162,7 @@ pub enum AppAction {
     UpdateSetting { key: String, value: Value },
     /// List, enable, disable, or run a plugin.
     ManagePlugin {
+        #[serde(alias = "op")]
         action: String,
         #[serde(default)]
         plugin_id: Option<String>,
@@ -273,9 +274,24 @@ pub fn snapshot_app_state_for_origin(state: &DesktopState, origin: ActionOrigin)
         } else {
             state.matching_items()
         };
+    let total_items = if mcp_strict {
+        let protected: Vec<FolderId> = state.all_protected_folder_ids().into_iter().collect();
+        if let Some(ref lib) = state.live_library {
+            lib.library_counts_excluding(&protected).total_items
+        } else {
+            let locked_in_store = state
+                .store
+                .resident()
+                .filter(|it| it.folders.iter().any(|f| protected.contains(f)))
+                .count() as u32;
+            state.total_items.saturating_sub(locked_in_store)
+        }
+    } else {
+        state.total_items
+    };
     json!({
         "library_name": state.library_name,
-        "total_items": state.total_items,
+        "total_items": total_items,
         "matching_items": matching_items,
         "active_view": format!("{:?}", state.active_view),
         "active_folder": active_folder,
@@ -2280,6 +2296,10 @@ mod tests {
                 active_smart_folder: None,
                 active_board_id: None,
                 active_tag_group: None,
+                filter: phoenix_core::Filter::default(),
+                extra: crate::filters::ExtraQuery::default(),
+                active_color_filter: None,
+                orientation_filter: None,
             };
             state.nav_back.push(history.clone());
             state.nav_forward.push(history);
@@ -2852,5 +2872,18 @@ mod tests {
             locked_no_db.contains(&ItemId(999)),
             "unknown item without backing DB must fail closed"
         );
+    }
+
+    #[test]
+    fn manage_plugin_accepts_op_serde_alias() {
+        let parsed: AppAction = serde_json::from_value(json!({
+            "type": "manage_plugin",
+            "op": "list"
+        }))
+        .expect("deserialize with op alias");
+        assert!(matches!(
+            parsed,
+            AppAction::ManagePlugin { ref action, .. } if action == "list"
+        ));
     }
 }

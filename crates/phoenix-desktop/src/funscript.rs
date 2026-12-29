@@ -314,6 +314,7 @@ pub fn poll(state: &mut DesktopState, now_s: f64) -> bool {
         _ => None,
     });
     if let Some((item, (offset, invert))) = due
+        && !state.is_read_only()
         && let Some(lib) = state.live_library.clone()
     {
         std::thread::spawn(move || {
@@ -369,9 +370,12 @@ fn current_item() -> Option<ItemId> {
 }
 
 fn spawn_link_write(
-    state: &DesktopState,
+    state: &mut DesktopState,
     write: impl FnOnce(&LiveLibrary, ItemId) -> phoenix_core::Result<()> + Send + 'static,
 ) {
+    if state.reject_if_read_only("save funscript settings") {
+        return;
+    }
     let (Some(lib), Some(item)) = (state.live_library.clone(), current_item()) else {
         return;
     };
@@ -387,6 +391,9 @@ fn spawn_link_write(
 
 /// Choose a funscript file from anywhere on disk for the current video.
 pub fn begin_load_file(state: &mut DesktopState, tx: &mut rune::Tx) {
+    if state.reject_if_read_only("load a funscript") {
+        return;
+    }
     let options = rune::FileDialogOptions {
         title: "Load funscript".to_string(),
         ..rune::FileDialogOptions::default()
@@ -406,7 +413,6 @@ pub fn begin_load_file(state: &mut DesktopState, tx: &mut rune::Tx) {
         Ok(None) => {}
         Err(_) => s.status_toast = Some("No file dialog is available on this system".to_string()),
     });
-    let _ = state;
 }
 
 /// Opens or closes the list of funscript items in the library.
@@ -425,15 +431,24 @@ pub fn toggle_picker(state: &DesktopState) {
     let Some(lib) = state.live_library.clone() else {
         return;
     };
+    let locked_folders: std::collections::HashSet<phoenix_core::FolderId> =
+        state.locked_folder_ids_set().into_iter().collect();
     let wake = state.waker.clone();
     std::thread::spawn(move || {
-        let list = lib.search_funscripts("", PICKER_LIMIT).unwrap_or_default();
+        let mut list = lib.search_funscripts("", PICKER_LIMIT).unwrap_or_default();
+        if !locked_folders.is_empty() && !list.is_empty() {
+            let ids: Vec<ItemId> = list.iter().map(|s| s.id).collect();
+            match lib.locked_item_ids_among(&ids, &locked_folders) {
+                Ok(locked) => list.retain(|s| !locked.contains(&s.id)),
+                Err(_) => list.clear(),
+            }
+        }
         push(Event::Picker(list), wake);
     });
 }
 
 /// Chooses a funscript item of the library for the current video.
-pub fn pick_library_script(state: &DesktopState, script: LibraryScript) {
+pub fn pick_library_script(state: &mut DesktopState, script: LibraryScript) {
     with_session(|s| s.picker = None);
     spawn_link_write(state, move |lib, item| {
         lib.set_funscript_target(
@@ -445,7 +460,7 @@ pub fn pick_library_script(state: &DesktopState, script: LibraryScript) {
 }
 
 /// Back to automatic matching.
-pub fn clear_choice(state: &DesktopState) {
+pub fn clear_choice(state: &mut DesktopState) {
     spawn_link_write(state, |lib, item| lib.clear_funscript_target(item));
 }
 

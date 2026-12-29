@@ -157,13 +157,7 @@ pub(crate) fn multi_selection_meta(state: &DesktopState) -> MultiMetaSnapshot {
         };
     };
 
-    let mut locked_ids: Vec<FolderId> = state
-        .folders
-        .iter()
-        .map(|f| f.id)
-        .filter(|fid| state.is_folder_locked(*fid))
-        .collect();
-    locked_ids.sort_by_key(|fid| fid.0);
+    let locked_ids = state.locked_folder_ids_set();
 
     let key = multi_meta_key(lib, &ids, &locked_ids);
     let generation = state.multi_meta_generation.load(Ordering::SeqCst);

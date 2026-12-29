@@ -208,11 +208,28 @@ fn args_object(call: &ToolCall) -> Result<&serde_json::Map<String, Value>, Strin
 
 /// The compact, metadata-only view state handed to the model.
 fn compact_state(s: &DesktopState) -> Value {
+    let locked_folders = s.locked_folder_ids_set();
+    let locked_set: std::collections::HashSet<phoenix_core::FolderId> =
+        locked_folders.iter().copied().collect();
     let mut selected: Vec<_> = s.multi_selection.iter().copied().collect();
     if selected.is_empty() {
         selected.extend(s.selected_item);
     }
     selected.sort_by_key(|id| id.0);
+    if !locked_set.is_empty() {
+        if let Some(ref lib) = s.live_library {
+            match lib.locked_item_ids_among(&selected, &locked_set) {
+                Ok(locked_items) => selected.retain(|id| !locked_items.contains(id)),
+                Err(_) => selected.clear(),
+            }
+        } else {
+            selected.retain(|id| {
+                s.store
+                    .get_by_id(*id)
+                    .is_some_and(|it| !it.folders.iter().any(|f| locked_set.contains(f)))
+            });
+        }
+    }
     let items: Vec<Value> = selected
         .iter()
         .take(10)
@@ -221,12 +238,35 @@ fn compact_state(s: &DesktopState) -> Value {
             None => json!({"id": id.0}),
         })
         .collect();
+    let total_items = if !locked_folders.is_empty() {
+        if let Some(ref lib) = s.live_library {
+            lib.library_counts_excluding(&locked_folders).total_items
+        } else {
+            s.total_items
+        }
+    } else {
+        s.total_items
+    };
+    let active_folder_locked = s.active_folder.is_some_and(|id| s.is_folder_locked(id));
+    let folder = s.active_folder.and_then(|id| s.folder(id)).map(|f| {
+        let item_count = if active_folder_locked {
+            0
+        } else {
+            f.item_count
+        };
+        json!({"id": f.id.0, "name": f.name, "items": item_count})
+    });
+    let items_in_view = if active_folder_locked {
+        0
+    } else {
+        s.matching_items()
+    };
     json!({
         "library": s.library_name,
-        "total_items": s.total_items,
-        "items_in_view": s.matching_items(),
+        "total_items": total_items,
+        "items_in_view": items_in_view,
         "view": format!("{:?}", s.active_view),
-        "folder": s.active_folder.and_then(|id| s.folder(id)).map(|f| json!({"id": f.id.0, "name": f.name, "items": f.item_count})),
+        "folder": folder,
         "search": s.search_query,
         "untagged_only": s.untagged_only,
         "selected_count": selected.len(),

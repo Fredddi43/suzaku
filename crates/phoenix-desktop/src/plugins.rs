@@ -387,9 +387,9 @@ fn approval_key(plugin_id: &str, action_id: &str) -> String {
 }
 
 /// Computes a deterministic SHA-256 fingerprint for a plugin's host command action, incorporating
-/// the plugin ID, version, declared capabilities, action ID, exact command arguments, and the
-/// on-disk `plugin.json` bytes (when present). Any change to the manifest or command invalidates
-/// previously persisted approvals automatically.
+/// the plugin ID, version, declared capabilities, action ID, exact command arguments, the
+/// on-disk `plugin.json` bytes, and all files inside the plugin folder (so editing a referenced
+/// script such as `hook.py` invalidates previously persisted approvals automatically).
 pub fn command_approval_fingerprint(plugin: &PluginManifest, act: &PluginActionDef) -> String {
     let mut hasher = Sha256::new();
     let feed = |h: &mut Sha256, tag: &[u8], data: &[u8]| {
@@ -408,13 +408,108 @@ pub fn command_approval_fingerprint(plugin: &PluginManifest, act: &PluginActionD
     for arg in &act.command {
         feed(&mut hasher, b"arg:", arg.as_bytes());
     }
-    if let Some(ref root_dir) = plugin.root_dir
-        && let Ok(raw) = read_manifest(&root_dir.join("plugin.json"))
-    {
-        feed(&mut hasher, b"manifest:", raw.as_bytes());
+    if let Some(ref root_dir) = plugin.root_dir {
+        if let Ok(raw) = read_manifest(&root_dir.join("plugin.json")) {
+            feed(&mut hasher, b"manifest:", raw.as_bytes());
+        }
+        hash_plugin_directory(&mut hasher, root_dir);
     }
     let digest = hasher.finalize();
     sha256_hex(&digest)
+}
+
+fn hash_plugin_directory(hasher: &mut Sha256, root_dir: &Path) {
+    use std::io::Read;
+    const MAX_DEPTH: usize = 16;
+
+    fn feed_bytes(h: &mut Sha256, tag: &[u8], data: &[u8]) {
+        h.update(tag);
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(data);
+    }
+
+    fn walk(
+        hasher: &mut Sha256,
+        dir: &Path,
+        rel_prefix: &str,
+        depth: usize,
+        visited_dirs: &mut std::collections::HashSet<PathBuf>,
+    ) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let Ok(canon) = std::fs::canonicalize(dir) else {
+            return;
+        };
+        if !visited_dirs.insert(canon) {
+            return;
+        }
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<(String, PathBuf)> = read_dir
+            .flatten()
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, entry.path())
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut buf = [0u8; 16 * 1024];
+        for (name, path) in entries {
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                feed_bytes(hasher, b"err:", rel.as_bytes());
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                feed_bytes(hasher, b"symlink:", rel.as_bytes());
+                if let Ok(target) = std::fs::read_link(&path) {
+                    feed_bytes(hasher, b"target:", target.to_string_lossy().as_bytes());
+                }
+                if let Ok(target_meta) = std::fs::metadata(&path)
+                    && target_meta.is_file()
+                    && let Ok(mut file) = std::fs::File::open(&path)
+                {
+                    hasher.update(b"symdata:");
+                    hasher.update(target_meta.len().to_le_bytes());
+                    while let Ok(n) = file.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                }
+            } else if ft.is_dir() {
+                feed_bytes(hasher, b"dir:", rel.as_bytes());
+                walk(hasher, &path, &rel, depth + 1, visited_dirs);
+            } else if ft.is_file() {
+                feed_bytes(hasher, b"file:", rel.as_bytes());
+                match std::fs::File::open(&path) {
+                    Ok(mut file) => {
+                        hasher.update(b"data:");
+                        hasher.update(meta.len().to_le_bytes());
+                        while let Ok(n) = file.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                        }
+                    }
+                    Err(_) => feed_bytes(hasher, b"unreadable:", rel.as_bytes()),
+                }
+            }
+        }
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    walk(hasher, root_dir, "", 0, &mut visited);
 }
 
 fn load_command_approvals() -> CommandApprovalStore {
@@ -1149,7 +1244,7 @@ pub fn run_plugin_action_with_origin(
         let payload = json!({
             "plugin_id": plugin.id,
             "action_id": act.id,
-            "state": crate::app_control::snapshot_app_state(state),
+            "state": crate::app_control::snapshot_app_state_for_origin(state, origin),
         });
         let input_json = serde_json::to_string(&payload)
             .map_err(|e| format!("Failed to serialize WASM plugin input: {e}"))?;
@@ -1641,10 +1736,10 @@ fn safe_subdir(parts: &[&str]) -> Result<Option<String>, String> {
     Ok(Some(parts.join("/")))
 }
 
-/// Reads what the user typed into the installer: `owner/repo`, any `http(s)` git URL
+/// Reads what the user typed into the installer: `owner/repo`, any `https://` git URL
 /// (GitHub, GitLab, Gitea, self-hosted `….git`), a GitHub `tree/<branch>/<dir>` or
 /// `blob/<branch>/…/plugin.json` link, or a direct `.json` manifest URL. Anything that isn't
-/// plain `http`/`https` (`file:`, `ssh:`, `git@…`, an argument-looking `-x`) is refused.
+/// `https://` (`http:`, `file:`, `ssh:`, `git@…`, an argument-looking `-x`) is refused.
 pub fn classify_plugin_url(input: &str) -> Result<PluginSource, String> {
     let raw = input.trim();
     if raw.is_empty() {
@@ -1670,10 +1765,8 @@ pub fn classify_plugin_url(input: &str) -> Result<PluginSource, String> {
     let lower = raw.to_ascii_lowercase();
     let rest = if lower.starts_with("https://") {
         &raw[8..]
-    } else if lower.starts_with("http://") {
-        &raw[7..]
     } else {
-        return Err("Only http:// and https:// plugin URLs are allowed".to_string());
+        return Err("Only https:// plugin URLs are allowed".to_string());
     };
     let rest = rest.split(['?', '#']).next().unwrap_or("");
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -3247,6 +3340,53 @@ mod tests {
         assert!(
             dead,
             "grandchild process {grandchild_pid} must be terminated by phoenix-proc TreeChild teardown"
+        );
+    }
+
+    #[test]
+    fn plugin_url_install_requires_https_and_approval_hashes_folder_scripts() {
+        assert!(
+            classify_plugin_url("http://example.com/plugin.json").is_err(),
+            "plaintext http:// plugin URL must be rejected"
+        );
+        assert!(
+            classify_plugin_url("https://example.com/plugin.json").is_ok(),
+            "https:// plugin URL must be accepted"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("plugin.json"),
+            r#"{"id":"p","name":"P","version":"1.0.0","capabilities":["command_hook"],"actions":[{"id":"run","label":"Run","command":["python3","hook.py"]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("hook.py"), "print('v1')\n").unwrap();
+        let manifest = PluginManifest {
+            id: "p".into(),
+            name: "P".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            author: String::new(),
+            builtin: false,
+            root_dir: Some(dir.path().to_path_buf()),
+            capabilities: vec![PluginCapability::CommandHook],
+            theme_override: None,
+            actions: vec![PluginActionDef {
+                id: "run".into(),
+                label: "Run".into(),
+                description: String::new(),
+                action: None,
+                actions: Vec::new(),
+                command: vec!["python3".into(), "hook.py".into()],
+                wasm: None,
+            }],
+        };
+        let fp1 = command_approval_fingerprint(&manifest, &manifest.actions[0]);
+        std::fs::write(dir.path().join("hook.py"), "print('v2_mutated')\n").unwrap();
+        let fp2 = command_approval_fingerprint(&manifest, &manifest.actions[0]);
+        assert_ne!(
+            fp1, fp2,
+            "modifying a script inside the plugin folder must invalidate approval fingerprint"
         );
     }
 }

@@ -1222,31 +1222,43 @@ impl PreviewWorkerSpec for FontPreviewSpec {
     }
 }
 
-fn font_pipeline() -> &'static PreviewPipeline<FontPreviewSpec> {
-    static PIPELINE: OnceLock<PreviewPipeline<FontPreviewSpec>> = OnceLock::new();
-    PIPELINE.get_or_init(PreviewPipeline::new)
+fn with_font_pipeline<R>(f: impl FnOnce(&PreviewPipeline<FontPreviewSpec>) -> R) -> R {
+    #[cfg(test)]
+    {
+        thread_local! {
+            static TEST_PIPELINE: PreviewPipeline<FontPreviewSpec> = PreviewPipeline::new();
+        }
+        TEST_PIPELINE.with(f)
+    }
+    #[cfg(not(test))]
+    {
+        static PIPELINE: OnceLock<PreviewPipeline<FontPreviewSpec>> = OnceLock::new();
+        f(PIPELINE.get_or_init(PreviewPipeline::new))
+    }
 }
 
 /// Clears all cached font specimen bitmaps, font metadata, and pending background work, and
 /// bumps the invalidation generation so any in-flight render is discarded on completion.
 pub fn clear_font_preview_cache() {
-    font_pipeline().clear(|| FONT_PREVIEW.with(|slot| *slot.borrow_mut() = None));
+    with_font_pipeline(|p| p.clear(|| FONT_PREVIEW.with(|slot| *slot.borrow_mut() = None)));
 }
 
 /// Lock-free fast path for periodic viewer-closed cleanup.
 pub(crate) fn clear_font_preview_cache_if_active() {
-    font_pipeline().clear_if_active(|| {
-        FONT_PREVIEW.with(|slot| {
-            if slot.borrow().is_some() {
-                *slot.borrow_mut() = None;
-            }
+    with_font_pipeline(|p| {
+        p.clear_if_active(|| {
+            FONT_PREVIEW.with(|slot| {
+                if slot.borrow().is_some() {
+                    *slot.borrow_mut() = None;
+                }
+            });
         });
     });
 }
 
 /// Returns `true` when at least one background font specimen render finished since `last_seen`.
 pub fn poll_font_preview_epoch(last_seen: &mut u64) -> bool {
-    font_pipeline().poll_epoch(last_seen)
+    with_font_pipeline(|p| p.poll_epoch(last_seen))
 }
 
 fn render_font_specimen_pixels(path: &Path, sample: &str) -> Option<Pixels> {
@@ -1272,7 +1284,7 @@ fn sync_font_preview(state: &DesktopState, active: Option<&ItemSummary>) {
     };
     let sample = state.viewer_font_sample_edit.text.trim().to_string();
     let key = (path, sample.clone());
-    let (meta, render_state) = font_pipeline().sync(key, (), state.waker.clone());
+    let (meta, render_state) = with_font_pipeline(|p| p.sync(key, (), state.waker.clone()));
 
     FONT_PREVIEW.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -1343,31 +1355,43 @@ impl PreviewWorkerSpec for Model3dPreviewSpec {
     }
 }
 
-fn model3d_pipeline() -> &'static PreviewPipeline<Model3dPreviewSpec> {
-    static PIPELINE: OnceLock<PreviewPipeline<Model3dPreviewSpec>> = OnceLock::new();
-    PIPELINE.get_or_init(PreviewPipeline::new)
+fn with_model3d_pipeline<R>(f: impl FnOnce(&PreviewPipeline<Model3dPreviewSpec>) -> R) -> R {
+    #[cfg(test)]
+    {
+        thread_local! {
+            static TEST_PIPELINE: PreviewPipeline<Model3dPreviewSpec> = PreviewPipeline::new();
+        }
+        TEST_PIPELINE.with(f)
+    }
+    #[cfg(not(test))]
+    {
+        static PIPELINE: OnceLock<PreviewPipeline<Model3dPreviewSpec>> = OnceLock::new();
+        f(PIPELINE.get_or_init(PreviewPipeline::new))
+    }
 }
 
 /// Clears all cached 3D model preview bitmaps, mesh metadata, and pending background work, and
 /// bumps the invalidation generation so any in-flight render is discarded on completion.
 pub fn clear_model3d_preview_cache() {
-    model3d_pipeline().clear(|| MODEL3D_PREVIEW.with(|slot| *slot.borrow_mut() = None));
+    with_model3d_pipeline(|p| p.clear(|| MODEL3D_PREVIEW.with(|slot| *slot.borrow_mut() = None)));
 }
 
 /// Lock-free fast path for periodic viewer-closed cleanup.
 pub(crate) fn clear_model3d_preview_cache_if_active() {
-    model3d_pipeline().clear_if_active(|| {
-        MODEL3D_PREVIEW.with(|slot| {
-            if slot.borrow().is_some() {
-                *slot.borrow_mut() = None;
-            }
+    with_model3d_pipeline(|p| {
+        p.clear_if_active(|| {
+            MODEL3D_PREVIEW.with(|slot| {
+                if slot.borrow().is_some() {
+                    *slot.borrow_mut() = None;
+                }
+            });
         });
     });
 }
 
 /// Returns `true` when at least one background 3D preview render finished since `last_seen`.
 pub fn poll_model3d_preview_epoch(last_seen: &mut u64) -> bool {
-    model3d_pipeline().poll_epoch(last_seen)
+    with_model3d_pipeline(|p| p.poll_epoch(last_seen))
 }
 
 fn render_model3d_pixels(
@@ -1405,7 +1429,7 @@ fn sync_model3d_preview(state: &DesktopState, active: Option<&ItemSummary>) {
         elevation_tenths: (camera.elevation_deg * 10.0).round() as i32,
         wireframe: camera.wireframe,
     };
-    let (meta, render_state) = model3d_pipeline().sync(key, camera, state.waker.clone());
+    let (meta, render_state) = with_model3d_pipeline(|p| p.sync(key, camera, state.waker.clone()));
 
     MODEL3D_PREVIEW.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -13588,13 +13612,7 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 6 7 3\nf 4 3 7 8\nf 1 5 8 4\n";
         async_state.engage_lock_for_tests();
         assert!(!async_state.viewer_model3d_wireframe);
         assert!(
-            model3d_pipeline()
-                .shared
-                .state
-                .lock()
-                .unwrap()
-                .renders
-                .is_empty(),
+            with_model3d_pipeline(|p| p.shared.state.lock().unwrap().renders.is_empty()),
             "locking must clear cached 3D renders"
         );
 
@@ -13614,8 +13632,8 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 6 7 3\nf 4 3 7 8\nf 1 5 8 4\n";
         );
 
         // Failed 3D renders respect `MODEL3D_META_MAX_ENTRIES` cap via `apply_meta`.
-        {
-            let mut state = model3d_pipeline().shared.state.lock().unwrap();
+        with_model3d_pipeline(|p| {
+            let mut state = p.shared.state.lock().unwrap();
             for i in 0..(MODEL3D_META_MAX_ENTRIES + 12) {
                 let p = dir.path().join(format!("bad_{i}.obj"));
                 state.apply_meta(p, MetaUpdate::InsertNoneIfMissing);
@@ -13624,7 +13642,7 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 6 7 3\nf 4 3 7 8\nf 1 5 8 4\n";
                 state.meta.len() <= MODEL3D_META_MAX_ENTRIES,
                 "failed 3D metadata entries must respect MODEL3D_META_MAX_ENTRIES"
             );
-        }
+        });
         clear_model3d_preview_cache();
     }
 
