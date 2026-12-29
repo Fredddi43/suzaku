@@ -27,6 +27,7 @@ if [ -d website/dist ]; then
 elif [ -f website/index.html ]; then
   cp -R website/. "$out/"
 fi
+rm -rf -- "$out/tests" "$out/graft/.cache"
 
 if [ ! -f "$out/index.html" ]; then
   cat > "$out/index.html" <<'EOF'

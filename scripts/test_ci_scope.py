@@ -40,6 +40,8 @@ class ScopeTests(unittest.TestCase):
             ("scripts/lib/mv3_manifest.mjs", {"tooling", "web"}),
             ("scripts/contact/projects.json", {"tooling", "web"}),
             ("mobile/src/App.tsx", {"mobile"}),
+            ("fastlane/metadata/android/en-US/full_description.txt", {"mobile", "tooling"}),
+            ("fastlane/metadata/ios/en-US/release_notes.txt", {"mobile", "tooling"}),
             ("mobile/bun.lock", {"mobile", "android"}),
             ("mobile/android/app/build.gradle.kts", {"mobile", "android", "tooling"}),
             ("README.md", set()),

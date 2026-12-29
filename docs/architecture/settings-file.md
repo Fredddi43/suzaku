@@ -59,8 +59,12 @@ search, filters, other sort changes, layout, panels, selection and the other vie
 allowed.
 
 Settings → MCP & Mobile Sync copies a stdio-only client config: `command` is the `suzakud` (or
-legacy `phoenixd`) binary installed beside the desktop app, and `args` are `--mcp-stdio` plus the
-`--db` and `--data-dir` the desktop starts the background server with. The stdio server reads the
+legacy `phoenixd`) binary installed beside the desktop app (or `"suzakud.exe"` on Windows Microsoft
+Store MSIX builds, which register `uap5:AppExecutionAlias` entries for `suzakud.exe` and
+`suzaku-cli.exe` on `PATH` so external MCP clients launch with Suzaku's package identity and keep
+working across Store updates without pointing at a versioned `WindowsApps` path), and `args` are
+`--mcp-stdio` plus the `--db` and `--data-dir` the desktop starts the background server with. The
+stdio server reads the
 per-run `rpc.token` itself on every request and forwards to the running background server, so the
 config carries no secret and keeps working across restarts. The config is tied to the library
 that was open when it was copied: its `--db` names that database, so after switching libraries it

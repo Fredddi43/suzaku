@@ -7,6 +7,7 @@ Suzaku Mobile connects directly to your own Suzaku Desktop library over your loc
 - **Built-in Demo Library:** Launch the app without pairing to explore a bundled sample library (stills, looping video clips, moodboards, filters, and on-device sample assistant).
 - **QR Code Pairing:** In Suzaku Desktop, open **Pair Suzaku Mobile**, choose your LAN or Tailscale address, and scan the QR code in the mobile app's **Desktop Sync** screen.
 - **Offline Pinning & Sync:** Pin folders for offline access; ratings, favorites, tags, and edits queue offline and sync back once reconnected.
+- **Automatic Camera Backup (opt-in):** Back up chosen device photo albums directly to your verified paired desktop library, with optional Wi-Fi-only and charging-only gates, destination folder and default tags, per-item failure diagnostics, and automatic safety pauses when offline or when the paired library identity changes.
 - **Share & Clip from Mobile:** Share images, videos, or PDFs directly from Photos/Files via the **Suzaku Share Extension** (iOS) or Android Share sheet, and clip pages from Safari on iOS/iPadOS via the bundled **Suzaku Clipper** Safari Web Extension.
 - **Password-Locked Folders:** Argon2id-locked folders stay hidden until explicitly unlocked per session.
 

@@ -7,7 +7,7 @@ Suzaku (朱雀, Japanese for phoenix) is a local-first media organizer, high-spe
 Choose your platform below or browse [GitHub Releases](https://github.com/Fredddi43/suzaku/releases/latest).
 
 - **macOS (Apple Silicon, 13+):** Open the `.dmg` and drag **Suzaku.app** into Applications.
-- **Windows 10 or 11 (x64)** · [Download the signed Store installer](https://get.microsoft.com/installer/download/9NDL6WX7CZ6B) or [open Microsoft Store](https://apps.microsoft.com/detail/9NDL6WX7CZ6B). Microsoft installs the signed MSIX, handles dependencies and updates the app. Store versions can differ from GitHub releases.
+- **Windows 10 or 11 (x64)** · [Download the signed Store installer](https://get.microsoft.com/installer/download/9NDL6WX7CZ6B) or [open Microsoft Store](https://apps.microsoft.com/detail/9NDL6WX7CZ6B). Microsoft installs the signed MSIX, handles dependencies and updates the app. Store versions can differ from GitHub releases. The MSIX also registers `suzakud.exe` and `suzaku-cli.exe` as Windows app execution aliases on `PATH` (`%LOCALAPPDATA%\Microsoft\WindowsApps`) so CLI and MCP clients keep working across Store updates (manageable under **Settings → Apps → Advanced app settings → App execution aliases**).
 - **Standalone Windows MSI** · Open [suzaku-windows-x86_64.msi](https://github.com/Fredddi43/suzaku/releases/latest/download/suzaku-windows-x86_64.msi). **Everyone on this PC** is the default and needs administrator access. Choose **Just me** to install without administrator access. Open Suzaku from the Start menu.
   - Clear the update checkbox during setup to start with automatic updates off. The choice applies to new profiles. Existing users keep their saved preferences.
   - To update manually, close Suzaku and its server, then run the new MSI with the same scope. To remove Suzaku, use **Settings → Apps → Installed apps → Suzaku → Uninstall**.
@@ -134,10 +134,10 @@ Suzaku verifies the release signature and checks the package against its signed 
 Suzaku is built for daily media browsing and fast triage:
 
 - **Layouts:** Switch between **Justified**, **Grid**, **Masonry**, and **List** views, and resize thumbnails smoothly with the header zoom slider.
-- **Full-bleed Viewer:** Press `Space` or double-click any item to inspect images, animated GIF/WebP, HEIC/AVIF, Camera RAW previews, PSD composites, SVG, PDF, 3D models (`GLB`/`OBJ`/`STL`), fonts, audio, and video.
+- **Full-bleed Viewer:** Press `Space` or double-click any item to inspect images, animated GIF/WebP, HEIC/AVIF, Camera RAW previews, PSD composites, SVG, PDF, 3D models (`GLB`/glTF 2.0, `OBJ`, `FBX` Binary 7.x & ASCII, `STL`), fonts, audio, and video.
 - **Video Study:** Adjust playback speed, loop A–B segments, step frame by frame, and take timestamped notes. See [Video player controls](../design/video-player.md).
 - **Non-destructive Edits:** Crop, rotate, and flip without modifying originals; export edited copies with preserved ICC profiles and orientation-normalized EXIF.
-- **Compare & Moodboards:** Select two items for side-by-side comparison, or open **Boards** to arrange spatial reference moodboards alongside your main library.
+- **Compare & Moodboards:** Select two items for side-by-side comparison, or open **Boards** to arrange spatial reference moodboards with standalone sticky notes, per-card opacity, PNG and single-page PDF export, and Always-on-Top / window-opacity / click-through overlay mode (`Alt+Shift+T`) alongside your main library.
 - **Originals & Trash:** Right-click any item for **Open in Default App**, **Open In…**, **Show in Finder / Explorer / Folder**, or undoable **Move to Trash**.
 
 ### Search for text in images

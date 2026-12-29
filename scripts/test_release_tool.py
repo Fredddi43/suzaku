@@ -345,6 +345,7 @@ class AssembleTests(TempCase):
         notes = tool.release_notes("0.1.3", {"extensions"}, False, False, False)
         self.assertIn("https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn", notes)
         self.assertIn("https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid", notes)
+        self.assertIn("https://addons.mozilla.org/en-US/firefox/addon/suzaku-clipper/", notes)
         self.assertNotIn("get.microsoft.com/installer", notes)
 
     def test_windows_managers_pin_final_release_packages_and_both_msi_scopes(self):

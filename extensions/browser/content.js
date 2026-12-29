@@ -1140,6 +1140,60 @@
   }
 
   // ---------- Drag & Drop Media Extraction (Webpage Elements + OS Files) ----------
+  const HIGH_RES_IMAGE_ATTRS = [
+    "data-original",
+    "data-hi-res-src",
+    "data-full-src",
+    "data-zoom-image",
+  ];
+  const LAZY_IMAGE_URL_ATTRS = [
+    ...HIGH_RES_IMAGE_ATTRS,
+    "data-lazy-src",
+    "data-src",
+  ];
+  const LAZY_SRCSET_ATTRS = ["data-srcset", "data-lazy-srcset", "srcset"];
+  const BG_URL_REGEX = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi;
+
+  function firstNonEmptyAttr(el, attrs) {
+    for (const attr of attrs) {
+      const val = el.getAttribute(attr);
+      if (val && val.trim()) return { attr, value: val.trim() };
+    }
+    return null;
+  }
+
+  function resolveImageMediaAttrs(img, picture = null) {
+    const lazyHit = firstNonEmptyAttr(img, LAZY_IMAGE_URL_ATTRS);
+    const pictureSource = picture
+      ? picture.querySelector("source[data-srcset], source[data-lazy-srcset], source[srcset]")
+      : null;
+    const pictureSrcsetHit = pictureSource ? firstNonEmptyAttr(pictureSource, LAZY_SRCSET_ATTRS) : null;
+    const imgSrcsetHit = firstNonEmptyAttr(img, LAZY_SRCSET_ATTRS);
+    const url =
+      (lazyHit && lazyHit.value) ||
+      img.currentSrc ||
+      img.getAttribute("src") ||
+      img.src ||
+      "";
+    const preferUrl = Boolean(lazyHit && HIGH_RES_IMAGE_ATTRS.includes(lazyHit.attr));
+    const srcset = preferUrl ? "" : pictureSrcsetHit?.value || imgSrcsetHit?.value || "";
+    return { url, srcset, preferUrl };
+  }
+
+  function extractCssBgImageUrls(bgValue) {
+    if (typeof bgValue !== "string" || !bgValue || bgValue === "none" || !bgValue.includes("url(")) {
+      return [];
+    }
+    const urls = [];
+    BG_URL_REGEX.lastIndex = 0;
+    let match;
+    while ((match = BG_URL_REGEX.exec(bgValue)) !== null) {
+      const raw = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+      if (raw) urls.push(raw);
+    }
+    return urls;
+  }
+
   function isAllowedImageOrHttpUrl(url) {
     if (typeof url !== "string" || !url.trim()) return false;
     const lower = url.trim().toLowerCase();
@@ -1155,15 +1209,7 @@
         ? target
         : picture?.querySelector("img") || target.closest("a")?.querySelector("img");
     if (img) {
-      const sourceSrcset = picture?.querySelector("source[srcset]")?.getAttribute("srcset") || "";
-      const srcset =
-        sourceSrcset || img.getAttribute("srcset") || img.getAttribute("data-srcset") || "";
-      const url =
-        img.currentSrc ||
-        img.getAttribute("data-original") ||
-        img.getAttribute("data-src") ||
-        img.src ||
-        "";
+      const { url, srcset } = resolveImageMediaAttrs(img, picture);
       if (isAllowedImageOrHttpUrl(url) || srcset) {
         return {
           kind: "image",
@@ -1206,6 +1252,36 @@
           referer: window.location.href,
         };
       }
+    }
+
+    let bgNode = target;
+    for (let depth = 0; depth < 3 && bgNode instanceof Element; depth += 1) {
+      if (isSuzakuHostTarget(bgNode)) break;
+      let bgValue = bgNode.style?.backgroundImage || "";
+      if (!bgValue || !bgValue.includes("url(")) {
+        try {
+          bgValue = window.getComputedStyle(bgNode).backgroundImage || "";
+        } catch {
+          bgValue = "";
+        }
+      }
+      for (const candidate of extractCssBgImageUrls(bgValue)) {
+        try {
+          const resolved = new URL(candidate, window.location.href).toString();
+          if (isAllowedImageOrHttpUrl(resolved)) {
+            return {
+              kind: "image",
+              url: resolved,
+              name: bgNode.getAttribute("aria-label") || bgNode.getAttribute("title") || "",
+              website: window.location.href,
+              referer: window.location.href,
+            };
+          }
+        } catch {
+          // ignore invalid URL
+        }
+      }
+      bgNode = bgNode.parentElement;
     }
 
     return null;
@@ -1252,11 +1328,17 @@
     if (dt.files && dt.files.length > 0) {
       const file = dt.files[0];
       if (!file || (!file.type.startsWith("image/") && !file.type.startsWith("video/"))) {
-        showToast("Only image and video files can be dropped into Suzaku.", "warn");
+        showToast(
+          msg("overlay.dropOnlyMedia", "Only image and video files can be dropped into Suzaku."),
+          "warn",
+        );
         return null;
       }
       if (file.size > MAX_BROWSER_MEDIA_BYTES) {
-        showToast("Dropped file exceeds the 45 MiB browser upload limit.", "error");
+        showToast(
+          msg("overlay.dropTooLarge", "Dropped file exceeds the 45 MiB browser upload limit."),
+          "error",
+        );
         return null;
       }
       const dataUrl = await blobToDataUrl(file);
@@ -1315,7 +1397,7 @@
     { folderId, tags, star, annotation, name, forceDirect = false } = {},
   ) {
     if (!item || (!item.url && !item.srcset)) {
-      showToast("No capturable media found.", "error");
+      showToast(msg("overlay.noMediaFound", "No capturable media found."), "error");
       return;
     }
     if (currentSettings.askWhereToSave && !forceDirect) {
@@ -1348,7 +1430,7 @@
         showToast(msg("overlay.saved", "Saved to Suzaku"), "ok");
       }
     } else {
-      showToast(res?.error || "Failed to save to Suzaku.", "error");
+      showToast(res?.error || msg("overlay.saveFailed", "Failed to save to Suzaku."), "error");
     }
   }
 
@@ -1414,17 +1496,27 @@
     const renderFoldersList = (container, isDock) => {
       container.replaceChildren();
       const q = filterText.trim().toLowerCase();
-      const folders = (cachedQuickFolders || []).filter(
-        (f) => !f.isLocked && (!q || f.name.toLowerCase().includes(q)),
-      );
+      const sourceList = q ? cachedFolders || [] : cachedQuickFolders || [];
+      const folders = sourceList.filter((f) => {
+        if (f.isLocked) return false;
+        if (!q) return true;
+        return (
+          String(f.name || "").toLowerCase().includes(q) ||
+          String(f.label || "").toLowerCase().includes(q)
+        );
+      });
       if (folders.length === 0) {
         const empty = document.createElement("div");
         empty.style.cssText = "padding:8px 10px;color:var(--muted);font-size:11.5px;";
-        empty.textContent = cachedFolders.length === 0 ? "No folders yet" : "No matching folders";
+        empty.textContent =
+          cachedFolders.length === 0
+            ? msg("overlay.noFolders", "No folders yet")
+            : msg("overlay.noMatchingFolders", "No matching folders");
         container.appendChild(empty);
         return;
       }
-      for (const folder of folders.slice(0, isDock ? 10 : 40)) {
+      const maxVisible = isDock ? 10 : q ? 500 : 60;
+      for (const folder of folders.slice(0, maxVisible)) {
         const el = document.createElement("button");
         el.type = "button";
         el.className = isDock ? "sz-dock-pill" : "sz-folder-row";
@@ -1481,7 +1573,9 @@
       const sub = document.createElement("div");
       sub.className = "sz-drop-sub";
       const activeFolder = cachedFolders.find((f) => f.id === currentSettings.folderId);
-      sub.textContent = activeFolder ? `Default: ${activeFolder.name}` : "Save to Library Root";
+      sub.textContent = activeFolder
+        ? msg("overlay.defaultFolder", "Default: {name}", { name: activeFolder.name })
+        : msg("overlay.saveToRoot", "Save to Library Root");
       well.append(title, sub);
       dropPane.appendChild(well);
       wireDropTarget(dropPane, (dropped) => saveCollectedItem(dropped));
@@ -1497,7 +1591,7 @@
       const searchInput = document.createElement("input");
       searchInput.className = "sz-input";
       searchInput.type = "text";
-      searchInput.placeholder = "Filter folders…";
+      searchInput.placeholder = msg("overlay.filterFoldersPlaceholder", "Filter folders…");
       searchInput.setAttribute("aria-label", msg("overlay.filterFolders", "Filter folders"));
       searchInput.addEventListener("input", () => {
         filterText = searchInput.value;
@@ -1557,7 +1651,7 @@
       plusPill.className = "sz-dock-pill";
       plusPill.style.color = "var(--accent-text)";
       plusPill.style.fontWeight = "600";
-      plusPill.textContent = "+ Folder";
+      plusPill.textContent = msg("overlay.addFolderPill", "+ Folder");
       wireDropTarget(plusPill, (dropped) => openAskWhereToSaveModal(dropped, "", true));
       plusPill.addEventListener("click", () => {
         const savedItem = activeDragItem;
@@ -1734,6 +1828,11 @@
     folderLbl.className = "sz-label";
     folderLbl.htmlFor = "sz-save-folder-select";
     folderLbl.textContent = msg("modal.folder", "Folder");
+    const folderFilterInput = document.createElement("input");
+    folderFilterInput.type = "search";
+    folderFilterInput.className = "sz-input";
+    folderFilterInput.placeholder = msg("overlay.filterFoldersPlaceholder", "Filter folders…");
+    folderFilterInput.setAttribute("aria-label", msg("overlay.filterFolders", "Filter folders"));
     const folderRow = document.createElement("div");
     folderRow.className = "sz-row";
     const folderSelect = document.createElement("select");
@@ -1741,13 +1840,29 @@
     folderSelect.className = "sz-input";
     folderSelect.style.flex = "1";
 
-    const fillSelect = (selectedId) => {
+    const fillSelect = (selectedId, query = "") => {
+      const q = String(query || "").trim().toLowerCase();
+      const matched = [];
+      for (const f of cachedFolders) {
+        if (q) {
+          const name = String(f.name || "").toLowerCase();
+          const label = String(f.label || "").toLowerCase();
+          if (!name.includes(q) && !label.includes(q)) continue;
+        }
+        matched.push(f);
+      }
+      const limit = q ? 500 : 200;
+      const visible = matched.length > limit ? matched.slice(0, limit) : matched;
+      if (selectedId && !visible.some((f) => f.id === selectedId)) {
+        const selected = cachedFolders.find((f) => f.id === selectedId);
+        if (selected) visible.unshift(selected);
+      }
       folderSelect.replaceChildren();
       const rootOpt = document.createElement("option");
       rootOpt.value = "";
-      rootOpt.textContent = "(Library Root / Unfiled)";
+      rootOpt.textContent = msg("batch.folderRoot", "(Library Root / Unfiled)");
       folderSelect.appendChild(rootOpt);
-      for (const f of cachedFolders) {
+      for (const f of visible) {
         const opt = document.createElement("option");
         opt.value = f.id;
         opt.textContent = f.label || f.name;
@@ -1756,7 +1871,16 @@
       }
       folderSelect.value = selectedId || "";
     };
-    fillSelect(preselectedFolderId || currentSettings.folderId || "");
+    fillSelect(preselectedFolderId || currentSettings.folderId || "", "");
+    folderFilterInput.addEventListener("input", () => {
+      fillSelect(folderSelect.value, folderFilterInput.value);
+    });
+    folderFilterInput.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "Enter") {
+        e.preventDefault();
+        folderSelect.focus();
+      }
+    });
 
     const createRow = document.createElement("div");
     createRow.id = "sz-save-new-folder-row";
@@ -1806,12 +1930,12 @@
       if (res && res.ok) {
         cachedFolders = res.folders || cachedFolders;
         cachedQuickFolders = res.quickFolders || cachedQuickFolders;
-        fillSelect(String(res.folder.id));
+        fillSelect(String(res.folder.id), folderFilterInput.value);
         newFolderInput.value = "";
         setCreateRowOpen(false);
         folderSelect.focus();
       } else {
-        showToast(res?.error || "Could not create folder.", "error");
+        showToast(res?.error || msg("batch.errCreateFolder", "Failed to create folder."), "error");
       }
     };
     createConfirmBtn.addEventListener("click", () => void handleCreateFolder());
@@ -1822,7 +1946,7 @@
       }
     });
 
-    folderField.append(folderLbl, folderRow, createRow);
+    folderField.append(folderLbl, folderFilterInput, folderRow, createRow);
     body.appendChild(folderField);
 
     const tagsField = document.createElement("label");
@@ -1833,7 +1957,7 @@
     const tagsInput = document.createElement("input");
     tagsInput.className = "sz-input";
     tagsInput.type = "text";
-    tagsInput.placeholder = "reference, art, ui";
+    tagsInput.placeholder = msg("prefs.defaultTagsPlaceholder", "reference, web, inspiration");
     tagsInput.value = currentSettings.defaultTags || "";
     tagsField.append(tagsLbl, tagsInput);
     body.appendChild(tagsField);
@@ -1883,17 +2007,28 @@
     noteLbl.textContent = msg("modal.note", "Note");
     const noteInput = document.createElement("textarea");
     noteInput.className = "sz-textarea";
-    noteInput.placeholder = "Optional note…";
+    noteInput.placeholder = msg("modal.notePlaceholder", "Optional note…");
     noteField.append(noteLbl, noteInput);
     body.appendChild(noteField);
 
     const foot = document.createElement("div");
     foot.className = "sz-modal-foot";
+    let activeBatchId = null;
+    let batchSaving = false;
+
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.className = "sz-btn";
     cancelBtn.textContent = msg("modal.cancel", "Cancel");
-    cancelBtn.addEventListener("click", closeModal);
+    cancelBtn.addEventListener("click", () => {
+      if (batchSaving && activeBatchId) {
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = msg("batch.cancelling", "Cancelling…");
+        void sendRuntime({ type: "suzaku:cancel-batch-save", batchId: activeBatchId });
+        return;
+      }
+      closeModal();
+    });
 
     const saveBtn = document.createElement("button");
     saveBtn.type = "button";
@@ -1927,60 +2062,118 @@
     });
   }
 
-  // ---------- In-Page Batch Save Modal (normalized via shared lib/page-scanner.js in background) ----------
-  function collectRawDocumentMedia() {
+  // ---------- In-Page Batch Save Modal (delegates to shared lib/page-scanner.js in background) ----------
+  let activeInPageBatchProgressHandler = null;
+
+  function collectFallbackDocumentMedia() {
     const results = [];
-    for (const picture of document.querySelectorAll("picture")) {
-      const img = picture.querySelector("img");
-      const width = img ? img.naturalWidth || img.width || 0 : 0;
-      const height = img ? img.naturalHeight || img.height || 0 : 0;
-      const alt = img ? img.alt || img.title || "" : "";
-      for (const source of picture.querySelectorAll("source[srcset]")) {
-        const srcset = source.getAttribute("srcset");
-        if (srcset) {
-          results.push({
-            kind: "image",
-            srcset,
-            url: img ? img.currentSrc || img.src || "" : "",
-            width,
-            height,
-            alt,
-          });
+    const visitedRoots = new Set();
+    const queue = [document];
+    const skipBgTags = new Set([
+      "SCRIPT",
+      "STYLE",
+      "NOSCRIPT",
+      "META",
+      "LINK",
+      "HEAD",
+      "TITLE",
+      "SVG",
+      "PATH",
+      "IMG",
+      "VIDEO",
+      "SOURCE",
+      "PICTURE",
+    ]);
+    let inspected = 0;
+
+    while (queue.length > 0 && inspected < 12000) {
+      const root = queue.shift();
+      if (!root || visitedRoots.has(root)) continue;
+      visitedRoots.add(root);
+
+      for (const picture of root.querySelectorAll("picture")) {
+        const img = picture.querySelector("img");
+        const width = img ? img.naturalWidth || img.width || 0 : 0;
+        const height = img ? img.naturalHeight || img.height || 0 : 0;
+        const alt = img ? img.alt || img.title || "" : "";
+        const imgAttrs = img ? resolveImageMediaAttrs(img, picture) : { url: "", preferUrl: false };
+        for (const source of picture.querySelectorAll("source[srcset], source[data-srcset], source[data-lazy-srcset]")) {
+          const hit = firstNonEmptyAttr(source, LAZY_SRCSET_ATTRS);
+          if (hit) {
+            results.push({
+              kind: "image",
+              srcset: hit.value,
+              url: imgAttrs.url,
+              preferUrl: imgAttrs.preferUrl,
+              width,
+              height,
+              alt,
+            });
+          }
         }
       }
-    }
-    for (const img of document.querySelectorAll("img")) {
-      const url =
-        img.currentSrc ||
-        img.getAttribute("data-original") ||
-        img.getAttribute("data-src") ||
-        img.getAttribute("src") ||
-        "";
-      const srcset = img.getAttribute("srcset") || img.getAttribute("data-srcset") || "";
-      if (!url && !srcset) continue;
-      results.push({
-        kind: "image",
-        url,
-        srcset,
-        width: img.naturalWidth || img.width || 0,
-        height: img.naturalHeight || img.height || 0,
-        alt: img.alt || img.title || "",
-      });
-    }
-    for (const video of document.querySelectorAll("video")) {
-      const poster = video.poster || "";
-      const width = video.videoWidth || video.clientWidth || 0;
-      const height = video.videoHeight || video.clientHeight || 0;
-      const title = video.getAttribute("title") || video.getAttribute("aria-label") || "";
-      const urls = [];
-      if (video.currentSrc) urls.push(video.currentSrc);
-      if (video.getAttribute("src")) urls.push(video.getAttribute("src"));
-      for (const source of video.querySelectorAll("source[src]")) {
-        const src = source.getAttribute("src");
-        if (src) urls.push(src);
+
+      for (const img of root.querySelectorAll("img")) {
+        const { url, srcset, preferUrl } = resolveImageMediaAttrs(img);
+        if (!url && !srcset) continue;
+        results.push({
+          kind: "image",
+          url,
+          srcset,
+          preferUrl,
+          width: img.naturalWidth || img.width || 0,
+          height: img.naturalHeight || img.height || 0,
+          alt: img.alt || img.title || "",
+        });
       }
-      for (const url of urls) {
-        results.push({ kind: "video", url, poster, width, height, name: title });
+
+      for (const video of root.querySelectorAll("video")) {
+        const poster = video.poster || "";
+        const width = video.videoWidth || video.clientWidth || 0;
+        const height = video.videoHeight || video.clientHeight || 0;
+        const title = video.getAttribute("title") || video.getAttribute("aria-label") || "";
+        const urls = [];
+        if (video.currentSrc) urls.push(video.currentSrc);
+        if (video.getAttribute("src")) urls.push(video.getAttribute("src"));
+        for (const source of video.querySelectorAll("source[src]")) {
+          const src = source.getAttribute("src");
+          if (src) urls.push(src);
+        }
+        for (const url of urls) {
+          results.push({ kind: "video", url, poster, width, height, name: title });
+        }
+      }
+
+      for (const el of root.querySelectorAll("*")) {
+        inspected += 1;
+        if (inspected > 12000) break;
+        if (el.shadowRoot && !visitedRoots.has(el.shadowRoot)) {
+          queue.push(el.shadowRoot);
+        }
+        if (skipBgTags.has(el.tagName) || isSuzakuHostTarget(el)) continue;
+        const w = el.clientWidth || 0;
+        const h = el.clientHeight || 0;
+        const inlineBg = el.style?.backgroundImage || "";
+        if (w < 32 || h < 32) {
+          if (!inlineBg || !inlineBg.includes("url(")) continue;
+        }
+        let bgValue = inlineBg;
+        if (!bgValue || !bgValue.includes("url(")) {
+          try {
+            bgValue = window.getComputedStyle(el).backgroundImage || "";
+          } catch {
+            bgValue = "";
+          }
+        }
+        for (const bgUrl of extractCssBgImageUrls(bgValue)) {
+          results.push({
+            kind: "image",
+            url: bgUrl,
+            width: w,
+            height: h,
+            alt: el.getAttribute("aria-label") || el.getAttribute("title") || "",
+          });
+        }
       }
     }
     return results;
@@ -1989,13 +2182,19 @@
   async function openInPageBatchModal() {
     const previousFocus = capturePriorHostFocus();
     await syncSettingsAndMessages();
-    const rawItems = collectRawDocumentMedia();
-    const normRes = await sendRuntime({
-      type: "suzaku:normalize-scanned-media",
-      items: rawItems,
+    let scanRes = await sendRuntime({
+      type: "suzaku:scan-page-media",
       pageUrl: window.location.href,
     });
-    const items = (normRes?.ok && Array.isArray(normRes.items) ? normRes.items : []).map((it) => ({
+    if (!scanRes || !scanRes.ok || !Array.isArray(scanRes.items)) {
+      const rawItems = collectFallbackDocumentMedia();
+      scanRes = await sendRuntime({
+        type: "suzaku:normalize-scanned-media",
+        items: rawItems,
+        pageUrl: window.location.href,
+      });
+    }
+    const items = (scanRes?.ok && Array.isArray(scanRes.items) ? scanRes.items : []).map((it) => ({
       ...it,
       selected: true,
     }));
@@ -2107,22 +2306,59 @@
 
     const metaRow = document.createElement("div");
     metaRow.className = "sz-row";
+    metaRow.style.flexWrap = "wrap";
+    const folderFilterInput = document.createElement("input");
+    folderFilterInput.type = "search";
+    folderFilterInput.className = "sz-input";
+    folderFilterInput.style.flex = "0 1 150px";
+    folderFilterInput.placeholder = msg("overlay.filterFoldersPlaceholder", "Filter folders…");
+    folderFilterInput.setAttribute("aria-label", msg("overlay.filterFolders", "Filter folders"));
     const folderSelect = document.createElement("select");
     folderSelect.className = "sz-input";
     folderSelect.style.flex = "1";
     folderSelect.setAttribute("aria-label", msg("batch.folderLabel", "Destination Folder"));
-    const rootOpt = document.createElement("option");
-    rootOpt.value = "";
-    rootOpt.textContent = msg("batch.folderRoot", "(Library Root / Unfiled)");
-    folderSelect.appendChild(rootOpt);
-    for (const f of cachedFolders) {
-      const opt = document.createElement("option");
-      opt.value = f.id;
-      opt.textContent = f.label || f.name;
-      if (f.isLocked) opt.disabled = true;
-      folderSelect.appendChild(opt);
-    }
-    folderSelect.value = currentSettings.folderId || "";
+
+    const fillBatchFolders = (selectedId, query = "") => {
+      const q = String(query || "").trim().toLowerCase();
+      const matched = [];
+      for (const f of cachedFolders) {
+        if (q) {
+          const name = String(f.name || "").toLowerCase();
+          const label = String(f.label || "").toLowerCase();
+          if (!name.includes(q) && !label.includes(q)) continue;
+        }
+        matched.push(f);
+      }
+      const limit = q ? 500 : 200;
+      const visible = matched.length > limit ? matched.slice(0, limit) : matched;
+      if (selectedId && !visible.some((f) => f.id === selectedId)) {
+        const selected = cachedFolders.find((f) => f.id === selectedId);
+        if (selected) visible.unshift(selected);
+      }
+      folderSelect.replaceChildren();
+      const rootOpt = document.createElement("option");
+      rootOpt.value = "";
+      rootOpt.textContent = msg("batch.folderRoot", "(Library Root / Unfiled)");
+      folderSelect.appendChild(rootOpt);
+      for (const f of visible) {
+        const opt = document.createElement("option");
+        opt.value = f.id;
+        opt.textContent = f.label || f.name;
+        if (f.isLocked) opt.disabled = true;
+        folderSelect.appendChild(opt);
+      }
+      folderSelect.value = selectedId || "";
+    };
+    fillBatchFolders(currentSettings.folderId || "", "");
+    folderFilterInput.addEventListener("input", () => {
+      fillBatchFolders(folderSelect.value, folderFilterInput.value);
+    });
+    folderFilterInput.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "Enter") {
+        e.preventDefault();
+        folderSelect.focus();
+      }
+    });
 
     const tagsInput = document.createElement("input");
     tagsInput.type = "text";
@@ -2131,7 +2367,7 @@
     tagsInput.placeholder = msg("batch.tagsPlaceholder", "Tags (comma-separated)");
     tagsInput.setAttribute("aria-label", msg("batch.tagsLabel", "Tags (comma-separated)"));
     tagsInput.value = currentSettings.defaultTags || "";
-    metaRow.append(folderSelect, tagsInput);
+    metaRow.append(folderFilterInput, folderSelect, tagsInput);
 
     const grid = document.createElement("div");
     grid.className = "sz-batch-grid";
@@ -2142,11 +2378,22 @@
     summaryEl.style.marginRight = "auto";
     summaryEl.style.fontSize = "11.5px";
     summaryEl.style.color = "var(--muted)";
+    let activeBatchId = null;
+    let batchSaving = false;
+
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.className = "sz-btn";
     cancelBtn.textContent = msg("modal.cancel", "Cancel");
-    cancelBtn.addEventListener("click", closeModal);
+    cancelBtn.addEventListener("click", () => {
+      if (batchSaving && activeBatchId) {
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = msg("batch.cancelling", "Cancelling…");
+        void sendRuntime({ type: "suzaku:cancel-batch-save", batchId: activeBatchId });
+        return;
+      }
+      closeModal();
+    });
     const saveBtn = document.createElement("button");
     saveBtn.type = "button";
     saveBtn.className = "sz-btn sz-btn-primary";
@@ -2245,18 +2492,33 @@
 
     saveBtn.addEventListener("click", async () => {
       const chosen = uploadableItems();
-      if (chosen.length === 0) return;
+      if (chosen.length === 0 || batchSaving) return;
+      batchSaving = true;
+      activeBatchId = `page-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       saveBtn.disabled = true;
       saveBtn.textContent = msg("batch.savingCount", "Saving {count}…", { count: chosen.length });
+      activeInPageBatchProgressHandler = (evt) => {
+        if (evt.batchId === activeBatchId && evt.total > 0) {
+          saveBtn.textContent = msg("batch.savingProgress", "Saving {uploaded}/{total}…", {
+            uploaded: evt.uploaded ?? 0,
+            total: evt.total,
+          });
+        }
+      };
       const res = await sendRuntime({
         type: "suzaku:batch-save",
         payload: {
+          batchId: activeBatchId,
+          notifyTabProgress: true,
           items: chosen,
           folderId: folderSelect.value,
           tags: tagsInput.value,
           pageUrl: window.location.href,
         },
       });
+      activeInPageBatchProgressHandler = null;
+      batchSaving = false;
+      activeBatchId = null;
       closeModal();
       if (res && res.ok) {
         const { succeeded, failed, total } = res.outcome;
@@ -2268,6 +2530,8 @@
             })
           : msg("batch.statusSaved", "Saved {succeeded}/{total}.", { succeeded, total });
         showToast(toastMsg, failed === 0 ? "ok" : succeeded > 0 ? "warn" : "error");
+      } else if (res?.code === "ABORTED") {
+        showToast(msg("batch.statusCancelled", "Batch save cancelled."), "warn");
       } else {
         showToast(res?.error || msg("batch.errSaveFailed", "Batch save failed."), "error");
       }
@@ -2312,10 +2576,21 @@
   }
 
   function encodeCanvasWithFormat(canvas, format) {
-    if (format && format.mime === "image/jpeg") {
-      return canvas.toDataURL("image/jpeg", format.canvasQuality ?? 0.92);
+    const preferJpeg = format && format.mime === "image/jpeg";
+    const quality = format?.canvasQuality ?? 0.92;
+    let encoded = preferJpeg
+      ? canvas.toDataURL("image/jpeg", quality)
+      : canvas.toDataURL("image/png");
+    if (encoded.length > MAX_CANVAS_DATA_URL_LEN) {
+      encoded = canvas.toDataURL("image/jpeg", 0.9);
     }
-    return canvas.toDataURL("image/png");
+    if (encoded.length > MAX_CANVAS_DATA_URL_LEN) {
+      encoded = canvas.toDataURL("image/jpeg", 0.78);
+    }
+    if (encoded.length > MAX_CANVAS_DATA_URL_LEN) {
+      throw new Error(msg("capture.errTooLarge", "Captured image exceeds the upload size limit."));
+    }
+    return encoded;
   }
 
   async function captureVisibleViewport() {
@@ -2327,7 +2602,7 @@
         sendRuntime({ type: "suzaku:capture-visible-tab", format: "png" }),
       );
       if (!res || !res.ok || !res.dataUrl) {
-        showToast(res?.error || "Screenshot capture failed.", "error");
+        showToast(res?.error || msg("capture.errFailed", "Screenshot capture failed."), "error");
         return;
       }
       const img = await loadImageFromDataUrl(res.dataUrl);
@@ -2370,7 +2645,7 @@
         referer: window.location.href,
       });
     } catch (err) {
-      showToast(err?.message || "Visible capture failed.", "error");
+      showToast(err?.message || msg("capture.errVisibleFailed", "Visible capture failed."), "error");
     } finally {
       visibleCaptureActive = false;
     }
@@ -2381,7 +2656,7 @@
       sendRuntime({ type: "suzaku:capture-visible-tab", format: "png" }),
     );
     if (!res || !res.ok || !res.dataUrl) {
-      showToast(res?.error || "Area capture failed.", "error");
+      showToast(res?.error || msg("capture.errAreaFailed", "Area capture failed."), "error");
       return;
     }
 
@@ -2396,7 +2671,7 @@
         pageTitle: document.title || window.location.hostname || "",
       });
       if (!mathRes || !mathRes.ok) {
-        throw new Error(mathRes?.error || "Selection area is too small.");
+        throw new Error(mathRes?.error || msg("capture.errTooSmall", "Selection area is too small."));
       }
       const { sx, sy, sw, sh, outWidth, outHeight } = mathRes.rect;
 
@@ -2586,7 +2861,7 @@
 
     const confirmCurrentSelection = () => {
       if (rectWidth < 2 || rectHeight < 2) {
-        showToast("Selection area is too small.", "warn");
+        showToast(msg("capture.errTooSmall", "Selection area is too small."), "warn");
         return;
       }
       const selection = {
@@ -2759,15 +3034,65 @@
   }
 
   function findFixedOrStickyElements() {
+    const seen = new Set();
     const list = [];
-    const all = document.querySelectorAll("*");
-    for (const el of all) {
-      if (el === hostEl) continue;
-      const style = window.getComputedStyle(el);
-      if (style.position === "fixed" || style.position === "sticky") {
-        list.push({ el, prevVisibility: el.style.visibility });
+    const inspect = (el) => {
+      if (!el || !(el instanceof Element) || el === hostEl || seen.has(el)) return;
+      seen.add(el);
+      try {
+        const style = window.getComputedStyle(el);
+        if (style.position === "fixed" || style.position === "sticky") {
+          list.push({ el, prevVisibility: el.style.visibility });
+        }
+      } catch {
+        // Ignore inaccessible nodes.
+      }
+    };
+
+    // 1. Targeted semantic landmarks, inline-styled nodes, and direct body children (avoids full-DOM freeze).
+    const targeted = document.querySelectorAll(
+      'header, nav, footer, aside, [role="banner"], [role="navigation"], [role="complementary"], [role="dialog"], [style*="fixed"], [style*="sticky"]',
+    );
+    for (const el of targeted) inspect(el);
+    if (document.body) {
+      for (const child of document.body.children) inspect(child);
+    }
+
+    // 2. Sample viewport edge points (including open Shadow DOM) to catch arbitrary fixed/sticky widgets.
+    if (typeof document.elementsFromPoint === "function") {
+      const vw = Math.max(1, window.innerWidth);
+      const vh = Math.max(1, window.innerHeight);
+      const xs = [8, Math.round(vw * 0.25), Math.round(vw * 0.5), Math.round(vw * 0.75), Math.max(8, vw - 8)];
+      const ys = [4, 28, 60, Math.max(4, vh - 28), Math.max(4, vh - 4)];
+      const probeRoot = (root, x, y) => {
+        if (!root || typeof root.elementsFromPoint !== "function") return;
+        let hits = [];
+        try {
+          hits = root.elementsFromPoint(x, y) || [];
+        } catch {
+          hits = [];
+        }
+        for (const hit of hits) {
+          if (hit === hostEl) continue;
+          let node = hit;
+          let depth = 0;
+          while (node instanceof Element && depth < 12) {
+            inspect(node);
+            if (node.shadowRoot) {
+              probeRoot(node.shadowRoot, x, y);
+            }
+            node = node.parentElement;
+            depth += 1;
+          }
+        }
+      };
+      for (const y of ys) {
+        for (const x of xs) {
+          probeRoot(document, x, y);
+        }
       }
     }
+
     return list;
   }
 
@@ -2796,7 +3121,10 @@
     });
     if (!planRes || !planRes.ok || !planRes.plan) {
       pageCaptureActive = false;
-      showToast(planRes?.error || "Failed to start full-page capture.", "error");
+      showToast(
+        planRes?.error || msg("capture.errPageStartFailed", "Failed to start full-page capture."),
+        "error",
+      );
       return;
     }
 
@@ -2863,10 +3191,16 @@
         referer: window.location.href,
       });
       if (plan.truncated) {
-        showToast("Full page capture capped at safe maximum height.", "warn");
+        showToast(
+          msg("capture.pageCapped", "Full page capture capped at safe maximum height."),
+          "warn",
+        );
       }
     } catch (err) {
-      showToast(err?.message || "Full page capture failed.", "error");
+      showToast(
+        err?.message || msg("capture.errPageFailed", "Full page capture failed."),
+        "error",
+      );
     } finally {
       if (fixedHidden) {
         for (const item of fixedEls) {
@@ -2982,6 +3316,14 @@
       if (Array.isArray(message.folders)) cachedFolders = message.folders;
       if (message.settings) applySafeSettings(message.settings);
       void openAskWhereToSaveModal(message.item, message.folderId || "");
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === "suzaku:batch-progress") {
+      if (typeof activeInPageBatchProgressHandler === "function") {
+        activeInPageBatchProgressHandler(message);
+      }
       sendResponse({ ok: true });
       return false;
     }

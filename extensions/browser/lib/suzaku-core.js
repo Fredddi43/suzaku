@@ -958,6 +958,46 @@ export function resolveSelectedFolderId(flattenedFolders, savedFolderId) {
   return { selectedFolderId: "", shouldClear: true };
 }
 
+/**
+ * Filters a flattened folder list for searchable pickers in large libraries.
+ * Keeps the currently selected unlocked folder reachable even when the unfiltered list is capped,
+ * and lifts the low display cap when the user actively filters by text.
+ */
+export function filterFoldersForPicker(
+  folders,
+  query = "",
+  selectedId = "",
+  { includeLocked = true, maxUnfiltered = 200, maxFiltered = 500 } = {},
+) {
+  const list = Array.isArray(folders) ? folders : [];
+  const q = typeof query === "string" ? query.trim().toLowerCase() : "";
+  const matched = [];
+  for (const folder of list) {
+    if (!folder || folder.id == null) continue;
+    if (!includeLocked && folder.isLocked) continue;
+    if (q) {
+      const name = String(folder.name || "").toLowerCase();
+      const label = String(folder.label || "").toLowerCase();
+      if (!name.includes(q) && !label.includes(q)) continue;
+    }
+    matched.push(folder);
+  }
+  const limit = q ? maxFiltered : maxUnfiltered;
+  const truncated = Number.isFinite(limit) && limit > 0 && matched.length > limit;
+  const visible = truncated ? matched.slice(0, limit) : matched;
+  if (selectedId && !visible.some((f) => f.id === selectedId)) {
+    const selected = list.find((f) => f && f.id === selectedId && (includeLocked || !f.isLocked));
+    if (selected) {
+      visible.unshift(selected);
+    }
+  }
+  return {
+    folders: visible,
+    totalMatches: matched.length,
+    truncated,
+  };
+}
+
 const BEARER_HEADER_RE = /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi;
 
 /**

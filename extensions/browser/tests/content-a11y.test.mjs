@@ -77,3 +77,15 @@ test("startAreaCapture provides keyboard, single-pointer two-click, and toolbar 
   assert.match(contentSource, /liveStatus\.setAttribute\("role",\s*"status"\)/);
   assert.match(contentSource, /liveStatus\.setAttribute\("aria-live",\s*"polite"\)/);
 });
+
+test("content.js guards canvas capture size with JPEG fallback and avoids full-DOM querySelectorAll('*') in findFixedOrStickyElements", () => {
+  const encodeFn = contentSource.match(/function encodeCanvasWithFormat[\s\S]*?\n  \}/);
+  assert.ok(encodeFn, "expected encodeCanvasWithFormat in content.js");
+  assert.match(encodeFn[0], /MAX_CANVAS_DATA_URL_LEN/);
+  assert.match(encodeFn[0], /image\/jpeg/);
+
+  const fixedFn = contentSource.match(/function findFixedOrStickyElements[\s\S]*?\n  \}/);
+  assert.ok(fixedFn, "expected findFixedOrStickyElements in content.js");
+  assert.doesNotMatch(fixedFn[0], /querySelectorAll\(["']\*["']\)/);
+  assert.match(fixedFn[0], /elementsFromPoint/);
+});

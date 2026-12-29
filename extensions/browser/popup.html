@@ -155,13 +155,25 @@
           </div>
         </div>
 
-        <div class="batch-meta-row">
-          <select id="batch-folder-select" class="input-field" aria-label="Destination Folder" data-i18n-aria-label="batch.folderLabel">
-            <option value="" data-i18n="batch.folderRoot">(Library Root / Unfiled)</option>
-          </select>
-          <button id="batch-new-folder-btn" type="button" class="btn-ghost btn-compact" title="Create folder" data-i18n="batch.newFolder" data-i18n-title="batch.newFolderTitle">
-            + New
-          </button>
+        <div class="batch-folder-picker">
+          <input
+            id="batch-folder-filter"
+            type="search"
+            class="input-field folder-filter-input"
+            placeholder="Filter folders…"
+            aria-label="Filter folders"
+            data-i18n-aria-label="overlay.filterFolders"
+            data-i18n-placeholder="overlay.filterFoldersPlaceholder"
+            autocomplete="off"
+          />
+          <div class="batch-meta-row">
+            <select id="batch-folder-select" class="input-field" aria-label="Destination Folder" data-i18n-aria-label="batch.folderLabel">
+              <option value="" data-i18n="batch.folderRoot">(Library Root / Unfiled)</option>
+            </select>
+            <button id="batch-new-folder-btn" type="button" class="btn-ghost btn-compact" title="Create folder" data-i18n="batch.newFolder" data-i18n-title="batch.newFolderTitle">
+              + New
+            </button>
+          </div>
         </div>
 
         <div id="batch-new-folder-row" class="input-row" hidden>
@@ -195,9 +207,14 @@
 
         <div class="batch-footer">
           <span id="batch-summary" class="batch-summary">0 selected</span>
-          <button id="batch-submit-btn" type="button" class="btn-primary" disabled>
-            Save Selected (0)
-          </button>
+          <div class="batch-footer-actions">
+            <button id="batch-cancel-btn" type="button" class="btn-ghost btn-compact" data-i18n="modal.cancel" hidden>
+              Cancel
+            </button>
+            <button id="batch-submit-btn" type="button" class="btn-primary" disabled>
+              Save Selected (0)
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -421,6 +438,16 @@
                 <button id="refresh-folders-btn" type="button" class="btn-link" data-i18n="common.refresh">Refresh</button>
               </div>
             </div>
+            <input
+              id="pref-folder-filter"
+              type="search"
+              class="input-field folder-filter-input"
+              placeholder="Filter folders…"
+              aria-label="Filter folders"
+              data-i18n-aria-label="overlay.filterFolders"
+              data-i18n-placeholder="overlay.filterFoldersPlaceholder"
+              autocomplete="off"
+            />
             <select id="pref-folder-select" class="input-field">
               <option value="" data-i18n="batch.folderRoot">(Library Root / Unfiled)</option>
             </select>

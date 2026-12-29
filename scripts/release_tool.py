@@ -401,8 +401,9 @@ def release_notes(version: str, targets: set[str], notarized: bool, windows_sign
     if "android" in targets and android_signed:
         lines.append(f"- **Android** (arm64, 8.0 or newer): `Suzaku-{version}.apk`. Obtainium can keep it up to date.")
     if "extensions" in targets:
-        lines.append("- **Suzaku Clipper** · [Chrome Web Store](https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn) "
-                     "or [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid). "
+        lines.append("- **Suzaku Clipper** · [Chrome Web Store](https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn), "
+                     "[Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid), "
+                     "or [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/suzaku-clipper/). "
                      "For manual installation, use `suzaku-clipper-chrome.zip` for Chrome and Edge or "
                      "`suzaku-clipper-firefox.zip` for Firefox. The Firefox archive is unsigned.")
     if "desktop" in targets:

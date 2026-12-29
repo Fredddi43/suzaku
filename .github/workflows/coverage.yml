@@ -43,10 +43,16 @@ jobs:
           rustup show active-toolchain
           rustup component add llvm-tools-preview
 
-      - name: Install cargo-llvm-cov and cargo-nextest
+      - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-llvm-cov,cargo-nextest
+          tool: cargo-llvm-cov
+
+      - name: Install pinned cargo-nextest
+        run: |
+          set -euo pipefail
+          nextest_dir="$(scripts/ci_ensure_nextest.sh)"
+          echo "$nextest_dir" >> "$GITHUB_PATH"
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
