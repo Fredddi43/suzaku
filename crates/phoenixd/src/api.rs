@@ -107,6 +107,7 @@ pub fn storage(error: PhoenixError) -> ApiError {
     match error {
         PhoenixError::NotFound(message) => ApiError::not_found(message),
         PhoenixError::InvalidInput(message) => ApiError::bad_request(message),
+        PhoenixError::Unauthorized(message) => ApiError::forbidden(message),
         PhoenixError::ReadOnly(message) => ApiError::new(StatusCode::LOCKED, message),
         other => ApiError::internal(other.to_string()),
     }
@@ -249,6 +250,301 @@ pub(crate) fn append_excluded_folders_clause(
     }
     sql.push_str(" AND NOT ");
     append_folder_membership_exists(sql, args, item_id_expr, locked_ids);
+}
+
+/// Appends ` AND <folder_id_expr> NOT IN (...)` (inline up to 64 folders, `json_each` above 64).
+pub(crate) fn append_excluded_folder_id_clause(
+    sql: &mut String,
+    args: &mut Vec<SqlValue>,
+    folder_id_expr: &str,
+    locked_ids: &[FolderId],
+) {
+    if locked_ids.is_empty() {
+        return;
+    }
+    if locked_ids.len() <= 64 {
+        let marks = placeholders(args.len(), locked_ids.len());
+        args.extend(
+            locked_ids
+                .iter()
+                .map(|fid| SqlValue::Integer(i64::from(fid.0))),
+        );
+        sql.push_str(&format!(" AND {folder_id_expr} NOT IN ({marks})"));
+    } else {
+        let mut json_arr = String::with_capacity(locked_ids.len() * 6 + 2);
+        json_arr.push('[');
+        for (idx, fid) in locked_ids.iter().enumerate() {
+            if idx > 0 {
+                json_arr.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(json_arr, "{}", fid.0);
+        }
+        json_arr.push(']');
+        let idx = args.len() + 1;
+        args.push(SqlValue::Text(json_arr));
+        sql.push_str(&format!(
+            " AND {folder_id_expr} NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?{idx}))"
+        ));
+    }
+}
+
+/// Counts active (non-trashed) items excluding any item filed in `locked_ids`.
+pub(crate) fn count_visible_items(
+    db: &PhoenixDb,
+    locked_ids: &[FolderId],
+) -> Result<u64, ApiError> {
+    if locked_ids.is_empty() {
+        return db.count_items(false).map_err(storage);
+    }
+    let mut sql = String::from("SELECT COUNT(*) FROM items i WHERE i.trashed_at_ms IS NULL");
+    let mut args = Vec::new();
+    append_excluded_folders_clause(&mut sql, &mut args, "i.id", locked_ids);
+    let count: i64 = db
+        .conn()
+        .query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))
+        .map_err(sql_err("count visible items"))?;
+    Ok(u64::try_from(count).unwrap_or(0))
+}
+
+/// Returns every tag that is NOT exclusively used on items inside `locked_ids` (unused tags and
+/// tags with at least one unlocked item stay visible). Clears `parent_id` if a visible tag's
+/// parent is itself hidden as vault-only so hidden tag IDs never leak.
+pub(crate) fn visible_tags(
+    db: &PhoenixDb,
+    locked_ids: &[FolderId],
+) -> Result<Vec<phoenix_core::Tag>, ApiError> {
+    let mut tags = db.list_tags().map_err(storage)?;
+    if locked_ids.is_empty() || tags.is_empty() {
+        return Ok(tags);
+    }
+    let mut sql = String::from(
+        "SELECT t.id FROM tags t
+         WHERE NOT EXISTS (SELECT 1 FROM item_tags it WHERE it.tag_id = t.id)
+            OR EXISTS (
+                SELECT 1 FROM item_tags it
+                WHERE it.tag_id = t.id",
+    );
+    let mut args = Vec::new();
+    append_excluded_folders_clause(&mut sql, &mut args, "it.item_id", locked_ids);
+    sql.push(')');
+    let mut stmt = db
+        .conn()
+        .prepare(&sql)
+        .map_err(sql_err("prepare visible tags"))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(args), |r| {
+            r.get::<_, u32>(0).map(TagId)
+        })
+        .map_err(sql_err("query visible tags"))?;
+    let mut allowed = HashSet::new();
+    for row in rows {
+        allowed.insert(row.map_err(sql_err("read visible tag"))?);
+    }
+    tags.retain(|t| allowed.contains(&t.id));
+    for tag in &mut tags {
+        if let Some(pid) = tag.parent_id
+            && !allowed.contains(&pid)
+        {
+            tag.parent_id = None;
+        }
+    }
+    Ok(tags)
+}
+
+/// Counts tags visible when `locked_ids` are locked (excludes vault-only tags).
+pub(crate) fn count_visible_tags(db: &PhoenixDb, locked_ids: &[FolderId]) -> Result<i64, ApiError> {
+    if locked_ids.is_empty() {
+        return db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))
+            .map_err(sql_err("count tags"));
+    }
+    let mut sql = String::from(
+        "SELECT COUNT(*) FROM tags t
+         WHERE NOT EXISTS (SELECT 1 FROM item_tags it WHERE it.tag_id = t.id)
+            OR EXISTS (
+                SELECT 1 FROM item_tags it
+                WHERE it.tag_id = t.id",
+    );
+    let mut args = Vec::new();
+    append_excluded_folders_clause(&mut sql, &mut args, "it.item_id", locked_ids);
+    sql.push(')');
+    db.conn()
+        .query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))
+        .map_err(sql_err("count visible tags"))
+}
+
+/// Returns `true` when `tag_id` is hidden as a vault-only tag (has at least one item assignment
+/// and ZERO assignments on items outside `locked_ids`).
+pub(crate) fn is_tag_hidden_for_locked(
+    conn: &rusqlite::Connection,
+    tag_id: u32,
+    locked_ids: &[FolderId],
+) -> Result<bool, ApiError> {
+    if locked_ids.is_empty() {
+        return Ok(false);
+    }
+    let mut sql = String::from(
+        "SELECT EXISTS (SELECT 1 FROM item_tags it WHERE it.tag_id = ?1)
+            AND NOT EXISTS (
+                SELECT 1 FROM item_tags it
+                WHERE it.tag_id = ?1",
+    );
+    let mut args = vec![SqlValue::Integer(i64::from(tag_id))];
+    append_excluded_folders_clause(&mut sql, &mut args, "it.item_id", locked_ids);
+    sql.push(')');
+    conn.query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))
+        .map_err(sql_err("check hidden tag"))
+}
+
+/// Recomputes direct counts and covers for any unlocked folder that shares an item with a locked
+/// folder (or whose explicit `cover_item_id` belongs to a locked folder), so multi-homed vault
+/// items never leak into public folder counts or covers.
+pub(crate) fn adjust_folders_for_locked_items(
+    db: &PhoenixDb,
+    folders: &mut [phoenix_core::Folder],
+    mut covers: Option<&mut HashMap<u32, String>>,
+    locked_ids: &[FolderId],
+) -> Result<(), ApiError> {
+    if locked_ids.is_empty() || folders.is_empty() {
+        return Ok(());
+    }
+    let locked_set: HashSet<FolderId> = locked_ids.iter().copied().collect();
+
+    // 1. Find unlocked folders containing at least one item also filed in a locked folder.
+    let mut affected: HashSet<u32> = HashSet::new();
+    {
+        let mut sql = String::from("SELECT DISTINCT ifr.folder_id FROM item_folders ifr WHERE ");
+        let mut args = Vec::new();
+        append_folder_membership_exists(&mut sql, &mut args, "ifr.item_id", locked_ids);
+        append_excluded_folder_id_clause(&mut sql, &mut args, "ifr.folder_id", locked_ids);
+        let mut stmt = db
+            .conn()
+            .prepare(&sql)
+            .map_err(sql_err("prepare affected folders"))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, u32>(0))
+            .map_err(sql_err("query affected folders"))?;
+        for row in rows {
+            affected.insert(row.map_err(sql_err("read affected folder"))?);
+        }
+    }
+
+    // 2. Also check any unlocked folder whose explicit stored `cover_item_id` is in a locked folder
+    //    (even if that item was unfiled from the public folder after being set as cover).
+    let explicit_covers: Vec<(u32, ItemId)> = folders
+        .iter()
+        .filter(|f| !locked_set.contains(&f.id))
+        .filter_map(|f| f.cover_item_id.map(|cid| (f.id.0, cid)))
+        .collect();
+    let mut locked_explicit_covers: HashSet<ItemId> = HashSet::new();
+    if !explicit_covers.is_empty() {
+        let cover_ids: Vec<ItemId> = explicit_covers.iter().map(|(_, cid)| *cid).collect();
+        let locked_cover_set =
+            phoenix_db::folders::locked_item_ids_among_in_conn(db.conn(), &cover_ids, locked_ids)
+                .map_err(storage)?;
+        for (fid, cid) in explicit_covers {
+            if locked_cover_set.contains(&cid) {
+                locked_explicit_covers.insert(cid);
+                affected.insert(fid);
+            }
+        }
+    }
+
+    if affected.is_empty() {
+        return Ok(());
+    }
+
+    // 3. Recompute direct counts and unlocked cover for each affected unlocked folder.
+    for folder in folders.iter_mut() {
+        if locked_set.contains(&folder.id) || !affected.contains(&folder.id.0) {
+            continue;
+        }
+        let mut count_sql = String::from(
+            "SELECT
+                COUNT(ifr.item_id) FILTER (WHERE i.trashed_at_ms IS NULL),
+                COUNT(ifr.item_id) FILTER (WHERE i.trashed_at_ms IS NULL AND i.seen = 0)
+             FROM item_folders ifr
+             JOIN items i ON i.id = ifr.item_id
+             WHERE ifr.folder_id = ?1",
+        );
+        let mut count_args = vec![SqlValue::Integer(i64::from(folder.id.0))];
+        append_excluded_folders_clause(&mut count_sql, &mut count_args, "ifr.item_id", locked_ids);
+        let (item_count, unseen_count): (i64, i64) = db
+            .conn()
+            .query_row(&count_sql, rusqlite::params_from_iter(count_args), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(sql_err("recompute unlocked folder counts"))?;
+        folder.item_count = u32::try_from(item_count).unwrap_or(0);
+        folder.unseen_count = u32::try_from(unseen_count).unwrap_or(0);
+
+        // Keep explicit cover if it is active and not locked; otherwise pick first active unlocked item.
+        let mut resolved_cover: Option<(ItemId, String)> = None;
+        if let Some(cid) = folder.cover_item_id
+            && !locked_explicit_covers.contains(&cid)
+        {
+            let mut explicit_sql = String::from(
+                "SELECT i.id, i.eagle_id FROM items i
+                 WHERE i.id = ?1 AND i.trashed_at_ms IS NULL",
+            );
+            let mut explicit_args = vec![SqlValue::Integer(i64::from(cid.0))];
+            append_excluded_folders_clause(
+                &mut explicit_sql,
+                &mut explicit_args,
+                "i.id",
+                locked_ids,
+            );
+            resolved_cover = db
+                .conn()
+                .query_row(
+                    &explicit_sql,
+                    rusqlite::params_from_iter(explicit_args),
+                    |r| Ok((ItemId(r.get::<_, u32>(0)?), r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(sql_err("check explicit folder cover"))?;
+        }
+        if resolved_cover.is_none() {
+            let mut cover_sql = String::from(
+                "SELECT i.id, i.eagle_id
+                 FROM item_folders ifr
+                 JOIN items i ON i.id = ifr.item_id
+                 WHERE ifr.folder_id = ?1 AND i.trashed_at_ms IS NULL",
+            );
+            let mut cover_args = vec![SqlValue::Integer(i64::from(folder.id.0))];
+            append_excluded_folders_clause(
+                &mut cover_sql,
+                &mut cover_args,
+                "ifr.item_id",
+                locked_ids,
+            );
+            cover_sql.push_str(" ORDER BY ifr.position ASC, ifr.item_id ASC LIMIT 1");
+            resolved_cover = db
+                .conn()
+                .query_row(&cover_sql, rusqlite::params_from_iter(cover_args), |r| {
+                    Ok((ItemId(r.get::<_, u32>(0)?), r.get::<_, String>(1)?))
+                })
+                .optional()
+                .map_err(sql_err("pick unlocked folder cover"))?;
+        }
+        match resolved_cover {
+            Some((cid, eagle_id)) => {
+                folder.cover_item_id = Some(cid);
+                if let Some(map) = covers.as_deref_mut() {
+                    map.insert(folder.id.0, eagle_id);
+                }
+            }
+            None => {
+                folder.cover_item_id = None;
+                if let Some(map) = covers.as_deref_mut() {
+                    map.remove(&folder.id.0);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure_folder_unlocked(
@@ -1114,6 +1410,27 @@ fn build_library_info_payload(
     let db = read_db(state)?;
     let lock_snap = state.folder_lock_snapshot(&db).map_err(storage)?;
     let lock_generation = lock_snap.lock_generation.clone();
+    // Compute the unlocked set up front ONLY for unlocked sessions; when `unlocked_session` is
+    // `None` (shared locked `DirectoryCache`), NEVER read mutable session state.
+    let (unlocked, final_etag) = match unlocked_session {
+        Some((sid, ctx)) => {
+            let unlocked =
+                state.unlocked_folders_for_session(Some(sid), &lock_snap.verifier_fingerprints);
+            // Recompute ETag after `folder_lock_snapshot` / `unlocked_folders_for_session` so any
+            // session grants revoked by password rotation are reflected immediately in the emitted
+            // ETag (allowing the very next conditional poll to hit 304 Not Modified).
+            let post_unlock_bits = state.session_unlock_etag_bits(Some(sid));
+            (unlocked, ctx.etag_for_unlock_bits(post_unlock_bits))
+        }
+        None => (HashSet::new(), etag),
+    };
+    let locked_ids = if lock_snap.all_protected_ids.is_empty() {
+        Vec::new()
+    } else if unlocked.is_empty() {
+        lock_snap.all_protected_ids.clone()
+    } else {
+        phoenix_core::folder_lock::locked_folder_ids(&lock_snap.protected_chains, &unlocked)
+    };
     let view = snapshot(&db)?;
     let metadata = |key: &str| -> Result<Value, ApiError> {
         if !mobile {
@@ -1133,26 +1450,43 @@ fn build_library_info_payload(
     };
     let root = read_library_root(&db)?;
     let backup_id = backup_library_id(&db)?;
-    let (folders, covers) = if mobile {
+    let (mut folders, mut covers) = if mobile {
         folders_with_covers(&db)?
     } else {
         (db.list_folders().map_err(storage)?, HashMap::new())
     };
+    adjust_folders_for_locked_items(
+        &db,
+        &mut folders,
+        mobile.then_some(&mut covers),
+        &locked_ids,
+    )?;
     let groups = db.list_tag_groups().map_err(storage)?;
-    // One vocabulary read, independent of the number of items and groups.
+    let vis_tags = visible_tags(&db, &locked_ids)?;
+    // One vocabulary read, independent of the number of items and groups; vault-only tags are hidden.
     let mut members: HashMap<_, Vec<String>> = HashMap::new();
     if !groups.is_empty() {
-        for tag in db.list_tags().map_err(storage)? {
+        for tag in &vis_tags {
             if let Some(id) = tag.group_id {
-                members.entry(id).or_default().push(tag.name);
+                members.entry(id).or_default().push(tag.name.clone());
             }
         }
     }
-    let total_items = db.count_items(false).map_err(storage)?;
-    let total_tags: i64 = db
-        .conn()
-        .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))
-        .map_err(sql_err("count tags"))?;
+    let tag_parents: serde_json::Map<String, Value> = if mobile {
+        let id_to_name: HashMap<TagId, &str> =
+            vis_tags.iter().map(|t| (t.id, t.name.as_str())).collect();
+        vis_tags
+            .iter()
+            .filter_map(|t| {
+                let parent_name = t.parent_id.and_then(|pid| id_to_name.get(&pid).copied())?;
+                Some((t.name.clone(), Value::String(parent_name.to_string())))
+            })
+            .collect()
+    } else {
+        serde_json::Map::new()
+    };
+    let total_items = count_visible_items(&db, &locked_ids)?;
+    let total_tags: i64 = i64::try_from(vis_tags.len()).unwrap_or(0);
     let smart_folders = metadata("suzaku_smart_folders")?;
     let actions = metadata("actions_json")?;
     let colors = metadata("folder_colors_json")?;
@@ -1164,18 +1498,6 @@ fn build_library_info_payload(
         hook();
     }
 
-    let (unlocked, final_etag) = match unlocked_session {
-        Some((sid, ctx)) => {
-            let unlocked =
-                state.unlocked_folders_for_session(Some(sid), &lock_snap.verifier_fingerprints);
-            // Recompute ETag after `folder_lock_snapshot` / `unlocked_folders_for_session` so any
-            // session grants revoked by password rotation are reflected immediately in the emitted
-            // ETag (allowing the very next conditional poll to hit 304 Not Modified).
-            let post_unlock_bits = state.session_unlock_etag_bits(Some(sid));
-            (unlocked, ctx.etag_for_unlock_bits(post_unlock_bits))
-        }
-        None => (HashSet::new(), etag),
-    };
     let mut folder_json =
         folders_json_with_covers_for_session_mode(&folders, &covers, &unlocked, mobile);
     if let Some(colors) = colors.as_object() {
@@ -1223,6 +1545,9 @@ fn build_library_info_payload(
         );
     }
     data.insert("tagGroups".into(), Value::Array(group_json));
+    if mobile {
+        data.insert("tagParents".into(), Value::Object(tag_parents));
+    }
     data.insert("totalItems".into(), json!(total_items));
     data.insert("lockGeneration".into(), json!(lock_generation));
     data.insert("readOnlyMode".into(), json!(read_only));
@@ -1643,8 +1968,15 @@ pub async fn folder_list(State(state): State<DaemonState>, headers: HeaderMap) -
             };
             state.directory_cache.get_or_build(cache_key, || {
                 let db = read_db(&state)?;
+                let lock_snap = state.folder_lock_snapshot(&db).map_err(storage)?;
                 let view = snapshot(&db)?;
-                let (folders, covers) = folders_with_covers(&db)?;
+                let (mut folders, mut covers) = folders_with_covers(&db)?;
+                adjust_folders_for_locked_items(
+                    &db,
+                    &mut folders,
+                    Some(&mut covers),
+                    &lock_snap.all_protected_ids,
+                )?;
                 drop(view);
                 drop(db);
                 encode_cached_directory_payload(
@@ -1659,12 +1991,20 @@ pub async fn folder_list(State(state): State<DaemonState>, headers: HeaderMap) -
         } else {
             let db = read_db(&state)?;
             let lock_snap = state.folder_lock_snapshot(&db).map_err(storage)?;
-            let view = snapshot(&db)?;
-            let (folders, covers) = folders_with_covers(&db)?;
-            drop(view);
-            drop(db);
             let unlocked =
                 state.unlocked_folders_for_session(session_id, &lock_snap.verifier_fingerprints);
+            let locked_ids = if lock_snap.all_protected_ids.is_empty() {
+                Vec::new()
+            } else if unlocked.is_empty() {
+                lock_snap.all_protected_ids.clone()
+            } else {
+                phoenix_core::folder_lock::locked_folder_ids(&lock_snap.protected_chains, &unlocked)
+            };
+            let view = snapshot(&db)?;
+            let (mut folders, mut covers) = folders_with_covers(&db)?;
+            adjust_folders_for_locked_items(&db, &mut folders, Some(&mut covers), &locked_ids)?;
+            drop(view);
+            drop(db);
             let post_unlock_bits = state.session_unlock_etag_bits(session_id);
             let post_etag =
                 format!("W/\"{boot_id:016x}-folders-{epoch:x}-{db_rev:x}-{post_unlock_bits:x}\"");
@@ -2305,13 +2645,20 @@ fn plan_item_filter_in(
     };
     append_excluded_folders_clause(&mut sql, &mut args, "i.id", &locked_ids);
 
-    let extensions: Vec<String> = split_csv(params.get("ext"))
-        .iter()
-        .map(|raw| normalize_ext(raw))
-        .filter(|ext| !ext.is_empty())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
+    let mut extensions_set: HashSet<String> = HashSet::new();
+    for raw in split_csv(params.get("ext")) {
+        let ext = normalize_ext(&raw);
+        if ext.is_empty() {
+            continue;
+        }
+        if ext == "jpg" || ext == "jpeg" {
+            extensions_set.insert("jpg".to_string());
+            extensions_set.insert("jpeg".to_string());
+        } else {
+            extensions_set.insert(ext);
+        }
+    }
+    let extensions: Vec<String> = extensions_set.into_iter().collect();
     if !extensions.is_empty() {
         sql.push_str(&format!(
             " AND i.ext IN ({})",
@@ -3104,7 +3451,7 @@ fn file_mtime_and_size(path: &std::path::Path) -> Option<(i64, u64)> {
     Some((mtime_ns, meta.len()))
 }
 
-fn load_item_exif_for_info(
+pub(crate) fn load_item_exif_for_info(
     state: &DaemonState,
     db: &PhoenixDb,
     item_id: ItemId,
@@ -3160,6 +3507,7 @@ pub async fn item_info(
         let comments =
             phoenix_db::comments::list_comments(db.conn(), ItemId(id)).map_err(storage)?;
         let exif = load_item_exif_for_info(&state, &db, ItemId(id))?;
+        let ocr = phoenix_db::ocr::get_item_ocr(db.conn(), ItemId(id)).map_err(storage)?;
         if let Value::Object(map) = &mut item {
             map.insert(
                 "comments".into(),
@@ -3172,6 +3520,15 @@ pub async fn item_info(
             );
             if let Some(exif_val) = exif {
                 map.insert("exif".into(), exif_val);
+            }
+            if let Some(ocr_row) = ocr
+                && ocr_row.has_text
+                && !ocr_row.ocr_text.trim().is_empty()
+            {
+                map.insert("ocrText".into(), json!(ocr_row.ocr_text));
+                if !ocr_row.engine.is_empty() {
+                    map.insert("ocrEngine".into(), json!(ocr_row.engine));
+                }
             }
         }
         Ok(item)
@@ -3319,93 +3676,93 @@ fn sync_delta_impl(
         ));
     }
     let mut deleted_ids: Vec<String> = Vec::new();
-    let (records, has_more, mut next_since_after) = if let Some(since_ms) = since
-        && !full_sync
-        && !all_protected.is_empty()
-    {
-        // Incremental sync when password-protected folders exist: scan all items modified
-        // after `(since, after_id)` in cursor order and emit ONLY the `eagle_id` tombstone in
-        // `deletedIds` for items that now belong to a protected folder (zero leaked metadata).
-        // That way moving a previously synced public item into an already-locked folder
-        // immediately evicts it from mobile's SQLite catalog and thumbnail cache without a
-        // full resync.
-        let mut sql = String::from("SELECT i.id, i.eagle_id, i.modified_at_ms, ");
-        let mut args: Vec<SqlValue> = Vec::new();
-        append_folder_membership_exists(&mut sql, &mut args, "i.id", all_protected);
-        let since_idx = args.len() + 1;
-        let after_idx = args.len() + 2;
-        let limit_idx = args.len() + 3;
-        sql.push_str(&format!(
-            " FROM items i WHERE (i.modified_at_ms, i.id) > (?{since_idx}, ?{after_idx}) \
+    let emit_protected_tombstones =
+        since.is_some_and(|s| s > 0) && !full_sync && !all_protected.is_empty();
+    let (records, has_more, mut next_since_after) =
+        if emit_protected_tombstones && let Some(since_ms) = since {
+            // Incremental sync when password-protected folders exist: scan all items modified
+            // after `(since, after_id)` in cursor order and emit ONLY the `eagle_id` tombstone in
+            // `deletedIds` for items that now belong to a protected folder (zero leaked metadata).
+            // That way moving a previously synced public item into an already-locked folder
+            // immediately evicts it from mobile's SQLite catalog and thumbnail cache without a
+            // full resync.
+            let mut sql = String::from("SELECT i.id, i.eagle_id, i.modified_at_ms, ");
+            let mut args: Vec<SqlValue> = Vec::new();
+            append_folder_membership_exists(&mut sql, &mut args, "i.id", all_protected);
+            let since_idx = args.len() + 1;
+            let after_idx = args.len() + 2;
+            let limit_idx = args.len() + 3;
+            sql.push_str(&format!(
+                " FROM items i WHERE (i.modified_at_ms, i.id) > (?{since_idx}, ?{after_idx}) \
                  ORDER BY i.modified_at_ms ASC, i.id ASC LIMIT ?{limit_idx}"
-        ));
-        args.push(SqlValue::Integer(since_ms));
-        args.push(SqlValue::Integer(i64::from(after_id)));
-        args.push(SqlValue::Integer(limit as i64 + 1));
-        let mut statement = db.conn().prepare(&sql).map_err(sql_err("prepare delta"))?;
-        let rows = statement
-            .query_map(rusqlite::params_from_iter(args), |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as u32,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, bool>(3)?,
-                ))
-            })
-            .map_err(sql_err("query delta"))?;
-        let mut scanned = Vec::new();
-        for row in rows {
-            scanned.push(row.map_err(sql_err("read delta row"))?);
-        }
-        drop(statement);
-        let has_more = scanned.len() > limit;
-        scanned.truncate(limit);
-        let next_since_after = match scanned.last() {
-            Some(&(last_id, _, last_modified, _)) => (last_modified, last_id),
-            None => (since_ms, after_id),
-        };
-        let mut visible_ids = Vec::with_capacity(scanned.len());
-        for (id, eagle_id, _, is_protected) in scanned {
-            if is_protected {
-                deleted_ids.push(eagle_id);
-            } else {
-                visible_ids.push(id);
-            }
-        }
-        let records = load_records(&db, &visible_ids)?;
-        (records, has_more, next_since_after)
-    } else {
-        let mut sql = String::from("SELECT i.id FROM items i WHERE 1 = 1");
-        let mut args: Vec<SqlValue> = Vec::new();
-        if let Some(since_ms) = since {
-            sql.push_str(" AND (i.modified_at_ms, i.id) > (?1, ?2)");
+            ));
             args.push(SqlValue::Integer(since_ms));
             args.push(SqlValue::Integer(i64::from(after_id)));
-        }
-        append_excluded_folders_clause(&mut sql, &mut args, "i.id", all_protected);
-        sql.push_str(&format!(
-            " ORDER BY i.modified_at_ms ASC, i.id ASC LIMIT ?{}",
-            args.len() + 1
-        ));
-        args.push(SqlValue::Integer(limit as i64 + 1));
-        let mut statement = db.conn().prepare(&sql).map_err(sql_err("prepare delta"))?;
-        let rows = statement
-            .query_map(rusqlite::params_from_iter(args), |row| row.get::<_, i64>(0))
-            .map_err(sql_err("query delta"))?;
-        let mut ids = Vec::new();
-        for row in rows {
-            ids.push(row.map_err(sql_err("read delta row"))? as u32);
-        }
-        drop(statement);
-        let has_more = ids.len() > limit;
-        ids.truncate(limit);
-        let records = load_records(&db, &ids)?;
-        let next_since_after = match records.last() {
-            Some(last) => (last.modified, last.numeric_id),
-            None => (since.unwrap_or(0), after_id),
+            args.push(SqlValue::Integer(limit as i64 + 1));
+            let mut statement = db.conn().prepare(&sql).map_err(sql_err("prepare delta"))?;
+            let rows = statement
+                .query_map(rusqlite::params_from_iter(args), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as u32,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                })
+                .map_err(sql_err("query delta"))?;
+            let mut scanned = Vec::new();
+            for row in rows {
+                scanned.push(row.map_err(sql_err("read delta row"))?);
+            }
+            drop(statement);
+            let has_more = scanned.len() > limit;
+            scanned.truncate(limit);
+            let next_since_after = match scanned.last() {
+                Some(&(last_id, _, last_modified, _)) => (last_modified, last_id),
+                None => (since_ms, after_id),
+            };
+            let mut visible_ids = Vec::with_capacity(scanned.len());
+            for (id, eagle_id, _, is_protected) in scanned {
+                if is_protected {
+                    deleted_ids.push(eagle_id);
+                } else {
+                    visible_ids.push(id);
+                }
+            }
+            let records = load_records(&db, &visible_ids)?;
+            (records, has_more, next_since_after)
+        } else {
+            let mut sql = String::from("SELECT i.id FROM items i WHERE 1 = 1");
+            let mut args: Vec<SqlValue> = Vec::new();
+            if let Some(since_ms) = since {
+                sql.push_str(" AND (i.modified_at_ms, i.id) > (?1, ?2)");
+                args.push(SqlValue::Integer(since_ms));
+                args.push(SqlValue::Integer(i64::from(after_id)));
+            }
+            append_excluded_folders_clause(&mut sql, &mut args, "i.id", all_protected);
+            sql.push_str(&format!(
+                " ORDER BY i.modified_at_ms ASC, i.id ASC LIMIT ?{}",
+                args.len() + 1
+            ));
+            args.push(SqlValue::Integer(limit as i64 + 1));
+            let mut statement = db.conn().prepare(&sql).map_err(sql_err("prepare delta"))?;
+            let rows = statement
+                .query_map(rusqlite::params_from_iter(args), |row| row.get::<_, i64>(0))
+                .map_err(sql_err("query delta"))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row.map_err(sql_err("read delta row"))? as u32);
+            }
+            drop(statement);
+            let has_more = ids.len() > limit;
+            ids.truncate(limit);
+            let records = load_records(&db, &ids)?;
+            let next_since_after = match records.last() {
+                Some(last) => (last.modified, last.numeric_id),
+                None => (since.unwrap_or(0), after_id),
+            };
+            (records, has_more, next_since_after)
         };
-        (records, has_more, next_since_after)
-    };
     // Hard deletions (Empty Trash) leave no row to page over: they come from the tombstone
     // table. A first/full sync (`since.is_none() || full_sync`) has nothing to remove.
     // Multi-page incremental syncs emit tombstones in `(since, page_end]` on every intermediate
@@ -3463,11 +3820,12 @@ fn sync_delta_impl(
             }
         }
     }
-    // On the final page of a full sync or resync (`since.is_none() || full_sync`), advance the
-    // cursor past any excluded password-protected items that are newer than the last visible item
-    // in this snapshot so the very next incremental poll does not emit bogus tombstones for
-    // pre-existing vault items.
-    if !has_more && is_full_sync && !all_protected.is_empty() {
+    // On the final page of a full sync or initial `since=0` sync (`since.is_none() || since <= 0
+    // || full_sync`), advance the cursor past any excluded password-protected items that are newer
+    // than the last visible item in this snapshot so the very next incremental poll does not emit
+    // bogus tombstones for pre-existing vault items.
+    let advance_past_protected = is_full_sync || since.is_some_and(|s| s <= 0);
+    if !has_more && advance_past_protected && !all_protected.is_empty() {
         let max_item_cursor: Option<(i64, u32)> = db
             .conn()
             .query_row(
@@ -3634,10 +3992,29 @@ pub(crate) fn require_writable(state: &DaemonState) -> Result<(), ApiError> {
 }
 
 /// Whether Suzaku Desktop's Read-Only Mode is on right now (see [`require_writable`]).
+///
+/// Fails closed (`true`) when `desktop_settings.json` exists on disk but cannot be read or parsed,
+/// or carries a non-boolean `read_only_mode` field. A missing settings file (headless daemon or
+/// desktop not yet run) or a missing `read_only_mode` key defaults to writable (`false`).
 pub(crate) fn read_only_mode(state: &DaemonState) -> bool {
-    desktop_settings(state)
-        .and_then(|settings| settings.get("read_only_mode").and_then(Value::as_bool))
-        .unwrap_or(false)
+    let Some(path) = state.mcp_settings.as_deref() else {
+        return false;
+    };
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let Ok(Value::Object(settings)) =
+        serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
+    else {
+        return true;
+    };
+    match settings.get("read_only_mode") {
+        None => false,
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(_) => true,
+    }
 }
 
 /// Suzaku Desktop's `desktop_settings.json` (the file the MCP policy is read from), read now;
@@ -3775,7 +4152,10 @@ fn edited_copy(
         &json!({"filename":format!("{}-edited.{ext}",item.name)}),
         &bytes,
         None,
-        CaptureMeta::default(),
+        CaptureMeta {
+            inherit_folders_from: Some(item.id),
+            ..CaptureMeta::default()
+        },
     )
 }
 
@@ -6463,7 +6843,8 @@ pub(crate) use phoenix_core::atomic_fs::is_plain_file_name;
 /// - When `need_protection == false` and every directly protected folder is already validly
 ///   unlocked for `session_id`, skips `item_folders` completely.
 /// - Otherwise inspects the item's folder rows once against `snap.protected_chains` and the
-///   session's valid unlocked set, failing closed (`403`) if ANY folder membership is locked.
+///   session's valid unlocked set, returning uniform `404` if ANY folder membership is locked so
+///   locked item IDs are indistinguishable from absent IDs.
 fn lookup_media_inner(
     state: &DaemonState,
     raw: &str,
@@ -6512,7 +6893,7 @@ fn lookup_media_inner(
                     let fid = row.map_err(sql_err("read item folder lock check"))?;
                     if let Some(chain) = snap.protected_chains.get(&fid) {
                         if chain.iter().any(|ancestor| !unlocked.contains(ancestor)) {
-                            return Err(ApiError::forbidden(FORBID_LOCKED_FOLDER));
+                            return Err(ApiError::not_found(format!("item {raw} not found")));
                         }
                         is_protected = true;
                     }
@@ -7046,6 +7427,9 @@ pub(crate) struct CaptureMeta {
     pub created_at_ms: Option<i64>,
     /// A preview image (a bookmark's `base64` thumbnail) used when the file itself has none.
     pub preview: Option<Vec<u8>>,
+    /// When set (e.g. "Save edited copy"), re-verify lock state under the writer lock and inherit
+    /// all of this source item's folders so vault photos never get saved publicly outside the vault.
+    pub inherit_folders_from: Option<ItemId>,
 }
 
 const STREAM_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
@@ -7536,6 +7920,16 @@ fn persist_upload(
     let folder_id = {
         let db = lock_db_writable(state)?;
         verify_backup_library(&db, backup_id)?;
+        if let Some(source_id) = meta.inherit_folders_from {
+            ensure_item_unlocked(state, &db, session_id, source_id)?;
+            let source_item = db
+                .get_item(source_id)
+                .map_err(storage)?
+                .ok_or_else(|| ApiError::not_found("Image not found"))?;
+            for &fid in &source_item.folders {
+                ensure_folder_unlocked(state, &db, session_id, fid)?;
+            }
+        }
         let folder_id = match &folder_raw {
             Some(raw) => {
                 let fid = resolve_folder_id(&db, raw)?
@@ -7545,8 +7939,9 @@ fn persist_upload(
             }
             None => None,
         };
-        if let Some(existing) = find_duplicate(&db, &hash)? {
-            ensure_item_unlocked(state, &db, session_id, ItemId(existing))?;
+        if meta.inherit_folders_from.is_none()
+            && let Some(existing) = find_duplicate_unlocked(state, &db, session_id, &hash)?
+        {
             return duplicate_response(&db, existing);
         }
         folder_id
@@ -7632,43 +8027,73 @@ fn persist_upload(
     };
     let pre_filing_plan = crate::rules_api::evaluate_capture_rules_unlocked(state, &rule_input);
 
-    // Short critical section 2: insert (re-checking for a concurrent identical upload).
+    // Short critical section 2: insert (re-checking for a concurrent identical upload and
+    // re-verifying source folder locks for inherited edited copies under the writer lock).
     let mut db = lock_db_writable(state).map_err(cleanup)?;
     verify_backup_library(&db, backup_id).map_err(cleanup)?;
-    if let Some(existing) = find_duplicate(&db, &hash).map_err(cleanup)? {
-        let _ = std::fs::remove_dir_all(&info_dir);
-        ensure_item_unlocked(state, &db, session_id, ItemId(existing))?;
-        return duplicate_response(&db, existing);
-    }
-    let mut tag_assignments = replace_tags(&db, &tags, "upload").map_err(cleanup)?;
-    let (filing_plan, auto_folders) = crate::rules_api::resolve_capture_plan(
-        state,
-        &db,
-        folder_id.map(FolderId),
-        pre_filing_plan,
-    );
-    if !filing_plan.add_tags.is_empty() {
-        let existing_ids: HashSet<TagId> = tag_assignments.iter().map(|t| t.tag_id).collect();
-        for assignment in replace_tags(
-            &db,
-            &filing_plan.add_tags,
-            phoenix_core::auto_filing::AUTO_FILING_ACTOR,
-        )
-        .map_err(cleanup)?
+    let inherited_folders = if let Some(source_id) = meta.inherit_folders_from {
+        ensure_item_unlocked(state, &db, session_id, source_id).map_err(cleanup)?;
+        let source_item = db
+            .get_item(source_id)
+            .map_err(storage)
+            .map_err(cleanup)?
+            .ok_or_else(|| cleanup(ApiError::not_found("Image not found")))?;
+        for &fid in &source_item.folders {
+            ensure_folder_unlocked(state, &db, session_id, fid).map_err(cleanup)?;
+        }
+        Some(source_item.folders)
+    } else {
+        if let Some(existing) =
+            find_duplicate_unlocked(state, &db, session_id, &hash).map_err(cleanup)?
         {
-            if !existing_ids.contains(&assignment.tag_id) {
-                tag_assignments.push(assignment);
+            let _ = std::fs::remove_dir_all(&info_dir);
+            return duplicate_response(&db, existing);
+        }
+        None
+    };
+    let mut tag_assignments = replace_tags(&db, &tags, "upload").map_err(cleanup)?;
+    let (mut folders, final_rating, final_favourite) = if let Some(source_folders) =
+        inherited_folders
+    {
+        (source_folders, initial_rating, false)
+    } else {
+        let (filing_plan, auto_folders) = crate::rules_api::resolve_capture_plan(
+            state,
+            &db,
+            folder_id.map(FolderId),
+            pre_filing_plan,
+        );
+        if !filing_plan.add_tags.is_empty() {
+            let existing_ids: HashSet<TagId> = tag_assignments.iter().map(|t| t.tag_id).collect();
+            for assignment in replace_tags(
+                &db,
+                &filing_plan.add_tags,
+                phoenix_core::auto_filing::AUTO_FILING_ACTOR,
+            )
+            .map_err(cleanup)?
+            {
+                if !existing_ids.contains(&assignment.tag_id) {
+                    tag_assignments.push(assignment);
+                }
             }
         }
-    }
-    let mut folders: Vec<FolderId> = folder_id.map(FolderId).into_iter().collect();
-    for fid in auto_folders {
-        if !folders.contains(&fid) {
-            folders.push(fid);
+        let mut folders: Vec<FolderId> = folder_id.map(FolderId).into_iter().collect();
+        for fid in auto_folders {
+            if !folders.contains(&fid) {
+                folders.push(fid);
+            }
         }
+        (
+            folders,
+            filing_plan.set_star.unwrap_or(initial_rating),
+            filing_plan.set_favourite.unwrap_or(false),
+        )
+    };
+    if let Some(fid) = folder_id.map(FolderId)
+        && !folders.contains(&fid)
+    {
+        folders.push(fid);
     }
-    let final_rating = filing_plan.set_star.unwrap_or(initial_rating);
-    let final_favourite = filing_plan.set_favourite.unwrap_or(false);
     let timestamp = now_ms();
     let item = Item {
         // Placeholder: the real id is allocated inside the insert transaction.
@@ -7824,19 +8249,111 @@ fn check_hashes_impl(state: &DaemonState, body: &Value) -> Result<Value, ApiErro
     Ok(json!({ "existing": existing, "backupLibraryId": id }))
 }
 
-/// Active item with the same content hash, if any.
-fn find_duplicate(db: &PhoenixDb, hash: &[u8; 32]) -> Result<Option<u32>, ApiError> {
+/// Active unlocked item with the same content hash, if any. Items in folders locked for
+/// `session_id` are ignored so uploading a file never reveals whether a locked vault holds it.
+fn find_duplicate_unlocked(
+    state: &DaemonState,
+    db: &PhoenixDb,
+    session_id: Option<u64>,
+    hash: &[u8; 32],
+) -> Result<Option<u32>, ApiError> {
+    let locked = state
+        .locked_folder_ids_for(db, session_id)
+        .map_err(storage)?;
+    let mut sql = String::from(
+        "SELECT i.id FROM items i WHERE i.blake3_hash = ?1 AND i.trashed_at_ms IS NULL",
+    );
+    let mut args = vec![SqlValue::Blob(hash.to_vec())];
+    append_excluded_folders_clause(&mut sql, &mut args, "i.id", &locked);
+    sql.push_str(" ORDER BY i.id LIMIT 1");
     let existing: Option<i64> = db
         .conn()
-        .query_row(
-            "SELECT id FROM items WHERE blake3_hash = ?1 AND trashed_at_ms IS NULL
-             ORDER BY id LIMIT 1",
-            [hash.as_slice()],
-            |row| row.get(0),
-        )
+        .query_row(&sql, rusqlite::params_from_iter(args), |row| row.get(0))
         .optional()
         .map_err(sql_err("look up duplicate"))?;
     Ok(existing.map(|id| id as u32))
+}
+
+/// Maximum number of URLs accepted in one `POST /api/item/checkUrls` request.
+pub(crate) const MAX_CHECK_URLS_BATCH: usize = 256;
+/// Maximum request body size for `POST /api/item/checkUrls`.
+pub(crate) const MAX_CHECK_URLS_BODY_BYTES: usize = 128 * 1024;
+
+/// Batch read-only pre-save URL deduplication check for the browser Clipper and clients.
+/// Accepts `{"urls": ["https://...", ...]}` (up to 256 URLs) and returns active non-trashed
+/// matches, strictly excluding items inside locked folders (`session_id = 0` for extensions).
+pub async fn check_urls(State(state): State<DaemonState>, Json(body): Json<Value>) -> Response {
+    run_json(move || check_urls_impl(&state, &body)).await
+}
+
+fn check_urls_impl(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
+    let raw_urls = match body.get("urls") {
+        Some(Value::Array(urls)) => urls,
+        _ => return Err(ApiError::bad_request("urls must be an array of strings")),
+    };
+    if raw_urls.len() > MAX_CHECK_URLS_BATCH {
+        return Err(ApiError::bad_request(format!(
+            "at most {MAX_CHECK_URLS_BATCH} urls per request"
+        )));
+    }
+    let mut unique_urls: Vec<String> = Vec::with_capacity(raw_urls.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(raw_urls.len());
+    for entry in raw_urls {
+        let Some(raw) = entry.as_str() else {
+            return Err(ApiError::bad_request("urls must contain strings"));
+        };
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            unique_urls.push(trimmed.to_string());
+        }
+    }
+    let mut existing: Vec<String> = Vec::new();
+    let mut matches = serde_json::Map::new();
+    if !unique_urls.is_empty() {
+        let db = read_db(state)?;
+        let _view = snapshot(&db)?;
+        let caller = current_caller();
+        // Browser extensions are always isolated with `session_id = None` (never inheriting unlocked vaults).
+        let session_id = if caller.is_browser_extension {
+            None
+        } else {
+            current_session_id()
+        };
+        let locked = state
+            .locked_folder_ids_for(&db, session_id)
+            .map_err(storage)?;
+        let urls_json = serde_json::to_string(&unique_urls)
+            .map_err(|e| ApiError::internal(format!("encode urls: {e}")))?;
+        let mut sql = String::from(
+            "SELECT i.url, i.eagle_id, i.name FROM items i
+             WHERE i.trashed_at_ms IS NULL
+               AND i.url IN (SELECT value FROM json_each(?1))",
+        );
+        let mut args = vec![SqlValue::Text(urls_json)];
+        append_excluded_folders_clause(&mut sql, &mut args, "i.id", &locked);
+        sql.push_str(" ORDER BY i.id ASC");
+        let mut stmt = db
+            .conn()
+            .prepare(&sql)
+            .map_err(sql_err("prepare url lookup"))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(sql_err("query existing urls"))?;
+        for row in rows {
+            let (url, eagle_id, name) = row.map_err(sql_err("read existing url"))?;
+            if !matches.contains_key(&url) {
+                existing.push(url.clone());
+                matches.insert(url, json!({ "id": eagle_id, "name": name }));
+            }
+        }
+    }
+    Ok(json!({ "existing": existing, "matches": Value::Object(matches) }))
 }
 
 fn duplicate_response(db: &PhoenixDb, id: u32) -> Result<Value, ApiError> {

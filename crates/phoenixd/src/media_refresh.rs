@@ -355,7 +355,11 @@ pub(crate) fn set_custom_thumbnail(state: &DaemonState, body: &Value) -> Result<
 /// `<data_dir>/uploads/<eagle_id>.info/` (never touching adopted Eagle libraries or original
 /// files), regenerating the default thumbnail/video poster for Suzaku-owned media, and restoring
 /// the original perceptual hash, palette, and `modified_at_ms`.
-pub(crate) fn reset_custom_thumbnail(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
+pub(crate) fn reset_custom_thumbnail(
+    state: &DaemonState,
+    body: &Value,
+    trusted: bool,
+) -> Result<Value, ApiError> {
     require_writable(state)?;
     let raw = body_id(body)?;
     // Enforces item existence (404) and locked-folder access (403).
@@ -468,16 +472,23 @@ pub(crate) fn reset_custom_thumbnail(state: &DaemonState, body: &Value) -> Resul
         .iter()
         .map(|swatch| format!("#{:02x}{:02x}{:02x}", swatch.r, swatch.g, swatch.b))
         .collect();
-    Ok(json!({
+    let mut reply = json!({
         "id": item.eagle_id.0,
         "palettes": palettes,
         "width": item.width,
         "height": item.height,
         "customThumbnailRemoved": custom_removed,
         "thumbnailRegenerated": regenerated_path.is_some(),
-        "thumbnailPath": resolved_thumb.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "modifiedAtMs": item.modified_at_ms,
-    }))
+    });
+    if trusted {
+        reply["thumbnailPath"] = json!(
+            resolved_thumb
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+        );
+    }
+    Ok(reply)
 }
 
 /// `POST /api/item/setThumbnail` `{id, dataBase64 | path}` (trusted local caller).
@@ -496,7 +507,8 @@ pub async fn set_thumbnail(
 /// `POST /api/item/resetThumbnail` `{id}` (desktop or paired mobile caller).
 pub async fn reset_thumbnail(
     State(state): State<DaemonState>,
+    Extension(caller): Extension<Caller>,
     Json(body): Json<Value>,
 ) -> Response {
-    run_json(move || reset_custom_thumbnail(&state, &body)).await
+    run_json(move || reset_custom_thumbnail(&state, &body, caller.trusted)).await
 }

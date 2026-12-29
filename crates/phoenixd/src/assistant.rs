@@ -674,7 +674,11 @@ const LIBRARY_STATS_SQL: &str = "SELECT
         COALESCE(SUM(CASE WHEN i.trashed_at_ms IS NULL THEN i.size_bytes END), 0)
     FROM items i";
 
-fn library_stats(db: &PhoenixDb) -> Result<Value, ApiError> {
+fn library_stats(
+    state: &DaemonState,
+    db: &PhoenixDb,
+    session_id: Option<u64>,
+) -> Result<Value, ApiError> {
     const KEYS: [&str; 13] = [
         "totalItems",
         "images",
@@ -690,14 +694,87 @@ fn library_stats(db: &PhoenixDb) -> Result<Value, ApiError> {
         "tags",
         "totalBytes",
     ];
-    let values = db
+    let locked_ids = state
+        .locked_folder_ids_for(db, session_id)
+        .map_err(storage)?;
+    if locked_ids.is_empty() {
+        let values = db
+            .conn()
+            .query_row(LIBRARY_STATS_SQL, [], |row| {
+                (0..KEYS.len())
+                    .map(|index| row.get::<_, i64>(index))
+                    .collect::<rusqlite::Result<Vec<i64>>>()
+            })
+            .map_err(sql_err("assistant stats"))?;
+        return Ok(Value::Object(
+            KEYS.iter()
+                .zip(values)
+                .map(|(key, value)| ((*key).to_string(), json!(value)))
+                .collect(),
+        ));
+    }
+
+    let mut item_sql = String::from(
+        "SELECT
+            COALESCE(SUM(i.trashed_at_ms IS NULL), 0),
+            COALESCE(SUM(i.trashed_at_ms IS NULL AND i.kind = 'image'), 0),
+            COALESCE(SUM(i.trashed_at_ms IS NULL AND i.kind = 'animated_image'), 0),
+            COALESCE(SUM(i.trashed_at_ms IS NULL AND i.kind = 'video'), 0),
+            COALESCE(SUM(i.trashed_at_ms IS NULL AND i.kind = 'other'), 0),
+            COALESCE(SUM(i.trashed_at_ms IS NULL AND i.favourite = 1), 0),
+            COALESCE(SUM(i.trashed_at_ms IS NULL AND i.seen = 0), 0),
+            COALESCE(SUM(i.trashed_at_ms IS NULL AND i.rating = 0), 0),
+            COALESCE(SUM(CASE WHEN i.trashed_at_ms IS NULL AND NOT EXISTS (
+                SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.suggested = 0
+            ) THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(i.trashed_at_ms IS NOT NULL), 0),
+            COALESCE(SUM(CASE WHEN i.trashed_at_ms IS NULL THEN i.size_bytes END), 0)
+        FROM items i WHERE 1 = 1",
+    );
+    let mut item_args = Vec::new();
+    crate::api::append_excluded_folders_clause(&mut item_sql, &mut item_args, "i.id", &locked_ids);
+    let item_vals = db
         .conn()
-        .query_row(LIBRARY_STATS_SQL, [], |row| {
-            (0..KEYS.len())
+        .query_row(&item_sql, rusqlite::params_from_iter(item_args), |row| {
+            (0..11)
                 .map(|index| row.get::<_, i64>(index))
                 .collect::<rusqlite::Result<Vec<i64>>>()
         })
-        .map_err(sql_err("assistant stats"))?;
+        .map_err(sql_err("assistant filtered stats"))?;
+
+    let mut folders_sql = String::from("SELECT COUNT(*) FROM folders f WHERE 1 = 1");
+    let mut folders_args = Vec::new();
+    crate::api::append_excluded_folder_id_clause(
+        &mut folders_sql,
+        &mut folders_args,
+        "f.id",
+        &locked_ids,
+    );
+    let visible_folders: i64 = db
+        .conn()
+        .query_row(
+            &folders_sql,
+            rusqlite::params_from_iter(folders_args),
+            |row| row.get(0),
+        )
+        .map_err(sql_err("assistant filtered folders"))?;
+    let visible_tags = crate::api::count_visible_tags(db, &locked_ids)?;
+
+    let values = [
+        item_vals[0],
+        item_vals[1],
+        item_vals[2],
+        item_vals[3],
+        item_vals[4],
+        item_vals[5],
+        item_vals[6],
+        item_vals[7],
+        item_vals[8],
+        item_vals[9],
+        visible_folders,
+        visible_tags,
+        item_vals[10],
+    ];
     Ok(Value::Object(
         KEYS.iter()
             .zip(values)
@@ -798,7 +875,7 @@ pub fn chat_impl(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
     let selector = parse_selector(&db, message, &tokens, &context)?;
     match detect_query(&tokens, &lower) {
         Intent::Stats => {
-            let stats = library_stats(&db)?;
+            let stats = library_stats(state, &db, session_id)?;
             let reply = format!(
                 "Your library has {} items ({} images, {} animated, {} videos, {} other), {} in total. {} are favorites, {} unseen, {} untagged and {} unrated; {} are in the trash. There are {} folders and {} tags.",
                 stats["totalItems"],
@@ -1388,8 +1465,8 @@ fn apply_impl(state: &DaemonState, caller: Caller, body: &Value) -> Result<Value
         ProposalAction::Tag { name } => Some(ensure_tag(state, name)?),
         _ => None,
     };
+    let session_id = current_session_id();
     let change_set = {
-        let session_id = current_session_id();
         let db = read_db(state)?;
         let _snapshot = snapshot(&db)?;
         if let ProposalAction::Move { folder, from } = &proposal.action {
@@ -1409,10 +1486,24 @@ fn apply_impl(state: &DaemonState, caller: Caller, body: &Value) -> Result<Value
         ));
     }
     let id = change_set.id;
-    match state.apply_change_set(change_set) {
-        Ok(RpcResponse::ChangeSetApplied {
+    let move_folders = match &proposal.action {
+        ProposalAction::Move { folder, from } => Some((FolderId(*folder), from.map(FolderId))),
+        _ => None,
+    };
+    match state.apply_change_set_guarded(change_set, |db, ops| {
+        if let Some((target, source)) = move_folders {
+            let locked = state.locked_folder_set_for(db, session_id)?;
+            if locked.contains(&target) || source.is_some_and(|s| locked.contains(&s)) {
+                return Err(phoenix_core::PhoenixError::Unauthorized(
+                    crate::api::FORBID_LOCKED_FOLDER.into(),
+                ));
+            }
+        }
+        state.ensure_change_ops_unlocked(db, session_id, ops)
+    }) {
+        Ok(Some(RpcResponse::ChangeSetApplied {
             epoch, applied_ops, ..
-        }) => Ok(json!({
+        })) => Ok(json!({
             "changeSetId": id.0,
             "proposalId": proposal_id,
             "epoch": epoch,

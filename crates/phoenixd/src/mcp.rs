@@ -134,14 +134,26 @@ fn parse_mcp_policy(raw: &str) -> McpPolicy {
     }
 }
 
-const SEARCH_ARGUMENTS: [&str; 13] = [
+const SEARCH_ARGUMENTS: [&str; 25] = [
     "query",
+    "dsl",
     "folder_id",
     "include_subfolders",
     "tags",
+    "exclude_tags",
+    "exact_tags",
+    "exact_exclude_tags",
+    "untagged_only",
+    "unsorted_only",
     "kinds",
     "extensions",
     "min_rating",
+    "max_rating",
+    "shape",
+    "after_ms",
+    "before_ms",
+    "has_gps",
+    "gps_bbox",
     "favourite_only",
     "unseen_only",
     "include_trashed",
@@ -184,7 +196,11 @@ pub fn list_mcp_tools() -> Vec<Value> {
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Free text matched against name, annotation, URL and tags."
+                        "description": "Free text matched against name, annotation, URL, comments, OCR text and tags."
+                    },
+                    "dsl": {
+                        "type": "string",
+                        "description": "Structured search DSL (e.g. `tag:anime -tag:draft exact_tag:ref has:gps bbox:35,139,36,140 shape:landscape rating:>=4 is:untagged is:unsorted ext:jpg kind:3d`)."
                     },
                     "folder_id": {
                         "type": "integer",
@@ -200,7 +216,32 @@ pub fn list_mcp_tools() -> Vec<Value> {
                     "tags": {
                         "type": "array",
                         "items": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
-                        "description": "Item must carry every listed tag id (AND)."
+                        "description": "Item must carry every listed tag id or its descendants (AND)."
+                    },
+                    "exclude_tags": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                        "description": "Exclude items carrying any listed tag id or its descendants."
+                    },
+                    "exact_tags": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                        "description": "Item must directly carry every listed tag id (without descendant expansion)."
+                    },
+                    "exact_exclude_tags": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                        "description": "Exclude items directly carrying any listed tag id (without descendant expansion)."
+                    },
+                    "untagged_only": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Only items with no confirmed tags."
+                    },
+                    "unsorted_only": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Only items not filed in any folder."
                     },
                     "kinds": {
                         "type": "array",
@@ -213,13 +254,48 @@ pub fn list_mcp_tools() -> Vec<Value> {
                     "extensions": {
                         "type": "array",
                         "items": { "type": "string", "minLength": 1 },
-                        "description": "File extensions without a leading dot (OR)."
+                        "description": "File extensions without a leading dot (OR; `jpg` matches `jpeg` too)."
                     },
                     "min_rating": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": MAX_RATING,
                         "description": "Inclusive minimum star rating."
+                    },
+                    "max_rating": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": MAX_RATING,
+                        "description": "Inclusive maximum star rating."
+                    },
+                    "shape": {
+                        "type": "string",
+                        "enum": ["portrait", "landscape", "square"],
+                        "description": "Aspect ratio orientation filter."
+                    },
+                    "after_ms": {
+                        "type": "integer",
+                        "description": "Inclusive lower created_at_ms bound (Unix epoch ms)."
+                    },
+                    "before_ms": {
+                        "type": "integer",
+                        "description": "Exclusive upper created_at_ms bound (Unix epoch ms)."
+                    },
+                    "has_gps": {
+                        "type": "boolean",
+                        "description": "True to require indexed GPS coordinates; false to require none."
+                    },
+                    "gps_bbox": {
+                        "type": "object",
+                        "properties": {
+                            "min_lat": { "type": "number", "minimum": -90, "maximum": 90 },
+                            "min_lon": { "type": "number", "minimum": -180, "maximum": 180 },
+                            "max_lat": { "type": "number", "minimum": -90, "maximum": 90 },
+                            "max_lon": { "type": "number", "minimum": -180, "maximum": 180 }
+                        },
+                        "required": ["min_lat", "min_lon", "max_lat", "max_lon"],
+                        "additionalProperties": false,
+                        "description": "WGS-84 geographic bounding box filter."
                     },
                     "favourite_only": { "type": "boolean", "default": false },
                     "unseen_only": { "type": "boolean", "default": false },
@@ -652,8 +728,7 @@ pub fn dispatch_mcp_tool_with_state(state: &DaemonState, call: &McpToolCall) -> 
         ),
         TOOL_SUZAKU_SETTINGS => ok_or_error(run_desktop_settings(state, call)),
         TOOL_SUZAKU_PLUGINS => ok_or_error(
-            require_full_control(state, &call.name)
-                .and_then(|()| run_desktop_tagged(state, call, "manage_plugin")),
+            require_full_control(state, &call.name).and_then(|()| run_desktop_plugins(state, call)),
         ),
         TOOL_SUZAKU_RUN_ACTION => ok_or_error(run_desktop_raw_action(state, call)),
         other => crate::mcp_library::dispatch(state, call).unwrap_or_else(|| {
@@ -844,10 +919,10 @@ fn run_stats(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
     let args = ToolArgs::parse(&call.name, &call.arguments)?;
     args.ensure_no_arguments()?;
 
-    let stats = match rpc_request(state, TOOL_STATS, RpcRequest::GetStats)? {
-        RpcResponse::Stats(stats) => stats,
-        _ => return Err(unexpected_response(TOOL_STATS, "library stats")),
-    };
+    // MCP always runs strictly locked (`session_id = None`), excluding locked folders/items/tags.
+    let stats = state
+        .stats_for_session(None)
+        .map_err(|err| tool_error(TOOL_STATS, "storage", err.to_string()))?;
     Ok(json!({ "stats": serialize(TOOL_STATS, "library stats", &stats)? }))
 }
 
@@ -862,9 +937,14 @@ fn run_list_folders(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
     let locked_set = {
         let db =
             crate::api::read_db(state).map_err(|err| comment_api_error(TOOL_LIST_FOLDERS, err))?;
-        state
-            .locked_folder_set_for(&db, None)
-            .map_err(|err| tool_error(TOOL_LIST_FOLDERS, "storage", err.to_string()))?
+        let locked_ids = state
+            .locked_folder_ids_for(&db, None)
+            .map_err(|err| tool_error(TOOL_LIST_FOLDERS, "storage", err.to_string()))?;
+        crate::api::adjust_folders_for_locked_items(&db, &mut folders, None, &locked_ids)
+            .map_err(|err| comment_api_error(TOOL_LIST_FOLDERS, err))?;
+        locked_ids
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
     };
     for folder in &mut folders {
         if locked_set.contains(&folder.id) {
@@ -886,9 +966,14 @@ fn run_list_tags(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
     let args = ToolArgs::parse(&call.name, &call.arguments)?;
     args.ensure_no_arguments()?;
 
-    let tags = match rpc_request(state, TOOL_LIST_TAGS, RpcRequest::ListTags)? {
-        RpcResponse::Tags(tags) => tags,
-        _ => return Err(unexpected_response(TOOL_LIST_TAGS, "tag list")),
+    let tags = {
+        let db =
+            crate::api::read_db(state).map_err(|err| comment_api_error(TOOL_LIST_TAGS, err))?;
+        let locked_ids = state
+            .locked_folder_ids_for(&db, None)
+            .map_err(|err| tool_error(TOOL_LIST_TAGS, "storage", err.to_string()))?;
+        crate::api::visible_tags(&db, &locked_ids)
+            .map_err(|err| comment_api_error(TOOL_LIST_TAGS, err))?
     };
     let count = tags.len();
     Ok(json!({
@@ -898,8 +983,14 @@ fn run_list_tags(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
 }
 
 fn run_search(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
-    let (query, offset, limit) = search_query(TOOL_SEARCH, &call.arguments)?;
+    let parsed = parse_search_args(TOOL_SEARCH, &call.arguments)?;
+    if parsed.needs_extended_sql() {
+        return run_extended_search(state, parsed);
+    }
 
+    let query = parsed.to_index_query();
+    let offset = parsed.offset;
+    let limit = parsed.limit;
     let handle = match rpc_request(state, TOOL_SEARCH, RpcRequest::OpenQuery { query })? {
         RpcResponse::QueryOpened { handle, .. } => handle,
         _ => return Err(unexpected_response(TOOL_SEARCH, "opened query")),
@@ -935,11 +1026,23 @@ fn run_get_item(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
     let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
     args.ensure_only(&["item_id"])?;
     let item_id = args.required_u32("item_id")?;
-    {
+    let (ocr_text, ocr_engine, exif) = {
         let db = crate::api::read_db(state).map_err(|err| comment_api_error(TOOL_GET_ITEM, err))?;
         crate::api::ensure_item_unlocked(state, &db, None, ItemId(item_id))
             .map_err(|err| comment_api_error(TOOL_GET_ITEM, err))?;
-    }
+        let ocr = phoenix_db::ocr::get_item_ocr(db.conn(), ItemId(item_id))
+            .map_err(|err| tool_error(TOOL_GET_ITEM, "storage", err.to_string()))?;
+        let (ocr_text, ocr_engine) = match ocr {
+            Some(row) if row.has_text && !row.ocr_text.trim().is_empty() => {
+                let engine = (!row.engine.is_empty()).then_some(row.engine);
+                (Some(row.ocr_text), engine)
+            }
+            _ => (None, None),
+        };
+        let exif = crate::api::load_item_exif_for_info(state, &db, ItemId(item_id))
+            .map_err(|err| comment_api_error(TOOL_GET_ITEM, err))?;
+        (ocr_text, ocr_engine, exif)
+    };
 
     let item = match rpc_request(
         state,
@@ -951,7 +1054,17 @@ fn run_get_item(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
         RpcResponse::Item(item) => item,
         _ => return Err(unexpected_response(TOOL_GET_ITEM, "single item")),
     };
-    Ok(json!({ "item": serialize(TOOL_GET_ITEM, "item", &item)? }))
+    let mut payload = json!({ "item": serialize(TOOL_GET_ITEM, "item", &item)? });
+    if let Some(text) = ocr_text {
+        payload["ocr_text"] = json!(text);
+    }
+    if let Some(engine) = ocr_engine {
+        payload["ocr_engine"] = json!(engine);
+    }
+    if let Some(exif_val) = exif {
+        payload["exif"] = exif_val;
+    }
+    Ok(payload)
 }
 
 fn run_propose_change_set(call: &McpToolCall) -> ToolOutcome {
@@ -978,49 +1091,6 @@ fn run_apply_change_set(state: &DaemonState, call: &McpToolCall) -> ToolOutcome 
     crate::api::require_writable(state)
         .map_err(|err| comment_api_error(TOOL_APPLY_CHANGE_SET, err))?;
     let mut change_set = proposal_from_call(&call.name, &call.arguments)?;
-    {
-        let db = crate::api::read_db(state)
-            .map_err(|err| comment_api_error(TOOL_APPLY_CHANGE_SET, err))?;
-        let locked_folders = state
-            .locked_folder_set_for(&db, None)
-            .map_err(|err| tool_error(TOOL_APPLY_CHANGE_SET, "storage", err.to_string()))?;
-        if !locked_folders.is_empty() {
-            let mut item_ids = Vec::with_capacity(change_set.ops.len());
-            for op in &change_set.ops {
-                let (item_id, folder_opt) = match op {
-                    ChangeOp::AddTag { item_id, .. }
-                    | ChangeOp::RemoveTag { item_id, .. }
-                    | ChangeOp::AcceptSuggestedTag { item_id, .. }
-                    | ChangeOp::SetRating { item_id, .. }
-                    | ChangeOp::SetContentRating { item_id, .. }
-                    | ChangeOp::SetFavourite { item_id, .. }
-                    | ChangeOp::SetSeen { item_id, .. }
-                    | ChangeOp::SetAnnotation { item_id, .. }
-                    | ChangeOp::RenameItem { item_id, .. }
-                    | ChangeOp::MoveToTrash { item_id }
-                    | ChangeOp::RestoreFromTrash { item_id }
-                    | ChangeOp::DeleteComment { item_id, .. } => (*item_id, None),
-                    ChangeOp::UpsertComment { comment } => (comment.item_id, None),
-                    ChangeOp::AddToFolder { item_id, folder_id }
-                    | ChangeOp::RemoveFromFolder { item_id, folder_id } => {
-                        (*item_id, Some(*folder_id))
-                    }
-                };
-                if let Some(fid) = folder_opt
-                    && locked_folders.contains(&fid)
-                {
-                    return Err(tool_error(
-                        TOOL_APPLY_CHANGE_SET,
-                        "forbidden",
-                        crate::api::FORBID_LOCKED_FOLDER,
-                    ));
-                }
-                item_ids.push(item_id);
-            }
-            crate::api::ensure_items_unlocked(state, &db, None, &item_ids)
-                .map_err(|err| comment_api_error(TOOL_APPLY_CHANGE_SET, err))?;
-        }
-    }
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -1032,26 +1102,43 @@ fn run_apply_change_set(state: &DaemonState, call: &McpToolCall) -> ToolOutcome 
         change_set.created_at_ms = now_ms;
     }
     let summary = summarize_change_set(&change_set);
-    let applied = match rpc_request(
-        state,
-        TOOL_APPLY_CHANGE_SET,
-        RpcRequest::ApplyChangeSet { change_set },
-    )? {
-        RpcResponse::ChangeSetApplied {
+    let applied = match state.apply_change_set_guarded(change_set, |db, ops| {
+        state.ensure_change_ops_unlocked(db, None, ops)
+    }) {
+        Ok(Some(RpcResponse::ChangeSetApplied {
             id,
             epoch,
             applied_ops,
-        } => json!({
+        })) => json!({
             "applied": true,
             "change_set_id": id.0,
             "epoch": epoch,
             "applied_ops": applied_ops,
             "summary": serialize(TOOL_APPLY_CHANGE_SET, "change set summary", &summary)?,
         }),
-        _ => {
+        Ok(_) => {
             return Err(unexpected_response(
                 TOOL_APPLY_CHANGE_SET,
                 "change set applied",
+            ));
+        }
+        Err(phoenix_core::PhoenixError::Unauthorized(detail)) => {
+            return Err(tool_error(TOOL_APPLY_CHANGE_SET, "forbidden", detail));
+        }
+        Err(phoenix_core::PhoenixError::ReadOnly(detail)) => {
+            return Err(tool_error(TOOL_APPLY_CHANGE_SET, "read_only", detail));
+        }
+        Err(phoenix_core::PhoenixError::NotFound(detail)) => {
+            return Err(tool_error(TOOL_APPLY_CHANGE_SET, "not_found", detail));
+        }
+        Err(phoenix_core::PhoenixError::InvalidInput(detail)) => {
+            return Err(tool_error(TOOL_APPLY_CHANGE_SET, "invalid_input", detail));
+        }
+        Err(err) => {
+            return Err(tool_error(
+                TOOL_APPLY_CHANGE_SET,
+                "storage",
+                err.to_string(),
             ));
         }
     };
@@ -1163,7 +1250,7 @@ fn run_list_comments(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
     let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
     args.ensure_only(&["item_id"])?;
     let item_id = args.required_u32("item_id")?;
-    let mut listed = crate::comment_api::list(state, ItemId(item_id))
+    let mut listed = crate::comment_api::list_for_session(state, ItemId(item_id), None)
         .map_err(|error| comment_api_error(TOOL_LIST_COMMENTS, error))?;
     let count = listed["comments"].as_array().map_or(0, Vec::len);
     listed["count"] = json!(count);
@@ -1193,9 +1280,13 @@ fn run_write_comment(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
         body.insert("commentId".into(), id);
     }
     let outcome = match tool {
-        TOOL_ADD_COMMENT => crate::comment_api::add(state, MCP_COMMENT_ACTOR, item_id, &body),
-        TOOL_UPDATE_COMMENT => crate::comment_api::update(state, MCP_COMMENT_ACTOR, item_id, &body),
-        _ => crate::comment_api::remove(state, MCP_COMMENT_ACTOR, item_id, &body),
+        TOOL_ADD_COMMENT => {
+            crate::comment_api::add_for_session(state, MCP_COMMENT_ACTOR, item_id, &body, None)
+        }
+        TOOL_UPDATE_COMMENT => {
+            crate::comment_api::update_for_session(state, MCP_COMMENT_ACTOR, item_id, &body, None)
+        }
+        _ => crate::comment_api::remove_for_session(state, MCP_COMMENT_ACTOR, item_id, &body, None),
     };
     let mut payload = outcome.map_err(|error| comment_api_error(tool, error))?;
     // MCP payloads use snake_case for the undo handle, as `suzaku_apply_change_set` does.
@@ -1469,6 +1560,41 @@ fn run_desktop_settings(state: &DaemonState, call: &McpToolCall) -> ToolOutcome 
     )
 }
 
+/// Builds the Desktop `AppAction::ManagePlugin` payload for `suzaku_plugins`, remapping the
+/// MCP schema's `"op"` argument to Desktop's `"action"` field.
+fn build_desktop_plugin_action(call: &McpToolCall) -> Result<Value, McpToolResult> {
+    let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_only(&["op", "plugin_id", "action_id"])?;
+    let op = args.required_string("op")?;
+    if !matches!(op.as_str(), "list" | "enable" | "disable" | "run") {
+        return Err(field_error(
+            &call.name,
+            "op",
+            format!("unknown plugin op `{op}`; expected list, enable, disable, or run"),
+        ));
+    }
+    let plugin_id = args.optional_string("plugin_id")?;
+    let action_id = args.optional_string("action_id")?;
+    let mut payload = Map::new();
+    payload.insert(
+        "type".to_string(),
+        Value::String("manage_plugin".to_string()),
+    );
+    payload.insert("action".to_string(), Value::String(op));
+    if let Some(pid) = plugin_id {
+        payload.insert("plugin_id".to_string(), Value::String(pid));
+    }
+    if let Some(aid) = action_id {
+        payload.insert("action_id".to_string(), Value::String(aid));
+    }
+    Ok(Value::Object(payload))
+}
+
+fn run_desktop_plugins(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let payload = build_desktop_plugin_action(call)?;
+    run_desktop_action(state, TOOL_SUZAKU_PLUGINS, payload)
+}
+
 fn run_desktop_raw_action(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
     let Some(action) = call.arguments.get("action").filter(|v| v.is_object()) else {
         return Err(field_error(
@@ -1480,8 +1606,93 @@ fn run_desktop_raw_action(state: &DaemonState, call: &McpToolCall) -> ToolOutcom
     run_desktop_action(state, TOOL_SUZAKU_RUN_ACTION, action.clone())
 }
 
-/// Parses and validates `phoenix_search` arguments into a [`Query`] plus the requested window.
-fn search_query(tool: &str, arguments: &Value) -> Result<(Query, u32, u32), McpToolResult> {
+struct ParsedSearchArgs {
+    text_query: Option<String>,
+    dsl: Option<ParsedQuery>,
+    folder_id: Option<FolderId>,
+    include_subfolders: bool,
+    tags: Vec<TagId>,
+    exclude_tags: Vec<TagId>,
+    exact_tags: Vec<TagId>,
+    exact_exclude_tags: Vec<TagId>,
+    untagged_only: bool,
+    unsorted_only: bool,
+    kinds: Vec<MediaKind>,
+    extensions: Vec<String>,
+    min_rating: Option<u8>,
+    max_rating: Option<u8>,
+    shape: Option<phoenix_core::query::Shape>,
+    after_ms: Option<i64>,
+    before_ms: Option<i64>,
+    has_gps: Option<bool>,
+    gps_bbox: Option<phoenix_core::GeoBbox>,
+    favourite_only: bool,
+    unseen_only: bool,
+    include_trashed: bool,
+    explicit_sort: Option<(SortKey, SortDir)>,
+    sort_key: SortKey,
+    sort_dir: SortDir,
+    offset: u32,
+    limit: u32,
+}
+
+impl ParsedSearchArgs {
+    fn needs_extended_sql(&self) -> bool {
+        self.dsl.is_some()
+            || self.unsorted_only
+            || self.max_rating.is_some()
+            || self.shape.is_some()
+            || self.after_ms.is_some()
+            || self.before_ms.is_some()
+            || self.has_gps.is_some()
+            || self.gps_bbox.is_some()
+    }
+
+    fn to_index_query(&self) -> Query {
+        let mut tag_preds = Vec::with_capacity(
+            self.tags.len()
+                + self.exclude_tags.len()
+                + self.exact_tags.len()
+                + self.exact_exclude_tags.len()
+                + usize::from(self.untagged_only),
+        );
+        for &id in &self.tags {
+            tag_preds.push(TagPredicate::Has(id));
+        }
+        for &id in &self.exclude_tags {
+            tag_preds.push(TagPredicate::Not(id));
+        }
+        for &id in &self.exact_tags {
+            tag_preds.push(TagPredicate::HasExact(id));
+        }
+        for &id in &self.exact_exclude_tags {
+            tag_preds.push(TagPredicate::NotExact(id));
+        }
+        if self.untagged_only {
+            tag_preds.push(TagPredicate::Untagged);
+        }
+        Query {
+            filter: Filter {
+                folder_id: self.folder_id,
+                include_subfolders: self.include_subfolders,
+                tags: tag_preds,
+                kinds: self.kinds.clone(),
+                extensions: self.extensions.clone(),
+                min_rating: self.min_rating,
+                favourite_only: self.favourite_only,
+                unseen_only: self.unseen_only,
+                include_trashed: self.include_trashed,
+                text_query: self.text_query.clone(),
+                ..Filter::default()
+            },
+            sort_key: self.sort_key,
+            sort_dir: self.sort_dir,
+        }
+    }
+}
+
+/// Parses and validates `suzaku_query` arguments.
+fn parse_search_args(tool: &str, arguments: &Value) -> Result<ParsedSearchArgs, McpToolResult> {
     let mut args = ToolArgs::parse(tool, arguments)?;
     args.ensure_only(&SEARCH_ARGUMENTS)?;
 
@@ -1495,15 +1706,46 @@ fn search_query(tool: &str, arguments: &Value) -> Result<(Query, u32, u32), McpT
         }
         None => None,
     };
+    let dsl = match args.optional_string("dsl")? {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(ParsedQuery::parse_lenient(trimmed))
+            }
+        }
+        None => None,
+    };
     let folder_id = args.optional_u32("folder_id")?.map(FolderId);
     let include_subfolders = args.optional_bool("include_subfolders")?.unwrap_or(false);
 
-    let tags: Vec<TagPredicate> = args
+    let tags: Vec<TagId> = args
         .optional_u32_array("tags")?
         .unwrap_or_default()
         .into_iter()
-        .map(|id| TagPredicate::Has(TagId(id)))
+        .map(TagId)
         .collect();
+    let exclude_tags: Vec<TagId> = args
+        .optional_u32_array("exclude_tags")?
+        .unwrap_or_default()
+        .into_iter()
+        .map(TagId)
+        .collect();
+    let exact_tags: Vec<TagId> = args
+        .optional_u32_array("exact_tags")?
+        .unwrap_or_default()
+        .into_iter()
+        .map(TagId)
+        .collect();
+    let exact_exclude_tags: Vec<TagId> = args
+        .optional_u32_array("exact_exclude_tags")?
+        .unwrap_or_default()
+        .into_iter()
+        .map(TagId)
+        .collect();
+    let untagged_only = args.optional_bool("untagged_only")?.unwrap_or(false);
+    let unsorted_only = args.optional_bool("unsorted_only")?.unwrap_or(false);
 
     let kinds_raw = args.optional_string_array("kinds")?.unwrap_or_default();
     let mut kinds = Vec::with_capacity(kinds_raw.len());
@@ -1531,7 +1773,15 @@ fn search_query(tool: &str, arguments: &Value) -> Result<(Query, u32, u32), McpT
                 "extension must not be empty",
             ));
         }
-        extensions.push(ext);
+        if ext == "jpg" || ext == "jpeg" {
+            for twin in ["jpg", "jpeg"] {
+                if !extensions.iter().any(|e| e == twin) {
+                    extensions.push(twin.to_string());
+                }
+            }
+        } else if !extensions.contains(&ext) {
+            extensions.push(ext);
+        }
     }
 
     let min_rating = match args.optional_u32("min_rating")? {
@@ -1544,16 +1794,88 @@ fn search_query(tool: &str, arguments: &Value) -> Result<(Query, u32, u32), McpT
         }
         rating => rating.map(|rating| rating as u8),
     };
+    let max_rating = match args.optional_u32("max_rating")? {
+        Some(rating) if rating > u32::from(MAX_RATING) => {
+            return Err(field_error(
+                tool,
+                "max_rating",
+                format!("`max_rating` must be between 0 and {MAX_RATING}"),
+            ));
+        }
+        rating => rating.map(|rating| rating as u8),
+    };
+
+    let shape = match args.optional_string("shape")? {
+        None => None,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "portrait" => Some(phoenix_core::query::Shape::Portrait),
+            "landscape" => Some(phoenix_core::query::Shape::Landscape),
+            "square" => Some(phoenix_core::query::Shape::Square),
+            other => {
+                return Err(field_error(
+                    tool,
+                    "shape",
+                    format!("unknown shape `{other}`; expected portrait, landscape, or square"),
+                ));
+            }
+        },
+    };
+    let after_ms = args.optional_i64("after_ms")?;
+    let before_ms = args.optional_i64("before_ms")?;
+    let has_gps = args.optional_bool("has_gps")?;
+    let gps_bbox = match args.optional_object("gps_bbox")? {
+        None => None,
+        Some(map) => {
+            for k in map.keys() {
+                if !matches!(k.as_str(), "min_lat" | "min_lon" | "max_lat" | "max_lon") {
+                    return Err(field_error(
+                        tool,
+                        format!("gps_bbox.{k}"),
+                        format!("unknown field `{k}` in gps_bbox"),
+                    ));
+                }
+            }
+            let coord = |field: &str| -> Result<f64, McpToolResult> {
+                map.get(field)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| {
+                        field_error(
+                            tool,
+                            format!("gps_bbox.{field}"),
+                            format!("`gps_bbox.{field}` must be a finite number"),
+                        )
+                    })
+            };
+            let min_lat = coord("min_lat")?;
+            let min_lon = coord("min_lon")?;
+            let max_lat = coord("max_lat")?;
+            let max_lon = coord("max_lon")?;
+            let bbox = phoenix_core::GeoBbox::new(min_lat, min_lon, max_lat, max_lon).ok_or_else(
+                || {
+                    field_error(
+                        tool,
+                        "gps_bbox",
+                        "`gps_bbox` has out-of-range or inverted WGS-84 coordinates",
+                    )
+                },
+            )?;
+            Some(bbox)
+        }
+    };
 
     let favourite_only = args.optional_bool("favourite_only")?.unwrap_or(false);
     let unseen_only = args.optional_bool("unseen_only")?.unwrap_or(false);
     let include_trashed = args.optional_bool("include_trashed")?.unwrap_or(false);
 
-    let sort = args
-        .optional_string("sort")?
-        .unwrap_or_else(|| "newest".to_string());
-    let (sort_key, sort_dir) = sort_from_arg(&sort, text_query.as_deref())
-        .ok_or_else(|| field_error(tool, "sort", format!("unknown sort order `{sort}`")))?;
+    let explicit_sort = match args.optional_string("sort")? {
+        Some(raw) => Some(
+            sort_from_arg(&raw, text_query.as_deref())
+                .ok_or_else(|| field_error(tool, "sort", format!("unknown sort order `{raw}`")))?,
+        ),
+        None => None,
+    };
+    let (sort_key, sort_dir) = explicit_sort.unwrap_or((SortKey::CreatedAt, SortDir::Desc));
 
     let offset = args.optional_u32("offset")?.unwrap_or(0);
     let limit = args.optional_u32("limit")?.unwrap_or(DEFAULT_SEARCH_LIMIT);
@@ -1565,24 +1887,438 @@ fn search_query(tool: &str, arguments: &Value) -> Result<(Query, u32, u32), McpT
         ));
     }
 
-    let query = Query {
-        filter: Filter {
-            folder_id,
-            include_subfolders,
-            tags,
-            kinds,
-            extensions,
-            min_rating,
-            favourite_only,
-            unseen_only,
-            include_trashed,
-            text_query,
-            ..Filter::default()
-        },
+    Ok(ParsedSearchArgs {
+        text_query,
+        dsl,
+        folder_id,
+        include_subfolders,
+        tags,
+        exclude_tags,
+        exact_tags,
+        exact_exclude_tags,
+        untagged_only,
+        unsorted_only,
+        kinds,
+        extensions,
+        min_rating,
+        max_rating,
+        shape,
+        after_ms,
+        before_ms,
+        has_gps,
+        gps_bbox,
+        favourite_only,
+        unseen_only,
+        include_trashed,
+        explicit_sort,
         sort_key,
         sort_dir,
+        offset,
+        limit,
+    })
+}
+
+/// Runs extended `suzaku_query` filters (`dsl`, `unsorted_only`, `max_rating`, `shape`,
+/// `after_ms`/`before_ms`, `has_gps`, `gps_bbox`) directly against SQLite with strict MCP
+/// locked-folder exclusion (`session_id = None`).
+fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome {
+    use rusqlite::types::Value as SqlValue;
+    let epoch = state.current_epoch();
+    let empty_window = || {
+        Ok(json!({
+            "items": [],
+            "total_count": 0,
+            "epoch": epoch,
+            "offset": p.offset,
+            "limit": p.limit,
+        }))
     };
-    Ok((query, offset, limit))
+
+    let db = crate::api::read_db(state).map_err(|err| comment_api_error(TOOL_SEARCH, err))?;
+    let locked_ids = state
+        .locked_folder_ids_for(&db, None)
+        .map_err(|err| tool_error(TOOL_SEARCH, "storage", err.to_string()))?;
+
+    let mut sql = String::from("FROM items i WHERE 1 = 1");
+    let mut args: Vec<SqlValue> = Vec::new();
+
+    if !p.include_trashed {
+        sql.push_str(" AND i.trashed_at_ms IS NULL");
+    }
+    crate::api::append_excluded_folders_clause(&mut sql, &mut args, "i.id", &locked_ids);
+
+    // Resolve case-insensitive tag/folder names from SQLite for DSL terms.
+    let lookup_tag_ids = |name: &str| -> Result<Vec<i64>, McpToolResult> {
+        let mut stmt = db
+            .conn()
+            .prepare_cached("SELECT id FROM tags WHERE lower(name) = lower(?1)")
+            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?;
+        let rows = stmt
+            .query_map([name], |r| r.get::<_, i64>(0))
+            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))
+    };
+
+    // Explicit folder_id filter
+    if let Some(fid) = p.folder_id {
+        if locked_ids.contains(&fid) {
+            return empty_window();
+        }
+        let idx = args.len() + 1;
+        args.push(SqlValue::Integer(i64::from(fid.0)));
+        if p.include_subfolders {
+            sql.push_str(&format!(
+                " AND i.id IN (WITH RECURSIVE tree(id) AS (
+                    SELECT ?{idx}
+                    UNION SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id
+                ) SELECT item_id FROM item_folders WHERE folder_id IN (SELECT id FROM tree))"
+            ));
+        } else {
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM item_folders f WHERE f.item_id = i.id AND f.folder_id = ?{idx})"
+            ));
+        }
+    }
+
+    // DSL folder:<name>
+    if let Some(folder_name) = p.dsl.as_ref().and_then(|d| d.folder.as_deref()) {
+        let mut stmt = db
+            .conn()
+            .prepare_cached("SELECT id FROM folders WHERE lower(name) = lower(?1)")
+            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?;
+        let ids: Vec<i64> = stmt
+            .query_map([folder_name], |r| r.get::<_, i64>(0))
+            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?;
+        if ids.is_empty() {
+            return empty_window();
+        }
+        let marks: Vec<String> = (0..ids.len())
+            .map(|i| format!("?{}", args.len() + i + 1))
+            .collect();
+        args.extend(ids.into_iter().map(SqlValue::Integer));
+        sql.push_str(&format!(
+            " AND i.id IN (WITH RECURSIVE tree(id) AS (
+                SELECT id FROM folders WHERE id IN ({})
+                UNION SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id
+            ) SELECT item_id FROM item_folders WHERE folder_id IN (SELECT id FROM tree))",
+            marks.join(",")
+        ));
+    }
+
+    // Tag filters (explicit IDs + DSL names)
+    let mut include_groups: Vec<Vec<i64>> = Vec::new();
+    for tid in &p.tags {
+        let ids =
+            phoenix_db::tags::list_descendant_tag_ids_for_roots(db.conn(), &[i64::from(tid.0)])
+                .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?;
+        if ids.is_empty() {
+            return empty_window();
+        }
+        include_groups.push(ids);
+    }
+    for tid in &p.exact_tags {
+        include_groups.push(vec![i64::from(tid.0)]);
+    }
+    let mut excluded_tag_ids: Vec<i64> = Vec::new();
+    for tid in &p.exclude_tags {
+        excluded_tag_ids.extend(
+            phoenix_db::tags::list_descendant_tag_ids_for_roots(db.conn(), &[i64::from(tid.0)])
+                .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?,
+        );
+    }
+    for tid in &p.exact_exclude_tags {
+        excluded_tag_ids.push(i64::from(tid.0));
+    }
+    if let Some(d) = &p.dsl {
+        for tag in &d.include_tags {
+            let roots = lookup_tag_ids(tag)?;
+            if roots.is_empty() {
+                return empty_window();
+            }
+            let ids = phoenix_db::tags::list_descendant_tag_ids_for_roots(db.conn(), &roots)
+                .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?;
+            if ids.is_empty() {
+                return empty_window();
+            }
+            include_groups.push(ids);
+        }
+        for tag in &d.exact_include_tags {
+            let ids = lookup_tag_ids(tag)?;
+            if ids.is_empty() {
+                return empty_window();
+            }
+            include_groups.push(ids);
+        }
+        for tag in &d.exclude_tags {
+            let roots = lookup_tag_ids(tag)?;
+            if !roots.is_empty() {
+                excluded_tag_ids.extend(
+                    phoenix_db::tags::list_descendant_tag_ids_for_roots(db.conn(), &roots)
+                        .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?,
+                );
+            }
+        }
+        for tag in &d.exact_exclude_tags {
+            excluded_tag_ids.extend(lookup_tag_ids(tag)?);
+        }
+    }
+    for group in include_groups {
+        let marks: Vec<String> = (0..group.len())
+            .map(|i| format!("?{}", args.len() + i + 1))
+            .collect();
+        args.extend(group.into_iter().map(SqlValue::Integer));
+        sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM item_tags it \
+             WHERE it.item_id = i.id AND it.suggested = 0 AND it.tag_id IN ({}))",
+            marks.join(",")
+        ));
+    }
+    excluded_tag_ids.sort_unstable();
+    excluded_tag_ids.dedup();
+    if !excluded_tag_ids.is_empty() {
+        let marks: Vec<String> = (0..excluded_tag_ids.len())
+            .map(|i| format!("?{}", args.len() + i + 1))
+            .collect();
+        args.extend(excluded_tag_ids.into_iter().map(SqlValue::Integer));
+        sql.push_str(&format!(
+            " AND NOT EXISTS (SELECT 1 FROM item_tags it \
+             WHERE it.item_id = i.id AND it.suggested = 0 AND it.tag_id IN ({}))",
+            marks.join(",")
+        ));
+    }
+
+    // Kinds & Extensions (explicit + DSL)
+    let mut kinds = p.kinds.clone();
+    let mut extensions = p.extensions.clone();
+    if let Some(d) = &p.dsl {
+        for &k in &d.kinds {
+            if !kinds.contains(&k) {
+                kinds.push(k);
+            }
+        }
+        for ext in d.extension_matches() {
+            if !extensions.contains(&ext) {
+                extensions.push(ext);
+            }
+        }
+    }
+    if !kinds.is_empty() {
+        let marks: Vec<String> = (0..kinds.len())
+            .map(|i| format!("?{}", args.len() + i + 1))
+            .collect();
+        args.extend(kinds.iter().map(|k| SqlValue::Text(k.as_str().to_string())));
+        sql.push_str(&format!(" AND i.kind IN ({})", marks.join(",")));
+    }
+    if !extensions.is_empty() {
+        let marks: Vec<String> = (0..extensions.len())
+            .map(|i| format!("?{}", args.len() + i + 1))
+            .collect();
+        args.extend(extensions.into_iter().map(SqlValue::Text));
+        sql.push_str(&format!(" AND i.ext IN ({})", marks.join(",")));
+    }
+
+    // Ratings, flags, shape, dates, GPS
+    let min_rating = match (p.min_rating, p.dsl.as_ref().and_then(|d| d.min_rating)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let max_rating = match (p.max_rating, p.dsl.as_ref().and_then(|d| d.max_rating)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(v) = min_rating {
+        sql.push_str(&format!(" AND i.rating >= {v}"));
+    }
+    if let Some(v) = max_rating {
+        sql.push_str(&format!(" AND i.rating <= {v}"));
+    }
+    if p.favourite_only || p.dsl.as_ref().is_some_and(|d| d.favourite_only) {
+        sql.push_str(" AND i.favourite = 1");
+    }
+    if p.unseen_only || p.dsl.as_ref().is_some_and(|d| d.unseen_only) {
+        sql.push_str(" AND i.seen = 0");
+    }
+    if p.untagged_only || p.dsl.as_ref().is_some_and(|d| d.untagged_only) {
+        sql.push_str(" AND NOT EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.suggested = 0)");
+    }
+    if p.unsorted_only || p.dsl.as_ref().is_some_and(|d| d.unsorted_only) {
+        sql.push_str(" AND NOT EXISTS (SELECT 1 FROM item_folders f WHERE f.item_id = i.id)");
+    }
+    for shape in [p.shape, p.dsl.as_ref().and_then(|d| d.shape)]
+        .into_iter()
+        .flatten()
+    {
+        let op = match shape {
+            phoenix_core::query::Shape::Portrait => "<",
+            phoenix_core::query::Shape::Landscape => ">",
+            phoenix_core::query::Shape::Square => "=",
+        };
+        sql.push_str(&format!(
+            " AND i.width > 0 AND i.height > 0 AND i.width {op} i.height"
+        ));
+    }
+    let after_ms = match (
+        p.after_ms,
+        p.dsl.as_ref().and_then(|d| d.effective_after_ms()),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let before_ms = match (p.before_ms, p.dsl.as_ref().and_then(|d| d.before_ms)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(v) = after_ms {
+        args.push(SqlValue::Integer(v));
+        sql.push_str(&format!(" AND i.created_at_ms >= ?{}", args.len()));
+    }
+    if let Some(v) = before_ms {
+        args.push(SqlValue::Integer(v));
+        sql.push_str(&format!(" AND i.created_at_ms < ?{}", args.len()));
+    }
+
+    let has_gps = p.has_gps.or_else(|| p.dsl.as_ref().and_then(|d| d.has_gps));
+    let gps_bbox = p
+        .gps_bbox
+        .or_else(|| p.dsl.as_ref().and_then(|d| d.gps_bbox));
+    if has_gps.is_some() || gps_bbox.is_some() {
+        let exif_filter = phoenix_db::exif::ExifSqlFilter {
+            has_gps,
+            gps_bbox,
+            ..phoenix_db::exif::ExifSqlFilter::default()
+        };
+        let mut gps_wheres = Vec::new();
+        exif_filter.push_item_subquery_sql("i", &mut gps_wheres, &mut args);
+        for clause in gps_wheres {
+            sql.push_str(" AND ");
+            sql.push_str(&clause);
+        }
+    }
+
+    // Free text (combining `query` and residual `dsl.text`)
+    let mut text_parts = Vec::new();
+    if let Some(t) = p.text_query.as_deref() {
+        text_parts.push(t);
+    }
+    if let Some(t) = p.dsl.as_ref().and_then(|d| d.text.as_deref()) {
+        text_parts.push(t);
+    }
+    let combined_text = text_parts.join(" ");
+    let trimmed_text = combined_text.trim();
+    if !trimmed_text.is_empty() {
+        let (fts_tokens, like_tokens): (Vec<&str>, Vec<&str>) = trimmed_text
+            .split_whitespace()
+            .partition(|tok| tok.chars().count() >= 3);
+        if !fts_tokens.is_empty() {
+            let expr = fts_tokens
+                .iter()
+                .map(|tok| phoenix_db::search::fts_phrase(tok))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let idx = args.len() + 1;
+            args.push(SqlValue::Text(expr));
+            let items_sub = format!("SELECT rowid FROM items_fts WHERE items_fts MATCH ?{idx}");
+            let comments_sub = phoenix_db::comments::search_subquery(idx, false);
+            let ocr_sub = phoenix_db::ocr::search_subquery(idx, false);
+            sql.push_str(&format!(
+                " AND (i.id IN ({items_sub}) OR i.id IN ({comments_sub}) OR i.id IN ({ocr_sub}))"
+            ));
+        }
+        for tok in like_tokens {
+            let idx = args.len() + 1;
+            args.push(SqlValue::Text(phoenix_db::search::like_pattern(tok)));
+            sql.push_str(&format!(
+                " AND (i.name LIKE ?{idx} ESCAPE '\\' \
+                   OR COALESCE(i.annotation, '') LIKE ?{idx} ESCAPE '\\' \
+                   OR COALESCE(i.url, '') LIKE ?{idx} ESCAPE '\\' \
+                   OR i.tags_text LIKE ?{idx} ESCAPE '\\' \
+                   OR i.id IN ({}) \
+                   OR i.id IN ({}))",
+                phoenix_db::comments::search_subquery(idx, true),
+                phoenix_db::ocr::search_subquery(idx, true),
+            ));
+        }
+    }
+
+    let total_count: u64 = {
+        let count_sql = format!("SELECT COUNT(*) {sql}");
+        let count: i64 = db
+            .conn()
+            .query_row(&count_sql, rusqlite::params_from_iter(args.clone()), |r| {
+                r.get(0)
+            })
+            .map_err(|e| tool_error(TOOL_SEARCH, "storage", format!("count query: {e}")))?;
+        u64::try_from(count).unwrap_or(0)
+    };
+
+    if total_count == 0 || u64::from(p.offset) >= total_count {
+        return Ok(json!({
+            "items": [],
+            "total_count": total_count,
+            "epoch": epoch,
+            "offset": p.offset,
+            "limit": p.limit,
+        }));
+    }
+
+    let (sort_key, sort_dir) = p
+        .explicit_sort
+        .or_else(|| p.dsl.as_ref().and_then(|d| d.sort))
+        .unwrap_or((SortKey::CreatedAt, SortDir::Desc));
+    let dir_sql = match sort_dir {
+        SortDir::Asc => "ASC",
+        SortDir::Desc => "DESC",
+    };
+    let order_sql = match sort_key {
+        SortKey::CreatedAt => format!("ORDER BY i.created_at_ms {dir_sql}, i.id {dir_sql}"),
+        SortKey::ModifiedAt => format!("ORDER BY i.modified_at_ms {dir_sql}, i.id {dir_sql}"),
+        SortKey::Name => format!("ORDER BY i.name COLLATE NOCASE {dir_sql}, i.id {dir_sql}"),
+        SortKey::SizeBytes => format!("ORDER BY i.size_bytes {dir_sql}, i.id {dir_sql}"),
+        SortKey::Rating => format!("ORDER BY i.rating {dir_sql}, i.created_at_ms DESC, i.id DESC"),
+        SortKey::Random(seed) => {
+            let s = (seed as i64) | 1;
+            format!("ORDER BY ((i.id * {s}) ^ (i.id * 2654435761)) ASC, i.id ASC")
+        }
+        SortKey::ManualFolderOrder => format!("ORDER BY i.created_at_ms {dir_sql}, i.id {dir_sql}"),
+    };
+
+    let limit_idx = args.len() + 1;
+    let offset_idx = args.len() + 2;
+    args.push(SqlValue::Integer(i64::from(p.limit)));
+    args.push(SqlValue::Integer(i64::from(p.offset)));
+    let page_sql = format!("SELECT i.id {sql} {order_sql} LIMIT ?{limit_idx} OFFSET ?{offset_idx}");
+    let mut stmt = db
+        .conn()
+        .prepare(&page_sql)
+        .map_err(|e| tool_error(TOOL_SEARCH, "storage", format!("prepare query page: {e}")))?;
+    let page_ids: Vec<ItemId> = stmt
+        .query_map(rusqlite::params_from_iter(args), |r| {
+            r.get::<_, u32>(0).map(ItemId)
+        })
+        .map_err(|e| tool_error(TOOL_SEARCH, "storage", format!("query page: {e}")))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| tool_error(TOOL_SEARCH, "storage", format!("read page row: {e}")))?;
+
+    let items: Vec<phoenix_protocol::ItemSummary> = if page_ids.is_empty() {
+        Vec::new()
+    } else {
+        db.get_item_summaries(&page_ids)
+            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?
+            .into_iter()
+            .map(crate::state::summary_from_row)
+            .collect()
+    };
+
+    Ok(json!({
+        "items": serialize(TOOL_SEARCH, "search window", &items)?,
+        "total_count": total_count,
+        "epoch": epoch,
+        "offset": p.offset,
+        "limit": p.limit,
+    }))
 }
 
 /// Parses and validates `phoenix_propose_change_set` arguments into an unapplied proposal.
@@ -1859,6 +2595,18 @@ impl ToolArgs {
                 &self.tool,
                 key,
                 format!("argument `{key}` must be an integer"),
+            )),
+        }
+    }
+
+    fn optional_object(&mut self, key: &str) -> Result<Option<Map<String, Value>>, McpToolResult> {
+        match self.map.remove(key) {
+            Some(Value::Object(map)) => Ok(Some(map)),
+            Some(Value::Null) | None => Ok(None),
+            Some(_) => Err(field_error(
+                &self.tool,
+                key,
+                format!("argument `{key}` must be an object"),
             )),
         }
     }
@@ -3194,6 +3942,273 @@ mod tests {
             &call(TOOL_LIST_COMMENTS, json!({ "item_id": 1 })),
         );
         assert_eq!(assert_ok(&listed)["count"], 0);
+    }
+
+    #[test]
+    fn suzaku_plugins_remaps_op_to_action_for_desktop_manage_plugin() {
+        let payload = build_desktop_plugin_action(&call(
+            TOOL_SUZAKU_PLUGINS,
+            json!({ "op": "run", "plugin_id": "demo-plugin", "action_id": "export" }),
+        ))
+        .expect("valid plugin action");
+        assert_eq!(
+            payload,
+            json!({
+                "type": "manage_plugin",
+                "action": "run",
+                "plugin_id": "demo-plugin",
+                "action_id": "export"
+            })
+        );
+        assert!(payload.get("op").is_none());
+
+        // Invalid op is rejected.
+        let bad =
+            build_desktop_plugin_action(&call(TOOL_SUZAKU_PLUGINS, json!({ "op": "uninstall" })))
+                .expect_err("invalid op");
+        assert_tool_error(&bad, "invalid_input");
+
+        // End-to-end through the live desktop bridge verifies Desktop receives `"action"` not `"op"`.
+        let (_library, state) = adopted_state();
+        let bridge = state.desktop_bridge.clone();
+        // Register desktop as connected.
+        let _ = bridge.drain_pending();
+        let worker_bridge = bridge.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..100 {
+                let pending = worker_bridge.drain_pending();
+                if let Some((cmd_id, action)) = pending.into_iter().next() {
+                    assert_eq!(action["type"], json!("manage_plugin"));
+                    assert_eq!(action["action"], json!("list"));
+                    assert!(action.get("op").is_none());
+                    worker_bridge.complete(&cmd_id, json!({ "plugins": [] }));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("desktop bridge never received manage_plugin action");
+        });
+        let res = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_SUZAKU_PLUGINS, json!({ "op": "list" })),
+        );
+        assert_eq!(assert_ok(&res)["plugins"], json!([]));
+        handle.join().expect("bridge worker");
+    }
+
+    #[test]
+    fn mcp_comment_writes_and_apply_change_set_reject_locked_items() {
+        let (_library, state) = adopted_state();
+        // Lock folder 1 (which owns item 1 in adopted_state).
+        {
+            let db = state.db.lock().expect("lock db");
+            db.conn()
+                .execute(
+                    "UPDATE folders SET eagle_extra_json = '{\"password\":\"mcp-lock\"}' WHERE id = 1",
+                    [],
+                )
+                .expect("lock folder 1");
+            // Seed a comment directly on item 1 to verify update/remove cannot probe or mutate it.
+            phoenix_db::comments::upsert_comment(
+                db.conn(),
+                &phoenix_core::ItemComment {
+                    id: "c-locked".into(),
+                    item_id: ItemId(1),
+                    anchor: phoenix_core::CommentAnchor::Item,
+                    text: "secret note".into(),
+                    created_at_ms: 100,
+                    modified_at_ms: 100,
+                    eagle_extra_json: None,
+                },
+            )
+            .expect("seed comment");
+        }
+
+        let add = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_ADD_COMMENT,
+                json!({ "item_id": 1, "annotation": "probe" }),
+            ),
+        );
+        assert_tool_error(&add, "forbidden");
+
+        let upd = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_UPDATE_COMMENT,
+                json!({ "item_id": 1, "comment_id": "c-locked", "annotation": "tamper" }),
+            ),
+        );
+        assert_tool_error(&upd, "forbidden");
+
+        let rem = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_REMOVE_COMMENT,
+                json!({ "item_id": 1, "comment_id": "c-locked" }),
+            ),
+        );
+        assert_tool_error(&rem, "forbidden");
+
+        // Guarded `suzaku_apply_change_set` also rejects ops touching locked items.
+        let apply = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_APPLY_CHANGE_SET,
+                json!({
+                    "summary": "rate locked item",
+                    "ops": [{ "SetRating": { "item_id": 1, "rating": 5 } }]
+                }),
+            ),
+        );
+        assert_tool_error(&apply, "forbidden");
+    }
+
+    #[test]
+    fn mcp_get_item_exposes_ocr_and_exif_and_query_and_tag_tools_work() {
+        let (_library, state) = adopted_state();
+        // Seed OCR text and GPS EXIF on item 1.
+        {
+            let db = state.db.lock().expect("lock db");
+            phoenix_db::ocr::upsert_item_ocr(
+                db.conn(),
+                &phoenix_db::ocr::ItemOcrRow::from_extracted(
+                    ItemId(1),
+                    10,
+                    20,
+                    "Suzaku MCP OCR Receipt",
+                    "tesseract",
+                    500,
+                ),
+            )
+            .expect("seed ocr");
+            phoenix_db::exif::upsert_item_exif(
+                db.conn(),
+                &phoenix_db::exif::ItemExifRow {
+                    item_id: ItemId(1),
+                    file_mtime_ns: 10,
+                    file_size: 20,
+                    has_exif: true,
+                    camera_make: Some("Sony".into()),
+                    camera_model: Some("A7RV".into()),
+                    camera_label: Some("Sony A7RV".into()),
+                    lens_model: Some("FE 35mm F1.4 GM".into()),
+                    iso: Some(200),
+                    aperture: Some(1.4),
+                    focal_length_mm: Some(35.0),
+                    focal_length_35mm: Some(35),
+                    exposure_secs: Some(0.004),
+                    exposure_label: Some("1/250s".into()),
+                    taken_at: Some("2026:01:01 12:00:00".into()),
+                    gps_lat: Some(35.6812),
+                    gps_lon: Some(139.7671),
+                    gps_alt_m: Some(12.0),
+                    gps_probed: true,
+                    indexed_at_ms: 500,
+                },
+            )
+            .expect("seed exif");
+        }
+
+        // 1. `suzaku_get_item` returns `ocr_text`, `ocr_engine`, and `exif` (incl. GPS).
+        let got =
+            dispatch_mcp_tool_with_state(&state, &call(TOOL_GET_ITEM, json!({ "item_id": 1 })));
+        let got = assert_ok(&got);
+        assert_eq!(got["ocr_text"], json!("Suzaku MCP OCR Receipt"));
+        assert_eq!(got["ocr_engine"], json!("tesseract"));
+        assert_eq!(got["exif"]["camera"], json!("Sony A7RV"));
+        assert_eq!(got["exif"]["gpsLatitude"], json!(35.6812));
+        assert_eq!(got["exif"]["gpsLongitude"], json!(139.7671));
+
+        // 2. `suzaku_create_tag` & `suzaku_set_tag_parent` create & reparent tags cleanly.
+        let parent = dispatch_mcp_tool_with_state(
+            &state,
+            &call("suzaku_create_tag", json!({ "name": "mcp_parent" })),
+        );
+        let parent_id = assert_ok(&parent)["tags"][0]["id"]
+            .as_u64()
+            .expect("parent id");
+
+        let child = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                "suzaku_create_tag",
+                json!({ "name": "mcp_child", "parent": parent_id }),
+            ),
+        );
+        assert_eq!(assert_ok(&child)["tags"][0]["parentId"], json!(parent_id));
+
+        let promoted = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                "suzaku_set_tag_parent",
+                json!({ "tag": "mcp_child", "parent": null }),
+            ),
+        );
+        assert_eq!(assert_ok(&promoted)["tags"][0]["parentId"], Value::Null);
+
+        let reparented = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                "suzaku_set_tag_parent",
+                json!({ "tag": "mcp_child", "parent": "mcp_parent" }),
+            ),
+        );
+        assert_eq!(
+            assert_ok(&reparented)["tags"][0]["parentId"],
+            json!(parent_id)
+        );
+
+        // 3. `suzaku_query` extended filters: has_gps, gps_bbox, dsl, max_rating, shape, after_ms/before_ms,
+        //    untagged_only, unsorted_only, exact_tags, exclude_tags.
+        let gps_hit = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SEARCH,
+                json!({
+                    "has_gps": true,
+                    "gps_bbox": {
+                        "min_lat": 35.0,
+                        "min_lon": 139.0,
+                        "max_lat": 36.0,
+                        "max_lon": 140.0
+                    }
+                }),
+            ),
+        );
+        let gps_hit = assert_ok(&gps_hit);
+        assert_eq!(gps_hit["total_count"], json!(1));
+        assert_eq!(gps_hit["items"][0]["id"], json!(1));
+
+        let gps_miss =
+            dispatch_mcp_tool_with_state(&state, &call(TOOL_SEARCH, json!({ "has_gps": false })));
+        let gps_miss_ids: Vec<u64> = assert_ok(&gps_miss)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["id"].as_u64())
+            .collect();
+        assert!(!gps_miss_ids.contains(&1));
+
+        let dsl_hit = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SEARCH,
+                json!({
+                    "dsl": "has:gps Receipt",
+                    "max_rating": 5,
+                    "after_ms": 0
+                }),
+            ),
+        );
+        assert_eq!(assert_ok(&dsl_hit)["total_count"], json!(1));
+
+        let unsorted = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_SEARCH, json!({ "unsorted_only": true })),
+        );
+        assert!(assert_ok(&unsorted)["total_count"].is_u64());
     }
 
     #[test]

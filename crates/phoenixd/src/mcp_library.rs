@@ -21,6 +21,8 @@ const TOOL_REFRESH_ITEM: &str = "suzaku_refresh_item";
 const TOOL_CREATE_FOLDER: &str = "suzaku_create_folder";
 const TOOL_UPDATE_FOLDER: &str = "suzaku_update_folder";
 const TOOL_DELETE_FOLDER: &str = "suzaku_delete_folder";
+const TOOL_CREATE_TAG: &str = "suzaku_create_tag";
+const TOOL_SET_TAG_PARENT: &str = "suzaku_set_tag_parent";
 const TOOL_RENAME_TAG: &str = "suzaku_rename_tag";
 const TOOL_MERGE_TAGS: &str = "suzaku_merge_tags";
 const TOOL_CREATE_TAG_GROUP: &str = "suzaku_create_tag_group";
@@ -136,6 +138,34 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "mode": { "type": "string", "enum": ["reparent", "cascade"] }
                 }),
                 &["folder_id"],
+            ),
+        ),
+        tool_definition(
+            TOOL_CREATE_TAG,
+            "Create a tag, optionally assigning a tag group and/or parent tag (needs Direct \
+             Control; refused in Read-Only Mode). Existing tags are left unchanged and reported \
+             with `created: false`.",
+            object_schema(
+                json!({
+                    "name": { "type": "string", "minLength": 1, "description": "Tag name to create." },
+                    "group": group_schema(),
+                    "parent": { "type": ["integer", "string"], "description": "Optional parent tag id or name." },
+                    "create_group": { "type": "boolean", "description": "Create `group` if it does not exist." }
+                }),
+                &["name"],
+            ),
+        ),
+        tool_definition(
+            TOOL_SET_TAG_PARENT,
+            "Set or clear the parent of a tag in the tag hierarchy (needs Direct Control; \
+             refused in Read-Only Mode). Pass `parent: null` to promote to root. Rejects \
+             self-parenting and cycles.",
+            object_schema(
+                json!({
+                    "tag": { "type": ["integer", "string"], "description": "Tag id or name to reparent." },
+                    "parent": { "type": ["integer", "string", "null"], "description": "New parent tag id or name, or null to move to root." }
+                }),
+                &["tag", "parent"],
             ),
         ),
         tool_definition(
@@ -266,6 +296,47 @@ fn tag_names_schema() -> Value {
 
 fn group_schema() -> Value {
     json!({ "type": ["integer", "string"], "description": "Tag group name or id." })
+}
+
+fn run_create_tag(state: &DaemonState, call: &McpToolCall) -> Result<Value, McpToolResult> {
+    let args = arguments(call, &["name", "group", "parent", "create_group"])?;
+    let mut body = serde_json::Map::new();
+    if let Some(name) = args.get("name") {
+        body.insert("name".into(), name.clone());
+    }
+    if let Some(group) = args.get("group") {
+        body.insert("group".into(), group.clone());
+    }
+    if let Some(parent) = args.get("parent") {
+        body.insert("parentId".into(), parent.clone());
+    }
+    if let Some(create_group) = args.get("create_group") {
+        body.insert("createGroup".into(), create_group.clone());
+    }
+    crate::tag_api::create_tags_impl(state, &Value::Object(body), None, true)
+        .map_err(|error| api_error(&call.name, error))
+}
+
+fn run_set_tag_parent(state: &DaemonState, call: &McpToolCall) -> Result<Value, McpToolResult> {
+    let args = arguments(call, &["tag", "parent"])?;
+    let Some(tag) = args.get("tag") else {
+        return Err(invalid(&call.name, "`tag` is required"));
+    };
+    let Some(parent) = args.get("parent") else {
+        return Err(invalid(
+            &call.name,
+            "`parent` is required (or null for root)",
+        ));
+    };
+    let mut body = serde_json::Map::new();
+    if tag.is_u64() {
+        body.insert("id".into(), tag.clone());
+    } else {
+        body.insert("name".into(), tag.clone());
+    }
+    body.insert("parentId".into(), parent.clone());
+    crate::tag_api::set_tag_parent_impl(state, &Value::Object(body), None, true)
+        .map_err(|error| api_error(&call.name, error))
 }
 
 /// Runs a tag or tag group write with the MCP arguments renamed to the HTTP body's keys.
@@ -434,6 +505,8 @@ fn run(state: &DaemonState, call: &McpToolCall) -> Result<Value, McpToolResult> 
             crate::media_refresh::refresh(state, &raw, thumbnail)
         }
         TOOL_CREATE_FOLDER | TOOL_UPDATE_FOLDER | TOOL_DELETE_FOLDER => run_folder(state, call),
+        TOOL_CREATE_TAG => return run_create_tag(state, call),
+        TOOL_SET_TAG_PARENT => return run_set_tag_parent(state, call),
         TOOL_RENAME_TAG
         | TOOL_MERGE_TAGS
         | TOOL_CREATE_TAG_GROUP
@@ -458,6 +531,8 @@ pub(crate) fn dispatch(state: &DaemonState, call: &McpToolCall) -> Option<McpToo
         TOOL_CREATE_FOLDER,
         TOOL_UPDATE_FOLDER,
         TOOL_DELETE_FOLDER,
+        TOOL_CREATE_TAG,
+        TOOL_SET_TAG_PARENT,
         TOOL_RENAME_TAG,
         TOOL_MERGE_TAGS,
         TOOL_CREATE_TAG_GROUP,

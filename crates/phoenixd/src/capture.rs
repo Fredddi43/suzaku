@@ -575,6 +575,7 @@ impl CaptureFields {
             rating: self.rating,
             created_at_ms: self.created_at_ms,
             preview,
+            inherit_folders_from: None,
         }
     }
 }

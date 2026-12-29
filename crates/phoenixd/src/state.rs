@@ -1486,6 +1486,80 @@ impl DaemonState {
         }
     }
 
+    pub(crate) fn stats_for_session(&self, session_id: Option<u64>) -> Result<LibraryStats> {
+        let db = self.read_db()?;
+        let locked_ids = self.locked_folder_ids_for(&db, session_id)?;
+        if locked_ids.is_empty() {
+            drop(db);
+            return self.stats();
+        }
+        let mut items_sql = String::from(
+            "SELECT COUNT(*), COALESCE(SUM(i.size_bytes), 0) FROM items i WHERE i.trashed_at_ms IS NULL",
+        );
+        let mut items_args = Vec::new();
+        crate::api::append_excluded_folders_clause(
+            &mut items_sql,
+            &mut items_args,
+            "i.id",
+            &locked_ids,
+        );
+        let (total_items, total_bytes): (i64, i64) = db
+            .conn()
+            .query_row(&items_sql, rusqlite::params_from_iter(items_args), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(|e| {
+                PhoenixError::Storage(format!("query filtered library item stats: {e}"))
+            })?;
+
+        let mut folders_sql = String::from("SELECT COUNT(*) FROM folders f WHERE 1 = 1");
+        let mut folders_args = Vec::new();
+        crate::api::append_excluded_folder_id_clause(
+            &mut folders_sql,
+            &mut folders_args,
+            "f.id",
+            &locked_ids,
+        );
+        let total_folders: i64 = db
+            .conn()
+            .query_row(
+                &folders_sql,
+                rusqlite::params_from_iter(folders_args),
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                PhoenixError::Storage(format!("query filtered library folder stats: {e}"))
+            })?;
+
+        let total_tags = crate::api::count_visible_tags(&db, &locked_ids)
+            .map_err(|e| PhoenixError::Storage(e.message))?;
+
+        let mut jobs_sql =
+            String::from("SELECT COUNT(*) FROM ai_jobs j WHERE j.status = 'pending'");
+        let mut jobs_args = Vec::new();
+        crate::api::append_excluded_folders_clause(
+            &mut jobs_sql,
+            &mut jobs_args,
+            "j.item_id",
+            &locked_ids,
+        );
+        let pending_ai_jobs: i64 = db
+            .conn()
+            .query_row(&jobs_sql, rusqlite::params_from_iter(jobs_args), |row| {
+                row.get(0)
+            })
+            .map_err(|e| PhoenixError::Storage(format!("query filtered ai jobs stats: {e}")))?;
+
+        Ok(LibraryStats {
+            epoch: self.current_epoch(),
+            total_items: u64::try_from(total_items).unwrap_or(0),
+            total_folders: u64::try_from(total_folders).unwrap_or(0),
+            total_tags: u64::try_from(total_tags).unwrap_or(0),
+            total_bytes: u64::try_from(total_bytes).unwrap_or(0),
+            pending_ai_jobs: u64::try_from(pending_ai_jobs).unwrap_or(0),
+        })
+    }
+
     fn stats(&self) -> Result<LibraryStats> {
         let db = self.read_db()?;
         let (total_folders, total_tags, pending_ai_jobs, total_items, total_bytes): (
@@ -1696,6 +1770,47 @@ impl DaemonState {
     /// [`crate::api::require_writable`] for the RPC socket and writer-lock re-checks.
     fn refuse_read_only(&self) -> Result<()> {
         crate::api::require_writable(self).map_err(|e| PhoenixError::ReadOnly(e.message))
+    }
+
+    /// Verifies inside an active writer lock that no operation in `ops` targets an item or
+    /// folder currently locked for `session_id`.
+    pub(crate) fn ensure_change_ops_unlocked(
+        &self,
+        db: &PhoenixDb,
+        session_id: Option<u64>,
+        ops: &[ChangeOp],
+    ) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let locked_folders = self.locked_folder_set_for(db, session_id)?;
+        if locked_folders.is_empty() {
+            return Ok(());
+        }
+        let mut item_ids = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                ChangeOp::AddToFolder { item_id, folder_id }
+                | ChangeOp::RemoveFromFolder { item_id, folder_id } => {
+                    if locked_folders.contains(folder_id) {
+                        return Err(PhoenixError::Unauthorized(
+                            crate::api::FORBID_LOCKED_FOLDER.into(),
+                        ));
+                    }
+                    item_ids.push(*item_id);
+                }
+                _ => item_ids.push(op.item_id()),
+            }
+        }
+        if !self
+            .locked_item_ids_among(db, session_id, &item_ids)?
+            .is_empty()
+        {
+            return Err(PhoenixError::Unauthorized(
+                crate::api::FORBID_LOCKED_FOLDER.into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Persists the change-set, applies every op to the in-memory index, then advances both
@@ -2611,7 +2726,7 @@ fn new_boot_id() -> u64 {
     nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-fn summary_from_row(row: ItemSummaryRow) -> ItemSummary {
+pub(crate) fn summary_from_row(row: ItemSummaryRow) -> ItemSummary {
     ItemSummary {
         id: row.id,
         name: row.name,
