@@ -2448,6 +2448,19 @@ fn plan_item_filter_in(
                     .map(|kind| SqlValue::Text(kind.as_str().to_string())),
             );
         }
+        if q.has_gps.is_some() || q.gps_bbox.is_some() {
+            let exif_filter = phoenix_db::exif::ExifSqlFilter {
+                has_gps: q.has_gps,
+                gps_bbox: q.gps_bbox,
+                ..phoenix_db::exif::ExifSqlFilter::default()
+            };
+            let mut gps_wheres = Vec::new();
+            exif_filter.push_item_subquery_sql("i", &mut gps_wheres, &mut args);
+            for clause in gps_wheres {
+                sql.push_str(" AND ");
+                sql.push_str(&clause);
+            }
+        }
     }
     // Free text of a structured (`dsl`) search, or the legacy `keyword` parameter.
     let free_text = dsl
@@ -2962,6 +2975,13 @@ pub(crate) fn camera_exif_json(exif: &phoenix_media::exif_meta::CameraExif) -> O
     if let Some(taken) = &exif.taken_at {
         map.insert("takenAt".into(), Value::String(taken.clone()));
     }
+    if let Some((lat, lon)) = exif.gps_coords() {
+        map.insert("gpsLatitude".into(), json!(lat));
+        map.insert("gpsLongitude".into(), json!(lon));
+        if let Some(alt) = exif.gps_altitude_m.filter(|v| v.is_finite()) {
+            map.insert("gpsAltitudeM".into(), json!(alt));
+        }
+    }
     (!map.is_empty()).then_some(Value::Object(map))
 }
 
@@ -2982,6 +3002,9 @@ fn exif_row_to_camera_exif(
         focal_length_mm: row.focal_length_mm,
         focal_length_35mm: row.focal_length_35mm,
         taken_at: row.taken_at.clone(),
+        gps_latitude: row.gps_lat,
+        gps_longitude: row.gps_lon,
+        gps_altitude_m: row.gps_alt_m,
     };
     (!meta.is_empty()).then_some(meta)
 }
@@ -3022,6 +3045,10 @@ pub(crate) fn probe_exif_row_for_file(
             exposure_secs: exif.exposure_secs,
             exposure_label: exif.exposure_display(),
             taken_at: exif.taken_at.clone(),
+            gps_lat: exif.gps_latitude,
+            gps_lon: exif.gps_longitude,
+            gps_alt_m: exif.gps_altitude_m,
+            gps_probed: true,
             indexed_at_ms,
         },
         _ => {
@@ -3065,7 +3092,7 @@ fn load_item_exif_for_info(
     if let Some(row) = cached {
         if let Some(ref path) = original_path
             && let Some((mtime_ns, file_size)) = file_mtime_and_size(path)
-            && (mtime_ns != row.file_mtime_ns || file_size != row.file_size)
+            && (mtime_ns != row.file_mtime_ns || file_size != row.file_size || !row.gps_probed)
         {
             return Ok(
                 phoenix_media::exif_meta::read_camera_exif(path).and_then(|m| camera_exif_json(&m))

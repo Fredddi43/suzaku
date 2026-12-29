@@ -948,11 +948,13 @@ fn extract_raf_container<R: Read + Seek>(
 // Canon CR3 (ISO BMFF) container parser
 // -----------------------------------------------------------------------------------------------
 
-/// Raw `CMT1` (IFD0) and `CMT2` (ExifIFD) TIFF blocks extracted from a Canon `CR3` stream.
+/// Raw `CMT1` (IFD0), `CMT2` (ExifIFD), and `CMT4` (GPS IFD) TIFF blocks extracted from a Canon
+/// `CR3` stream.
 #[derive(Debug, Default)]
 pub(crate) struct Cr3ExifBlocks {
     pub cmt1: Option<Vec<u8>>,
     pub cmt2: Option<Vec<u8>>,
+    pub cmt4: Option<Vec<u8>>,
 }
 
 fn extract_cr3_container<R: Read + Seek>(
@@ -995,7 +997,8 @@ pub(crate) fn extract_cr3_exif_blocks<R: Read + Seek>(
         &mut out,
         &mut exif_blocks,
     );
-    (exif_blocks.cmt1.is_some() || exif_blocks.cmt2.is_some()).then_some(exif_blocks)
+    (exif_blocks.cmt1.is_some() || exif_blocks.cmt2.is_some() || exif_blocks.cmt4.is_some())
+        .then_some(exif_blocks)
 }
 
 fn looks_like_child_box(peek: &[u8; 8], avail: u64) -> bool {
@@ -1093,6 +1096,16 @@ fn walk_cr3_boxes<R: Read + Seek>(
                         && reader.read_exact(&mut buf).is_ok()
                     {
                         exif_blocks.cmt2 = Some(buf);
+                    }
+                }
+            }
+            b"CMT4" => {
+                if exif_blocks.cmt4.is_none() && (8..=MAX_CMT1_BYTES).contains(&payload_len) {
+                    let mut buf = vec![0u8; payload_len as usize];
+                    if reader.seek(SeekFrom::Start(payload_start)).is_ok()
+                        && reader.read_exact(&mut buf).is_ok()
+                    {
+                        exif_blocks.cmt4 = Some(buf);
                     }
                 }
             }

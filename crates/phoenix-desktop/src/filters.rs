@@ -676,9 +676,10 @@ impl PartialEq for SimilarSet {
 
 // ── EXIF camera filter ────────────────────────────────────────────────────────────────────
 
-/// Standard EXIF camera metadata filter predicates (camera make/model, lens, ISO, aperture,
-/// focal length in mm, shutter speed in seconds). Evaluated lazily off the UI thread only when
-/// any field is set, so normal catalog queries incur zero disk I/O.
+/// Standard EXIF camera and GPS metadata filter predicates (camera make/model, lens, ISO,
+/// aperture, focal length in mm, shutter speed in seconds, GPS presence, and WGS-84 bounding box).
+/// Evaluated lazily off the UI thread only when any field is set, so normal catalog queries incur
+/// zero disk I/O.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ExifFilter {
@@ -688,11 +689,84 @@ pub struct ExifFilter {
     pub aperture: Span<f64>,
     pub focal_length_mm: Span<f64>,
     pub exposure_secs: Span<f64>,
+    /// `Some(true)` = only geotagged items (`has:gps`), `Some(false)` = only items without GPS
+    /// (`-has:gps`).
+    pub has_gps: Option<bool>,
+    /// Optional WGS-84 geographic bounding box (`bbox:minLat,minLon,maxLat,maxLon`).
+    pub gps_bbox: Option<phoenix_core::GeoBbox>,
+}
+
+/// Merged EXIF/GPS filter resolved from `ExtraQuery::exif` plus any `has:gps` / `-has:gps` /
+/// `bbox:` operators in the search box.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EffectiveExif {
+    None,
+    Contradictory,
+    Active(Box<ExifFilter>),
+}
+
+impl EffectiveExif {
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Combines `base` (`ExtraQuery::exif`) with any GPS operators parsed from `dsl`.
+pub fn effective_exif_from_parts(
+    base: &ExifFilter,
+    dsl: Option<&phoenix_core::ParsedQuery>,
+) -> EffectiveExif {
+    let dsl_gps = dsl.and_then(|d| d.has_gps);
+    let dsl_bbox = dsl.and_then(|d| d.gps_bbox);
+    if base.is_empty() && dsl_gps.is_none() && dsl_bbox.is_none() {
+        return EffectiveExif::None;
+    }
+    let mut merged = base.clone();
+    if let Some(gps) = dsl_gps {
+        match merged.has_gps {
+            Some(prev) if prev != gps => return EffectiveExif::Contradictory,
+            _ => merged.has_gps = Some(gps),
+        }
+    }
+    if let Some(bbox) = dsl_bbox {
+        match merged.gps_bbox {
+            Some(prev) => match prev.intersect(bbox) {
+                Some(inter) => merged.gps_bbox = Some(inter),
+                None => return EffectiveExif::Contradictory,
+            },
+            None => merged.gps_bbox = Some(bbox),
+        }
+    }
+    if merged.has_gps == Some(false) && merged.gps_bbox.is_some() {
+        return EffectiveExif::Contradictory;
+    }
+    EffectiveExif::Active(Box::new(merged))
+}
+
+/// Combines `extra.exif` with any GPS operators parsed from `search`.
+pub fn effective_exif_filter(extra: &ExtraQuery, search: &str) -> EffectiveExif {
+    let dsl = crate::fast_catalog::parse_search(search);
+    effective_exif_from_parts(&extra.exif, dsl.as_ref())
 }
 
 impl ExifFilter {
     pub fn is_empty(&self) -> bool {
         self.camera_text.trim().is_empty()
+            && self.lens_text.trim().is_empty()
+            && self.iso.is_unbounded()
+            && self.aperture.is_unbounded()
+            && self.focal_length_mm.is_unbounded()
+            && self.exposure_secs.is_unbounded()
+            && self.has_gps.is_none()
+            && self.gps_bbox.is_none()
+    }
+
+    /// True when the ONLY active predicate is `-has:gps` (`has_gps == Some(false)`), which matches
+    /// every item lacking GPS coordinates (including non-EXIF items without an `item_exif` row).
+    pub fn is_negated_gps_only(&self) -> bool {
+        self.has_gps == Some(false)
+            && self.gps_bbox.is_none()
+            && self.camera_text.trim().is_empty()
             && self.lens_text.trim().is_empty()
             && self.iso.is_unbounded()
             && self.aperture.is_unbounded()
@@ -750,6 +824,19 @@ impl ExifFilter {
             && !exif
                 .exposure_secs
                 .is_some_and(|v| float_span_contains(self.exposure_secs, v, 1e-6))
+        {
+            return false;
+        }
+        if let Some(want_gps) = self.has_gps {
+            let has = exif.gps_coords().is_some();
+            if has != want_gps {
+                return false;
+            }
+        }
+        if let Some(bbox) = self.gps_bbox
+            && !exif
+                .gps_coords()
+                .is_some_and(|(lat, lon)| bbox.contains(lat, lon))
         {
             return false;
         }
@@ -865,6 +952,8 @@ pub struct ExifFilterEdits {
     pub focal_max: rune::TextEdit,
     pub shutter_min: rune::TextEdit,
     pub shutter_max: rune::TextEdit,
+    pub has_gps: Option<bool>,
+    pub gps_bbox: Option<phoenix_core::GeoBbox>,
 }
 
 impl ExifFilterEdits {
@@ -881,6 +970,8 @@ impl ExifFilterEdits {
             focal_max: opt_str(filter.focal_length_mm.max.map(format_exif_focal_input)),
             shutter_min: opt_str(filter.exposure_secs.min.map(format_exif_shutter_input)),
             shutter_max: opt_str(filter.exposure_secs.max.map(format_exif_shutter_input)),
+            has_gps: filter.has_gps,
+            gps_bbox: filter.gps_bbox,
         }
     }
 
@@ -932,11 +1023,23 @@ impl ExifFilterEdits {
                 min: sh_min,
                 max: sh_max,
             },
+            has_gps: self.has_gps,
+            gps_bbox: self.gps_bbox,
         }
     }
 }
 
 // ── The query extension ────────────────────────────────────────────────────────────────────
+
+/// Resolved EXIF/GPS hit set produced by `LiveLibrary` against SQLite / disk.
+#[derive(Debug, Clone)]
+pub enum ExifHits {
+    /// Positive EXIF/GPS filter: keep only items in this set.
+    Include(Arc<Vec<u32>>),
+    /// Pure `-has:gps` filter: exclude these geotagged items (preserving non-EXIF items such as
+    /// videos and items with no GPS coordinates).
+    Exclude(Arc<Vec<u32>>),
+}
 
 /// Item ids matched by the URL / note keyword and EXIF filters, resolved against SQLite / disk
 /// by the library before the in-RAM catalog runs (the catalog does not hold URL, note, or EXIF
@@ -946,7 +1049,7 @@ impl ExifFilterEdits {
 pub struct FtsHits {
     pub url: Option<Arc<Vec<u32>>>,
     pub note: Option<Arc<Vec<u32>>>,
-    pub exif: Option<Arc<Vec<u32>>>,
+    pub exif: Option<ExifHits>,
 }
 
 impl PartialEq for FtsHits {
@@ -1476,6 +1579,9 @@ mod tests {
             focal_length_mm: Some(50.0),
             focal_length_35mm: Some(50),
             taken_at: Some("2026-06-15 14:23:10".into()),
+            gps_latitude: Some(35.6762),
+            gps_longitude: Some(139.6503),
+            gps_altitude_m: Some(42.0),
         };
         let filter = ExifFilter {
             camera_text: "sony".into(),
@@ -1496,6 +1602,8 @@ mod tests {
                 min: None,
                 max: Some(0.01),
             },
+            has_gps: Some(true),
+            gps_bbox: phoenix_core::GeoBbox::new(35.0, 139.0, 36.0, 140.0),
         };
         assert!(!filter.is_empty());
         assert!(filter.matches(&exif));

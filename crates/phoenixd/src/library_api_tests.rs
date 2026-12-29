@@ -6249,6 +6249,10 @@ async fn item_info_exposes_camera_exif_and_enforces_locked_folder_guard() {
                 exposure_secs: Some(0.004),
                 exposure_label: Some("1/250 s".into()),
                 taken_at: Some("2026-06-15 14:23:10".into()),
+                gps_lat: Some(35.6762),
+                gps_lon: Some(139.6503),
+                gps_alt_m: Some(42.0),
+                gps_probed: true,
                 indexed_at_ms: 1000,
             },
         )
@@ -6271,6 +6275,10 @@ async fn item_info_exposes_camera_exif_and_enforces_locked_folder_guard() {
                 exposure_secs: Some(0.002),
                 exposure_label: Some("1/500 s".into()),
                 taken_at: Some("2026-07-01 09:00:00".into()),
+                gps_lat: Some(48.8566),
+                gps_lon: Some(2.3522),
+                gps_alt_m: Some(35.0),
+                gps_probed: true,
                 indexed_at_ms: 1000,
             },
         )
@@ -6295,6 +6303,49 @@ async fn item_info_exposes_camera_exif_and_enforces_locked_folder_guard() {
     assert_eq!(exif["exposureSecs"], json!(0.004));
     assert_eq!(exif["exposureLabel"], json!("1/250 s"));
     assert_eq!(exif["takenAt"], json!("2026-06-15 14:23:10"));
+    assert_eq!(exif["gpsLatitude"], json!(35.6762));
+    assert_eq!(exif["gpsLongitude"], json!(139.6503));
+    assert_eq!(exif["gpsAltitudeM"], json!(42.0));
+
+    // 1b. DSL queries for has:gps, -has:gps, and bbox filter unlocked items accurately.
+    let (st, has_gps) = get_authed_json(addr, "/api/item/list?dsl=has:gps", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{has_gps}");
+    let gps_ids: Vec<&str> = has_gps["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(gps_ids, vec!["EXIF0001"]);
+
+    let (st, no_gps) = get_authed_json(addr, "/api/item/list?dsl=-has:gps", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{no_gps}");
+    let no_gps_ids: Vec<&str> = no_gps["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(no_gps_ids, vec!["PLAIN002"]);
+
+    let (st, in_bbox) =
+        get_authed_json(addr, "/api/item/list?dsl=bbox:35.0,139.0,36.0,140.0", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{in_bbox}");
+    let bbox_ids: Vec<&str> = in_bbox["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(bbox_ids, vec!["EXIF0001"]);
+
+    let (st, out_bbox) =
+        get_authed_json(addr, "/api/item/list?dsl=bbox:48.0,2.0,49.0,3.0", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{out_bbox}");
+    assert!(
+        out_bbox["data"].as_array().unwrap().is_empty(),
+        "locked Paris item must not leak via bbox query"
+    );
 
     // 2. Non-EXIF item omits `exif`.
     let (st, plain_info) = get_authed_json(addr, "/api/item/info?id=PLAIN002", PHONE).await;

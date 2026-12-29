@@ -1194,16 +1194,53 @@ fn run_query(db_path: &Path, expr: &str, limit: usize) -> Result<Value> {
     let post_filter: Option<HashMap<u32, &Item>> = parsed
         .needs_post_filter()
         .then(|| items.iter().map(|item| (item.id.0, item)).collect());
-    let keep = |id: &u32| match &post_filter {
-        None => true,
-        Some(by_id) => by_id.get(id).is_some_and(|item| {
-            parsed.rating_matches(item.rating)
-                && (!parsed.unsorted_only || item.folders.is_empty())
-                && parsed.date_matches(item.created_at_ms)
-                && parsed
-                    .shape
-                    .is_none_or(|shape| shape.matches(item.width, item.height))
-        }),
+    let gps_filter: Option<(bool, HashSet<u32>)> =
+        if parsed.has_gps.is_some() || parsed.gps_bbox.is_some() {
+            if parsed.has_gps == Some(false) && parsed.gps_bbox.is_some() {
+                Some((true, HashSet::new()))
+            } else if parsed.has_gps == Some(false) {
+                let geotagged = phoenix_db::exif::query_matching_item_ids(
+                    db.conn(),
+                    &phoenix_db::exif::ExifSqlFilter {
+                        has_gps: Some(true),
+                        ..phoenix_db::exif::ExifSqlFilter::default()
+                    },
+                )?;
+                Some((false, geotagged.into_iter().collect()))
+            } else {
+                let hits = phoenix_db::exif::query_matching_item_ids(
+                    db.conn(),
+                    &phoenix_db::exif::ExifSqlFilter {
+                        has_gps: parsed.has_gps,
+                        gps_bbox: parsed.gps_bbox,
+                        ..phoenix_db::exif::ExifSqlFilter::default()
+                    },
+                )?;
+                Some((true, hits.into_iter().collect()))
+            }
+        } else {
+            None
+        };
+    let keep = |id: &u32| {
+        let gps_ok = match &gps_filter {
+            None => true,
+            Some((true, set)) => set.contains(id),
+            Some((false, set)) => !set.contains(id),
+        };
+        if !gps_ok {
+            return false;
+        }
+        match &post_filter {
+            None => true,
+            Some(by_id) => by_id.get(id).is_some_and(|item| {
+                parsed.rating_matches(item.rating)
+                    && (!parsed.unsorted_only || item.folders.is_empty())
+                    && parsed.date_matches(item.created_at_ms)
+                    && parsed
+                        .shape
+                        .is_none_or(|shape| shape.matches(item.width, item.height))
+            }),
+        }
     };
 
     // Precompute FTS hits for the free-text part. The index requires a prebuilt

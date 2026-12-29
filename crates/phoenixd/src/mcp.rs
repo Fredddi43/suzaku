@@ -1417,6 +1417,8 @@ fn parsed_query_json(parsed: &ParsedQuery) -> Value {
         "shape": parsed.shape,
         "after_ms": parsed.effective_after_ms(),
         "before_ms": parsed.before_ms,
+        "has_gps": parsed.has_gps,
+        "gps_bbox": parsed.gps_bbox,
         "folder": parsed.folder,
         "sort": sort,
         "text": parsed.text,

@@ -2955,6 +2955,38 @@ fn camera_page(base: El, state: &DesktopState, theme: &PhoenixTheme) -> El {
             };
             s.set_extra(|e| e.exif.focal_length_mm = next);
         }),
+        pill(
+            "filter-exif-preset-has-gps".into(),
+            "Has GPS",
+            exif.has_gps == Some(true),
+            "switch",
+            theme,
+        )
+        .on_press(|s: &mut DesktopState| {
+            let next = if s.extra.exif.has_gps == Some(true) {
+                None
+            } else {
+                Some(true)
+            };
+            s.filter_ui.exif_edits.has_gps = next;
+            s.set_extra(|e| e.exif.has_gps = next);
+        }),
+        pill(
+            "filter-exif-preset-no-gps".into(),
+            "No GPS",
+            exif.has_gps == Some(false),
+            "switch",
+            theme,
+        )
+        .on_press(|s: &mut DesktopState| {
+            let next = if s.extra.exif.has_gps == Some(false) {
+                None
+            } else {
+                Some(false)
+            };
+            s.filter_ui.exif_edits.has_gps = next;
+            s.set_extra(|e| e.exif.has_gps = next);
+        }),
     ]);
 
     let range_pair = |label: &'static str,
@@ -3453,6 +3485,35 @@ pub fn extra_active_chips(state: &DesktopState, theme: &PhoenixTheme) -> Vec<El>
                 s.filter_ui.exif_edits.shutter_min = TextEdit::default();
                 s.filter_ui.exif_edits.shutter_max = TextEdit::default();
                 s.set_extra(|e| e.exif.exposure_secs = Span::default());
+            },
+        ));
+    }
+    if let Some(has_gps) = e.exif.has_gps {
+        out.push(extra_chip(
+            "fa-exif-gps".into(),
+            if has_gps { "Has GPS" } else { "No GPS" }.into(),
+            theme.chip_type,
+            Some(&CAMERA),
+            theme,
+            |s| {
+                s.filter_ui.exif_edits.has_gps = None;
+                s.set_extra(|e| e.exif.has_gps = None);
+            },
+        ));
+    }
+    if let Some(bbox) = e.exif.gps_bbox {
+        out.push(extra_chip(
+            "fa-exif-bbox".into(),
+            format!(
+                "Area: {:.2},{:.2}–{:.2},{:.2}",
+                bbox.min_lat, bbox.min_lon, bbox.max_lat, bbox.max_lon
+            ),
+            theme.chip_type,
+            Some(&CAMERA),
+            theme,
+            |s| {
+                s.filter_ui.exif_edits.gps_bbox = None;
+                s.set_extra(|e| e.exif.gps_bbox = None);
             },
         ));
     }

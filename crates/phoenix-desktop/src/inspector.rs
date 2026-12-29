@@ -3106,15 +3106,24 @@ fn auto_tagger_card(item: &Item, state: &DesktopState, theme: &PhoenixTheme) -> 
 }
 
 /// Compact Camera / EXIF card displaying standard photographic metadata (Camera, Lens, Focal
-/// length, Aperture, Shutter speed, ISO, DateTimeOriginal) when present on the file.
+/// length, Aperture, Shutter speed, ISO, DateTimeOriginal) and GPS Location when present on the
+/// file.
 fn camera_exif_section(
     exif: &phoenix_media::exif_meta::CameraExif,
     theme: &PhoenixTheme,
 ) -> Option<El> {
     let rows = exif.display_rows();
-    if rows.is_empty() {
+    let gps = exif.gps_coords().and_then(|_| {
+        Some((
+            exif.gps_label()?,
+            exif.gps_copy_text()?,
+            exif.gps_maps_url()?,
+        ))
+    });
+    if rows.is_empty() && gps.is_none() {
         return None;
     }
+    let has_gps = gps.is_some();
     let last = rows.len().saturating_sub(1);
     let mut table = col()
         .key("camera-exif-table")
@@ -3134,7 +3143,7 @@ fn camera_exif_section(
             .gap(ui::GAP_INLINE)
             .items_center()
             .hover_fill(theme.hover);
-        if index != last {
+        if index != last || has_gps {
             row_el = row_el.border_sides([0.0, 0.0, 1.0, 0.0], theme.border);
         }
         table = table.child(
@@ -3151,6 +3160,72 @@ fn camera_exif_section(
                         .grow(1.0)
                         .min_w(0.0)
                         .child(value_text(&value, theme.text_primary)),
+                ),
+        );
+    }
+    if let Some((gps_label, copy_text, maps_url)) = gps {
+        let copy_value = copy_text.clone();
+        let open_url = maps_url.clone();
+        table = table.child(
+            row()
+                .key("camera-exif-location")
+                .w_full()
+                .min_h(24.0)
+                .py(2.0)
+                .px(4.0)
+                .gap(ui::GAP_INLINE)
+                .items_center()
+                .hover_fill(theme.hover)
+                .child(
+                    text("Location")
+                        .font(TYPE_PROP_LABEL)
+                        .color(theme.text_tertiary)
+                        .w(68.0),
+                )
+                .child(
+                    row()
+                        .key("camera-exif-location-value")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(value_text(&gps_label, theme.text_primary)),
+                )
+                .child(
+                    el().key("camera-exif-location-copy")
+                        .size(22.0, 22.0)
+                        .radius(4.0)
+                        .center()
+                        .role("button")
+                        .label("Copy coordinates")
+                        .focusable(true)
+                        .hover_fill(theme.ctl_strong)
+                        .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+                            tx.copy(copy_value.clone());
+                            state.status_toast = Some("Copied coordinates".to_string());
+                        })
+                        .child(icon(&assets::COPY, 13.0).color(theme.text_secondary)),
+                )
+                .child(
+                    el().key("camera-exif-location-open-maps")
+                        .size(22.0, 22.0)
+                        .radius(4.0)
+                        .center()
+                        .role("button")
+                        .label("Open location in maps")
+                        .focusable(true)
+                        .hover_fill(theme.ctl_strong)
+                        .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+                            match tx.open_url(&open_url) {
+                                Ok(()) => {
+                                    state.status_toast =
+                                        Some("Opening location in maps".to_string());
+                                }
+                                Err(_) => {
+                                    state.status_toast =
+                                        Some("Could not open location in maps".to_string());
+                                }
+                            }
+                        })
+                        .child(icon(&assets::EXTERNAL_LINK, 13.0).color(theme.text_secondary)),
                 ),
         );
     }
@@ -7260,6 +7335,9 @@ mod tests {
                 focal_length_mm: Some(50.0),
                 focal_length_35mm: None,
                 taken_at: Some("2026-06-15 10:00:00".into()),
+                gps_latitude: None,
+                gps_longitude: None,
+                gps_altitude_m: None,
             }),
             ..InspectorExtraMeta::default()
         });
@@ -7268,6 +7346,33 @@ mod tests {
         assert!(rt.find("camera-exif-section").is_some());
         assert!(rt.find("camera-exif-head").is_some());
         assert!(rt.find("camera-exif-0").is_some());
+        assert!(
+            rt.find("camera-exif-location").is_none(),
+            "Location row must stay hidden when GPS coordinates are absent"
+        );
+    }
+
+    #[test]
+    fn camera_exif_section_renders_location_row_with_copy_and_maps_actions() {
+        let mut state = state_with_item();
+        state.inspector_extra = Some(InspectorExtraMeta {
+            camera_exif: Some(phoenix_media::exif_meta::CameraExif {
+                gps_latitude: Some(35.6762),
+                gps_longitude: Some(139.6503),
+                gps_altitude_m: Some(42.0),
+                ..phoenix_media::exif_meta::CameraExif::default()
+            }),
+            ..InspectorExtraMeta::default()
+        });
+        let mut rt = Runtime::new(state, view, (420.0, 1800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("camera-exif-section").is_some());
+        assert!(rt.find("camera-exif-location").is_some());
+        assert!(rt.find("camera-exif-location-copy").is_some());
+        assert!(rt.find("camera-exif-location-open-maps").is_some());
+
+        click(&mut rt, "camera-exif-location-copy");
+        assert_eq!(rt.state.status_toast.as_deref(), Some("Copied coordinates"));
     }
 
     #[test]

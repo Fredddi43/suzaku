@@ -76,6 +76,8 @@ pub struct Query {
 /// | `shape:portrait|landscape|square` | compare nonzero dimensions |
 /// | `after:YYYY-MM-DD`, `before:YYYY-MM-DD` | local midnight, inclusive start, exclusive end |
 /// | `last:Nd` | rolling N × 24 hours |
+/// | `has:gps`, `-has:gps` | item has (or lacks) indexed GPS coordinates |
+/// | `bbox:minLat,minLon,maxLat,maxLon` | item GPS coordinates lie inside the WGS-84 bounding box |
 /// | `folder:<name>` | inside the named folder |
 /// | `sort:newest\|oldest\|size\|rating\|name\|random` | ordering |
 ///
@@ -106,10 +108,73 @@ pub struct ParsedQuery {
     pub after_ms: Option<i64>,
     pub last_days: Option<i64>,
     pub before_ms: Option<i64>,
+    /// `Some(true)` = `has:gps`, `Some(false)` = `-has:gps`.
+    pub has_gps: Option<bool>,
+    /// WGS-84 bounding box (`bbox:minLat,minLon,maxLat,maxLon`).
+    pub gps_bbox: Option<GeoBbox>,
     pub sort: Option<(SortKey, SortDir)>,
     /// Residual free text. When no operator was recognised this is the trimmed input verbatim,
     /// so a plain search behaves exactly as before the DSL existed.
     pub text: Option<String>,
+}
+
+/// Validated WGS-84 geographic bounding box (`min_lat <= max_lat`, `min_lon <= max_lon`).
+/// Finite and `-0.0`-normalized so `Eq` holds soundly.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GeoBbox {
+    pub min_lat: f64,
+    pub min_lon: f64,
+    pub max_lat: f64,
+    pub max_lon: f64,
+}
+
+impl Eq for GeoBbox {}
+
+impl GeoBbox {
+    /// Validates and constructs a WGS-84 bounding box.
+    pub fn new(min_lat: f64, min_lon: f64, max_lat: f64, max_lon: f64) -> Option<Self> {
+        let vals = [min_lat, min_lon, max_lat, max_lon];
+        if vals.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        if !(-90.0..=90.0).contains(&min_lat)
+            || !(-90.0..=90.0).contains(&max_lat)
+            || !(-180.0..=180.0).contains(&min_lon)
+            || !(-180.0..=180.0).contains(&max_lon)
+        {
+            return None;
+        }
+        if min_lat > max_lat || min_lon > max_lon {
+            return None;
+        }
+        let norm = |v: f64| if v == 0.0 { 0.0 } else { v };
+        Some(Self {
+            min_lat: norm(min_lat),
+            min_lon: norm(min_lon),
+            max_lat: norm(max_lat),
+            max_lon: norm(max_lon),
+        })
+    }
+
+    /// Returns `true` when `(lat, lon)` falls inside this bounding box (inclusive).
+    pub fn contains(&self, lat: f64, lon: f64) -> bool {
+        lat.is_finite()
+            && lon.is_finite()
+            && lat >= self.min_lat
+            && lat <= self.max_lat
+            && lon >= self.min_lon
+            && lon <= self.max_lon
+    }
+
+    /// Returns the intersection of two bounding boxes, or `None` if disjoint.
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        Self::new(
+            self.min_lat.max(other.min_lat),
+            self.min_lon.max(other.min_lon),
+            self.max_lat.min(other.max_lat),
+            self.max_lon.min(other.max_lon),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -149,6 +214,8 @@ enum Term {
     After(i64),
     Last(i64),
     Before(i64),
+    HasGps(bool),
+    GpsBbox(GeoBbox),
     Sort(SortKey, SortDir),
 }
 
@@ -228,6 +295,22 @@ impl ParsedQuery {
             Term::Last(days) => self.last_days = Some(self.last_days.map_or(days, |d| d.min(days))),
             Term::After(ms) => self.after_ms = Some(self.after_ms.map_or(ms, |v| v.max(ms))),
             Term::Before(ms) => self.before_ms = Some(self.before_ms.map_or(ms, |v| v.min(ms))),
+            Term::HasGps(yes) => match self.has_gps {
+                Some(current) if current != yes => {
+                    return Err(invalid("conflicting has:gps constraints"));
+                }
+                _ => self.has_gps = Some(yes),
+            },
+            Term::GpsBbox(bbox) => match self.gps_bbox {
+                Some(current) => {
+                    self.gps_bbox = Some(
+                        current
+                            .intersect(bbox)
+                            .ok_or_else(|| invalid("conflicting bbox constraints"))?,
+                    );
+                }
+                None => self.gps_bbox = Some(bbox),
+            },
             Term::Folder(name) => match &self.folder {
                 Some(current) if *current != name => {
                     return Err(invalid("conflicting folder constraints"));
@@ -254,7 +337,7 @@ impl ParsedQuery {
     }
 
     /// True when the query uses constraints a [`Filter`] cannot express
-    /// ([`Self::max_rating`], [`Self::unsorted_only`]).
+    /// ([`Self::max_rating`], [`Self::unsorted_only`], shape, date, or GPS predicates).
     pub fn needs_post_filter(&self) -> bool {
         self.max_rating.is_some()
             || self.unsorted_only
@@ -262,6 +345,8 @@ impl ParsedQuery {
             || self.after_ms.is_some()
             || self.last_days.is_some()
             || self.before_ms.is_some()
+            || self.has_gps.is_some()
+            || self.gps_bbox.is_some()
     }
 
     /// The stored extensions an `ext:` filter matches, lowercase: each requested extension
@@ -406,6 +491,9 @@ fn parse_term(token: &str, whole_input: &str) -> Result<Option<Term>> {
             | "fav"
             | "unseen"
             | "is"
+            | "has"
+            | "-has"
+            | "bbox"
             | "folder"
             | "sort"
             | "shape"
@@ -447,6 +535,11 @@ fn parse_term(token: &str, whole_input: &str) -> Result<Option<Term>> {
             "unsorted" => Term::Unsorted,
             other => return Err(invalid(format!("unknown is: flag: {other}"))),
         },
+        "has" | "-has" => match value.to_ascii_lowercase().as_str() {
+            "gps" => Term::HasGps(key == "has"),
+            other => return Err(invalid(format!("unknown {raw_key}: flag: {other}"))),
+        },
+        "bbox" => Term::GpsBbox(parse_bbox(value)?),
         "shape" => Term::Shape(match value.to_ascii_lowercase().as_str() {
             "portrait" => Shape::Portrait,
             "landscape" => Shape::Landscape,
@@ -545,6 +638,27 @@ fn parse_bool(value: &str, key: &str) -> Result<bool> {
         "false" | "0" | "no" => Ok(false),
         _ => Err(invalid(format!("invalid {key} value: {value}"))),
     }
+}
+
+fn parse_bbox(value: &str) -> Result<GeoBbox> {
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(invalid(
+            "expected bbox:minLat,minLon,maxLat,maxLon (4 comma-separated coordinates)",
+        ));
+    }
+    let nums: Vec<f64> = parts
+        .iter()
+        .map(|s| {
+            s.parse::<f64>()
+                .map_err(|_| invalid(format!("invalid bbox coordinate: {s}")))
+        })
+        .collect::<Result<_>>()?;
+    GeoBbox::new(nums[0], nums[1], nums[2], nums[3]).ok_or_else(|| {
+        invalid(
+            "invalid bbox bounds (expected -90<=minLat<=maxLat<=90 and -180<=minLon<=maxLon<=180)",
+        )
+    })
 }
 
 /// Splits on whitespace while treating `"..."` as a single segment (quotes dropped).
@@ -833,5 +947,58 @@ mod tests {
             assert!(q.kinds.is_empty(), "{token}");
             assert_eq!(q.extensions, expected, "{token}");
         }
+    }
+
+    #[test]
+    fn gps_operators_parse_strictly_and_leniently() {
+        let q = ParsedQuery::parse("has:gps bbox:35.0,139.0,36.0,140.5 tokyo").unwrap();
+        assert_eq!(q.has_gps, Some(true));
+        let bbox = q.gps_bbox.expect("bbox");
+        assert_eq!(bbox, GeoBbox::new(35.0, 139.0, 36.0, 140.5).unwrap());
+        assert!(bbox.contains(35.6762, 139.6503));
+        assert!(!bbox.contains(34.0, 139.5));
+        assert_eq!(q.text.as_deref(), Some("tokyo"));
+        assert!(q.has_operators());
+        assert!(q.needs_post_filter());
+
+        let neg = ParsedQuery::parse("-has:gps").unwrap();
+        assert_eq!(neg.has_gps, Some(false));
+        assert!(neg.needs_post_filter());
+
+        let upper = ParsedQuery::parse("HAS:GPS BBOX:-34.7,-58.5,-34.5,-58.3").unwrap();
+        assert_eq!(upper.has_gps, Some(true));
+        assert_eq!(upper.gps_bbox, GeoBbox::new(-34.7, -58.5, -34.5, -58.3));
+
+        // Intersecting two overlapping bboxes narrows cleanly.
+        let narrowed = ParsedQuery::parse("bbox:30,130,40,145 bbox:35,135,45,140").unwrap();
+        assert_eq!(narrowed.gps_bbox, GeoBbox::new(35.0, 135.0, 40.0, 140.0));
+
+        // Invalid tokens fail strictly and degrade to plain text leniently.
+        for bad in [
+            "has:",
+            "has:bogus",
+            "-has:bogus",
+            "bbox:",
+            "bbox:35,139,36",
+            "bbox:35,139,36,140,141",
+            "bbox:abc,139,36,140",
+            "bbox:91,139,92,140",
+            "bbox:35,-181,36,140",
+            "bbox:36,139,35,140",
+            "bbox:35,140,36,139",
+            "bbox:NaN,0,1,1",
+            "bbox:0,0,inf,1",
+        ] {
+            assert!(ParsedQuery::parse(bad).is_err(), "{bad} must fail strictly");
+            let lenient = ParsedQuery::parse_lenient(bad);
+            assert_eq!(lenient.has_gps, None, "{bad} lenient has_gps");
+            assert_eq!(lenient.gps_bbox, None, "{bad} lenient bbox");
+            assert_eq!(lenient.text.as_deref(), Some(bad), "{bad} lenient text");
+        }
+
+        // Conflicting has:gps + -has:gps fails strictly.
+        assert!(ParsedQuery::parse("has:gps -has:gps").is_err());
+        // Disjoint bboxes fail strictly.
+        assert!(ParsedQuery::parse("bbox:0,0,10,10 bbox:20,20,30,30").is_err());
     }
 }

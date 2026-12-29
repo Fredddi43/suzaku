@@ -7,7 +7,12 @@ import {
   parseDesktopSmartFolder,
   queryFromDesktopSaved,
 } from "../src/ui/collections/presets.ts";
-import { normalizeItem } from "../src/ui/protocol.ts";
+import {
+  buildGpsMapsUrl,
+  formatGpsCoordinates,
+  formatGpsCopyText,
+  normalizeItem,
+} from "../src/ui/protocol.ts";
 
 const FOLDERS = [
   {
@@ -54,6 +59,9 @@ test("smartFolder rejects every active EXIF camera rule so Search, Sidebar, and 
     { aperture: { min: 1.4, max: 2.8 } },
     { focal_length_mm: { min: 35, max: 85 } },
     { exposure_secs: { min: null, max: 0.004 } },
+    { has_gps: true },
+    { has_gps: false },
+    { gps_bbox: { min_lat: 35.0, min_lon: 139.0, max_lat: 36.0, max_lon: 140.0 } },
     // Combined with normal tags/rating: MUST still be rejected as a unit rather than dropping EXIF!
     { camera_text: "Canon", iso: { min: 100, max: 1600 } },
     // Malformed non-object EXIF payload: must fail closed.
@@ -188,6 +196,9 @@ test("normalizeItem parses daemon /api/item/info camera EXIF fields and drops in
       exposureSecs: 0.004,
       exposureLabel: "1/250 s",
       takenAt: "2026-06-15 14:23:10",
+      gpsLatitude: 35.6762,
+      gpsLongitude: 139.6503,
+      gpsAltitudeM: 42.5,
     },
   });
   assert.ok(withExif);
@@ -205,7 +216,60 @@ test("normalizeItem parses daemon /api/item/info camera EXIF fields and drops in
     exposureSecs: 0.004,
     exposureLabel: "1/250 s",
     takenAt: "2026-06-15 14:23:10",
+    gpsLatitude: 35.6762,
+    gpsLongitude: 139.6503,
+    gpsAltitudeM: 42.5,
   });
+
+  // GPS-only item including zero coordinates (equator/prime meridian) is retained,
+  // while out-of-range or partial GPS coordinates are dropped.
+  const gpsZero = normalizeItem({
+    id: "ITEM_GPS0",
+    name: "equator",
+    ext: "jpg",
+    kind: "image",
+    size: 100,
+    width: 100,
+    height: 100,
+    star: 0,
+    tags: [],
+    folders: [],
+    url: "",
+    annotation: "",
+    palettes: [],
+    exif: { gpsLatitude: 0, gpsLongitude: 0 },
+  });
+  assert.deepEqual(gpsZero?.exif, { gpsLatitude: 0, gpsLongitude: 0 });
+
+  const badGps = normalizeItem({
+    id: "ITEM_BAD_GPS",
+    name: "bad",
+    ext: "jpg",
+    kind: "image",
+    size: 100,
+    width: 100,
+    height: 100,
+    star: 0,
+    tags: [],
+    folders: [],
+    url: "",
+    annotation: "",
+    palettes: [],
+    exif: { gpsLatitude: 95, gpsLongitude: 139.65, gpsAltitudeM: 10 },
+  });
+  assert.equal(badGps?.exif, undefined);
+
+  assert.equal(formatGpsCoordinates(35.6762, 139.6503, 42.5), "35.6762° N, 139.6503° E · 43 m");
+  assert.equal(formatGpsCoordinates(-34.6037, -58.3816), "34.6037° S, 58.3816° W");
+  assert.equal(formatGpsCopyText(35.6762, 139.6503), "35.676200, 139.650300");
+  assert.equal(
+    buildGpsMapsUrl(35.6762, 139.6503, "ios").primary,
+    "https://maps.apple.com/?ll=35.676200,139.650300&q=35.676200,139.650300",
+  );
+  assert.equal(
+    buildGpsMapsUrl(35.6762, 139.6503, "android").primary,
+    "geo:35.676200,139.650300?q=35.676200,139.650300",
+  );
 
   const withoutExif = normalizeItem({
     id: "ITEM2",

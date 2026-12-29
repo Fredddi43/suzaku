@@ -1,7 +1,7 @@
 use phoenix_core::{PhoenixError, Result};
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: u32 = 24;
+pub const SCHEMA_VERSION: u32 = 25;
 pub const MIGRATION_0001_INIT: &str = include_str!("../migrations/0001_init.sql");
 pub const MIGRATION_0002_SORT_INDEXES: &str = include_str!("../migrations/0002_sort_indexes.sql");
 pub const MIGRATION_0003_DELETED_ITEMS: &str = include_str!("../migrations/0003_deleted_items.sql");
@@ -37,6 +37,7 @@ const MIGRATION_0021_FOLDERS_COVER_ITEM_INDEX: &str =
 const MIGRATION_0022_ITEM_EXIF: &str = include_str!("../migrations/0022_item_exif.sql");
 const MIGRATION_0023_ITEM_OCR: &str = include_str!("../migrations/0023_item_ocr.sql");
 const MIGRATION_0024_ITEM_OCR_PERF: &str = include_str!("../migrations/0024_item_ocr_perf.sql");
+const MIGRATION_0025_ITEM_GPS_EXIF: &str = include_str!("../migrations/0025_item_gps_exif.sql");
 pub const ITEMS_FTS_TRIGGERS: &str = include_str!("items_fts_triggers.sql");
 
 /// A failed or interrupted cache import can leave a partial catalog with
@@ -510,6 +511,10 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
             })?;
     }
 
+    if current < 25 {
+        apply_0025_item_gps_exif(&tx)?;
+    }
+
     tx.execute(
         "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -643,6 +648,27 @@ pub(crate) fn apply_0009_palette_keys(conn: &Connection) -> Result<()> {
         }
     }
     conn.execute_batch(MIGRATION_0009_PALETTE_KEYS)
+        .map_err(fail)
+}
+
+/// Migration 0025: persistent GPS EXIF coordinates on `item_exif`. The columns are added only
+/// when missing so replaying migrations over a newer database is always harmless.
+pub(crate) fn apply_0025_item_gps_exif(conn: &Connection) -> Result<()> {
+    let fail = |e: rusqlite::Error| {
+        PhoenixError::Storage(format!("apply migration 0025_item_gps_exif: {e}"))
+    };
+    for (column, ddl) in [
+        ("gps_lat", "REAL"),
+        ("gps_lon", "REAL"),
+        ("gps_alt_m", "REAL"),
+        ("gps_probed", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !column_exists(conn, "item_exif", column)? {
+            conn.execute_batch(&format!("ALTER TABLE item_exif ADD COLUMN {column} {ddl};"))
+                .map_err(fail)?;
+        }
+    }
+    conn.execute_batch(MIGRATION_0025_ITEM_GPS_EXIF)
         .map_err(fail)
 }
 
@@ -2572,5 +2598,102 @@ mod tests {
             })
             .expect("docsize final");
         assert_eq!(docsize_final, 10);
+    }
+
+    #[test]
+    fn migration_v25_item_gps_exif_upgrades_v24_and_uses_partial_gps_index() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        configure_connection(&conn).expect("configure");
+        run_migrations(&mut conn).expect("migrate");
+
+        let version: u32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("version");
+        assert_eq!(version, SCHEMA_VERSION);
+        const { assert!(SCHEMA_VERSION >= 25) };
+
+        // Simulate a v24 database with existing item_exif rows (no GPS columns yet).
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_item_exif_gps;
+             DROP TABLE IF EXISTS item_exif;
+             UPDATE schema_meta SET value = '24' WHERE key = 'schema_version';
+             PRAGMA user_version = 24;",
+        )
+        .expect("reset item_exif to v24");
+        conn.execute_batch(MIGRATION_0022_ITEM_EXIF)
+            .expect("recreate v22/v24 item_exif");
+
+        let tx = conn.transaction().expect("seed tx");
+        for i in 1..=200i64 {
+            tx.execute(
+                "INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms)
+                 VALUES (?1, ?2, ?3, 'jpg', 'image', 4096, ?1, ?1)",
+                rusqlite::params![i, format!("V24GPS{i:04}"), format!("photo_{i}")],
+            )
+            .expect("insert item");
+            tx.execute(
+                "INSERT INTO item_exif (item_id, file_mtime_ns, file_size, catalog_size, has_exif, camera_make, camera_model, camera_label, iso, indexed_at_ms)
+                 VALUES (?1, 100, 4096, 4096, 1, 'SONY', 'ILCE-7M4', 'SONY ILCE-7M4', 400, 1000)",
+                rusqlite::params![i],
+            )
+            .expect("insert v24 exif");
+        }
+        tx.commit().expect("commit seed");
+
+        // Upgrade v24 -> v25.
+        run_migrations(&mut conn).expect("upgrade v24 -> v25");
+        let upgraded: u32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("upgraded version");
+        assert_eq!(upgraded, SCHEMA_VERSION);
+
+        // Existing camera EXIF rows are preserved with gps_probed = 0 so backfill probes them once.
+        let row1 = crate::exif::get_item_exif(&conn, phoenix_core::ItemId(1))
+            .expect("get")
+            .expect("row1");
+        assert_eq!(row1.camera_label.as_deref(), Some("SONY ILCE-7M4"));
+        assert_eq!(row1.iso, Some(400));
+        assert!(!row1.gps_probed);
+        assert!(row1.gps_lat.is_none());
+        assert!(row1.gps_lon.is_none());
+
+        // Populate GPS on a subset of rows (simulating backfill).
+        for i in 1..=20i64 {
+            conn.execute(
+                "UPDATE item_exif SET gps_lat = ?2, gps_lon = ?3, gps_alt_m = 42.0, gps_probed = 1 WHERE item_id = ?1",
+                rusqlite::params![i, 35.0 + (i as f64) * 0.05, 139.0 + (i as f64) * 0.05],
+            )
+            .expect("set gps");
+        }
+        conn.execute_batch("ANALYZE;").expect("analyze");
+
+        let explain = |sql: &str| -> String {
+            let mut stmt = conn.prepare(sql).expect("prepare explain");
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .expect("query explain")
+                .map(|r| r.expect("row"))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let has_gps_plan = explain(
+            "EXPLAIN QUERY PLAN SELECT ie.item_id FROM item_exif ie \
+             WHERE ie.gps_lat IS NOT NULL AND ie.gps_lon IS NOT NULL",
+        );
+        assert!(
+            has_gps_plan.contains("idx_item_exif_gps"),
+            "has:gps query must use partial GPS index, got: {has_gps_plan}"
+        );
+
+        let bbox_plan = explain(
+            "EXPLAIN QUERY PLAN SELECT ie.item_id FROM item_exif ie \
+             WHERE ie.gps_lat IS NOT NULL AND ie.gps_lon IS NOT NULL \
+               AND ie.gps_lat >= 35.1 AND ie.gps_lat <= 35.5 \
+               AND ie.gps_lon >= 139.1 AND ie.gps_lon <= 139.5",
+        );
+        assert!(
+            bbox_plan.contains("idx_item_exif_gps"),
+            "bbox query must use partial GPS index, got: {bbox_plan}"
+        );
     }
 }

@@ -29,7 +29,7 @@ use super::{
     storage_err, storage_error,
 };
 use crate::fast_catalog::ExifCandidates;
-use crate::filters::ExifFilter;
+use crate::filters::{EffectiveExif, ExifFilter, ExifHits};
 
 /// Active EXIF-capable images probed per background backfill transaction.
 pub(crate) const EXIF_BACKFILL_BATCH: usize = 64;
@@ -91,6 +91,8 @@ pub(crate) fn exif_sql_filter(filter: &ExifFilter) -> ExifSqlFilter<'_> {
         focal_length_max: filter.focal_length_mm.max,
         exposure_min: filter.exposure_secs.min,
         exposure_max: filter.exposure_secs.max,
+        has_gps: filter.has_gps,
+        gps_bbox: filter.gps_bbox,
     }
 }
 
@@ -136,6 +138,10 @@ pub(crate) fn exif_row_from_camera_exif(
                 exposure_secs: meta.exposure_secs,
                 exposure_label,
                 taken_at: meta.taken_at,
+                gps_lat: meta.gps_latitude,
+                gps_lon: meta.gps_longitude,
+                gps_alt_m: meta.gps_altitude_m,
+                gps_probed: true,
                 indexed_at_ms,
             }
         }
@@ -172,20 +178,24 @@ fn recently_failed(failed: &HashMap<i64, Instant>, id: i64) -> bool {
 }
 
 fn row_matches_filter(row: &ItemExifRow, filter: &ExifFilter) -> bool {
-    if !row.has_exif {
-        return false;
-    }
-    let meta = CameraExif {
-        make: row.camera_make.clone(),
-        model: row.camera_model.clone(),
-        lens_model: row.lens_model.clone(),
-        iso: row.iso,
-        aperture: row.aperture,
-        exposure_secs: row.exposure_secs,
-        exposure_label: row.exposure_label.clone(),
-        focal_length_mm: row.focal_length_mm,
-        focal_length_35mm: row.focal_length_35mm,
-        taken_at: row.taken_at.clone(),
+    let meta = if row.has_exif {
+        CameraExif {
+            make: row.camera_make.clone(),
+            model: row.camera_model.clone(),
+            lens_model: row.lens_model.clone(),
+            iso: row.iso,
+            aperture: row.aperture,
+            exposure_secs: row.exposure_secs,
+            exposure_label: row.exposure_label.clone(),
+            focal_length_mm: row.focal_length_mm,
+            focal_length_35mm: row.focal_length_35mm,
+            taken_at: row.taken_at.clone(),
+            gps_latitude: row.gps_lat,
+            gps_longitude: row.gps_lon,
+            gps_altitude_m: row.gps_alt_m,
+        }
+    } else {
+        CameraExif::default()
     };
     filter.matches(&meta)
 }
@@ -688,6 +698,7 @@ impl LiveLibrary {
         if let Some(row) = cached
             && row.file_mtime_ns == mtime_ns
             && row.file_size == file_size
+            && row.gps_probed
         {
             return row.has_exif.then_some(CameraExif {
                 make: row.camera_make,
@@ -700,6 +711,9 @@ impl LiveLibrary {
                 focal_length_mm: row.focal_length_mm,
                 focal_length_35mm: row.focal_length_35mm,
                 taken_at: row.taken_at,
+                gps_latitude: row.gps_lat,
+                gps_longitude: row.gps_lon,
+                gps_altitude_m: row.gps_alt_m,
             });
         }
         let fresh_row = probe_exif_row_for_path(item_id, path, now_ms())?;
@@ -717,10 +731,13 @@ impl LiveLibrary {
             focal_length_mm: fresh_row.focal_length_mm,
             focal_length_35mm: fresh_row.focal_length_35mm,
             taken_at: fresh_row.taken_at,
+            gps_latitude: fresh_row.gps_lat,
+            gps_longitude: fresh_row.gps_lon,
+            gps_altitude_m: fresh_row.gps_alt_m,
         })
     }
 
-    /// Resolves EXIF filter hits for `query` using the warm [`FastCatalog`] to apply narrower
+    /// Resolves EXIF/GPS filter hits for `query` using the warm [`FastCatalog`] to apply narrower
     /// folder, tag, search, media-kind, non-trashed, and locked-folder predicates FIRST before
     /// consulting SQLite `item_exif` (or probing any bounded unindexed remainder).
     pub(crate) fn resolve_exif_hits_for_catalog(
@@ -728,7 +745,15 @@ impl LiveLibrary {
         query: &LiveQuery,
         fts_ids: Option<&[u32]>,
         cancel: Option<&QueryCancel>,
-    ) -> Result<Option<Arc<Vec<u32>>>> {
+    ) -> Result<Option<ExifHits>> {
+        let effective = crate::filters::effective_exif_filter(&query.extra, &query.search);
+        let filter = match effective {
+            EffectiveExif::None => return Ok(None),
+            EffectiveExif::Contradictory => {
+                return Ok(Some(ExifHits::Include(Arc::new(Vec::new()))));
+            }
+            EffectiveExif::Active(f) => f,
+        };
         // Read-Only Mode probes the candidates itself, so it needs exactly this query's ones.
         let narrow_cap = if self.is_read_only() {
             usize::MAX
@@ -741,9 +766,79 @@ impl LiveLibrary {
             return Ok(None);
         };
         let superseded = || cancel.is_some_and(QueryCancel::cancelled);
-        let sql_filter = exif_sql_filter(&query.extra.exif);
+        if filter.is_negated_gps_only() {
+            let pos_gps = ExifSqlFilter {
+                has_gps: Some(true),
+                ..ExifSqlFilter::default()
+            };
+            return match candidates {
+                ExifCandidates::Empty => Ok(Some(ExifHits::Exclude(Arc::new(Vec::new())))),
+                ExifCandidates::Narrow(candidate_ids) => {
+                    let (mut geotagged, unindexed) = self.run_interruptible(|conn| {
+                        if superseded() {
+                            return Err(storage_error("query superseded".to_string()));
+                        }
+                        phoenix_db::exif::query_matching_within_candidates(
+                            conn,
+                            &pos_gps,
+                            &candidate_ids,
+                        )
+                    })?;
+                    if !unindexed.is_empty() {
+                        let (cap, budget) = self.exif_query_probe_limits();
+                        let probed =
+                            self.probe_and_persist_exif_ids(&unindexed, cap, budget, cancel)?;
+                        if !probed.is_empty() {
+                            let probed_ids: HashSet<u32> =
+                                probed.iter().map(|r| r.item_id.0).collect();
+                            geotagged.retain(|id| !probed_ids.contains(id));
+                            for row in &probed {
+                                if row.valid_gps_coords().is_some() {
+                                    geotagged.push(row.item_id.0);
+                                }
+                            }
+                            geotagged.sort_unstable();
+                            geotagged.dedup();
+                        }
+                    }
+                    Ok(Some(ExifHits::Exclude(Arc::new(geotagged))))
+                }
+                ExifCandidates::Wide(_) => {
+                    let mut geotagged = self.run_interruptible(|conn| {
+                        if superseded() {
+                            return Err(storage_error("query superseded".to_string()));
+                        }
+                        phoenix_db::exif::query_matching_item_ids(conn, &pos_gps)
+                    })?;
+                    if geotagged.is_empty() {
+                        let sample_unindexed = self.find_unindexed_unlocked_sample(
+                            &query.extra.excluded_folders,
+                            LAZY_EXIF_PROBE_CAP,
+                            cancel,
+                        )?;
+                        if !sample_unindexed.is_empty() {
+                            let probed = self.probe_and_persist_exif_ids(
+                                &sample_unindexed,
+                                LAZY_EXIF_PROBE_CAP,
+                                LAZY_EXIF_PROBE_BUDGET,
+                                cancel,
+                            )?;
+                            for row in &probed {
+                                if row.valid_gps_coords().is_some() {
+                                    geotagged.push(row.item_id.0);
+                                }
+                            }
+                            geotagged.sort_unstable();
+                            geotagged.dedup();
+                        }
+                    }
+                    Ok(Some(ExifHits::Exclude(Arc::new(geotagged))))
+                }
+            };
+        }
+        let sql_filter = exif_sql_filter(&filter);
         match candidates {
-            ExifCandidates::Empty => Ok(Some(Arc::new(Vec::new()))),
+            ExifCandidates::Empty => Ok(Some(ExifHits::Include(Arc::new(Vec::new())))),
             ExifCandidates::Narrow(candidate_ids) => {
                 let (mut matched, unindexed) = self.run_interruptible(|conn| {
                     if superseded() {
@@ -764,7 +859,7 @@ impl LiveLibrary {
                         // Replace any stale cached match verdict for items we successfully re-probed.
                         matched.retain(|id| !probed_ids.contains(id));
                         for row in &probed {
-                            if row_matches_filter(row, &query.extra.exif) {
+                            if row_matches_filter(row, &filter) {
                                 matched.push(row.item_id.0);
                             }
                         }
@@ -772,7 +867,7 @@ impl LiveLibrary {
                         matched.dedup();
                     }
                 }
-                Ok(Some(Arc::new(matched)))
+                Ok(Some(ExifHits::Include(Arc::new(matched))))
             }
             ExifCandidates::Wide(_) => {
                 let mut matched = self.run_interruptible(|conn| {
@@ -781,9 +876,9 @@ impl LiveLibrary {
                     }
                     phoenix_db::exif::query_matching_item_ids(conn, &sql_filter)
                 })?;
-                // On a freshly upgraded v22 DB before background backfill has populated `item_exif`,
-                // probe a small bounded slice of active unlocked unindexed images so initial hits
-                // can appear without ever stalling the first 64 grid tiles.
+                // On a freshly upgraded v22/v25 DB before background backfill has populated
+                // `item_exif`, probe a small bounded slice of active unlocked unindexed images so
+                // initial hits can appear without ever stalling the first 64 grid tiles.
                 if matched.is_empty() {
                     let sample_unindexed = self.find_unindexed_unlocked_sample(
                         &query.extra.excluded_folders,
@@ -798,7 +893,7 @@ impl LiveLibrary {
                             cancel,
                         )?;
                         for row in &probed {
-                            if row_matches_filter(row, &query.extra.exif) {
+                            if row_matches_filter(row, &filter) {
                                 matched.push(row.item_id.0);
                             }
                         }
@@ -806,7 +901,7 @@ impl LiveLibrary {
                         matched.dedup();
                     }
                 }
-                Ok(Some(Arc::new(matched)))
+                Ok(Some(ExifHits::Include(Arc::new(matched))))
             }
         }
     }
@@ -871,15 +966,14 @@ impl LiveLibrary {
         query: &LiveQuery,
         cancel: Option<&QueryCancel>,
     ) -> Result<Option<LiveQuery>> {
-        if query.extra.exif.is_empty() {
+        let EffectiveExif::Active(filter) =
+            crate::filters::effective_exif_filter(&query.extra, &query.search)
+        else {
             return Ok(None);
-        }
+        };
         let (cap, budget) = self.exif_query_probe_limits();
         let superseded = || cancel.is_some_and(QueryCancel::cancelled);
-        let mut pre_exif = query.clone();
-        pre_exif.extra.exif = ExifFilter::default();
-        pre_exif.extra.hits.exif = None;
-        let built = Self::build_query(&pre_exif);
+        let built = Self::build_query_without_exif(query);
 
         let extra_cond = format!(
             "i.kind = 'image' AND LOWER(i.ext) IN {EXIF_CAPABLE_EXTS_SQL} \
@@ -934,13 +1028,23 @@ impl LiveLibrary {
             return Ok(None);
         }
         let mut next = query.clone();
-        next.extra.hits.exif = Some(Arc::new(
-            probed
-                .iter()
-                .filter(|row| row_matches_filter(row, &query.extra.exif))
-                .map(|row| row.item_id.0)
-                .collect(),
-        ));
+        next.extra.hits.exif = Some(if filter.is_negated_gps_only() {
+            ExifHits::Exclude(Arc::new(
+                probed
+                    .iter()
+                    .filter(|row| row.valid_gps_coords().is_some())
+                    .map(|row| row.item_id.0)
+                    .collect(),
+            ))
+        } else {
+            ExifHits::Include(Arc::new(
+                probed
+                    .iter()
+                    .filter(|row| row_matches_filter(row, &filter))
+                    .map(|row| row.item_id.0)
+                    .collect(),
+            ))
+        });
         Ok(Some(next))
     }
 
@@ -1542,6 +1646,153 @@ mod tests {
             lib.catalog_is_fresh(),
             "FastCatalog must remain warm and fresh after concurrent EXIF bookkeeping commits"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn jpeg_with_gps(lat_ref: &[u8; 2], lat_deg: u32, lon_ref: &[u8; 2], lon_deg: u32) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, val: u32| -> [u8; 12] {
+            let mut e = [0u8; 12];
+            e[0..2].copy_from_slice(&tag.to_le_bytes());
+            e[2..4].copy_from_slice(&ty.to_le_bytes());
+            e[4..8].copy_from_slice(&count.to_le_bytes());
+            e[8..12].copy_from_slice(&val.to_le_bytes());
+            e
+        };
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 at 8: 1 entry (GPSInfoIFDPointer) -> 2 + 12 + 4 = 18 -> GPS IFD at 26
+        let gps_off: u32 = 26;
+        // GPS IFD at 26: 4 entries -> 2 + 48 + 4 = 54 -> data at 80
+        let lat_data_off: u32 = 80;
+        let lon_data_off: u32 = 104;
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&entry(0x8825, 4, 1, gps_off));
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), gps_off as usize);
+
+        let inline = |r: &[u8; 2]| u32::from_le_bytes([r[0], r[1], 0, 0]);
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&entry(0x0001, 2, 2, inline(lat_ref)));
+        tiff.extend_from_slice(&entry(0x0002, 5, 3, lat_data_off));
+        tiff.extend_from_slice(&entry(0x0003, 2, 2, inline(lon_ref)));
+        tiff.extend_from_slice(&entry(0x0004, 5, 3, lon_data_off));
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), lat_data_off as usize);
+        for (n, d) in [(lat_deg, 1u32), (30, 1), (0, 1)] {
+            tiff.extend_from_slice(&n.to_le_bytes());
+            tiff.extend_from_slice(&d.to_le_bytes());
+        }
+        assert_eq!(tiff.len(), lon_data_off as usize);
+        for (n, d) in [(lon_deg, 1u32), (30, 1), (0, 1)] {
+            tiff.extend_from_slice(&n.to_le_bytes());
+            tiff.extend_from_slice(&d.to_le_bytes());
+        }
+
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .write_image(&[110u8; 4 * 4 * 3], 4, 4, ExtendedColorType::Rgb8)
+            .expect("encode jpeg");
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(&[0xFF, 0xE1]);
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        app1.extend_from_slice(&seg_len.to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+        let mut out = jpeg[..2].to_vec();
+        out.extend_from_slice(&app1);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn upgraded_v24_rows_backfill_gps_once_and_answer_gps_and_bbox_queries() {
+        let (lib, dir) = seeded_library("exif-gps-v24-backfill");
+        let images = lib.library_root.clone().unwrap().join("images");
+        let tokyo = jpeg_with_gps(b"N\0", 35, b"E\0", 139); // 35.5, 139.5
+        let plain = plain_jpeg();
+        // Item 1 = Tokyo geotagged jpg, Item 2 = plain jpg, Item 3 = video (non-EXIF).
+        lib.exec_sql_for_test(&format!(
+            "DELETE FROM items WHERE id > 3;
+             UPDATE items SET ext = 'jpg', kind = 'image', size_bytes = {} WHERE id = 1;
+             UPDATE items SET ext = 'jpg', kind = 'image', size_bytes = {} WHERE id = 2;
+             UPDATE items SET ext = 'mp4', kind = 'video', size_bytes = 512 WHERE id = 3;
+             INSERT INTO item_exif (item_id, file_mtime_ns, file_size, catalog_size, has_exif, camera_label, gps_probed, indexed_at_ms)
+             VALUES (1, 1, {}, {}, 1, 'SONY ILCE-7M4', 0, 100),
+                    (2, 1, {}, {}, 0, NULL, 0, 100);",
+            tokyo.len(),
+            plain.len(),
+            tokyo.len(),
+            tokyo.len(),
+            plain.len(),
+            plain.len(),
+        ));
+        let p1 = images.join("EAGLE00000001.info/item1.jpg");
+        let p2 = images.join("EAGLE00000002.info/item2.jpg");
+        std::fs::create_dir_all(p1.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(p2.parent().unwrap()).unwrap();
+        std::fs::write(&p1, &tokyo).unwrap();
+        std::fs::write(&p2, &plain).unwrap();
+
+        // Incremental backfill picks up pre-v25 rows (gps_probed = 0) and populates GPS.
+        let step = lib
+            .backfill_exif_step(0, 10)
+            .unwrap()
+            .expect("v24 unprobed rows");
+        assert_eq!(step.indexed, 2);
+
+        let r1 = lib.item_exif_for_test(ItemId(1)).expect("item 1");
+        assert!(r1.gps_probed);
+        assert_eq!(r1.gps_lat, Some(35.5));
+        assert_eq!(r1.gps_lon, Some(139.5));
+
+        let r2 = lib.item_exif_for_test(ItemId(2)).expect("item 2");
+        assert!(r2.gps_probed);
+        assert!(r2.gps_lat.is_none());
+
+        // Re-running backfill after restart scans ZERO already-probed v25 rows!
+        let reopened = LiveLibrary::open(&lib.db_path).expect("reopen");
+        assert!(
+            reopened.backfill_exif_step(0, 10).unwrap().is_none(),
+            "already-probed v25 rows must not be re-scanned on restart"
+        );
+
+        // Verify search DSL (`has:gps`, `-has:gps`, `bbox:`) on BOTH warm FastCatalog AND cold SQL!
+        for warm in [true, false] {
+            let test_lib = LiveLibrary::open(&lib.db_path).expect("open");
+            if warm {
+                let cat = crate::fast_catalog::FastCatalog::build_from_conn(test_lib.aux().conn())
+                    .expect("catalog");
+                test_lib.install_fresh_catalog_for_test(cat);
+            }
+            let run = |search: &str| -> Vec<u32> {
+                let mut ids = test_lib
+                    .query_snapshot(
+                        &LiveQuery {
+                            search: search.to_string(),
+                            ..LiveQuery::default()
+                        },
+                        None,
+                    )
+                    .expect("query")
+                    .ids;
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(run("has:gps"), vec![1], "warm={warm} has:gps");
+            assert_eq!(run("-has:gps"), vec![2, 3], "warm={warm} -has:gps");
+            assert_eq!(
+                run("bbox:35.0,139.0,36.0,140.0"),
+                vec![1],
+                "warm={warm} in bbox"
+            );
+            assert!(
+                run("bbox:48.0,2.0,49.0,3.0").is_empty(),
+                "warm={warm} out of bbox"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

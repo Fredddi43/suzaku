@@ -30,6 +30,9 @@ export interface CameraExifInfo {
   readonly exposureSecs?: number;
   readonly exposureLabel?: string;
   readonly takenAt?: string;
+  readonly gpsLatitude?: number;
+  readonly gpsLongitude?: number;
+  readonly gpsAltitudeM?: number;
 }
 
 export interface PhoenixItem {
@@ -498,6 +501,16 @@ export function normalizeCameraExif(raw: unknown): CameraExifInfo | undefined {
   const exposureSecs = optionalNumber(raw["exposureSecs"]);
   const exposureLabel = optionalString(raw["exposureLabel"]);
   const takenAt = optionalString(raw["takenAt"]);
+  const rawLat = optionalNumber(raw["gpsLatitude"]);
+  const rawLon = optionalNumber(raw["gpsLongitude"]);
+  const rawAlt = optionalNumber(raw["gpsAltitudeM"]);
+  const validGps =
+    rawLat !== undefined &&
+    rawLon !== undefined &&
+    rawLat >= -90 &&
+    rawLat <= 90 &&
+    rawLon >= -180 &&
+    rawLon <= 180;
   const out: CameraExifInfo = {
     ...(make !== undefined ? { make } : {}),
     ...(model !== undefined ? { model } : {}),
@@ -512,8 +525,37 @@ export function normalizeCameraExif(raw: unknown): CameraExifInfo | undefined {
     ...(exposureSecs !== undefined && exposureSecs > 0 ? { exposureSecs } : {}),
     ...(exposureLabel !== undefined ? { exposureLabel } : {}),
     ...(takenAt !== undefined ? { takenAt } : {}),
+    ...(validGps ? { gpsLatitude: rawLat, gpsLongitude: rawLon } : {}),
+    ...(validGps && rawAlt !== undefined ? { gpsAltitudeM: rawAlt } : {}),
   };
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function formatGpsCoordinates(lat: number, lon: number, altitudeM?: number): string {
+  const latHem = lat < 0 ? "S" : "N";
+  const lonHem = lon < 0 ? "W" : "E";
+  const base = `${Math.abs(lat).toFixed(4)}° ${latHem}, ${Math.abs(lon).toFixed(4)}° ${lonHem}`;
+  if (typeof altitudeM === "number" && Number.isFinite(altitudeM)) {
+    return `${base} · ${Math.round(altitudeM)} m`;
+  }
+  return base;
+}
+
+export function formatGpsCopyText(lat: number, lon: number): string {
+  return `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+}
+
+export function buildGpsMapsUrl(lat: number, lon: number, os: string): { primary: string; fallback: string } {
+  const latS = lat.toFixed(6);
+  const lonS = lon.toFixed(6);
+  const fallback = `https://www.openstreetmap.org/?mlat=${latS}&mlon=${lonS}#map=15/${latS}/${lonS}`;
+  if (os === "ios") {
+    return { primary: `https://maps.apple.com/?ll=${latS},${lonS}&q=${latS},${lonS}`, fallback };
+  }
+  if (os === "android") {
+    return { primary: `geo:${latS},${lonS}?q=${latS},${lonS}`, fallback };
+  }
+  return { primary: fallback, fallback };
 }
 
 export function normalizeItem(raw: Json): PhoenixItem | null {

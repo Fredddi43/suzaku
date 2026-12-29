@@ -115,17 +115,6 @@ impl FastCatalog {
             }
             *matched &= &bm;
         }
-        if !extra.exif.is_empty() {
-            let mut bm = RoaringBitmap::new();
-            if let Some(ids) = &extra.hits.exif {
-                for &id in ids.iter() {
-                    if let Some(slot) = self.slot_of(id) {
-                        bm.insert(slot);
-                    }
-                }
-            }
-            *matched &= &bm;
-        }
         if matched.is_empty() {
             return;
         }
@@ -154,6 +143,37 @@ impl FastCatalog {
                 .filter(|&slot| extra.columns_match(&self.item_columns(slot)))
                 .collect();
             *matched = RoaringBitmap::from_sorted_iter(keep).unwrap_or_default();
+        }
+    }
+
+    /// Applies pre-resolved EXIF/GPS hits (inclusion or `-has:gps` exclusion) to `matched`.
+    pub(crate) fn apply_exif_hits(
+        &self,
+        matched: &mut RoaringBitmap,
+        hits: &Option<crate::filters::ExifHits>,
+    ) {
+        match hits {
+            Some(crate::filters::ExifHits::Include(ids)) => {
+                let mut bm = RoaringBitmap::new();
+                for &id in ids.iter() {
+                    if let Some(slot) = self.slot_of(id) {
+                        bm.insert(slot);
+                    }
+                }
+                *matched &= &bm;
+            }
+            Some(crate::filters::ExifHits::Exclude(ids)) => {
+                let mut bm = RoaringBitmap::new();
+                for &id in ids.iter() {
+                    if let Some(slot) = self.slot_of(id) {
+                        bm.insert(slot);
+                    }
+                }
+                *matched -= &bm;
+            }
+            None => {
+                matched.clear();
+            }
         }
     }
 

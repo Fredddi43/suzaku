@@ -131,6 +131,38 @@ pub fn parse_search(search: &str) -> Option<ParsedQuery> {
     (!search.trim().is_empty()).then(|| ParsedQuery::parse_lenient(search))
 }
 
+/// Returns `search` with any valid `has:gps`, `-has:gps`, or `bbox:...` DSL tokens removed while
+/// preserving quoted tokens and every other DSL operator / free-text word intact.
+pub(crate) fn strip_gps_dsl_tokens(search: &str) -> String {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let flush = |seg: &mut String, out: &mut Vec<String>| {
+        if seg.is_empty() {
+            return;
+        }
+        let tok = std::mem::take(seg);
+        let is_gps_op = ParsedQuery::parse(&tok)
+            .ok()
+            .is_some_and(|p| (p.has_gps.is_some() || p.gps_bbox.is_some()) && p.text.is_none());
+        if !is_gps_op {
+            out.push(tok);
+        }
+    };
+    for ch in search.chars() {
+        if ch == '"' {
+            in_quote = !in_quote;
+            cur.push(ch);
+        } else if ch.is_whitespace() && !in_quote {
+            flush(&mut cur, &mut out);
+        } else {
+            cur.push(ch);
+        }
+    }
+    flush(&mut cur, &mut out);
+    out.join(" ")
+}
+
 /// The free-text part of a search box string (what FTS5 / substring matching sees), with every
 /// DSL operator stripped. Empty when the search is only operators.
 pub fn search_free_text(search: &str) -> String {
@@ -875,11 +907,20 @@ impl FastCatalog {
             }
         }
 
-        // Search box: structured DSL operators (`tag:`, `-#`, `ext:`, `rating:`, `is:` …) first,
-        // then only the residual free text goes to FTS5 / substring matching.
+        // Search box: structured DSL operators (`tag:`, `-#`, `ext:`, `rating:`, `is:`,
+        // `has:gps`, `bbox:` …) first, then only the residual free text goes to FTS5 / substring
+        // matching.
         let dsl = parse_search(&query.search);
         if let Some(dsl) = &dsl {
             self.apply_dsl(&mut matched, dsl);
+            if matched.is_empty() {
+                return matched;
+            }
+        }
+        // Apply EXIF/GPS hits when either `extra.exif` or DSL GPS operators are active (even when
+        // `extra.has_predicates()` was false because the GPS filter came solely from `query.search`).
+        if crate::filters::effective_exif_from_parts(&query.extra.exif, dsl.as_ref()).is_active() {
+            self.apply_exif_hits(&mut matched, &query.extra.hits.exif);
             if matched.is_empty() {
                 return matched;
             }
@@ -911,6 +952,13 @@ impl FastCatalog {
         let mut pre_exif = query.clone();
         pre_exif.extra.exif = crate::filters::ExifFilter::default();
         pre_exif.extra.hits.exif = None;
+        // Strip GPS DSL tokens from the pre-EXIF candidate evaluation so `evaluate_filter` does
+        // not short-circuit on missing `hits.exif` before we resolve EXIF/GPS candidates.
+        if crate::fast_catalog::parse_search(&pre_exif.search)
+            .is_some_and(|d| d.has_gps.is_some() || d.gps_bbox.is_some())
+        {
+            pre_exif.search = strip_gps_dsl_tokens(&pre_exif.search);
+        }
         let mut matched = self.evaluate_filter(&pre_exif, fts_item_ids);
         matched &= images;
         if matched.is_empty() {
@@ -919,7 +967,10 @@ impl FastCatalog {
         let mut exif_exts = RoaringBitmap::new();
         for ext in [
             "jpg", "jpeg", "jpe", "webp", "tif", "tiff", "png", "heic", "heif", "avif",
-        ] {
+        ]
+        .into_iter()
+        .chain(phoenix_core::ingest::RAW_EXTENSIONS.iter().copied())
+        {
             if let Some(bm) = self.by_ext.get(ext) {
                 exif_exts |= bm;
             }
