@@ -470,6 +470,7 @@ fn tailscale_cli_ip_from_candidates(candidates: &[&str]) -> Option<IpAddr> {
         let mut command = Command::new(program);
         command
             .args(["ip", "-4"])
+            .env("TAILSCALE_BE_CLI", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -522,6 +523,7 @@ fn tailscale_dns_name_from_candidates(candidates: &[&str]) -> Option<String> {
         let mut command = Command::new(program);
         command
             .args(["status", "--json", "--peers=false"])
+            .env("TAILSCALE_BE_CLI", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -1729,7 +1731,7 @@ mod tests {
 
         std::fs::write(
             &working,
-            "#!/bin/sh\nif [ \"$1\" = \"ip\" ]; then\n  echo \"100.88.12.34\"\nelse\n  echo '{\"Self\":{\"DNSName\":\"mac-studio.tailnet.ts.net.\"}}'\nfi\n",
+            "#!/bin/sh\nif [ \"$TAILSCALE_BE_CLI\" != \"1\" ]; then\n  exit 2\nfi\nif [ \"$1\" = \"ip\" ]; then\n  echo \"100.88.12.34\"\nelse\n  echo '{\"Self\":{\"DNSName\":\"mac-studio.tailnet.ts.net.\"}}'\nfi\n",
         )
         .unwrap();
         std::fs::set_permissions(&working, std::fs::Permissions::from_mode(0o755)).unwrap();
