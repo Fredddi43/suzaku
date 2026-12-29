@@ -1581,5 +1581,21 @@
   "backup.paused_charging": "Paused until plugged into power",
   "backup.scan_now": "Back up now",
   "backup.scanning": "Scanning…",
-  "backup.pair_required": "Pair a desktop library to enable automatic camera backup."
+  "backup.pair_required": "Pair a desktop library to enable automatic camera backup.",
+  "backup.open_settings": "Open Settings",
+  "backup.open_settings_failed": "Could not open system Settings.",
+  "backup.diagnostics_title": "Backup issues",
+  "backup.recent_failures": "Recent failed items",
+  "backup.retry_failed": "Retry failed",
+  "backup.inspect_failed": "Show backup issues",
+  "backup.run_complete": "Camera backup complete.",
+  "backup.run_failed": "Camera backup could not complete.",
+  "backup.run_failed_count": "Camera backup finished with {count} failed item. || Camera backup finished with {count} failed items.",
+  "backup.reason_too_large": "Exceeds the 8 GiB file size limit",
+  "backup.reason_read_error": "Could not read photo or video from device",
+  "backup.reason_auth": "Desktop access code expired or unauthorized",
+  "backup.reason_library_changed": "Desktop library changed; reconnect to resume",
+  "backup.reason_network": "Could not reach desktop over the network",
+  "backup.reason_server_rejected": "Desktop rejected the upload",
+  "backup.reason_unknown": "Upload failed"
 }

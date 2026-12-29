@@ -1581,5 +1581,21 @@
   "backup.paused_charging": "충전 연결 시까지 일시 중지됨",
   "backup.scan_now": "지금 백업",
   "backup.scanning": "스캔 중…",
-  "backup.pair_required": "자동 카메라 백업을 사용하려면 데스크톱 라이브러리를 페어링하세요."
+  "backup.pair_required": "자동 카메라 백업을 사용하려면 데스크톱 라이브러리를 페어링하세요.",
+  "backup.open_settings": "설정 열기",
+  "backup.open_settings_failed": "시스템 설정을 열 수 없습니다.",
+  "backup.diagnostics_title": "백업 문제",
+  "backup.recent_failures": "최근 실패한 항목",
+  "backup.retry_failed": "실패 항목 다시 시도",
+  "backup.inspect_failed": "백업 문제 보기",
+  "backup.run_complete": "카메라 백업이 완료되었습니다.",
+  "backup.run_failed": "카메라 백업을 완료하지 못했습니다.",
+  "backup.run_failed_count": "카메라 백업이 끝났지만 {count}개 항목에 실패했습니다.",
+  "backup.reason_too_large": "8 GiB 파일 크기 제한을 초과했습니다",
+  "backup.reason_read_error": "기기에서 사진 또는 동영상을 읽을 수 없습니다",
+  "backup.reason_auth": "데스크톱 액세스 코드가 만료되었거나 권한이 없습니다",
+  "backup.reason_library_changed": "데스크톱 라이브러리가 변경되었습니다. 다시 연결해 재개하세요",
+  "backup.reason_network": "네트워크를 통해 데스크톱에 연결할 수 없습니다",
+  "backup.reason_server_rejected": "데스크톱에서 업로드를 거부했습니다",
+  "backup.reason_unknown": "업로드 실패"
 }

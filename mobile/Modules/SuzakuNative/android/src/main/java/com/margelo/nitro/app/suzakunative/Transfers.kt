@@ -45,7 +45,7 @@ import org.json.JSONObject
 internal object TransferPolicy {
   // At a cold start the user preference has not reached the bridge yet. Work carries the
   // policy it was scheduled with. Once the app is open the current preference takes priority.
-  @Volatile private var selected: Boolean? = null
+  @Volatile internal var selected: Boolean? = null
   var wifiOnly: Boolean
     get() = selected ?: false
     set(value) { selected = value }
@@ -57,6 +57,16 @@ internal object TransferPolicy {
     val manager = SuzakuNativeModule.context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     val network = manager.activeNetwork ?: return true
     if (!restricted) return false
+    val capabilities = manager.getNetworkCapabilities(network) ?: return true
+    return !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+      !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+  }
+
+  /** Camera backup uses its own Wi-Fi preference, independent of global cache/transfer policy. */
+  fun waitingForBackupWifi(wifiOnly: Boolean): Boolean {
+    if (!wifiOnly) return false
+    val manager = SuzakuNativeModule.context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    val network = manager.activeNetwork ?: return true
     val capabilities = manager.getNetworkCapabilities(network) ?: return true
     return !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
       !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)

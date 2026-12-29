@@ -7,9 +7,36 @@ internal import UniformTypeIdentifiers
 internal import CryptoKit
 internal import SQLite3
 
+private enum FailureReason {
+  static let tooLarge = "too_large"
+  static let readError = "read_error"
+  static let auth = "auth"
+  static let libraryChanged = "library_changed"
+  static let network = "network"
+  static let serverRejected = "server_rejected"
+  static let unknown = "unknown"
+}
+
+private struct BackupError: Error {
+  let reason: String
+}
+
+private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
 // A private, per-destination ledger. A row is final only after a matching
 // server hash or a completed upload. Failed rows remain eligible next time.
-private final class BackupLedger {
+// Never stores bearer tokens, full device file paths, or media bytes.
+private final class BackupLedger: @unchecked Sendable {
+  struct Record {
+    let id: String
+    let modified: Int64
+    let status: String
+    let errorCode: String?
+    let label: String?
+    let failedAtMs: Int64?
+  }
+
+  private let dbLock = NSLock()
   private var db: OpaquePointer?
 
   init(scope: String) throws {
@@ -21,46 +48,200 @@ private final class BackupLedger {
     try root.setResourceValues(values)
     let name = SHA256.hash(data: Data(scope.utf8)).map { String(format: "%02x", $0) }.joined()
     guard sqlite3_open(root.appendingPathComponent(name).path, &db) == SQLITE_OK else {
+      if let db { sqlite3_close(db) }
+      db = nil
       throw CocoaError(.fileWriteUnknown)
     }
     sqlite3_busy_timeout(db, 1000)
-    guard sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS assets (id TEXT PRIMARY KEY, modified INTEGER, status TEXT)",
-                       nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
-  }
-
-  deinit { sqlite3_close(db) }
-
-  private func statement(_ sql: String, id: String, modified: Int64) throws -> OpaquePointer {
-    var stmt: OpaquePointer?
-    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw CocoaError(.fileReadUnknown) }
-    sqlite3_bind_text(stmt, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-    sqlite3_bind_int64(stmt, 2, modified)
-    return stmt
-  }
-
-  func confirmed(_ id: String, _ modified: Int64) throws -> Bool {
-    let stmt = try statement("SELECT 1 FROM assets WHERE id=? AND modified=? AND status IN ('backedUp','skipped')",
-                             id: id, modified: modified)
-    defer { sqlite3_finalize(stmt) }
-    return sqlite3_step(stmt) == SQLITE_ROW
-  }
-
-  func record(_ id: String, _ modified: Int64, _ status: String) throws {
-    let stmt = try statement("INSERT OR REPLACE INTO assets VALUES(?,?,?)", id: id, modified: modified)
-    defer { sqlite3_finalize(stmt) }
-    sqlite3_bind_text(stmt, 3, status, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-    guard sqlite3_step(stmt) == SQLITE_DONE else { throw CocoaError(.fileWriteUnknown) }
-  }
-
-  func counts() -> [String: Any] {
-    var stmt: OpaquePointer?
-    var result = [String: Any]()
-    guard sqlite3_prepare_v2(db, "SELECT status,count(*) FROM assets GROUP BY status", -1, &stmt, nil) == SQLITE_OK else { return result }
-    defer { sqlite3_finalize(stmt) }
-    while sqlite3_step(stmt) == SQLITE_ROW {
-      result[String(cString: sqlite3_column_text(stmt, 0))] = Int(sqlite3_column_int(stmt, 1))
+    guard sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nil, nil, nil) == SQLITE_OK else {
+      throw CocoaError(.fileWriteUnknown)
     }
-    return result
+    guard sqlite3_exec(
+      db,
+      "CREATE TABLE IF NOT EXISTS assets (id TEXT PRIMARY KEY, modified INTEGER, status TEXT, error_code TEXT, label TEXT, failed_at INTEGER)",
+      nil, nil, nil
+    ) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+    try migrateColumns()
+    guard sqlite3_exec(
+      db,
+      "CREATE INDEX IF NOT EXISTS idx_assets_status ON assets(status); " +
+      "CREATE INDEX IF NOT EXISTS idx_assets_failed ON assets(status, failed_at DESC) WHERE status='failed';",
+      nil, nil, nil
+    ) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+  }
+
+  deinit {
+    dbLock.withLock {
+      if let db { sqlite3_close(db) }
+      db = nil
+    }
+  }
+
+  private func migrateColumns() throws {
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, "PRAGMA table_info(assets)", -1, &stmt, nil) == SQLITE_OK, let stmt else {
+      throw CocoaError(.fileReadUnknown)
+    }
+    var columns = Set<String>()
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      if let ptr = sqlite3_column_text(stmt, 1) {
+        columns.insert(String(cString: ptr))
+      }
+    }
+    sqlite3_finalize(stmt)
+    if !columns.contains("error_code") {
+      guard sqlite3_exec(db, "ALTER TABLE assets ADD COLUMN error_code TEXT", nil, nil, nil) == SQLITE_OK else {
+        throw CocoaError(.fileWriteUnknown)
+      }
+    }
+    if !columns.contains("label") {
+      guard sqlite3_exec(db, "ALTER TABLE assets ADD COLUMN label TEXT", nil, nil, nil) == SQLITE_OK else {
+        throw CocoaError(.fileWriteUnknown)
+      }
+    }
+    if !columns.contains("failed_at") {
+      guard sqlite3_exec(db, "ALTER TABLE assets ADD COLUMN failed_at INTEGER", nil, nil, nil) == SQLITE_OK else {
+        throw CocoaError(.fileWriteUnknown)
+      }
+    }
+  }
+
+  func loadConfirmed() throws -> [String: Int64] {
+    try dbLock.withLock {
+      var stmt: OpaquePointer?
+      guard sqlite3_prepare_v2(
+        db,
+        "SELECT id, modified FROM assets WHERE status IN ('backedUp','skipped')",
+        -1, &stmt, nil
+      ) == SQLITE_OK, let stmt else { throw CocoaError(.fileReadUnknown) }
+      defer { sqlite3_finalize(stmt) }
+      var confirmed = [String: Int64]()
+      while sqlite3_step(stmt) == SQLITE_ROW {
+        if let ptr = sqlite3_column_text(stmt, 0) {
+          confirmed[String(cString: ptr)] = sqlite3_column_int64(stmt, 1)
+        }
+      }
+      return confirmed
+    }
+  }
+
+  func recordBatch(_ records: [Record]) throws {
+    guard !records.isEmpty else { return }
+    try dbLock.withLock {
+      guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+        throw CocoaError(.fileWriteUnknown)
+      }
+      var stmt: OpaquePointer?
+      guard sqlite3_prepare_v2(
+        db,
+        "INSERT OR REPLACE INTO assets (id, modified, status, error_code, label, failed_at) VALUES (?,?,?,?,?,?)",
+        -1, &stmt, nil
+      ) == SQLITE_OK, let stmt else {
+        _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+        throw CocoaError(.fileWriteUnknown)
+      }
+      defer { sqlite3_finalize(stmt) }
+      for entry in records {
+        sqlite3_reset(stmt)
+        sqlite3_clear_bindings(stmt)
+        sqlite3_bind_text(stmt, 1, entry.id, -1, sqliteTransient)
+        sqlite3_bind_int64(stmt, 2, entry.modified)
+        sqlite3_bind_text(stmt, 3, entry.status, -1, sqliteTransient)
+        if entry.status == "failed" {
+          let code = entry.errorCode ?? FailureReason.unknown
+          let label = CameraBackup.sanitizeLabel(entry.label ?? entry.id)
+          let at = entry.failedAtMs ?? Int64(Date().timeIntervalSince1970 * 1000)
+          sqlite3_bind_text(stmt, 4, code, -1, sqliteTransient)
+          sqlite3_bind_text(stmt, 5, label, -1, sqliteTransient)
+          sqlite3_bind_int64(stmt, 6, at)
+        } else {
+          sqlite3_bind_null(stmt, 4)
+          sqlite3_bind_null(stmt, 5)
+          sqlite3_bind_null(stmt, 6)
+        }
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+          _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+          throw CocoaError(.fileWriteUnknown)
+        }
+      }
+      guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+        _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+        throw CocoaError(.fileWriteUnknown)
+      }
+    }
+  }
+
+  func snapshot(inMemoryLastError: (reason: String, atMs: Int64)?, maxRecentFailures: Int) -> [String: Any] {
+    dbLock.withLock {
+      var result = [String: Any]()
+      var countStmt: OpaquePointer?
+      if sqlite3_prepare_v2(db, "SELECT status, count(*) FROM assets GROUP BY status", -1, &countStmt, nil) == SQLITE_OK,
+         let countStmt {
+        defer { sqlite3_finalize(countStmt) }
+        while sqlite3_step(countStmt) == SQLITE_ROW {
+          if let ptr = sqlite3_column_text(countStmt, 0) {
+            result[String(cString: ptr)] = Int(sqlite3_column_int(countStmt, 1))
+          }
+        }
+      }
+
+      var reasonStmt: OpaquePointer?
+      var failureReasons = [String: Int]()
+      if sqlite3_prepare_v2(
+        db,
+        "SELECT COALESCE(error_code, 'unknown'), count(*) FROM assets WHERE status='failed' GROUP BY COALESCE(error_code, 'unknown')",
+        -1, &reasonStmt, nil
+      ) == SQLITE_OK, let reasonStmt {
+        defer { sqlite3_finalize(reasonStmt) }
+        while sqlite3_step(reasonStmt) == SQLITE_ROW {
+          if let ptr = sqlite3_column_text(reasonStmt, 0) {
+            failureReasons[String(cString: ptr)] = Int(sqlite3_column_int(reasonStmt, 1))
+          }
+        }
+      }
+      if !failureReasons.isEmpty {
+        result["failureReasons"] = failureReasons
+      }
+
+      var recentStmt: OpaquePointer?
+      var recentFailures = [[String: Any]]()
+      var persistedLastError: (reason: String, atMs: Int64)?
+      if sqlite3_prepare_v2(
+        db,
+        "SELECT id, COALESCE(label, id), COALESCE(error_code, 'unknown'), COALESCE(failed_at, 0) " +
+        "FROM assets WHERE status='failed' ORDER BY failed_at DESC, id ASC LIMIT ?",
+        -1, &recentStmt, nil
+      ) == SQLITE_OK, let recentStmt {
+        defer { sqlite3_finalize(recentStmt) }
+        sqlite3_bind_int(recentStmt, 1, Int32(maxRecentFailures))
+        while sqlite3_step(recentStmt) == SQLITE_ROW {
+          let id = sqlite3_column_text(recentStmt, 0).map { String(cString: $0) } ?? ""
+          let label = sqlite3_column_text(recentStmt, 1).map { String(cString: $0) } ?? id
+          let reason = sqlite3_column_text(recentStmt, 2).map { String(cString: $0) } ?? FailureReason.unknown
+          let failedAt = sqlite3_column_int64(recentStmt, 3)
+          if persistedLastError == nil {
+            persistedLastError = (reason, failedAt)
+          }
+          recentFailures.append([
+            "id": id,
+            "label": label,
+            "reason": reason,
+            "failedAt": failedAt,
+          ])
+        }
+      }
+      if !recentFailures.isEmpty {
+        result["recentFailures"] = recentFailures
+      }
+
+      if let effective = inMemoryLastError ?? persistedLastError {
+        result["lastError"] = [
+          "reason": effective.reason,
+          "at": effective.atMs,
+        ]
+      }
+      return result
+    }
   }
 }
 
@@ -77,13 +258,52 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
 
   private static let configDefaultsKey = "suzaku.cameraBackup.config"
   private static let bindingKey = "suzaku.cameraBackup.binding"
+  private static let maxCheckHashesBatch = 256
+  private static let maxStagingBytes: Int64 = 128 * 1024 * 1024
+  private static let maxRecentFailures = 20
+
   private let lock = NSLock()
   private var registeredPhotoObserver = false
   private var registeredBackgroundTask = false
   private var work: Task<Bool, Never>?
   private var generation = 0
   private var pending = 0
+  private var cachedLedger: (scope: String, ledger: BackupLedger)?
+  private var lastError: (scope: String, reason: String, atMs: Int64)?
   private static let staging = FileManager.default.temporaryDirectory.appendingPathComponent("CameraBackup", isDirectory: true)
+
+  fileprivate static func sanitizeLabel(_ filename: String) -> String {
+    let base = (filename as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+    let clean = base.isEmpty ? "media" : base
+    return clean.count <= 120 ? clean : String(clean.prefix(120))
+  }
+
+  private static func nowMs() -> Int64 {
+    Int64(Date().timeIntervalSince1970 * 1000)
+  }
+
+  private static func classifyError(_ error: any Error) -> String {
+    if let err = error as? BackupError { return err.reason }
+    if let urlError = error as? URLError {
+      switch urlError.code {
+      case .userAuthenticationRequired, .userCancelledAuthentication:
+        return FailureReason.auth
+      case .badServerResponse, .cannotParseResponse, .cannotDecodeContentData, .cannotDecodeRawData,
+           .redirectToNonExistentLocation, .httpTooManyRedirects:
+        return FailureReason.serverRejected
+      default:
+        return FailureReason.network
+      }
+    }
+    if let cocoa = error as? CocoaError {
+      if cocoa.code == .fileReadTooLarge { return FailureReason.tooLarge }
+      return FailureReason.readError
+    }
+    if (error as NSError).domain == PHPhotosErrorDomain {
+      return FailureReason.readError
+    }
+    return FailureReason.unknown
+  }
 
   struct Config: Codable {
     var enabled: Bool
@@ -96,6 +316,32 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     var backupLibraryId: String
     var folderId: String?
     var tags: [String]
+  }
+
+  private func openLedger(for scope: String) throws -> BackupLedger {
+    if let existing = lock.withLock({ cachedLedger?.scope == scope ? cachedLedger?.ledger : nil }) {
+      return existing
+    }
+    let created = try BackupLedger(scope: scope)
+    return lock.withLock {
+      if let existing = cachedLedger, existing.scope == scope {
+        return existing.ledger
+      }
+      cachedLedger = (scope, created)
+      return created
+    }
+  }
+
+  private func recordLastError(scope: String, reason: String, atMs: Int64) {
+    lock.withLock {
+      lastError = (scope, reason, atMs)
+    }
+  }
+
+  private func clearLastError(scope: String) {
+    lock.withLock {
+      if lastError?.scope == scope { lastError = nil }
+    }
   }
 
   func registerBackgroundTasks() {
@@ -207,6 +453,12 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
         work?.cancel()
         work = nil
         pending = 0
+        if !enabled || cachedLedger?.scope != config?.scope {
+          cachedLedger = nil
+        }
+        if !enabled || lastError?.scope != config?.scope {
+          lastError = nil
+        }
         defaults.removeObject(forKey: Self.bindingKey)
         defaults.removeObject(forKey: Self.configDefaultsKey)
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.backgroundTaskIdentifier)
@@ -268,7 +520,10 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
         do {
           try Task.checkCancellation()
           guard let token = try SecretStore.get(key: "profile_token_" + config.profileId), !token.isEmpty,
-                self.binding(raw, token) == UserDefaults.standard.data(forKey: Self.bindingKey) else { return false }
+                self.binding(raw, token) == UserDefaults.standard.data(forKey: Self.bindingKey) else {
+            self.recordLastError(scope: config.scope, reason: FailureReason.auth, atMs: Self.nowMs())
+            return false
+          }
           // A cold BGProcessing launch may precede the first NWPath update.
           if config.wifiOnly && !TransferPolicy.shared.backupWifiAvailable {
             try await Task.sleep(nanoseconds: 1_000_000_000)
@@ -309,7 +564,14 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
 
   func status(_ scope: String) async -> String {
     guard let (config, _) = saved(), config.scope == scope else { return "{}" }
-    var result = (try? BackupLedger(scope: scope).counts()) ?? [:]
+    let memError: (reason: String, atMs: Int64)? = lock.withLock {
+      guard let lastError, lastError.scope == scope else { return nil }
+      return (lastError.reason, lastError.atMs)
+    }
+    var result = (try? openLedger(for: scope).snapshot(
+      inMemoryLastError: memError,
+      maxRecentFailures: Self.maxRecentFailures
+    )) ?? [:]
     lock.withLock {
       result["pending"] = pending
       result["running"] = work != nil
@@ -325,19 +587,33 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     try Task.checkCancellation()
   }
 
+  private struct StagedRead {
+    let digest: String
+    let file: URL
+    let sizeBytes: Int64
+  }
+
   private struct Candidate {
     let id: String
     let collection: PHAssetCollection
     let modified: Int64
     let resource: PHAssetResource
+    let label: String
     let digest: String
+    let stagedFile: URL
+    let sizeBytes: Int64
   }
 
   private func scan(_ config: Config, token: String) async throws -> Bool {
     let permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     guard permission == .authorized || permission == .limited else { return false }
     try await gate(config)
-    let ledger = try BackupLedger(scope: config.scope)
+    // Remove any orphaned staging files from an interrupted prior run.
+    try? FileManager.default.removeItem(at: Self.staging)
+    try FileManager.default.createDirectory(at: Self.staging, withIntermediateDirectories: true)
+    let ledger = try openLedger(for: config.scope)
+    var confirmed = try ledger.loadConfirmed()
+    var seenInPass = Set<String>()
     let options = PHFetchOptions()
     options.sortDescriptors = [NSSortDescriptor(key: "modificationDate", ascending: false)]
     let collections = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: config.albumIds, options: nil)
@@ -345,41 +621,110 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     defer { session.invalidateAndCancel() }
     var failed = false
     var page = [Candidate]()
+    var pendingFailures = [BackupLedger.Record]()
+    var stagedBytes: Int64 = 0
+
+    defer {
+      for entry in page {
+        try? FileManager.default.removeItem(at: entry.stagedFile)
+      }
+      page.removeAll()
+      try? FileManager.default.removeItem(at: Self.staging)
+      if !pendingFailures.isEmpty {
+        try? ledger.recordBatch(pendingFailures)
+        pendingFailures.removeAll()
+      }
+    }
+
     func flush() async throws {
-      guard !page.isEmpty else { return }
+      guard !page.isEmpty || !pendingFailures.isEmpty else { return }
+      var batchWrites = pendingFailures
+      pendingFailures.removeAll(keepingCapacity: true)
+      let currentPage = page
+      page.removeAll(keepingCapacity: true)
+      stagedBytes = 0
+
+      defer {
+        for entry in currentPage {
+          try? FileManager.default.removeItem(at: entry.stagedFile)
+        }
+        if !batchWrites.isEmpty {
+          try? ledger.recordBatch(batchWrites)
+        }
+      }
+
+      guard !currentPage.isEmpty else { return }
       try await gate(config)
-      lock.withLock { if !Task.isCancelled { pending = page.count } }
+      lock.withLock { if !Task.isCancelled { pending = currentPage.count } }
       var existing: Set<String>
       do {
-        existing = try await checkHashes(config, token, page.map(\.digest), session)
+        existing = try await checkHashes(config, token, currentPage.map(\.digest), session)
       } catch {
         try await gate(config)
-        for entry in page { try ledger.record(entry.id, entry.modified, "failed") }
+        let reason = Self.classifyError(error)
+        let atMs = Self.nowMs()
+        recordLastError(scope: config.scope, reason: reason, atMs: atMs)
+        for entry in currentPage {
+          batchWrites.append(BackupLedger.Record(
+            id: entry.id,
+            modified: entry.modified,
+            status: "failed",
+            errorCode: reason,
+            label: entry.label,
+            failedAtMs: atMs
+          ))
+        }
         throw error
       }
-      for entry in page {
+      for entry in currentPage {
+        defer { try? FileManager.default.removeItem(at: entry.stagedFile) }
         try await gate(config)
-        var status = "skipped"
-        if !existing.contains(entry.digest) {
+        if existing.contains(entry.digest) {
+          confirmed[entry.id] = entry.modified
+          batchWrites.append(BackupLedger.Record(
+            id: entry.id,
+            modified: entry.modified,
+            status: "skipped",
+            errorCode: nil,
+            label: nil,
+            failedAtMs: nil
+          ))
+        } else {
           do {
             try await upload(entry, config, token, session)
             existing.insert(entry.digest)
-            status = "backedUp"
+            confirmed[entry.id] = entry.modified
+            batchWrites.append(BackupLedger.Record(
+              id: entry.id,
+              modified: entry.modified,
+              status: "backedUp",
+              errorCode: nil,
+              label: nil,
+              failedAtMs: nil
+            ))
           } catch {
             try await gate(config)
+            let reason = Self.classifyError(error)
+            let atMs = Self.nowMs()
+            recordLastError(scope: config.scope, reason: reason, atMs: atMs)
             failed = true
-            status = "failed"
+            batchWrites.append(BackupLedger.Record(
+              id: entry.id,
+              modified: entry.modified,
+              status: "failed",
+              errorCode: reason,
+              label: entry.label,
+              failedAtMs: atMs
+            ))
           }
         }
         try Task.checkCancellation()
-        try ledger.record(entry.id, entry.modified, status)
         lock.withLock { if !Task.isCancelled { pending -= 1 } }
       }
-      page.removeAll(keepingCapacity: true)
     }
 
     // PHFetchResult is lazy. Walk every selected collection, retaining only
-    // one batch of unconfirmed resources, including older videos.
+    // one bounded batch of single-pass staged candidates up to 256 items or 128 MiB.
     for i in 0..<collections.count {
       let collection = collections.object(at: i)
       let assets = PHAsset.fetchAssets(in: collection, options: options)
@@ -388,22 +733,49 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
         let asset = assets.object(at: j)
         guard asset.mediaType == .image || asset.mediaType == .video else { continue }
         let id = asset.localIdentifier
+        guard seenInPass.insert(id).inserted else { continue }
         let modified = Int64(((asset.modificationDate ?? asset.creationDate)?.timeIntervalSince1970 ?? 0) * 1000)
-        if try ledger.confirmed(id, modified) { continue }
-        if asset.mediaType == .video { try await flush() }
+        if confirmed[id] == modified { continue }
         try await gate(config)
+        let resource = Self.primaryResource(for: asset)
+        let label = Self.sanitizeLabel(resource?.originalFilename ?? id)
         do {
-          guard let resource = Self.primaryResource(for: asset) else { throw CocoaError(.fileReadUnknown) }
-          let digest = try await read(resource, to: nil)
-          page.append(Candidate(id: id, collection: collection, modified: modified, resource: resource, digest: digest))
+          guard let resource else { throw BackupError(reason: FailureReason.readError) }
+          let staged = try await readAndStage(resource)
+          page.append(Candidate(
+            id: id,
+            collection: collection,
+            modified: modified,
+            resource: resource,
+            label: label,
+            digest: staged.digest,
+            stagedFile: staged.file,
+            sizeBytes: staged.sizeBytes
+          ))
+          stagedBytes += staged.sizeBytes
         } catch {
           try await gate(config)
-          try ledger.record(id, modified, "failed")
+          let reason = Self.classifyError(error)
+          let atMs = Self.nowMs()
+          recordLastError(scope: config.scope, reason: reason, atMs: atMs)
+          pendingFailures.append(BackupLedger.Record(
+            id: id,
+            modified: modified,
+            status: "failed",
+            errorCode: reason,
+            label: label,
+            failedAtMs: atMs
+          ))
           failed = true
         }
-        if page.count == 16 || asset.mediaType == .video { try await flush() }
+        if page.count >= Self.maxCheckHashesBatch || stagedBytes >= Self.maxStagingBytes || pendingFailures.count >= Self.maxCheckHashesBatch {
+          try await flush()
+        }
       }
-      try await flush()
+    }
+    try await flush()
+    if !failed {
+      clearLastError(scope: config.scope)
     }
     return !failed
   }
@@ -426,34 +798,74 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     }
   }
 
-  private func read(_ resource: PHAssetResource, to file: FileHandle?) async throws -> String {
+  // Single-pass PhotoKit read: computes BLAKE3 while streaming bytes into a
+  // bounded staging file with completeUntilFirstUserAuthentication protection.
+  private func readAndStage(_ resource: PHAssetResource) async throws -> StagedRead {
+    try FileManager.default.createDirectory(at: Self.staging, withIntermediateDirectories: true)
+    let file = Self.staging.appendingPathComponent(UUID().uuidString)
+    guard FileManager.default.createFile(
+      atPath: file.path,
+      contents: nil,
+      attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+    ) else {
+      throw BackupError(reason: FailureReason.readError)
+    }
+    let handle: FileHandle
+    do {
+      handle = try FileHandle(forWritingTo: file)
+    } catch {
+      try? FileManager.default.removeItem(at: file)
+      throw BackupError(reason: FailureReason.readError)
+    }
+
     let read = PhotoRead()
     let options = PHAssetResourceRequestOptions()
     options.isNetworkAccessAllowed = true
-    return try await withTaskCancellationHandler {
-      try Task.checkCancellation()
-      return try await withCheckedThrowingContinuation { continuation in
-        var total: Int64 = 0
-        var hasher = Blake3Hasher()
-        var failed = false
-        let id = PHAssetResourceManager.default().requestData(for: resource, options: options, dataReceivedHandler: { chunk in
-          guard !failed else { return }
-          total += Int64(chunk.count)
-          do {
-            guard total <= ImportPickers.maxBytes else { throw CocoaError(.fileReadTooLarge) }
-            if let file { try file.write(contentsOf: chunk) } else { hasher.update(chunk) }
-          } catch {
-            failed = true
-            read.cancel()
-          }
-        }, completionHandler: { error in
-          if let error { continuation.resume(throwing: error) }
-          else if failed || total == 0 { continuation.resume(throwing: CocoaError(.fileReadUnknown)) }
-          else { continuation.resume(returning: file == nil ? hasher.finalizeHex() : "") }
-        })
-        read.attach(id)
-      }
-    } onCancel: { read.cancel() }
+    do {
+      return try await withTaskCancellationHandler {
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
+          var total: Int64 = 0
+          var hasher = Blake3Hasher()
+          var failure: (any Error)?
+          let id = PHAssetResourceManager.default().requestData(for: resource, options: options, dataReceivedHandler: { chunk in
+            guard failure == nil else { return }
+            total += Int64(chunk.count)
+            do {
+              guard total <= ImportPickers.maxBytes else {
+                throw BackupError(reason: FailureReason.tooLarge)
+              }
+              hasher.update(chunk)
+              try handle.write(contentsOf: chunk)
+            } catch {
+              failure = error
+              read.cancel()
+            }
+          }, completionHandler: { error in
+            do { try handle.close() } catch {
+              if failure == nil { failure = BackupError(reason: FailureReason.readError) }
+            }
+            if let failure {
+              try? FileManager.default.removeItem(at: file)
+              continuation.resume(throwing: failure)
+            } else if let error {
+              try? FileManager.default.removeItem(at: file)
+              continuation.resume(throwing: error)
+            } else if total == 0 {
+              try? FileManager.default.removeItem(at: file)
+              continuation.resume(throwing: BackupError(reason: FailureReason.readError))
+            } else {
+              continuation.resume(returning: StagedRead(digest: hasher.finalizeHex(), file: file, sizeBytes: total))
+            }
+          })
+          read.attach(id)
+        }
+      } onCancel: { read.cancel() }
+    } catch {
+      try? handle.close()
+      try? FileManager.default.removeItem(at: file)
+      throw error
+    }
   }
 
   private func request(_ url: URL, _ config: Config, _ token: String) -> URLRequest {
@@ -466,10 +878,23 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
   }
 
   private func receipt(_ result: (Data, URLResponse)) throws -> [String: Any] {
-    guard (result.1 as? HTTPURLResponse)?.statusCode == 200,
-          let json = try JSONSerialization.jsonObject(with: result.0) as? [String: Any],
-          json["status"] as? String == "success", let data = json["data"] as? [String: Any]
-    else { throw URLError(.badServerResponse) }
+    guard let http = result.1 as? HTTPURLResponse else {
+      throw BackupError(reason: FailureReason.network)
+    }
+    if http.statusCode == 401 || http.statusCode == 403 {
+      throw BackupError(reason: FailureReason.auth)
+    }
+    if http.statusCode == 409 {
+      throw BackupError(reason: FailureReason.libraryChanged)
+    }
+    if http.statusCode == 413 {
+      throw BackupError(reason: FailureReason.tooLarge)
+    }
+    guard http.statusCode == 200,
+          let json = try? JSONSerialization.jsonObject(with: result.0) as? [String: Any],
+          json["status"] as? String == "success",
+          let data = json["data"] as? [String: Any]
+    else { throw BackupError(reason: FailureReason.serverRejected) }
     return data
   }
 
@@ -479,8 +904,12 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     check.setValue("application/json", forHTTPHeaderField: "Content-Type")
     check.httpBody = try JSONSerialization.data(withJSONObject: ["hashes": hashes, "backupLibraryId": config.backupLibraryId])
     let data = try receipt(await session.data(for: check))
-    guard data["backupLibraryId"] as? String == config.backupLibraryId,
-          let existing = data["existing"] as? [String] else { throw URLError(.badServerResponse) }
+    guard data["backupLibraryId"] as? String == config.backupLibraryId else {
+      throw BackupError(reason: FailureReason.libraryChanged)
+    }
+    guard let existing = data["existing"] as? [String] else {
+      throw BackupError(reason: FailureReason.serverRejected)
+    }
     return Set(existing)
   }
 
@@ -488,7 +917,7 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     let membership = PHFetchOptions()
     membership.predicate = NSPredicate(format: "localIdentifier == %@", entry.id)
     guard PHAsset.fetchAssets(in: entry.collection, options: membership).firstObject != nil else {
-      throw CocoaError(.fileReadNoSuchFile)
+      throw BackupError(reason: FailureReason.readError)
     }
     let resource = entry.resource
     guard var components = URLComponents(string: config.serverUrl + "/api/item/upload/stream") else { throw URLError(.badURL) }
@@ -501,26 +930,22 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     components.queryItems = items
     components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
     guard let url = components.url else { throw URLError(.badURL) }
-    let file = Self.staging.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: Self.staging, withIntermediateDirectories: true)
-    guard FileManager.default.createFile(atPath: file.path, contents: nil,
-      attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]) else { throw CocoaError(.fileWriteUnknown) }
-    defer { try? FileManager.default.removeItem(at: file) }
-    let handle = try FileHandle(forWritingTo: file)
-    do {
-      _ = try await read(resource, to: handle)
-      try handle.close()
-    } catch {
-      try? handle.close()
-      throw error
-    }
     try await gate(config)
     var post = request(url, config, token)
     post.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
     post.setValue(entry.digest, forHTTPHeaderField: "X-Suzaku-Blake3")
-    let data = try receipt(await session.upload(for: post, fromFile: file))
-    guard let id = data["id"] as? String, !id.isEmpty else { throw URLError(.badServerResponse) }
+    post.setValue(String(entry.sizeBytes), forHTTPHeaderField: "Content-Length")
+    let data = try receipt(await session.upload(for: post, fromFile: entry.stagedFile))
+    guard let id = data["id"] as? String, !id.isEmpty else {
+      throw BackupError(reason: FailureReason.serverRejected)
+    }
   }
+}
+
+@MainActor
+private func openAppSettingsScreen() async -> Bool {
+  guard let url = URL(string: UIApplication.openSettingsURLString) else { return false }
+  return await UIApplication.shared.open(url)
 }
 
 extension HybridSuzakuNative {
@@ -542,5 +967,9 @@ extension HybridSuzakuNative {
 
   func cameraBackupStatus(scope: String) throws -> any Promise<String> {
     .async { await CameraBackup.shared.status(scope) }
+  }
+
+  func openAppSettings() throws -> any Promise<Bool> {
+    .async { await openAppSettingsScreen() }
   }
 }

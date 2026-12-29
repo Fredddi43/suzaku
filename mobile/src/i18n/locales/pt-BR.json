@@ -1581,5 +1581,21 @@
   "backup.paused_charging": "Pausado até conectar à energia",
   "backup.scan_now": "Fazer backup agora",
   "backup.scanning": "Verificando…",
-  "backup.pair_required": "Pareie uma biblioteca desktop para ativar o backup automático."
+  "backup.pair_required": "Pareie uma biblioteca desktop para ativar o backup automático.",
+  "backup.open_settings": "Abrir Ajustes",
+  "backup.open_settings_failed": "Não foi possível abrir os ajustes do sistema.",
+  "backup.diagnostics_title": "Problemas de backup",
+  "backup.recent_failures": "Itens com falha recentes",
+  "backup.retry_failed": "Tentar falhas novamente",
+  "backup.inspect_failed": "Mostrar problemas de backup",
+  "backup.run_complete": "Backup da câmera concluído.",
+  "backup.run_failed": "Não foi possível concluir o backup da câmera.",
+  "backup.run_failed_count": "Backup da câmera concluído com {count} item com falha. || Backup da câmera concluído com {count} itens com falha.",
+  "backup.reason_too_large": "Excede o limite de tamanho de 8 GiB",
+  "backup.reason_read_error": "Não foi possível ler a foto ou vídeo do dispositivo",
+  "backup.reason_auth": "Código de acesso do desktop expirado ou não autorizado",
+  "backup.reason_library_changed": "A biblioteca do desktop mudou; reconecte para continuar",
+  "backup.reason_network": "Não foi possível alcançar o desktop na rede",
+  "backup.reason_server_rejected": "O desktop rejeitou o envio",
+  "backup.reason_unknown": "Falha no envio"
 }

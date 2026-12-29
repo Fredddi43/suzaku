@@ -1581,5 +1581,21 @@
   "backup.paused_charging": "充電接続まで一時停止中",
   "backup.scan_now": "今すぐバックアップ",
   "backup.scanning": "スキャン中…",
-  "backup.pair_required": "自動カメラバックアップを有効にするにはデスクトップライブラリをペアリングしてください。"
+  "backup.pair_required": "自動カメラバックアップを有効にするにはデスクトップライブラリをペアリングしてください。",
+  "backup.open_settings": "設定を開く",
+  "backup.open_settings_failed": "システム設定を開けませんでした。",
+  "backup.diagnostics_title": "バックアップの問題",
+  "backup.recent_failures": "最近失敗した項目",
+  "backup.retry_failed": "失敗した項目を再試行",
+  "backup.inspect_failed": "バックアップの問題を表示",
+  "backup.run_complete": "カメラバックアップが完了しました。",
+  "backup.run_failed": "カメラバックアップを完了できませんでした。",
+  "backup.run_failed_count": "カメラバックアップが完了しましたが、{count} 件の項目が失敗しました。",
+  "backup.reason_too_large": "8 GiB のファイルサイズ上限を超えています",
+  "backup.reason_read_error": "デバイスから写真または動画を読み込めませんでした",
+  "backup.reason_auth": "デスクトップのアクセスコードが期限切れまたは無効です",
+  "backup.reason_library_changed": "デスクトップのライブラリが変更されました。再接続して再開してください",
+  "backup.reason_network": "ネットワーク経由でデスクトップに接続できませんでした",
+  "backup.reason_server_rejected": "デスクトップがアップロードを拒否しました",
+  "backup.reason_unknown": "アップロードに失敗しました"
 }

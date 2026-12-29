@@ -1581,5 +1581,21 @@
   "backup.paused_charging": "En pausa hasta conectar a la corriente",
   "backup.scan_now": "Hacer copia ahora",
   "backup.scanning": "Escaneando…",
-  "backup.pair_required": "Vincula una biblioteca de escritorio para activar la copia automática de cámara."
+  "backup.pair_required": "Vincula una biblioteca de escritorio para activar la copia automática de cámara.",
+  "backup.open_settings": "Abrir Ajustes",
+  "backup.open_settings_failed": "No se pudieron abrir los ajustes del sistema.",
+  "backup.diagnostics_title": "Problemas de copia",
+  "backup.recent_failures": "Elementos fallidos recientes",
+  "backup.retry_failed": "Reintentar fallidos",
+  "backup.inspect_failed": "Mostrar problemas de copia",
+  "backup.run_complete": "Copia de cámara completada.",
+  "backup.run_failed": "No se pudo completar la copia de cámara.",
+  "backup.run_failed_count": "La copia de cámara terminó con {count} elemento fallido. || La copia de cámara terminó con {count} elementos fallidos.",
+  "backup.reason_too_large": "Supera el límite de tamaño de 8 GiB",
+  "backup.reason_read_error": "No se pudo leer la foto o el vídeo del dispositivo",
+  "backup.reason_auth": "El código de acceso del escritorio caducó o no está autorizado",
+  "backup.reason_library_changed": "La biblioteca del escritorio cambió; vuelve a conectar para continuar",
+  "backup.reason_network": "No se pudo conectar con el escritorio en la red",
+  "backup.reason_server_rejected": "El escritorio rechazó la subida",
+  "backup.reason_unknown": "Error al subir"
 }

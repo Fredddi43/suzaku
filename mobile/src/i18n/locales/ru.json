@@ -1581,5 +1581,21 @@
   "backup.paused_charging": "Приостановлено до подключения зарядки",
   "backup.scan_now": "Сохранить сейчас",
   "backup.scanning": "Сканирование…",
-  "backup.pair_required": "Подключите настольную библиотеку для автоматического копирования камеры."
+  "backup.pair_required": "Подключите настольную библиотеку для автоматического копирования камеры.",
+  "backup.open_settings": "Открыть настройки",
+  "backup.open_settings_failed": "Не удалось открыть системные настройки.",
+  "backup.diagnostics_title": "Проблемы копирования",
+  "backup.recent_failures": "Недавние ошибки",
+  "backup.retry_failed": "Повторить с ошибками",
+  "backup.inspect_failed": "Показать проблемы копирования",
+  "backup.run_complete": "Резервное копирование камеры завершено.",
+  "backup.run_failed": "Не удалось завершить резервное копирование камеры.",
+  "backup.run_failed_count": "Копирование завершено с {count} ошибкой. || Копирование завершено с {count} ошибками. || Копирование завершено с {count} ошибками.",
+  "backup.reason_too_large": "Превышен лимит размера файла 8 ГиБ",
+  "backup.reason_read_error": "Не удалось прочитать фото или видео с устройства",
+  "backup.reason_auth": "Код доступа к компьютеру истёк или недействителен",
+  "backup.reason_library_changed": "Библиотека на компьютере изменилась; переподключитесь для продолжения",
+  "backup.reason_network": "Не удалось связаться с компьютером по сети",
+  "backup.reason_server_rejected": "Компьютер отклонил загрузку",
+  "backup.reason_unknown": "Ошибка загрузки"
 }

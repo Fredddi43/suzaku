@@ -265,4 +265,6 @@ export declare class SuzakuNative extends HybridObject {
   /** Run the same scoped scanner used by the OS scheduler. */
   runCameraBackup(scope: string): Promise<boolean>
   cameraBackupStatus(scope: string): Promise<string>
+  /** Opens the OS application settings screen (for example, to adjust Photos permissions). */
+  openAppSettings(): Promise<boolean>
 }

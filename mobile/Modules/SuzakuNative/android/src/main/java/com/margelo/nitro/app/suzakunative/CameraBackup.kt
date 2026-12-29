@@ -52,22 +52,89 @@ internal object CameraBackup {
   private const val KEY_BINDING = "binding"
   internal const val TRIGGER_WORK_NAME = "suzaku-camera-backup-trigger"
   internal const val PERIODIC_WORK_NAME = "suzaku-camera-backup-periodic"
-  private const val PAGE_SIZE = 32
+  internal const val PAGE_SIZE = 256
+  private const val MAX_RECENT_FAILURES = 20
+
+  internal object FailureReason {
+    const val TOO_LARGE = "too_large"
+    const val READ_ERROR = "read_error"
+    const val AUTH = "auth"
+    const val LIBRARY_CHANGED = "library_changed"
+    const val NETWORK = "network"
+    const val SERVER_REJECTED = "server_rejected"
+    const val UNKNOWN = "unknown"
+  }
+
+  internal class BackupException(
+    val reason: String,
+    message: String,
+    cause: Throwable? = null,
+  ) : IOException(message, cause)
+
+  internal data class LedgerRecord(
+    val asset: Asset,
+    val status: String,
+    val errorCode: String? = null,
+    val failedAtMs: Long? = null,
+  )
+
+  private data class PassError(val scope: String, val reason: String, val atMs: Long)
 
   private val pass = Mutex()
   private var permissionContinuation: CancellableContinuation<Map<String, Boolean>>? = null
   @Volatile private var generation = 0L
   @Volatile private var running: String? = null
   @Volatile private var pending = 0
+  @Volatile private var lastError: PassError? = null
   private var connection: HttpURLConnection? = null
   private val prefs get() = SuzakuNativeModule.context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
   // One row per asset, outside Android Auto Backup. No paths, bearer or original bytes.
   private val ledger by lazy {
-    val file = java.io.File(SuzakuNativeModule.context.noBackupFilesDir, "camera-backup.sqlite")
-    SQLiteDatabase.openOrCreateDatabase(file, null).apply {
-      execSQL("CREATE TABLE IF NOT EXISTS assets(scope TEXT, id TEXT, modified INTEGER, size INTEGER, status TEXT, PRIMARY KEY(scope,id))")
+    openLedger(java.io.File(SuzakuNativeModule.context.noBackupFilesDir, "camera-backup.sqlite"))
+  }
+
+  internal fun openLedger(file: java.io.File): SQLiteDatabase {
+    file.parentFile?.mkdirs()
+    return SQLiteDatabase.openOrCreateDatabase(file, null).apply {
+      rawQuery("PRAGMA journal_mode=WAL", null).use { it.moveToFirst() }
+      execSQL("PRAGMA synchronous=NORMAL")
+      execSQL(
+        "CREATE TABLE IF NOT EXISTS assets(" +
+          "scope TEXT, id TEXT, modified INTEGER, size INTEGER, status TEXT, " +
+          "error_code TEXT, label TEXT, failed_at INTEGER, PRIMARY KEY(scope,id))"
+      )
+      val columns = HashSet<String>()
+      rawQuery("PRAGMA table_info(assets)", null).use { cursor ->
+        val nameCol = cursor.getColumnIndex("name")
+        while (cursor.moveToNext()) {
+          if (nameCol >= 0) columns.add(cursor.getString(nameCol))
+        }
+      }
+      if ("error_code" !in columns) execSQL("ALTER TABLE assets ADD COLUMN error_code TEXT")
+      if ("label" !in columns) execSQL("ALTER TABLE assets ADD COLUMN label TEXT")
+      if ("failed_at" !in columns) execSQL("ALTER TABLE assets ADD COLUMN failed_at INTEGER")
+      execSQL("CREATE INDEX IF NOT EXISTS idx_assets_scope_status ON assets(scope, status)")
+      execSQL("CREATE INDEX IF NOT EXISTS idx_assets_scope_failed ON assets(scope, status, failed_at DESC) WHERE status='failed'")
     }
+  }
+
+  internal fun sanitizeLabel(filename: String): String {
+    val base = filename.substringAfterLast('/').substringAfterLast('\\').trim()
+    val clean = base.ifEmpty { "media" }
+    return if (clean.length <= 120) clean else clean.take(120)
+  }
+
+  private fun classifyError(error: Throwable): String = when (error) {
+    is BackupException -> error.reason
+    is SecurityException -> FailureReason.READ_ERROR
+    is java.net.SocketTimeoutException,
+    is java.net.UnknownHostException,
+    is java.net.ConnectException,
+    is java.net.SocketException,
+    is javax.net.ssl.SSLException,
+    is IOException -> FailureReason.NETWORK
+    else -> FailureReason.UNKNOWN
   }
 
   data class Album(val id: String, val title: String, var count: Int)
@@ -213,8 +280,7 @@ internal object CameraBackup {
   // Walk both cursors to exhaustion. Only unconfirmed entries occupy a batch.
   internal fun scanPages(albumIds: Set<String>, context: Context, verified: (Asset) -> Boolean, consume: (List<Asset>) -> Unit) {
     if (albumIds.isEmpty()) return
-    val page = ArrayList<Asset>()
-    var batchBytes = 0L
+    val page = ArrayList<Asset>(PAGE_SIZE)
     fun scan(uri: Uri, prefix: String, isVideo: Boolean) {
       val projection = arrayOf(
         MediaStore.MediaColumns._ID,
@@ -255,11 +321,9 @@ internal object CameraBackup {
           val asset = Asset("$prefix:$mediaId", bucketId, filename, mimeType, size, modifiedMs, isVideo)
           if (verified(asset)) continue
           page.add(asset)
-          batchBytes += asset.sizeBytes
-          if (page.size == PAGE_SIZE || batchBytes >= 64L * 1024 * 1024) {
+          if (page.size >= PAGE_SIZE) {
             consume(page)
             page.clear()
-            batchBytes = 0L
           }
         }
       }
@@ -327,6 +391,7 @@ internal object CameraBackup {
     generation++
     connection?.disconnect()
     connection = null
+    if (!enabled || lastError?.scope != config?.scope) lastError = null
     // Invalidate durably before returning to a caller switching accounts.
     val persisted = prefs.edit().putString(KEY_CONFIG, if (enabled) configJson else null).putString(KEY_BINDING, digest).commit()
     val manager = WorkManager.getInstance(SuzakuNativeModule.context)
@@ -389,31 +454,128 @@ internal object CameraBackup {
   }
 
   private fun pause(config: Config): String? = when {
-    TransferPolicy.waiting(config.wifiOnly) -> "wifi"
+    TransferPolicy.waitingForBackupWifi(config.wifiOnly) -> "wifi"
     config.chargingOnly && !(SuzakuNativeModule.context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager).isCharging -> "charging"
     else -> null
+  }
+
+  internal fun statusFromLedger(
+    db: SQLiteDatabase,
+    scope: String,
+    isRunning: Boolean,
+    pendingCount: Int,
+    pausedReason: String?,
+    inMemoryLastError: Pair<String, Long>? = null,
+  ): JSONObject {
+    val result = JSONObject()
+      .put("running", isRunning)
+      .put("pending", if (isRunning) pendingCount else 0)
+      .put("pausedReason", pausedReason)
+    db.rawQuery("SELECT status, count(*) FROM assets WHERE scope=? GROUP BY status", arrayOf(scope)).use {
+      while (it.moveToNext()) result.put(it.getString(0), it.getInt(1))
+    }
+    val reasons = JSONObject()
+    db.rawQuery(
+      "SELECT COALESCE(error_code, ?), count(*) FROM assets WHERE scope=? AND status='failed' GROUP BY COALESCE(error_code, ?)",
+      arrayOf(FailureReason.UNKNOWN, scope, FailureReason.UNKNOWN),
+    ).use {
+      while (it.moveToNext()) reasons.put(it.getString(0), it.getInt(1))
+    }
+    val recent = JSONArray()
+    var persistedLastReason: String? = null
+    var persistedLastAt = 0L
+    db.rawQuery(
+      "SELECT id, COALESCE(label, id), COALESCE(error_code, ?), COALESCE(failed_at, 0) " +
+        "FROM assets WHERE scope=? AND status='failed' ORDER BY failed_at DESC, id ASC LIMIT ?",
+      arrayOf(FailureReason.UNKNOWN, scope, MAX_RECENT_FAILURES.toString()),
+    ).use {
+      while (it.moveToNext()) {
+        val id = it.getString(0)
+        val label = it.getString(1)
+        val reason = it.getString(2)
+        val failedAt = it.getLong(3)
+        if (persistedLastReason == null) {
+          persistedLastReason = reason
+          persistedLastAt = failedAt
+        }
+        recent.put(
+          JSONObject()
+            .put("id", id)
+            .put("label", label)
+            .put("reason", reason)
+            .put("failedAt", failedAt),
+        )
+      }
+    }
+    if (reasons.length() > 0) result.put("failureReasons", reasons)
+    if (recent.length() > 0) result.put("recentFailures", recent)
+    val effectiveError = inMemoryLastError ?: persistedLastReason?.let { it to persistedLastAt }
+    if (effectiveError != null) {
+      result.put("lastError", JSONObject().put("reason", effectiveError.first).put("at", effectiveError.second))
+    }
+    return result
   }
 
   fun status(scope: String): String {
     val config = parseConfig(prefs.getString(KEY_CONFIG, null).orEmpty())
     if (config?.scope != scope) return "{}"
-    val result = JSONObject().put("running", running == scope)
-      .put("pending", if (running == scope) pending else 0).put("pausedReason", pause(config))
-    ledger.rawQuery("SELECT status, count(*) FROM assets WHERE scope=? GROUP BY status", arrayOf(scope)).use {
-      while (it.moveToNext()) result.put(it.getString(0), it.getInt(1))
-    }
-    return result.toString()
+    val memError = lastError?.takeIf { it.scope == scope }?.let { it.reason to it.atMs }
+    return statusFromLedger(
+      db = ledger,
+      scope = scope,
+      isRunning = running == scope,
+      pendingCount = pending,
+      pausedReason = pause(config),
+      inMemoryLastError = memError,
+    ).toString()
   }
 
-  private fun confirmed(scope: String, asset: Asset): Boolean =
-    ledger.rawQuery("SELECT modified,size,status FROM assets WHERE scope=? AND id=?", arrayOf(scope, asset.id)).use {
-      it.moveToFirst() && it.getLong(0) == asset.modifiedAtMs && it.getLong(1) == asset.sizeBytes &&
-        it.getString(2) in setOf("backedUp", "skipped")
+  internal fun loadConfirmed(db: SQLiteDatabase, scope: String): HashMap<String, Pair<Long, Long>> {
+    val map = HashMap<String, Pair<Long, Long>>()
+    db.rawQuery(
+      "SELECT id, modified, size FROM assets WHERE scope=? AND status IN ('backedUp','skipped')",
+      arrayOf(scope),
+    ).use { cursor ->
+      while (cursor.moveToNext()) {
+        map[cursor.getString(0)] = cursor.getLong(1) to cursor.getLong(2)
+      }
     }
+    return map
+  }
 
-  private fun record(scope: String, asset: Asset, status: String) {
-    ledger.execSQL("INSERT OR REPLACE INTO assets VALUES(?,?,?,?,?)",
-      arrayOf<Any>(scope, asset.id, asset.modifiedAtMs, asset.sizeBytes, status))
+  internal fun recordBatch(db: SQLiteDatabase, scope: String, records: List<LedgerRecord>) {
+    if (records.isEmpty()) return
+    db.beginTransactionNonExclusive()
+    try {
+      val stmt = db.compileStatement(
+        "INSERT OR REPLACE INTO assets(scope, id, modified, size, status, error_code, label, failed_at) VALUES(?,?,?,?,?,?,?,?)",
+      )
+      try {
+        for (entry in records) {
+          stmt.clearBindings()
+          stmt.bindString(1, scope)
+          stmt.bindString(2, entry.asset.id)
+          stmt.bindLong(3, entry.asset.modifiedAtMs)
+          stmt.bindLong(4, entry.asset.sizeBytes)
+          stmt.bindString(5, entry.status)
+          if (entry.status == "failed") {
+            stmt.bindString(6, entry.errorCode ?: FailureReason.UNKNOWN)
+            stmt.bindString(7, sanitizeLabel(entry.asset.filename))
+            stmt.bindLong(8, entry.failedAtMs ?: System.currentTimeMillis())
+          } else {
+            stmt.bindNull(6)
+            stmt.bindNull(7)
+            stmt.bindNull(8)
+          }
+          stmt.executeInsert()
+        }
+      } finally {
+        stmt.close()
+      }
+      db.setTransactionSuccessful()
+    } finally {
+      db.endTransaction()
+    }
   }
 
   // Never follow a redirect with the user's bearer, hashes or photo bytes.
@@ -438,10 +600,15 @@ internal object CameraBackup {
       check()
       request.outputStream.use(write)
       check()
-      if (request.responseCode != 200) throw IOException("Backup rejected")
-      val reply = JSONObject(request.inputStream.bufferedReader().use { it.readText() })
-      if (reply.optString("status") != "success") throw IOException("Backup failed")
-      return reply.getJSONObject("data")
+      val code = request.responseCode
+      if (code == 401 || code == 403) throw BackupException(FailureReason.AUTH, "Backup unauthorized ($code)")
+      if (code == 409) throw BackupException(FailureReason.LIBRARY_CHANGED, "Backup library changed")
+      if (code == 413) throw BackupException(FailureReason.TOO_LARGE, "Backup item too large")
+      if (code != 200) throw BackupException(FailureReason.SERVER_REJECTED, "Backup rejected ($code)")
+      val reply = runCatching { JSONObject(request.inputStream.bufferedReader().use { it.readText() }) }
+        .getOrElse { throw BackupException(FailureReason.SERVER_REJECTED, "Invalid backup reply", it) }
+      if (reply.optString("status") != "success") throw BackupException(FailureReason.SERVER_REJECTED, "Backup failed")
+      return reply.optJSONObject("data") ?: throw BackupException(FailureReason.SERVER_REJECTED, "Missing backup data")
     } finally {
       synchronized(this) { if (connection === request) connection = null }
       request.disconnect()
@@ -451,19 +618,29 @@ internal object CameraBackup {
   internal fun checkHashesRemote(config: Config, token: String, hashes: List<String>, check: () -> Unit): Set<String> {
     val payload = JSONObject().put("hashes", JSONArray(hashes)).put("backupLibraryId", config.backupLibraryId).toString().toByteArray()
     val data = post(config, token, "${config.serverUrl}/api/item/check-hashes", null, payload.size.toLong(), check) { it.write(payload) }
-    if (data.getString("backupLibraryId") != config.backupLibraryId) throw IOException("Library changed")
-    val existing = data.getJSONArray("existing")
+    if (data.optString("backupLibraryId") != config.backupLibraryId) {
+      throw BackupException(FailureReason.LIBRARY_CHANGED, "Library changed")
+    }
+    val existing = data.optJSONArray("existing")
+      ?: throw BackupException(FailureReason.SERVER_REJECTED, "Invalid check-hashes reply")
     return (0 until existing.length()).map { existing.getString(it) }.toSet()
   }
 
   private fun upload(config: Config, token: String, asset: Asset, digest: String, check: () -> Unit) {
     val resolver = SuzakuNativeModule.context.contentResolver
-    val uri = requireNotNull(assetUri(asset.id))
+    val uri = assetUri(asset.id) ?: throw BackupException(FailureReason.READ_ERROR, "Invalid asset URI")
     resolver.query(uri, arrayOf(MediaStore.MediaColumns.BUCKET_ID), null, null, null).use {
-      if (it == null || !it.moveToFirst() || it.getString(0) != asset.albumId) throw IOException("Album changed")
+      if (it == null || !it.moveToFirst() || it.getString(0) != asset.albumId) {
+        throw BackupException(FailureReason.READ_ERROR, "Album changed")
+      }
     }
     val data = post(config, token, buildStreamUrl(config, asset.filename, asset.mimeType), digest, asset.sizeBytes, check) { out ->
-      requireNotNull(resolver.openInputStream(uri)).use { input ->
+      val stream = try {
+        resolver.openInputStream(uri)
+      } catch (error: Exception) {
+        throw BackupException(FailureReason.READ_ERROR, "Asset unreadable", error)
+      } ?: throw BackupException(FailureReason.READ_ERROR, "Asset unavailable")
+      stream.use { input ->
         val buffer = ByteArray(256 * 1024)
         while (true) {
           val n = input.read(buffer)
@@ -473,7 +650,9 @@ internal object CameraBackup {
         }
       }
     }
-    if ((data.opt("id") as? String).isNullOrBlank()) throw IOException("Missing upload receipt")
+    if ((data.opt("id") as? String).isNullOrBlank()) {
+      throw BackupException(FailureReason.SERVER_REJECTED, "Missing upload receipt")
+    }
   }
 
   fun runPass(scope: String? = null, readToken: (String) -> String? = SecretStore::get, workerStopped: () -> Boolean = { false }): Boolean {
@@ -486,8 +665,11 @@ internal object CameraBackup {
       val config = parseConfig(raw) ?: return false
       if (!config.enabled || (scope != null && config.scope != scope)) return false
       if (currentPermissionStatus(context) !in setOf("authorized", "limited")) return true
-      val token = readToken("profile_token_${config.profileId}") ?: return false
-      if (token.isBlank() || expected != binding(raw, token)) return false
+      val token = readToken("profile_token_${config.profileId}")
+      if (token.isNullOrBlank() || expected != binding(raw, token)) {
+        lastError = PassError(config.scope, FailureReason.AUTH, System.currentTimeMillis())
+        return false
+      }
       fun current() {
         if (generation != epoch || workerStopped()) throw IOException("Cancelled")
       }
@@ -498,46 +680,80 @@ internal object CameraBackup {
       gate()
       running = config.scope
       var failed = false
-      scanPages(config.albumIds, context, { current(); confirmed(config.scope, it) }) { page ->
+      val confirmed = loadConfirmed(ledger, config.scope)
+      val seenInPass = HashSet<String>()
+      scanPages(config.albumIds, context, { asset ->
+        current()
+        !seenInPass.add(asset.id) || confirmed[asset.id] == (asset.modifiedAtMs to asset.sizeBytes)
+      }) { page ->
         pending = page.size
-        val hashed = page.mapNotNull { asset ->
-          gate()
-          val digest = if (asset.sizeBytes > ImportPayload.MAX_BYTES) null else runCatching {
-            context.contentResolver.openInputStream(requireNotNull(assetUri(asset.id)))?.use {
-              ImportPayload.hashStream(it, ::current)
-            }
-          }.getOrNull()
-          if (digest == null) {
+        val batchWrites = ArrayList<LedgerRecord>(page.size)
+        try {
+          val hashed = page.mapNotNull { asset ->
             gate()
-            record(config.scope, asset, "failed")
-            failed = true
-            pending--
-            null
-          } else asset to digest
-        }
-        if (hashed.isEmpty()) return@scanPages
-        val existing = try {
-          checkHashesRemote(config, token, hashed.map { it.second }, ::gate).toMutableSet()
-        } catch (error: Exception) {
-          gate()
-          hashed.forEach { record(config.scope, it.first, "failed") }
-          throw error
-        }
-        for ((asset, digest) in hashed) {
-          gate()
-          val result = if (digest in existing) "skipped" else try {
-            upload(config, token, asset, digest, ::gate)
-            existing.add(digest)
-            "backedUp"
-          } catch (_: Exception) {
-            failed = true
-            "failed"
+            if (asset.sizeBytes > ImportPayload.MAX_BYTES) {
+              val now = System.currentTimeMillis()
+              batchWrites.add(LedgerRecord(asset, "failed", FailureReason.TOO_LARGE, now))
+              lastError = PassError(config.scope, FailureReason.TOO_LARGE, now)
+              failed = true
+              pending--
+              return@mapNotNull null
+            }
+            val digest = try {
+              val uri = assetUri(asset.id) ?: throw BackupException(FailureReason.READ_ERROR, "Invalid asset URI")
+              context.contentResolver.openInputStream(uri)?.use {
+                ImportPayload.hashStream(it, ::current)
+              } ?: throw BackupException(FailureReason.READ_ERROR, "Asset unavailable")
+            } catch (error: Exception) {
+              gate()
+              val reason = if (error is BackupException) error.reason else FailureReason.READ_ERROR
+              val now = System.currentTimeMillis()
+              batchWrites.add(LedgerRecord(asset, "failed", reason, now))
+              lastError = PassError(config.scope, reason, now)
+              failed = true
+              pending--
+              return@mapNotNull null
+            }
+            asset to digest
           }
-          gate()
-          record(config.scope, asset, result)
-          pending--
+          if (hashed.isEmpty()) return@scanPages
+          val existing = try {
+            checkHashesRemote(config, token, hashed.map { it.second }, ::gate).toMutableSet()
+          } catch (error: Exception) {
+            gate()
+            val reason = classifyError(error)
+            val now = System.currentTimeMillis()
+            lastError = PassError(config.scope, reason, now)
+            hashed.forEach { batchWrites.add(LedgerRecord(it.first, "failed", reason, now)) }
+            throw error
+          }
+          for ((asset, digest) in hashed) {
+            gate()
+            if (digest in existing) {
+              batchWrites.add(LedgerRecord(asset, "skipped"))
+              confirmed[asset.id] = asset.modifiedAtMs to asset.sizeBytes
+            } else {
+              try {
+                upload(config, token, asset, digest, ::gate)
+                existing.add(digest)
+                batchWrites.add(LedgerRecord(asset, "backedUp"))
+                confirmed[asset.id] = asset.modifiedAtMs to asset.sizeBytes
+              } catch (error: Exception) {
+                gate()
+                val reason = classifyError(error)
+                val now = System.currentTimeMillis()
+                lastError = PassError(config.scope, reason, now)
+                failed = true
+                batchWrites.add(LedgerRecord(asset, "failed", reason, now))
+              }
+            }
+            pending--
+          }
+        } finally {
+          recordBatch(ledger, config.scope, batchWrites)
         }
       }
+      if (!failed && lastError?.scope == config.scope) lastError = null
       return !failed
     } catch (_: Exception) {
       return false

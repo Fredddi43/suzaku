@@ -11,26 +11,31 @@ import { pluginSearchTerms } from "../../plugins/index.ts";
 // auto-expands pairing when requested, and drops decorative filler graphics.
 
 import { useCallback, useLayoutEffect, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { GestureRecognizerState,PanGestureRecognizer,type ViewRef,ScrollView, ScrollViewContent, View, useKeyboardInset, useSafeAreaInsets } from "nitro-ui-renderer";
+import { Application, GestureRecognizerState,PanGestureRecognizer,type ViewRef,ScrollView, ScrollViewContent, View, useKeyboardInset, useSafeAreaInsets } from "nitro-ui-renderer";
 import { storage } from "../storage.ts";
 import {
   cameraBackupAlbums,
   cameraBackupPermission,
+  openAppSettings,
   runCameraBackup,
   transferThumbnail, validTransfer, choose, waitingForWifi, scanDesktops, configurePaste, transferProgress, wifiOnly, sharedFiles, readSharedFile, reviewInbox, dismissKeyboard, diagnostics, getCacheSizeBytes, scanQrCode, triggerHaptic,
   type CameraBackupAlbum,
   type CameraBackupPermissionStatus,
 } from "../nativeBridge.ts";
 import {
+  disableCameraBackupOffline,
   emptySummary,
-  forgetCameraBackup,
   savedCameraBackupEnabled,
   readCameraBackupStatus,
   loadCameraBackupConfig,
   normalizeBackupTags,
-  syncCameraBackup,
   saveCameraBackupConfig,
+  startCameraBackupStatusMonitor,
   type CameraBackupConfig,
+  type CameraBackupFailedItem,
+  type CameraBackupFailureReason,
+  type CameraBackupLastError,
+  type CameraBackupStatus,
   type CameraBackupSummary,
 } from "../cameraBackup.ts";
 import type { QueueEntry } from "../offline.ts";
@@ -287,7 +292,7 @@ const settingTitles:Record<keyof typeof settingTerms,readonly TranslationKey[]> 
   display:["settings.grid_display","settings.layout","settings.phone_columns","settings.wide_columns","settings.thumbnail_shape","settings.filenames","settings.extensions","settings.dimensions_and_size","settings.ratings_and_badges","settings.subfolder_strip","settings.include_subfolders"],
   viewer:["settings.viewer_and_video","viewer.filmstrip","settings.swipe_rtl","settings.autoplay_videos","settings.start_muted","settings.loop_videos","viewer.playback_speed","viewer.gestures_help"],
   offline:["sync.offline_cache_transfers","sync.pinned_folders","sync.uploads_and_edits","sync.wifi_only","sync.offline_storage_limit","sync.clear_disk_cache"],
-  backup:["backup.section_title","backup.enable","backup.albums","sync.wifi_only","backup.charging_only","backup.destination_folder","backup.tags","backup.scan_now"],
+  backup:["backup.section_title","backup.enable","backup.albums","sync.wifi_only","backup.charging_only","backup.destination_folder","backup.tags","backup.scan_now","backup.diagnostics_title","backup.open_settings"],
   plugins:["settings.plugins"],
 };
 function Preferences({match}:{match:(key:keyof typeof settingTerms)=>boolean}) {
@@ -650,7 +655,7 @@ export function ServerBody({ toast, show, queuePage, openQueue, initialPair }: {
                 <View layout={{paddingHorizontal:16,minHeight:52,flexDirection:"row",alignItems:"center"}}>
                   <View layout={{position:"absolute",height:1,left:16,bottom:0,right:0}} style={{background:css(palette.hair)}}/>
                   <View layout={{flex:1}}><Label role="body" color={palette.text}>{t("sync.wifi_only")}</Label></View>
-                  <Toggle label={t("sync.wifi_only")} value={wifi} onChange={value=>{setWifi(value);wifiOnly(value);storage.set("cache/wifi",value?"yes":"no");syncCameraBackup();}}/>
+                  <Toggle label={t("sync.wifi_only")} value={wifi} onChange={value=>{setWifi(value);wifiOnly(value);storage.set("cache/wifi",value?"yes":"no");}}/>
                 </View>
                 <Menu title={t("sync.offline_storage_limit")} choices={names} selected={names[sizes.indexOf(Math.round(budget*1024**3/1e9))]}
                   onPick={label=>{
@@ -673,13 +678,6 @@ export function ServerBody({ toast, show, queuePage, openQueue, initialPair }: {
             {match("backup") ? (
               <CameraBackupSection
                 key={store.backupDestination?.scope ?? store.serverUrl}
-                wifi={wifi}
-                onWifiChange={(value) => {
-                  setWifi(value);
-                  wifiOnly(value);
-                  storage.set("cache/wifi", value ? "yes" : "no");
-                  syncCameraBackup();
-                }}
                 show={show}
               />
             ) : null}
@@ -696,14 +694,22 @@ export function ServerBody({ toast, show, queuePage, openQueue, initialPair }: {
   );
 }
 
+function failureReasonKey(reason: CameraBackupFailureReason): TranslationKey {
+  switch (reason) {
+    case "too_large": return "backup.reason_too_large";
+    case "read_error": return "backup.reason_read_error";
+    case "auth": return "backup.reason_auth";
+    case "library_changed": return "backup.reason_library_changed";
+    case "network": return "backup.reason_network";
+    case "server_rejected": return "backup.reason_server_rejected";
+    default: return "backup.reason_unknown";
+  }
+}
+
 /** Camera-roll automatic background backup configuration and live counts. */
 function CameraBackupSection({
-  wifi,
-  onWifiChange,
   show,
 }: {
-  readonly wifi: boolean;
-  readonly onWifiChange: (value: boolean) => void;
   readonly show: (text: string) => void;
 }) {
   const t = useT();
@@ -721,6 +727,23 @@ function CameraBackupSection({
   const [scanning, setScanning] = useState(false);
   const [summary, setSummary] = useState<CameraBackupSummary>(emptySummary);
   const [pausedReason, setPausedReason] = useState<"wifi" | "charging" | null>(null);
+  const [failureReasons, setFailureReasons] = useState<Readonly<Partial<Record<CameraBackupFailureReason, number>>>>({});
+  const [recentFailures, setRecentFailures] = useState<readonly CameraBackupFailedItem[]>([]);
+  const [lastError, setLastError] = useState<CameraBackupLastError | null>(null);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const monitorRef = useRef<ReturnType<typeof startCameraBackupStatusMonitor> | null>(null);
+
+  const applyStatus = useCallback((status: CameraBackupStatus) => {
+    setSummary(status.summary);
+    setPausedReason(status.pausedReason);
+    setScanning(status.running);
+    setFailureReasons(status.failureReasons);
+    setRecentFailures(status.recentFailures);
+    setLastError(status.lastError);
+    if (status.summary.failed === 0 && status.recentFailures.length === 0 && status.lastError === null) {
+      setDiagnosticsOpen(false);
+    }
+  }, []);
 
   const refreshPermissionAndAlbums = useCallback(async (request: boolean) => {
     const status = await cameraBackupPermission(request);
@@ -745,34 +768,78 @@ function CameraBackupSection({
   };
 
   useEffect(() => {
-    if (!destination || !config.enabled) return;
-    let cancelled = false;
-    const update = async () => {
-      const status = await readCameraBackupStatus(destination.scope);
-      if (cancelled) return;
-      setSummary(status.summary);
-      setPausedReason(status.pausedReason);
-      setScanning(status.running);
+    if (!destination || !config.enabled) {
+      monitorRef.current?.stop();
+      monitorRef.current = null;
+      return;
+    }
+    const monitor = startCameraBackupStatusMonitor(destination.scope, applyStatus);
+    monitorRef.current = monitor;
+    return () => {
+      monitor.stop();
+      if (monitorRef.current === monitor) monitorRef.current = null;
     };
-    void update();
-    const timer = setInterval(() => void update(), 3000);
-    return () => { cancelled = true; clearInterval(timer); };
-  }, [destination, config, wifi]);
+  }, [destination, config, applyStatus]);
 
-  const runPass = async () => {
+  useEffect(() => {
+    if (!paired || (!config.enabled && permission !== "limited" && permission !== "denied")) return;
+    let subscription: { remove(): void } | null = null;
+    try {
+      subscription = Application.addOnStateChangedListener((state) => {
+        if (state !== "active") return;
+        void refreshPermissionAndAlbums(false);
+        if (destination && config.enabled) void monitorRef.current?.refresh();
+      });
+    } catch {
+      // Application lifecycle events are only available in the native runtime.
+    }
+    return () => {
+      subscription?.remove();
+    };
+  }, [paired, config.enabled, permission, destination, refreshPermissionAndAlbums]);
+
+  const onOpenSettings = async () => {
+    void triggerHaptic("selection");
+    const opened = await openAppSettings();
+    if (!opened) show(t("backup.open_settings_failed"));
+  };
+
+  const runPass = async (manual = false) => {
     if (!destination || !store.isCurrentSession()) return;
     setScanning(true);
-    await runCameraBackup(destination.scope);
-    const status = await readCameraBackupStatus(destination.scope);
-    setSummary(status.summary);
-    setPausedReason(status.pausedReason);
-    setScanning(status.running);
+    monitorRef.current?.markActive();
+    try {
+      const ok = await runCameraBackup(destination.scope);
+      const status = (await monitorRef.current?.refresh()) ?? await readCameraBackupStatus(destination.scope);
+      applyStatus(status);
+      if (!manual) return;
+      if (status.pausedReason === "wifi") {
+        show(t("backup.paused_wifi"));
+      } else if (status.pausedReason === "charging") {
+        show(t("backup.paused_charging"));
+      } else if (ok && status.summary.failed === 0) {
+        show(t("backup.run_complete"));
+      } else if (status.summary.failed > 0) {
+        setDiagnosticsOpen(true);
+        show(t("backup.run_failed_count", { count: formatCount(status.summary.failed) }));
+      } else if (status.lastError) {
+        setDiagnosticsOpen(true);
+        show(t(failureReasonKey(status.lastError.reason)));
+      } else {
+        show(t("backup.run_failed"));
+      }
+    } catch {
+      const status = await readCameraBackupStatus(destination.scope).catch(() => null);
+      if (status) applyStatus(status);
+      else setScanning(false);
+      if (manual) show(t("backup.run_failed"));
+    }
   };
 
   const onToggleEnabled = async (nextEnabled: boolean) => {
     void triggerHaptic("selection");
     if (!paired && !nextEnabled && offlineEnabled && store.isCurrentSession()) {
-      forgetCameraBackup(store.serverUrl);
+      disableCameraBackupOffline(store.serverUrl);
       setOfflineEnabled(false);
       return;
     }
@@ -795,7 +862,7 @@ function CameraBackupSection({
     if (config.albumIds.length === 0) {
       setAlbumsOpen(true);
     } else {
-      void runPass();
+      void runPass(false);
     }
   };
 
@@ -805,7 +872,7 @@ function CameraBackupSection({
     const nextIds = exists
       ? config.albumIds.filter((id) => id !== albumId)
       : [...config.albumIds, albumId];
-    if (persist({ ...config, albumIds: nextIds }) && nextIds.length > 0) void runPass();
+    if (persist({ ...config, albumIds: nextIds }) && nextIds.length > 0) void runPass(false);
   };
 
   const folderOptions = useMemo(() => {
@@ -825,6 +892,14 @@ function CameraBackupSection({
         ? selectedAlbumNames.join(", ")
         : formatCount(config.albumIds.length);
 
+  const groupedReasons = useMemo(() => {
+    return (Object.entries(failureReasons) as Array<[CameraBackupFailureReason, number]>)
+      .filter(([, count]) => count > 0)
+      .sort((a, b) => b[1] - a[1]);
+  }, [failureReasons]);
+  const hasFailures = summary.failed > 0 || recentFailures.length > 0 || lastError !== null;
+  const showDeniedWhileDisabled = paired && !config.enabled && permission === "denied";
+
   return (
     <>
       <SectionTitle title={t("backup.section_title")} />
@@ -833,22 +908,36 @@ function CameraBackupSection({
           title={t("backup.enable")}
           value={paired ? config.enabled : offlineEnabled}
           change={(next) => void onToggleEnabled(next)}
-          last={!paired || !config.enabled}
+          last={!paired || (!config.enabled && !showDeniedWhileDisabled)}
         />
+        {showDeniedWhileDisabled ? (
+          <View layout={{ paddingHorizontal: 16, paddingVertical: 12, gap: 10 }}>
+            <Label role="meta" lines={3} color={palette.danger}>
+              {t("backup.permission_denied")}
+            </Label>
+            <GlassButton compact label={t("backup.open_settings")} onTap={() => void onOpenSettings()} />
+          </View>
+        ) : null}
         {!paired || !config.enabled ? null : (
           <>
             {permission === "limited" ? (
               <Expand id="backup-limited">
-                <Label role="meta" lines={3} color={palette.warn}>
-                  {t("backup.permission_limited")}
-                </Label>
+                <View layout={{ gap: 10 }}>
+                  <Label role="meta" lines={3} color={palette.warn}>
+                    {t("backup.permission_limited")}
+                  </Label>
+                  <GlassButton compact label={t("backup.open_settings")} onTap={() => void onOpenSettings()} />
+                </View>
               </Expand>
             ) : null}
             {permission === "denied" ? (
               <Expand id="backup-denied">
-                <Label role="meta" lines={3} color={palette.danger}>
-                  {t("backup.permission_denied")}
-                </Label>
+                <View layout={{ gap: 10 }}>
+                  <Label role="meta" lines={3} color={palette.danger}>
+                    {t("backup.permission_denied")}
+                  </Label>
+                  <GlassButton compact label={t("backup.open_settings")} onTap={() => void onOpenSettings()} />
+                </View>
               </Expand>
             ) : null}
             {config.enabled && config.albumIds.length === 0 ? (
@@ -904,8 +993,10 @@ function CameraBackupSection({
             ) : null}
             <SettingToggle
               title={t("sync.wifi_only")}
-              value={wifi}
-              change={onWifiChange}
+              value={config.wifiOnly}
+              change={(next) => {
+                persist({ ...config, wifiOnly: next });
+              }}
             />
             <SettingToggle
               title={t("backup.charging_only")}
@@ -960,7 +1051,26 @@ function CameraBackupSection({
                 <InlineStat label={t("backup.status_backed_up")} value={formatCount(summary.backedUp)} />
                 <InlineStat label={t("backup.status_pending")} value={formatCount(summary.pending)} />
                 <InlineStat label={t("backup.status_skipped")} value={formatCount(summary.skipped)} />
-                <InlineStat label={t("backup.status_failed")} value={formatCount(summary.failed)} />
+                {hasFailures ? (
+                  <Tap
+                    label={`${t("backup.status_failed")}, ${formatCount(summary.failed)}, ${t("backup.inspect_failed")}`}
+                    haptic="selection"
+                    onTap={() => setDiagnosticsOpen((open) => !open)}
+                    layout={{ flex: 1 }}
+                  >
+                    <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                      <Label role="body" weight={600} oneLine color={palette.danger}>
+                        {formatCount(summary.failed)}
+                      </Label>
+                      <SvgIcon name={diagnosticsOpen ? "chevron-down" : "chevron-right"} size={12} color={palette.danger} />
+                    </View>
+                    <Label role="meta" oneLine color={palette.danger} marginTop={1}>
+                      {t("backup.status_failed")}
+                    </Label>
+                  </Tap>
+                ) : (
+                  <InlineStat label={t("backup.status_failed")} value={formatCount(summary.failed)} />
+                )}
               </View>
               {pausedReason ? (
                 <Label role="meta" color={palette.warn}>
@@ -969,11 +1079,63 @@ function CameraBackupSection({
               ) : null}
               <View layout={{ position: "absolute", height: 1, left: 16, bottom: 0, right: 0 }} style={{ background: css(palette.hair) }} />
             </View>
+            {diagnosticsOpen && hasFailures ? (
+              <Expand id="backup-diagnostics">
+                <View layout={{ gap: 10 }}>
+                  <Label role="meta" weight={600} color={palette.text}>
+                    {t("backup.diagnostics_title")}
+                  </Label>
+                  {groupedReasons.length > 0 ? (
+                    <View layout={{ gap: 6 }}>
+                      {groupedReasons.map(([reason, count]) => (
+                        <View key={reason} layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                          <View layout={{ flex: 1 }}>
+                            <Label role="meta" lines={2} color={palette.text2}>
+                              {t(failureReasonKey(reason))}
+                            </Label>
+                          </View>
+                          <Label role="meta" weight={600} oneLine color={palette.danger}>
+                            {formatCount(count)}
+                          </Label>
+                        </View>
+                      ))}
+                    </View>
+                  ) : lastError ? (
+                    <Label role="meta" lines={2} color={palette.danger}>
+                      {t(failureReasonKey(lastError.reason))}
+                    </Label>
+                  ) : null}
+                  {recentFailures.length > 0 ? (
+                    <View layout={{ gap: 6 }}>
+                      <Label role="meta" weight={600} color={palette.text3}>
+                        {t("backup.recent_failures")}
+                      </Label>
+                      {recentFailures.map((item) => (
+                        <View key={item.id} layout={{ gap: 1 }}>
+                          <Label role="body" oneLine color={palette.text}>
+                            {item.label}
+                          </Label>
+                          <Label role="meta" oneLine color={palette.text2}>
+                            {t(failureReasonKey(item.reason))}
+                          </Label>
+                        </View>
+                      ))}
+                    </View>
+                  ) : null}
+                  <GlassButton
+                    compact
+                    disabled={scanning || config.albumIds.length === 0}
+                    label={scanning ? t("backup.scanning") : t("backup.retry_failed")}
+                    onTap={() => void runPass(true)}
+                  />
+                </View>
+              </Expand>
+            ) : null}
             <SettingsRow
               last
               title={scanning ? t("backup.scanning") : t("backup.scan_now")}
               disabled={scanning || !config.enabled || config.albumIds.length === 0}
-              onTap={() => void runPass()}
+              onTap={() => void runPass(true)}
             />
           </>
         )}

@@ -1581,5 +1581,21 @@
   "backup.paused_charging": "已暂停，等待连接电源",
   "backup.scan_now": "立即备份",
   "backup.scanning": "正在扫描…",
-  "backup.pair_required": "请先配对桌面资料库以启用自动相机备份。"
+  "backup.pair_required": "请先配对桌面资料库以启用自动相机备份。",
+  "backup.open_settings": "打开设置",
+  "backup.open_settings_failed": "无法打开系统设置。",
+  "backup.diagnostics_title": "备份问题",
+  "backup.recent_failures": "最近失败的项目",
+  "backup.retry_failed": "重试失败项",
+  "backup.inspect_failed": "显示备份问题",
+  "backup.run_complete": "相机备份已完成。",
+  "backup.run_failed": "相机备份未能完成。",
+  "backup.run_failed_count": "相机备份已结束，有 {count} 个项目失败。",
+  "backup.reason_too_large": "超过 8 GiB 文件大小上限",
+  "backup.reason_read_error": "无法从设备读取照片或视频",
+  "backup.reason_auth": "桌面访问码已过期或未授权",
+  "backup.reason_library_changed": "桌面资料库已更改，请重新连接以继续",
+  "backup.reason_network": "无法通过网络连接到桌面端",
+  "backup.reason_server_rejected": "桌面端拒绝了上传",
+  "backup.reason_unknown": "上传失败"
 }

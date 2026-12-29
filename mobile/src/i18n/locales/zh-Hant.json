@@ -1581,5 +1581,21 @@
   "backup.paused_charging": "已暫停，等待連接電源",
   "backup.scan_now": "立即備份",
   "backup.scanning": "正在掃描…",
-  "backup.pair_required": "請先配對桌面資料庫以啟用自動相機備份。"
+  "backup.pair_required": "請先配對桌面資料庫以啟用自動相機備份。",
+  "backup.open_settings": "開啟設定",
+  "backup.open_settings_failed": "無法開啟系統設定。",
+  "backup.diagnostics_title": "備份問題",
+  "backup.recent_failures": "最近失敗的項目",
+  "backup.retry_failed": "重試失敗項目",
+  "backup.inspect_failed": "顯示備份問題",
+  "backup.run_complete": "相機備份已完成。",
+  "backup.run_failed": "相機備份未能完成。",
+  "backup.run_failed_count": "相機備份已結束，共有 {count} 個項目失敗。",
+  "backup.reason_too_large": "超過 8 GiB 檔案大小上限",
+  "backup.reason_read_error": "無法從裝置讀取照片或影片",
+  "backup.reason_auth": "桌面存取碼已過期或未授權",
+  "backup.reason_library_changed": "桌面資料庫已變更，請重新連線以繼續",
+  "backup.reason_network": "無法透過網路連線至桌面端",
+  "backup.reason_server_rejected": "桌面端拒絕了上傳",
+  "backup.reason_unknown": "上傳失敗"
 }
