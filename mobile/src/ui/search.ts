@@ -46,7 +46,7 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
   let serverOnly = false;
 
   let sorted = false;
-  function operator(token: string): boolean {
+  function operator(token: string, raw: string): boolean {
     const match = /^(-?#|[^:]+:)(.+)$/.exec(token);
     if (!match) return false;
     const value = match[2]!.trim().toLowerCase();
@@ -54,6 +54,10 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
     switch (match[1]!.toLowerCase()) {
       case "#": case "tag:": include.push(value); break;
       case "-#": case "-tag:": exclude.push(value); break;
+      case "exact_tag:": case "-exact_tag:":
+        serverOnly = true;
+        serverOnlyTerms.push(raw);
+        break;
       case "ext:": {
         const ext = value.replace(/^\.+/, "");
         if (!ext) return false;
@@ -118,12 +122,12 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
       case "has:": case "-has:":
         if (value !== "gps") return false;
         serverOnly = true;
-        serverOnlyTerms.push(token);
+        serverOnlyTerms.push(raw);
         break;
       case "bbox:":
         if (!isValidBboxValue(value)) return false;
         serverOnly = true;
-        serverOnlyTerms.push(token);
+        serverOnlyTerms.push(raw);
         break;
       default: return false;
     }
@@ -132,7 +136,7 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
 
   for (const raw of lex(input)) {
     const token = raw.replace(/"/g, "");
-    if (token && !operator(token)) words.push(token);
+    if (token && !operator(token, raw)) words.push(token);
   }
   const scope = folder ? folderScope(folders, folder) : undefined;
   const terms = words.map(word => word.toLowerCase());
@@ -185,7 +189,7 @@ export type StatusFlag = "unseen" | "favorite" | "untagged" | "unsorted";
 
 /** Recognizes only tokens that `compileSearch` parses as a specific filter family, leaving malformed text intact. */
 export function classifyFilterToken(raw: string):
-  | { kind: "tags" | "formats" | "rating" | "kind" | "shape" | "date" | "folder" | "location" }
+  | { kind: "tags" | "exact_tags" | "formats" | "rating" | "kind" | "shape" | "date" | "folder" | "location" }
   | { kind: "status"; flag: StatusFlag }
   | null {
   const token = raw.replace(/"/g, "");
@@ -200,6 +204,9 @@ export function classifyFilterToken(raw: string):
     case "-#":
     case "-tag:":
       return { kind: "tags" };
+    case "exact_tag:":
+    case "-exact_tag:":
+      return { kind: "exact_tags" };
     case "ext:":
       return value.replace(/^\.+/, "") ? { kind: "formats" } : null;
     case "kind:":

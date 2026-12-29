@@ -535,3 +535,80 @@ test("queryFromSaved preserves GPS operators and compileCollectionQuery fails cl
     );
   }
 });
+
+test("exact_tag and -exact_tag operators route as serverOnly, preserve quotes in queryFromSaved, and fail closed", () => {
+  const taggedItem = normalizeItem({
+    id: "EXACT_1",
+    name: "rim-shot",
+    ext: "jpg",
+    kind: "image",
+    size: 256,
+    width: 1000,
+    height: 1000,
+    star: 4,
+    tags: ["rim light", "foo"],
+    folders: [],
+    url: "",
+    annotation: "",
+    palettes: [],
+  });
+  assert.ok(taggedItem);
+
+  const quoted = compileSearch('exact_tag:"rim light" studio', []);
+  assert.equal(quoted.serverOnly, true);
+  assert.equal(quoted.keyword, "studio");
+  assert.deepEqual(quoted.serverOnlyTerms, ['exact_tag:"rim light"']);
+
+  const negated = compileSearch("-exact_tag:foo", []);
+  assert.equal(negated.serverOnly, true);
+  assert.equal(negated.keyword, "");
+  assert.deepEqual(negated.serverOnlyTerms, ["-exact_tag:foo"]);
+
+  // Empty value stays plain text, not serverOnly.
+  const emptyExact = compileSearch("exact_tag:", []);
+  assert.equal(emptyExact.serverOnly, false);
+
+  // queryFromSaved preserves quotes verbatim and compileCollectionQuery fails closed.
+  const convertedQuoted = queryFromSaved({
+    id: "saved-exact-quoted",
+    name: "Exact Rim Light",
+    query: 'studio exact_tag:"rim light"',
+    any: false,
+  });
+  assert.equal(convertedQuoted.searchText, 'studio exact_tag:"rim light"');
+  const compiledQuoted = compileCollectionQuery(convertedQuoted, FOLDERS);
+  assert.equal(compiledQuoted.supported, false);
+  assert.equal(compiledQuoted.matches(taggedItem), false);
+
+  const convertedNegated = queryFromSaved({
+    id: "saved-exact-neg",
+    name: "No Exact Foo",
+    query: "-exact_tag:foo",
+    any: false,
+  });
+  assert.equal(convertedNegated.searchText, "-exact_tag:foo");
+  const compiledNegated = compileCollectionQuery(convertedNegated, FOLDERS);
+  assert.equal(compiledNegated.supported, false);
+  assert.equal(compiledNegated.matches(taggedItem), false);
+
+  // Desktop SmartFolderPreset with exact_tags / exact_excluded_tags or exact_tag: in search_query
+  // must be rejected by smartFolder() ("Open on desktop") rather than broadening.
+  for (const extraFields of [
+    { search_query: 'exact_tag:"rim light"' },
+    { search_query: "-exact_tag:foo" },
+    { exact_tags: ["Lighting"] },
+    { exact_excluded_tags: ["Draft"] },
+  ]) {
+    const raw = desktopExifPreset(undefined, {
+      id: "sf-exact-tag",
+      name: "Exact Tag Preset",
+      extra: {},
+      ...extraFields,
+    });
+    assert.equal(smartFolder(raw), undefined);
+    const parsed = parseDesktopSmartFolder(raw, FOLDERS);
+    assert.ok(parsed);
+    assert.equal(parsed.supported, false);
+    assert.equal(parsed.unsupportedReason, "Open on desktop");
+  }
+});

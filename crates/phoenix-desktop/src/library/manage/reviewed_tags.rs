@@ -2,7 +2,7 @@
 //! promote an existing suggestion or replace a more recent edit on undo.
 use super::{LiveLibrary, bump_items_modified, now_ms, rebuild_tags_text, storage_err};
 use phoenix_core::{ItemId, Result, TagId};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -188,18 +188,37 @@ impl LiveLibrary {
                 return Ok(changed);
             }
             if !add && !batch.vocabulary.is_empty() {
-                let mut remove = tx
+                let mut check = tx
                     .prepare(
-                        "DELETE FROM tags WHERE id=?1 AND name=?2 AND group_id IS NULL
+                        "SELECT parent_id FROM tags WHERE id=?1 AND name=?2 AND group_id IS NULL
                         AND NOT EXISTS(SELECT 1 FROM item_tags WHERE tag_id=?1)",
                     )
                     .map_err(storage_err)?;
+                let mut promote = tx
+                    .prepare("UPDATE tags SET parent_id=?1 WHERE parent_id=?2")
+                    .map_err(storage_err)?;
+                let mut remove = tx
+                    .prepare("DELETE FROM tags WHERE id=?1")
+                    .map_err(storage_err)?;
                 let removed: HashSet<_> = changed.entries.iter().filter_map(|a| a.tag).collect();
                 for (&id, name) in &batch.vocabulary {
-                    if removed.contains(&id)
-                        && remove.execute(params![id.0, name]).map_err(storage_err)? != 0
-                    {
-                        changed.vocabulary.insert(id, name.clone());
+                    if !removed.contains(&id) {
+                        continue;
+                    }
+                    let deletable_parent: Option<Option<u32>> = check
+                        .query_row(params![id.0, name], |r| r.get(0))
+                        .optional()
+                        .map_err(storage_err)?;
+                    if let Some(parent_id) = deletable_parent {
+                        // Promote direct children to the deleted tag's former parent so the DB
+                        // matches `FastCatalog::delete_tag` and never orphans a subtree.
+                        let safe_parent = parent_id.filter(|&p| p != id.0);
+                        promote
+                            .execute(params![safe_parent, id.0])
+                            .map_err(storage_err)?;
+                        if remove.execute(params![id.0]).map_err(storage_err)? != 0 {
+                            changed.vocabulary.insert(id, name.clone());
+                        }
                     }
                 }
             }

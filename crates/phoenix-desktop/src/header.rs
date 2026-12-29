@@ -2878,10 +2878,14 @@ fn active_tag_chip(
     let (caption, excluded) = tag_predicate_label(state, pred);
     let raw_name = caption
         .trim_start_matches('−')
+        .trim_start_matches('=')
         .trim_start_matches('#')
         .to_string();
     let group = match pred {
-        phoenix_core::TagPredicate::Has(id) | phoenix_core::TagPredicate::Not(id) => state
+        phoenix_core::TagPredicate::Has(id)
+        | phoenix_core::TagPredicate::Not(id)
+        | phoenix_core::TagPredicate::HasExact(id)
+        | phoenix_core::TagPredicate::NotExact(id) => state
             .tag_catalog
             .get(id)
             .map(|info| info.group.as_str())
@@ -2916,7 +2920,10 @@ fn active_tag_chip(
             if index < s.filter.tags.len() {
                 let removed = s.filter.tags.remove(index);
                 match removed {
-                    phoenix_core::TagPredicate::Has(id) | phoenix_core::TagPredicate::Not(id) => {
+                    phoenix_core::TagPredicate::Has(id)
+                    | phoenix_core::TagPredicate::Not(id)
+                    | phoenix_core::TagPredicate::HasExact(id)
+                    | phoenix_core::TagPredicate::NotExact(id) => {
                         s.clear_matching_toast_filter(crate::state::ToastFilterLink::Tag(id));
                     }
                     _ => {}

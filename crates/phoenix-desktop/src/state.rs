@@ -498,6 +498,10 @@ pub struct SmartFolderPreset {
     pub tags: Vec<String>,
     /// Excluded tags (items carrying any of them are left out), by name.
     pub excluded_tags: Vec<String>,
+    /// Required exact-only tags (direct assignments without descendants), stored by name.
+    pub exact_tags: Vec<String>,
+    /// Excluded exact-only tags (direct assignments without descendants), stored by name.
+    pub exact_excluded_tags: Vec<String>,
     /// The required tags combine with "any" (at least one) instead of "all".
     pub tags_any: bool,
     /// The tag filter includes the "no tags" predicate.
@@ -526,6 +530,8 @@ impl SmartFolderPreset {
             extensions: Vec::new(),
             tags: Vec::new(),
             excluded_tags: Vec::new(),
+            exact_tags: Vec::new(),
+            exact_excluded_tags: Vec::new(),
             tags_any: false,
             tag_untagged: false,
             oklab_bins: Vec::new(),
@@ -556,6 +562,8 @@ impl SmartFolderPreset {
             "extensions": self.extensions,
             "tags": self.tags,
             "excluded_tags": self.excluded_tags,
+            "exact_tags": self.exact_tags,
+            "exact_excluded_tags": self.exact_excluded_tags,
             "tags_any": self.tags_any,
             "tag_untagged": self.tag_untagged,
             "oklab_bins": self.oklab_bins,
@@ -661,6 +669,24 @@ impl SmartFolderPreset {
                         .collect()
                 })
                 .unwrap_or_default(),
+            exact_tags: v
+                .get("exact_tags")
+                .and_then(|e| e.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| e.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            exact_excluded_tags: v
+                .get("exact_excluded_tags")
+                .and_then(|e| e.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| e.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
             tags_any: v.get("tags_any").and_then(|b| b.as_bool()).unwrap_or(false),
             tag_untagged: v
                 .get("tag_untagged")
@@ -745,8 +771,14 @@ impl SmartFolderPreset {
                 parts.push(format!("#{t}"));
             }
         }
+        for t in &self.exact_tags {
+            parts.push(format!("=#{t}"));
+        }
         for t in &self.excluded_tags {
             parts.push(format!("not #{t}"));
+        }
+        for t in &self.exact_excluded_tags {
+            parts.push(format!("not =#{t}"));
         }
         if self.tag_untagged && !self.untagged_only {
             parts.push("untagged".into());
@@ -1741,6 +1773,9 @@ pub struct DesktopState {
     /// Latest completed Copy Image result waiting for `on_poll` / `detached_viewer_poll`.
     pub copy_image_inbox: Arc<Mutex<Option<CopyImageDelivery>>>,
     pub counts_worker: Arc<CoalescingWorker>,
+    /// Dedicated coalescing worker for recursive tag counts so ordinary sidebar counters never
+    /// cancel or queue behind cold recursive tag counts.
+    pub tag_counts_worker: Arc<CoalescingWorker>,
     /// Folder-tree reloads (54k folders) and tag-catalog reloads after a sync.
     pub tree_worker: Arc<CoalescingWorker>,
     pub tag_catalog_worker: Arc<CoalescingWorker>,
@@ -1962,6 +1997,11 @@ pub struct DesktopState {
     pub tag_parents: HashMap<TagId, TagId>,
     /// Active, non-locked recursive item count per tag (including descendant tags).
     pub tag_recursive_counts: HashMap<TagId, u32>,
+    /// Bumped whenever `tag_recursive_counts` changes (for tag picker and sidebar row caches).
+    pub tag_counts_rev: u64,
+    /// Bumped whenever `tag_catalog`, `tag_parents`, `tag_groups`, `tag_recursive_counts`, or
+    /// `sidebar_tags_expanded` changes, so `flatten_visible_tag_rows` only rebuilds on edits.
+    pub tag_tree_rev: u64,
     /// Whether the collapsible "Tags" hierarchy section in the sidebar is collapsed.
     pub sidebar_tags_collapsed: bool,
     /// Parent tags currently expanded in the sidebar tag tree.
@@ -1970,8 +2010,6 @@ pub struct DesktopState {
     pub tag_drop_hover: Option<TagId>,
     /// Whether the sidebar "Tags" header is hovered by a dragged tag (promote to root).
     pub tag_drop_root_hover: bool,
-    /// When true, clicking a tag in the sidebar filters by direct assignments only (`HasExact`).
-    pub sidebar_tag_exact_only: bool,
     /// Sections collapsed in the All Tags browser.
     pub collapsed_tag_groups: HashSet<TagSection>,
     /// Tag Group currently filtering the grid (from the sidebar or All Tags view).
@@ -3787,6 +3825,7 @@ impl Default for DesktopState {
             copy_image_generation: 0,
             copy_image_inbox: Arc::new(Mutex::new(None)),
             counts_worker: CoalescingWorker::new("suzaku-counts"),
+            tag_counts_worker: CoalescingWorker::new("suzaku-tag-counts"),
             smart_counts_worker: CoalescingWorker::new("suzaku-smart-counts"),
             smart_folder_counts: HashMap::new(),
             smart_counts_key: None,
@@ -3922,11 +3961,12 @@ impl Default for DesktopState {
             tag_group_members: HashMap::new(),
             tag_parents: HashMap::new(),
             tag_recursive_counts: HashMap::new(),
+            tag_counts_rev: 0,
+            tag_tree_rev: 0,
             sidebar_tags_collapsed: false,
             sidebar_tags_expanded: HashSet::new(),
             tag_drop_hover: None,
             tag_drop_root_hover: false,
-            sidebar_tag_exact_only: false,
             collapsed_tag_groups: HashSet::new(),
             active_tag_group: None,
             inspector_extra: None,
@@ -4667,6 +4707,7 @@ impl DesktopState {
                     self.tag_groups = groups;
                     self.tag_group_members = members;
                     self.tag_parents = parents;
+                    self.touch_tag_tree();
                     self.invalidate_tags_browser();
                     self.refresh_tag_recursive_counts();
                     if self.tags_browser_open {
@@ -4675,7 +4716,12 @@ impl DesktopState {
                     changed = true;
                 }
                 AuxDelivery::TagRecursiveCounts(counts) => {
-                    self.tag_recursive_counts = counts;
+                    self.set_tag_recursive_counts(counts);
+                    if self.filter_popover_open
+                        && self.filter_ui.kind == crate::filter_ui::FilterKind::Tags
+                    {
+                        self.refresh_filter_tag_rows();
+                    }
                     changed = true;
                 }
                 AuxDelivery::Originals(result) => {
@@ -6725,26 +6771,53 @@ impl DesktopState {
         parts.join(" / ")
     }
 
+    /// Marks the sidebar tag tree cache dirty after any tag catalog, parent, group, count, or
+    /// expand/collapse mutation.
+    pub fn touch_tag_tree(&mut self) {
+        self.tag_tree_rev = self.tag_tree_rev.wrapping_add(1);
+    }
+
+    /// Replaces `tag_recursive_counts` and bumps both `tag_counts_rev` and `tag_tree_rev` when
+    /// values changed.
+    pub fn set_tag_recursive_counts(&mut self, counts: HashMap<TagId, u32>) {
+        if self.tag_recursive_counts != counts {
+            self.tag_recursive_counts = counts;
+            self.tag_counts_rev = self.tag_counts_rev.wrapping_add(1);
+            self.touch_tag_tree();
+        }
+    }
+
+    /// Clears `tag_recursive_counts` immediately (e.g. on lock) and invalidates caches.
+    pub fn clear_tag_recursive_counts(&mut self) {
+        if !self.tag_recursive_counts.is_empty() {
+            self.tag_recursive_counts.clear();
+            self.tag_counts_rev = self.tag_counts_rev.wrapping_add(1);
+            self.touch_tag_tree();
+        }
+    }
+
     /// Toggles expand/collapse state for a parent tag in the sidebar tag tree.
     pub fn toggle_sidebar_tag(&mut self, id: TagId) {
         if !self.sidebar_tags_expanded.remove(&id) {
             self.sidebar_tags_expanded.insert(id);
         }
+        self.touch_tag_tree();
     }
 
     /// Recomputes `tag_recursive_counts` (active, non-locked items per tag including descendants),
-    /// off the UI thread when interactive and inline in tests/headless mode.
+    /// off the UI thread on its own `tag_counts_worker` when interactive and inline in tests.
     pub fn refresh_tag_recursive_counts(&mut self) {
         let Some(lib) = self.live_library.clone() else {
             return;
         };
         let excluded = self.locked_folder_ids_set();
         let Some(waker) = self.waker.clone() else {
-            self.tag_recursive_counts = lib.tag_recursive_counts(&excluded);
+            let counts = lib.tag_recursive_counts(&excluded);
+            self.set_tag_recursive_counts(counts);
             return;
         };
         let inbox = Arc::clone(&self.aux_inbox);
-        self.counts_worker.submit(move || {
+        self.tag_counts_worker.submit(move || {
             let counts = lib.tag_recursive_counts(&excluded);
             inbox
                 .lock()
@@ -6903,6 +6976,9 @@ impl DesktopState {
             self.waker = Some(waker);
         }
         self.wire_catalog_recheck();
+        if self.waker.is_some() {
+            self.refresh_tag_recursive_counts();
+        }
         self.sidebar_width = old.sidebar_width;
         self.sidebar_collapsed = old.sidebar_collapsed;
         self.inspector_open = old.inspector_open;
@@ -6942,6 +7018,8 @@ impl DesktopState {
         self.folder_tree_revision = old.folder_tree_revision + 1;
         self.folder_data_revision = old.folder_data_revision + 1;
         self.tags_browser_rev = old.tags_browser_rev + 1;
+        self.tag_counts_rev = old.tag_counts_rev + 1;
+        self.tag_tree_rev = old.tag_tree_rev + 1;
         self.last_decode_epoch = old.last_decode_epoch;
         self.last_grayscale_epoch = old.last_grayscale_epoch;
         self.last_detached_grayscale_epoch = old.last_detached_grayscale_epoch;
@@ -7580,8 +7658,31 @@ impl DesktopState {
         id: String,
         name: String,
     ) -> SmartFolderPreset {
-        // The whole tag filter, as the filter bar reads it: included, excluded and Any / All.
+        // The whole tag filter, as the filter bar reads it: included, excluded, exact and Any / All.
         let (includes, excludes, any) = self.tag_filter_parts();
+        let (exact_includes, exact_excludes) = self.tag_filter_exact_sets();
+        let mut tags = Vec::new();
+        let mut exact_tags = Vec::new();
+        for id in &includes {
+            if let Some(info) = self.tag_catalog.get(id) {
+                if exact_includes.contains(id) {
+                    exact_tags.push(info.name.clone());
+                } else {
+                    tags.push(info.name.clone());
+                }
+            }
+        }
+        let mut excluded_tags = Vec::new();
+        let mut exact_excluded_tags = Vec::new();
+        for id in &excludes {
+            if let Some(info) = self.tag_catalog.get(id) {
+                if exact_excludes.contains(id) {
+                    exact_excluded_tags.push(info.name.clone());
+                } else {
+                    excluded_tags.push(info.name.clone());
+                }
+            }
+        }
         SmartFolderPreset {
             min_rating: self.filter.min_rating,
             unseen_only: self.filter.unseen_only,
@@ -7590,14 +7691,10 @@ impl DesktopState {
             orientation: self.orientation_filter,
             color: self.active_color_filter,
             extensions: self.filter.extensions.clone(),
-            tags: includes
-                .iter()
-                .filter_map(|id| self.tag_catalog.get(id).map(|t| t.name.clone()))
-                .collect(),
-            excluded_tags: excludes
-                .iter()
-                .filter_map(|id| self.tag_catalog.get(id).map(|t| t.name.clone()))
-                .collect(),
+            tags,
+            excluded_tags,
+            exact_tags,
+            exact_excluded_tags,
             tags_any: any,
             tag_untagged: self
                 .filter
@@ -8102,11 +8199,27 @@ impl DesktopState {
             }
             ids
         };
-        let include_ids = resolve(&preset.tags);
-        let exclude_ids = resolve(&preset.excluded_tags);
-        let tag_preds = crate::filter_ui::tag_predicates(
+        let mut include_ids = resolve(&preset.tags);
+        let exact_include_ids = resolve(&preset.exact_tags);
+        let exact_include_set: HashSet<TagId> = exact_include_ids.iter().copied().collect();
+        for id in exact_include_ids {
+            if !include_ids.contains(&id) {
+                include_ids.push(id);
+            }
+        }
+        let mut exclude_ids = resolve(&preset.excluded_tags);
+        let exact_exclude_ids = resolve(&preset.exact_excluded_tags);
+        let exact_exclude_set: HashSet<TagId> = exact_exclude_ids.iter().copied().collect();
+        for id in exact_exclude_ids {
+            if !exclude_ids.contains(&id) {
+                exclude_ids.push(id);
+            }
+        }
+        let tag_preds = crate::filter_ui::tag_predicates_with_exact(
             include_ids,
+            &exact_include_set,
             exclude_ids,
+            &exact_exclude_set,
             preset.tags_any,
             preset.tag_untagged,
         );
@@ -8938,14 +9051,16 @@ impl DesktopState {
         self.sort_dir = target.dir;
     }
 
-    /// Toggles a `Has(tag)` filter without touching other tag predicates, the open folder or
-    /// the navigation history (Inspector tag pills).
+    /// Toggles a `Has(tag)` / `HasExact(tag)` filter without touching other tag predicates, the
+    /// open folder or the navigation history (Inspector tag pills).
     pub fn toggle_tag_filter(&mut self, tag_id: TagId) -> bool {
-        let pos = self
-            .filter
-            .tags
-            .iter()
-            .position(|p| matches!(p, phoenix_core::TagPredicate::Has(id) if *id == tag_id));
+        let pos = self.filter.tags.iter().position(|p| {
+            matches!(
+                p,
+                phoenix_core::TagPredicate::Has(id) | phoenix_core::TagPredicate::HasExact(id)
+                    if *id == tag_id
+            )
+        });
         let added = match pos {
             Some(pos) => {
                 self.filter.tags.remove(pos);
@@ -14409,5 +14524,78 @@ mod tests {
             .unwrap()
             .push(AuxDelivery::ExifBackfillDone);
         assert!(!plain.drain_aux());
+    }
+
+    #[test]
+    fn refresh_counts_and_tag_recursive_counts_use_separate_workers_and_both_deliver() {
+        let dir = std::env::temp_dir().join(format!(
+            "phoenix-split-workers-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).expect("open");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO tags (id, name, parent_id) VALUES (1, 'parent', NULL), (2, 'child', 1);
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES (1, 'e1', 'shot', 'jpg', 'image', 100, 1, 1, NULL);
+                     INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms)
+                     VALUES (1, 2, 0, 'user', 1);",
+                )
+                .unwrap();
+        }
+
+        let lib = crate::library::LiveLibrary::open(&db_path).expect("live");
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut s = DesktopState::from_library(Arc::new(lib), boot);
+        // from_library must NOT synchronously compute tag_recursive_counts on the UI thread (H2).
+        assert!(
+            s.tag_recursive_counts.is_empty(),
+            "from_library must defer tag_recursive_counts to background worker"
+        );
+
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_c = Arc::clone(&wakes);
+        s.waker = Some(Arc::new(move || {
+            wakes_c.fetch_add(1, Ordering::AcqRel);
+        }));
+
+        // Zero out counts, then trigger refresh_counts + refresh_tag_recursive_counts back-to-back.
+        s.total_items = 0;
+        s.refresh_counts();
+        s.refresh_tag_recursive_counts();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got_counts = false;
+        let mut got_tag_counts = false;
+        while std::time::Instant::now() < deadline && !(got_counts && got_tag_counts) {
+            if s.drain_aux() {
+                if s.total_items == 1 {
+                    got_counts = true;
+                }
+                if s.tag_recursive_counts.get(&TagId(1)) == Some(&1)
+                    && s.tag_recursive_counts.get(&TagId(2)) == Some(&1)
+                {
+                    got_tag_counts = true;
+                }
+            }
+            if !(got_counts && got_tag_counts) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(
+            got_counts,
+            "Counts delivery must not be cancelled by TagRecursiveCounts"
+        );
+        assert!(
+            got_tag_counts,
+            "TagRecursiveCounts delivery must land independently"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

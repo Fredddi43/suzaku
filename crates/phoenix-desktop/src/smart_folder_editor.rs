@@ -326,6 +326,10 @@ fn preset_summary_lines(preset: &SmartFolderPreset) -> Vec<String> {
         let tags: Vec<String> = preset.tags.iter().map(|t| format!("#{t}")).collect();
         lines.push(format!("Tags ({mode}): {}", tags.join(", ")));
     }
+    if !preset.exact_tags.is_empty() {
+        let tags: Vec<String> = preset.exact_tags.iter().map(|t| format!("=#{t}")).collect();
+        lines.push(format!("Exact tags: {}", tags.join(", ")));
+    }
     if !preset.excluded_tags.is_empty() {
         let tags: Vec<String> = preset
             .excluded_tags
@@ -333,6 +337,14 @@ fn preset_summary_lines(preset: &SmartFolderPreset) -> Vec<String> {
             .map(|t| format!("-#{t}"))
             .collect();
         lines.push(format!("Exclude tags: {}", tags.join(", ")));
+    }
+    if !preset.exact_excluded_tags.is_empty() {
+        let tags: Vec<String> = preset
+            .exact_excluded_tags
+            .iter()
+            .map(|t| format!("-=#{t}"))
+            .collect();
+        lines.push(format!("Exclude exact tags: {}", tags.join(", ")));
     }
     if !preset.oklab_bins.is_empty() {
         lines.push(format!(

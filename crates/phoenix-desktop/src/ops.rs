@@ -2232,7 +2232,7 @@ impl DesktopState {
 
     /// Creates a new tag (at root level or under `parent`) and refreshes the sidebar tag tree.
     pub fn create_tag_now(&mut self, name: &str, parent: Option<TagId>) -> bool {
-        if self.reject_if_read_only("create a tag") {
+        if self.reject_if_item_edit_blocked("create a tag") {
             return false;
         }
         let trimmed = name.trim();
@@ -2271,7 +2271,7 @@ impl DesktopState {
 
     /// Moves tag `id` under `new_parent` (`None` = root level) with cycle protection and Undo.
     pub fn reparent_tag_now(&mut self, id: TagId, new_parent: Option<TagId>) -> bool {
-        if self.reject_if_read_only("move a tag") {
+        if self.reject_if_item_edit_blocked("move a tag") {
             return false;
         }
         if new_parent == Some(id) {
@@ -2667,6 +2667,7 @@ impl DesktopState {
         self.tag_groups = tree.tag_groups;
         self.tag_group_members = tree.tag_group_members;
         self.tag_parents = tree.tag_parents;
+        self.touch_tag_tree();
         self.invalidate_tags_browser();
         if self.tags_browser_open {
             self.ensure_tags_browser_loaded();
@@ -2724,6 +2725,7 @@ impl DesktopState {
                 self.tag_groups = groups;
                 self.tag_group_members = members;
                 self.tag_parents = parents;
+                self.touch_tag_tree();
                 self.invalidate_tags_browser();
                 self.refresh_tag_recursive_counts();
                 if self.tags_browser_open {
@@ -2813,23 +2815,24 @@ impl DesktopState {
         let Some(lib) = self.live_library.clone() else {
             return;
         };
-        let excluded = self.locked_folder_ids_set();
         let Some(waker) = self.waker.clone() else {
             let counts = lib.library_counts();
             self.apply_counts(counts);
-            self.tag_recursive_counts = lib.tag_recursive_counts(&excluded);
+            self.refresh_tag_recursive_counts();
             return;
         };
         let inbox = Arc::clone(&self.aux_inbox);
         self.counts_worker.submit(move || {
             let counts = lib.library_counts();
-            let tag_counts = lib.tag_recursive_counts(&excluded);
-            let mut guard = inbox.lock().unwrap_or_else(|e| e.into_inner());
-            guard.push(AuxDelivery::Counts(counts));
-            guard.push(AuxDelivery::TagRecursiveCounts(tag_counts));
-            drop(guard);
+            inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(AuxDelivery::Counts(counts));
             waker();
         });
+        // Runs independently on `tag_counts_worker` so ordinary counters are never blocked or
+        // overwritten by recursive tag count queries.
+        self.refresh_tag_recursive_counts();
     }
 
     /// Applies an off-thread counter refresh (see [`Self::refresh_counts`]).

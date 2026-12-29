@@ -19,7 +19,7 @@ import {
   type TagFilter,
 } from "../logic.ts";
 import type { ItemListQuery, MediaKind, PhoenixFolder, PhoenixItem } from "../protocol.ts";
-import { activeRefine, resolveRefine, type FieldName, type Refine } from "../refine.ts";
+import { activeRefine, hasServerOnlyGpsOperator, resolveRefine, type FieldName, type Refine } from "../refine.ts";
 import { compileSearch, tagToken } from "../search.ts";
 import type {
   CollectionBase,
@@ -481,7 +481,14 @@ export function compileCollectionQuery(
     ? compileSearch(rawSearch, folders, now, refine)
     : undefined;
   if (compiledSearch?.serverOnly) {
-    return unsupportedQuery(normalized, tr("searchui.connect_to_search_location"));
+    return unsupportedQuery(
+      normalized,
+      tr(
+        hasServerOnlyGpsOperator(rawSearch)
+          ? "searchui.connect_to_search_location"
+          : "library.open_on_desktop",
+      ),
+    );
   }
   const searchConstraints = compiledSearch?.options.constraints;
   const searchOrientation = compiledSearch?.options.orientation;

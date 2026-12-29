@@ -220,6 +220,8 @@ struct TagIndexKey {
     tags_rev: u64,
     usage: std::sync::Arc<std::collections::HashMap<TagId, u32>>,
     usage_len: usize,
+    tag_counts_rev: u64,
+    recursive_len: usize,
 }
 
 impl PartialEq for TagIndexKey {
@@ -227,6 +229,8 @@ impl PartialEq for TagIndexKey {
         self.catalog_len == other.catalog_len
             && self.tags_rev == other.tags_rev
             && self.usage_len == other.usage_len
+            && self.tag_counts_rev == other.tag_counts_rev
+            && self.recursive_len == other.recursive_len
             && std::sync::Arc::ptr_eq(&self.usage, &other.usage)
     }
 }
@@ -314,12 +318,15 @@ impl FilterUi {
     }
 }
 
-/// The tag predicates of a tag filter: an optional `Untagged`, the included tags (one `AnyOf`
-/// in "any" mode with two or more, else one `Has` each) and one `Not` per excluded tag. The one
-/// builder behind the filter bar, the Quick Switcher and Smart Folders.
-pub fn tag_predicates(
+/// Builds the tag predicates of a tag filter: an optional `Untagged`, the included tags (one
+/// `AnyOf` in "any" mode with two or more non-exact tags, else one `Has`/`HasExact` each) and one
+/// `Not`/`NotExact` per excluded tag. The one builder behind the filter bar, the Quick Switcher
+/// and Smart Folders.
+pub fn tag_predicates_with_exact(
     includes: Vec<TagId>,
+    exact_includes: &std::collections::HashSet<TagId>,
     excludes: Vec<TagId>,
+    exact_excludes: &std::collections::HashSet<TagId>,
     any: bool,
     untagged: bool,
 ) -> Vec<TagPredicate> {
@@ -327,12 +334,24 @@ pub fn tag_predicates(
     if untagged {
         preds.push(TagPredicate::Untagged);
     }
-    if any && includes.len() >= 2 {
+    if any && includes.len() >= 2 && exact_includes.is_empty() {
         preds.push(TagPredicate::AnyOf(includes));
     } else {
-        preds.extend(includes.into_iter().map(TagPredicate::Has));
+        preds.extend(includes.into_iter().map(|id| {
+            if exact_includes.contains(&id) {
+                TagPredicate::HasExact(id)
+            } else {
+                TagPredicate::Has(id)
+            }
+        }));
     }
-    preds.extend(excludes.into_iter().map(TagPredicate::Not));
+    preds.extend(excludes.into_iter().map(|id| {
+        if exact_excludes.contains(&id) {
+            TagPredicate::NotExact(id)
+        } else {
+            TagPredicate::Not(id)
+        }
+    }));
     preds
 }
 
@@ -428,15 +447,63 @@ impl DesktopState {
         self.filter.tags = kept;
     }
 
-    /// Rebuilds `filter.tags` from include / exclude lists (keeps `Untagged` predicates).
+    /// Exact-match include and exclude tag sets currently in `self.filter.tags`.
+    pub fn tag_filter_exact_sets(
+        &self,
+    ) -> (
+        std::collections::HashSet<TagId>,
+        std::collections::HashSet<TagId>,
+    ) {
+        let mut exact_includes = std::collections::HashSet::new();
+        let mut exact_excludes = std::collections::HashSet::new();
+        for pred in &self.filter.tags {
+            match pred {
+                TagPredicate::HasExact(id) => {
+                    exact_includes.insert(*id);
+                }
+                TagPredicate::NotExact(id) => {
+                    exact_excludes.insert(*id);
+                }
+                _ => {}
+            }
+        }
+        (exact_includes, exact_excludes)
+    }
+
+    /// Rebuilds `filter.tags` from include / exclude lists (keeps `Untagged` and exact-match flags).
     fn set_tag_filter_parts(&mut self, includes: Vec<TagId>, excludes: Vec<TagId>, any: bool) {
+        let (exact_includes, exact_excludes) = self.tag_filter_exact_sets();
+        self.set_tag_filter_parts_with_exact(
+            includes,
+            &exact_includes,
+            excludes,
+            &exact_excludes,
+            any,
+        );
+    }
+
+    fn set_tag_filter_parts_with_exact(
+        &mut self,
+        includes: Vec<TagId>,
+        exact_includes: &std::collections::HashSet<TagId>,
+        excludes: Vec<TagId>,
+        exact_excludes: &std::collections::HashSet<TagId>,
+        any: bool,
+    ) {
         self.filter_ui.tag_any = any;
         let untagged = self
             .filter
             .tags
             .iter()
             .any(|pred| matches!(pred, TagPredicate::Untagged));
-        self.filter.tags = tag_predicates(includes, excludes, any, untagged);
+        self.filter.tags = tag_predicates_with_exact(
+            includes,
+            exact_includes,
+            excludes,
+            exact_excludes,
+            any,
+            untagged,
+        );
         self.apply_filter_change();
     }
 
@@ -457,9 +524,14 @@ impl DesktopState {
     pub fn tag_filter_toggle_include(&mut self, id: TagId) {
         if self.tag_filter_is_mixed() {
             let included = self.tag_filter_parts().0.contains(&id);
-            self.filter.tags.retain(|p| *p != TagPredicate::Not(id));
+            let was_exact_exclude = self.filter.tags.contains(&TagPredicate::NotExact(id));
+            self.filter.tags.retain(
+                |p| !matches!(p, TagPredicate::Not(t) | TagPredicate::NotExact(t) if *t == id),
+            );
             if included {
                 self.tag_filter_drop_include(id);
+            } else if was_exact_exclude {
+                self.filter.tags.push(TagPredicate::HasExact(id));
             } else {
                 self.filter.tags.push(TagPredicate::Has(id));
             }
@@ -467,27 +539,39 @@ impl DesktopState {
             return;
         }
         let (mut includes, mut excludes, any) = self.tag_filter_parts();
+        let (mut exact_includes, mut exact_excludes) = self.tag_filter_exact_sets();
+        let was_exact_exclude = exact_excludes.remove(&id);
         excludes.retain(|t| *t != id);
         if let Some(pos) = includes.iter().position(|t| *t == id) {
             includes.remove(pos);
+            exact_includes.remove(&id);
         } else {
             includes.push(id);
+            if was_exact_exclude {
+                exact_includes.insert(id);
+            }
         }
-        self.set_tag_filter_parts(includes, excludes, any);
+        self.set_tag_filter_parts_with_exact(
+            includes,
+            &exact_includes,
+            excludes,
+            &exact_excludes,
+            any,
+        );
     }
 
     /// Excludes `id` (or removes it when it already is excluded). An included tag becomes
     /// excluded.
     pub fn tag_filter_toggle_exclude(&mut self, id: TagId) {
         if self.tag_filter_is_mixed() {
+            let was_exact_include = self.filter.tags.contains(&TagPredicate::HasExact(id));
             self.tag_filter_drop_include(id);
-            if let Some(pos) = self
-                .filter
-                .tags
-                .iter()
-                .position(|p| *p == TagPredicate::Not(id))
-            {
+            if let Some(pos) = self.filter.tags.iter().position(
+                |p| matches!(p, TagPredicate::Not(t) | TagPredicate::NotExact(t) if *t == id),
+            ) {
                 self.filter.tags.remove(pos);
+            } else if was_exact_include {
+                self.filter.tags.push(TagPredicate::NotExact(id));
             } else {
                 self.filter.tags.push(TagPredicate::Not(id));
             }
@@ -495,13 +579,25 @@ impl DesktopState {
             return;
         }
         let (mut includes, mut excludes, any) = self.tag_filter_parts();
+        let (mut exact_includes, mut exact_excludes) = self.tag_filter_exact_sets();
+        let was_exact_include = exact_includes.remove(&id);
         includes.retain(|t| *t != id);
         if let Some(pos) = excludes.iter().position(|t| *t == id) {
             excludes.remove(pos);
+            exact_excludes.remove(&id);
         } else {
             excludes.push(id);
+            if was_exact_include {
+                exact_excludes.insert(id);
+            }
         }
-        self.set_tag_filter_parts(includes, excludes, any);
+        self.set_tag_filter_parts_with_exact(
+            includes,
+            &exact_includes,
+            excludes,
+            &exact_excludes,
+            any,
+        );
     }
 
     /// Switches how several included tags combine (any / all).
@@ -641,7 +737,12 @@ impl DesktopState {
         };
         let count = move || -> Option<HashMap<TagId, u32>> {
             lib.with_fresh_catalog(|cat| {
-                cat.by_tag
+                let source = if !cat.by_tag_recursive.is_empty() {
+                    &cat.by_tag_recursive
+                } else {
+                    &cat.by_tag
+                };
+                source
                     .iter()
                     .map(|(id, bm)| (*id, bm.intersection_len(&cat.active) as u32))
                     .collect()
@@ -696,6 +797,8 @@ impl DesktopState {
             tags_rev: self.tags_browser_rev,
             usage: std::sync::Arc::clone(&self.filter_ui.tag_usage),
             usage_len: self.filter_ui.tag_usage.len(),
+            tag_counts_rev: self.tag_counts_rev,
+            recursive_len: self.tag_recursive_counts.len(),
         }
     }
 
@@ -707,6 +810,8 @@ impl DesktopState {
             return std::sync::Arc::clone(index);
         }
         let usage = &self.filter_ui.tag_usage;
+        let recursive = &self.tag_recursive_counts;
+        let use_recursive = !recursive.is_empty();
         let mut indexed: Vec<IndexedTag> = self
             .tag_catalog
             .iter()
@@ -715,7 +820,11 @@ impl DesktopState {
                 name: info.name.clone(),
                 lower: info.name.to_lowercase(),
                 group: info.group.clone(),
-                count: usage.get(&id).copied().unwrap_or(0),
+                count: if use_recursive {
+                    recursive.get(&id).copied().unwrap_or(0)
+                } else {
+                    usage.get(&id).copied().unwrap_or(0)
+                },
             })
             .collect();
         indexed.sort_by(|a, b| {
@@ -4303,5 +4412,75 @@ mod tests {
             6,
             "all 6 active EXIF predicates should emit removable chips"
         );
+    }
+
+    #[test]
+    fn exact_tag_predicates_survive_toggling_other_tags_and_smart_folder_round_trip() {
+        use crate::state::{SmartFolderPreset, TagDisplayInfo};
+
+        let mut s = DesktopState::default();
+        for (id, name) in [(1, "Lighting"), (2, "Studio"), (3, "Draft")] {
+            s.tag_catalog.insert(
+                TagId(id),
+                TagDisplayInfo {
+                    name: name.into(),
+                    group: String::new(),
+                },
+            );
+        }
+
+        // Start with exact include and exact exclude.
+        s.filter.tags = vec![
+            TagPredicate::HasExact(TagId(1)),
+            TagPredicate::NotExact(TagId(3)),
+        ];
+
+        // Toggling another tag (Studio) must preserve HasExact(1) and NotExact(3).
+        s.tag_filter_toggle_include(TagId(2));
+        assert_eq!(
+            s.filter.tags,
+            vec![
+                TagPredicate::HasExact(TagId(1)),
+                TagPredicate::Has(TagId(2)),
+                TagPredicate::NotExact(TagId(3)),
+            ]
+        );
+
+        // Save to SmartFolderPreset, round-trip JSON, and re-apply.
+        let preset = s.smart_folder_preset_from_current_filter("sf-exact".into(), "Exact".into());
+        assert_eq!(preset.exact_tags, vec!["Lighting"]);
+        assert_eq!(preset.tags, vec!["Studio"]);
+        assert_eq!(preset.exact_excluded_tags, vec!["Draft"]);
+        assert!(preset.excluded_tags.is_empty());
+
+        let round_tripped = SmartFolderPreset::from_json(&preset.to_json()).expect("round trip");
+        assert_eq!(round_tripped.exact_tags, vec!["Lighting"]);
+        assert_eq!(round_tripped.tags, vec!["Studio"]);
+        assert_eq!(round_tripped.exact_excluded_tags, vec!["Draft"]);
+
+        s.smart_folders = vec![round_tripped];
+        s.filter.tags.clear();
+        s.apply_smart_folder("sf-exact");
+        assert!(s.filter.tags.contains(&TagPredicate::HasExact(TagId(1))));
+        assert!(s.filter.tags.contains(&TagPredicate::Has(TagId(2))));
+        assert!(s.filter.tags.contains(&TagPredicate::NotExact(TagId(3))));
+
+        // Tag picker L3: recursive counts override direct usage and invalidate TagIndexKey cache.
+        s.filter_ui.tag_usage = std::sync::Arc::new(std::collections::HashMap::from([
+            (TagId(1), 1),
+            (TagId(2), 4),
+        ]));
+        s.refresh_filter_tag_rows();
+        assert_eq!(s.filter_ui.tag_rows[0].id, TagId(2));
+        assert_eq!(s.filter_ui.tag_rows[0].count, 4);
+
+        // Once recursive counts land, parent tag Lighting (count 9) ranks above Studio (count 4).
+        s.set_tag_recursive_counts(std::collections::HashMap::from([
+            (TagId(1), 9),
+            (TagId(2), 4),
+        ]));
+        s.refresh_filter_tag_rows();
+        assert_eq!(s.filter_ui.tag_rows[0].id, TagId(1));
+        assert_eq!(s.filter_ui.tag_rows[0].count, 9);
     }
 }

@@ -2752,7 +2752,7 @@ mod tests {
              INSERT INTO tags_v25 (id, name, group_id) VALUES (2, 'rim_light', 1);
              DROP TABLE tags;
              ALTER TABLE tags_v25 RENAME TO tags;
-             CREATE UNIQUE INDEX idx_tags_name_nocase ON tags(name COLLATE NOCASE);
+             CREATE INDEX idx_tags_name_nocase ON tags(name COLLATE NOCASE);
              UPDATE schema_meta SET value = '25' WHERE key = 'schema_version';
              PRAGMA user_version = 25;
              PRAGMA foreign_keys = ON;",

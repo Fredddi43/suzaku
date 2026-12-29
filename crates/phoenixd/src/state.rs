@@ -1177,6 +1177,11 @@ impl DaemonState {
         modified: &[(ItemId, i64)],
         dropped: &[TagId],
     ) {
+        let tag_links = if !dropped.is_empty() && self.is_index_hydrated() {
+            read_tag_links(db)
+        } else {
+            None
+        };
         let mut index = self.write_index();
         let epoch = self.bump_epoch();
         if self.is_index_hydrated() {
@@ -1187,7 +1192,28 @@ impl DaemonState {
                     .chain(add.iter().map(move |&tag| (*id, tag, Some(suggested))))
             });
             index.set_tag_states(states, dropped);
+            if let Some(links) = tag_links.as_deref() {
+                index.rebuild_recursive_tag_links(links);
+            }
             index.update_modified(modified);
+        }
+        index.epoch = epoch;
+        drop(index);
+        self.note_non_folder_write(db, None);
+    }
+
+    /// Rebuilds the in-memory recursive tag bitmaps after a tag hierarchy write (`POST /api/tag`
+    /// with `parentId`, `POST /api/tag/parent`, etc.). The caller holds the database mutex.
+    pub(crate) fn index_rebuild_tag_hierarchy(&self, db: &PhoenixDb) {
+        let tag_links = if self.is_index_hydrated() {
+            read_tag_links(db)
+        } else {
+            None
+        };
+        let mut index = self.write_index();
+        let epoch = self.bump_epoch();
+        if let Some(links) = tag_links.as_deref() {
+            index.rebuild_recursive_tag_links(links);
         }
         index.epoch = epoch;
         drop(index);
@@ -2697,6 +2723,22 @@ fn to_u8(value: i64, field: &str) -> Result<u8> {
 
 type FolderLinks = Vec<(FolderId, Option<FolderId>)>;
 type TagLinks = Vec<(TagId, Option<TagId>)>;
+
+/// Reads `(id, parent_id)` for every tag row so `phoenix-index` can rebuild `by_tag_recursive`.
+fn read_tag_links(db: &PhoenixDb) -> Option<TagLinks> {
+    let mut stmt = db
+        .conn()
+        .prepare_cached("SELECT id, parent_id FROM tags")
+        .ok()?;
+    let rows = stmt
+        .query_map([], |row| {
+            let id = TagId(row.get::<_, u32>(0)?);
+            let parent = row.get::<_, Option<u32>>(1)?.map(TagId);
+            Ok((id, parent))
+        })
+        .ok()?;
+    rows.collect::<rusqlite::Result<TagLinks>>().ok()
+}
 
 /// Streams the tables consumed by [`LibraryIndex`] inside one read-only WAL transaction,
 /// projecting only indexed columns directly into [`LibraryIndexBuilder`] without materializing

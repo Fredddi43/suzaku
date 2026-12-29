@@ -592,7 +592,11 @@ pub enum TagMatchMode {
 /// One editable chip of the active tag filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagChip {
-    Tag { id: TagId, excluded: bool },
+    Tag {
+        id: TagId,
+        excluded: bool,
+        exact: bool,
+    },
     Untagged,
 }
 
@@ -621,7 +625,7 @@ impl TagFilterView {
 
     pub fn state_of(&self, tag: TagId) -> Option<bool> {
         self.chips.iter().find_map(|c| match c {
-            TagChip::Tag { id, excluded } if *id == tag => Some(*excluded),
+            TagChip::Tag { id, excluded, .. } if *id == tag => Some(*excluded),
             _ => None,
         })
     }
@@ -632,19 +636,27 @@ impl TagFilterView {
 pub fn read_tag_filter(preds: &[TagPredicate]) -> TagFilterView {
     let mut view = TagFilterView::default();
     let mut seen: HashSet<TagId> = HashSet::new();
-    let mut push = |view: &mut TagFilterView, id: TagId, excluded: bool| {
+    let mut push = |view: &mut TagFilterView, id: TagId, excluded: bool, exact: bool| {
         if seen.insert(id) {
-            view.chips.push(TagChip::Tag { id, excluded });
+            view.chips.push(TagChip::Tag {
+                id,
+                excluded,
+                exact,
+            });
         }
     };
     for pred in preds {
         match pred {
-            TagPredicate::Has(id) | TagPredicate::HasExact(id) => push(&mut view, *id, false),
-            TagPredicate::Not(id) | TagPredicate::NotExact(id) => push(&mut view, *id, true),
-            TagPredicate::AllOf(ids) => ids.iter().for_each(|id| push(&mut view, *id, false)),
+            TagPredicate::Has(id) => push(&mut view, *id, false, false),
+            TagPredicate::HasExact(id) => push(&mut view, *id, false, true),
+            TagPredicate::Not(id) => push(&mut view, *id, true, false),
+            TagPredicate::NotExact(id) => push(&mut view, *id, true, true),
+            TagPredicate::AllOf(ids) => {
+                ids.iter().for_each(|id| push(&mut view, *id, false, false))
+            }
             TagPredicate::AnyOf(ids) if !ids.is_empty() => {
                 view.mode = TagMatchMode::Any;
-                ids.iter().for_each(|id| push(&mut view, *id, false));
+                ids.iter().for_each(|id| push(&mut view, *id, false, false));
             }
             TagPredicate::AnyOf(_) => {}
             TagPredicate::Untagged => view.chips.push(TagChip::Untagged),
@@ -1434,7 +1446,11 @@ fn tag_filter_chips(state: &DesktopState, theme: &PhoenixTheme) -> Option<El> {
         .grow(1.0);
     for chip in &view.chips {
         wrap = wrap.child(match chip {
-            TagChip::Tag { id, excluded } => tag_chip(state, *id, *excluded, stats, theme),
+            TagChip::Tag {
+                id,
+                excluded,
+                exact,
+            } => tag_chip(state, *id, *excluded, *exact, stats, theme),
             TagChip::Untagged => untagged_chip(theme),
         });
     }
@@ -1488,6 +1504,7 @@ fn tag_chip(
     state: &DesktopState,
     id: TagId,
     excluded: bool,
+    exact: bool,
     stats: Option<&TagStats>,
     theme: &PhoenixTheme,
 ) -> El {
@@ -1509,6 +1526,12 @@ fn tag_chip(
     } else {
         format!("Exclude {name}")
     };
+    let display_label = match (excluded, exact) {
+        (true, true) => format!("−={name}"),
+        (true, false) => format!("−{name}"),
+        (false, true) => format!("={name}"),
+        (false, false) => name.clone(),
+    };
     row()
         .key(format!("qs-chip-{}", id.0))
         .h(24.0)
@@ -1522,23 +1545,20 @@ fn tag_chip(
         .role("group")
         .label(format!(
             "{} {name}",
-            if excluded {
-                "Excluded tag"
-            } else {
-                "Included tag"
+            match (excluded, exact) {
+                (true, true) => "Excluded exact tag",
+                (true, false) => "Excluded tag",
+                (false, true) => "Included exact tag",
+                (false, false) => "Included tag",
             }
         ))
         .child(
-            text(if excluded {
-                format!("−{name}")
-            } else {
-                name.clone()
-            })
-            .key(format!("qs-chip-label-{}", id.0))
-            .font(TYPE_META_MEDIUM)
-            .color(pal.ink)
-            .min_w(0.0)
-            .truncate(),
+            text(display_label)
+                .key(format!("qs-chip-label-{}", id.0))
+                .font(TYPE_META_MEDIUM)
+                .color(pal.ink)
+                .min_w(0.0)
+                .truncate(),
         )
         .child(chip_button(
             format!("qs-chip-flip-{}", id.0),
@@ -2031,13 +2051,32 @@ mod tests {
             [
                 TagChip::Tag {
                     id: t(1),
-                    excluded: false
+                    excluded: false,
+                    exact: false,
                 },
                 TagChip::Tag {
                     id: t(2),
-                    excluded: true
+                    excluded: true,
+                    exact: false,
                 },
                 TagChip::Untagged,
+            ]
+        );
+        let exact_view =
+            read_tag_filter(&[TagPredicate::HasExact(t(3)), TagPredicate::NotExact(t(4))]);
+        assert_eq!(
+            exact_view.chips,
+            [
+                TagChip::Tag {
+                    id: t(3),
+                    excluded: false,
+                    exact: true,
+                },
+                TagChip::Tag {
+                    id: t(4),
+                    excluded: true,
+                    exact: true,
+                },
             ]
         );
         let any = read_tag_filter(&[TagPredicate::AnyOf(vec![t(1), t(2)])]);

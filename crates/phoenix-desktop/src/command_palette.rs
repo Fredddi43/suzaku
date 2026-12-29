@@ -2942,6 +2942,18 @@ fn filter_summary(state: &DesktopState) -> Vec<String> {
                 .tag_catalog
                 .get(id)
                 .map(|info| format!("#{}", info.name)),
+            phoenix_core::TagPredicate::HasExact(id) => state
+                .tag_catalog
+                .get(id)
+                .map(|info| format!("=#{}", info.name)),
+            phoenix_core::TagPredicate::Not(id) => state
+                .tag_catalog
+                .get(id)
+                .map(|info| format!("-#{}", info.name)),
+            phoenix_core::TagPredicate::NotExact(id) => state
+                .tag_catalog
+                .get(id)
+                .map(|info| format!("-=#{}", info.name)),
             _ => None,
         })
         .collect();

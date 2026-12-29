@@ -612,15 +612,6 @@ pub fn reparent_tag(
     Ok(old_parent)
 }
 
-/// Alias for [`reparent_tag`] matching spec naming (`set_tag_parent`).
-pub fn set_tag_parent(
-    conn: &Connection,
-    id: TagId,
-    new_parent: Option<TagId>,
-) -> Result<Option<TagId>> {
-    reparent_tag(conn, id, new_parent)
-}
-
 /// Promotes all direct children of `tag` to `tag`'s former parent (or `None` if a corrupt cycle
 /// makes `former_parent` a descendant of `tag`), returning `(former_parent, promoted_children)`.
 fn promote_tag_children_to_former_parent(

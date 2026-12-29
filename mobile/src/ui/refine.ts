@@ -290,6 +290,23 @@ export function hasServerOnlyGpsOperator(query: string): boolean {
   return false;
 }
 
+/** True when `query` contains any server-only search operator (`has:gps`, `bbox:`, `exact_tag:`, `-exact_tag:`). */
+export function hasServerOnlySearchOperator(query: string): boolean {
+  const tokens = query.match(/(?:[^"\s]+|"[^"]*"?)+/g) ?? [];
+  for (const raw of tokens) {
+    const token = raw.replace(/"/g, "");
+    const match = /^(-?#|[^:]+:)(.+)$/.exec(token);
+    if (!match) continue;
+    const key = match[1]!.toLowerCase();
+    const value = match[2]!.trim().toLowerCase();
+    if (!value) continue;
+    if ((key === "has:" || key === "-has:") && value === "gps") return true;
+    if (key === "bbox:" && isValidBboxValue(value)) return true;
+    if (key === "exact_tag:" || key === "-exact_tag:") return true;
+  }
+  return false;
+}
+
 // Desktop SmartFolderPreset::to_json. Keep definitions read-only, and never
 // silently broaden a preset when a desktop-only predicate (such as `extra.exif`
 // or `extra.custom_color`) is present.
@@ -318,7 +335,9 @@ export function smartFolder(raw: unknown): Saved | undefined {
     return;
   if (p.min_rating != null && (!Number.isInteger(p.min_rating) || Number(p.min_rating)<0 || Number(p.min_rating)>5)) return;
   if (p.search_query != null && typeof p.search_query !== "string") return;
-  if (typeof p.search_query === "string" && hasServerOnlyGpsOperator(p.search_query)) return;
+  if (typeof p.search_query === "string" && hasServerOnlySearchOperator(p.search_query)) return;
+  if (Array.isArray(p.exact_tags) && p.exact_tags.length > 0) return;
+  if (Array.isArray(p.exact_excluded_tags) && p.exact_excluded_tags.length > 0) return;
   if (p.orientation != null && !["square", "landscape", "portrait"].includes(String(p.orientation))) return;
   if (
     p.color != null &&
