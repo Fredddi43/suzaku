@@ -432,28 +432,23 @@ fn apply_native_overlay(
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 fn apply_native_overlay(
     handle: &rune::WindowHandle,
     opacity: f32,
     click_through: bool,
 ) -> OverlayApplyResult {
-    use objc2_app_kit::NSView;
     use rune::raw_window_handle::RawWindowHandle;
 
     match handle.with_raw_handle(|raw| match raw.as_raw() {
         RawWindowHandle::AppKit(appkit) => {
-            let ns_view = appkit.ns_view.as_ptr().cast::<NSView>();
-            // SAFETY: Rune invokes `on_window` and UI handlers on the main thread, and
-            // `with_raw_handle` guarantees the underlying `NSView` is alive for this closure.
-            let Some(ns_window) = (unsafe { &*ns_view }).window() else {
-                return OverlayApplyResult::Failed(
-                    "main window is not attached to an NSWindow".to_string(),
-                );
-            };
-            ns_window.setAlphaValue(f64::from(opacity));
-            ns_window.setIgnoresMouseEvents(click_through);
-            OverlayApplyResult::Applied
+            match phoenix_media::macos_overlay::apply_ns_view_overlay(
+                appkit.ns_view.as_ptr() as usize,
+                opacity,
+                click_through,
+            ) {
+                Ok(()) => OverlayApplyResult::Applied,
+                Err(err) => OverlayApplyResult::Failed(err),
+            }
         }
         _ => OverlayApplyResult::Unsupported(
             "Window opacity and click-through overlay require an AppKit window",

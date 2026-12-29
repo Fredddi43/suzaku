@@ -378,6 +378,7 @@ pub enum TrayHostAvailability {
     /// Host confirmed present (always true on Windows/macOS, or confirmed via D-Bus on Linux).
     Available,
     /// No visible host registered (e.g. vanilla GNOME without AppIndicator, or timed out).
+    #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
     Unavailable,
     /// Initial async probe is still running; caller should wait for poll wakeup.
     #[cfg_attr(not(all(not(test), target_os = "linux")), allow(dead_code))]

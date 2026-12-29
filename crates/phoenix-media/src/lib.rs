@@ -11,6 +11,7 @@ pub mod hash;
 pub mod heif;
 pub mod image_copy;
 pub mod ingest;
+pub mod macos_overlay;
 pub mod model3d;
 pub mod open_with;
 pub mod palette;
