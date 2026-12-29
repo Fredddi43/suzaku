@@ -14,8 +14,8 @@ Zero-dependency Manifest V3 WebExtension for capturing images, videos, screensho
 ## Features
 
 - **Zero-config Local Auto-Detection + Optional Remote / LAN Mode**:
-  - Automatically detects a local Suzaku Desktop / `suzakud` daemon on `http://127.0.0.1:47120` (with `http://localhost:47120` fallback) with **no bearer token setup required**.
-  - Optional **Remote / LAN Server** mode in **Preferences → Connection Settings** for connecting over LAN or Tailscale using a custom Server URL + Bearer Token (`mobile.token`) with per-origin host permission prompts.
+  - Automatically detects a local Suzaku Desktop / `suzakud` daemon on `http://127.0.0.1:47120` (with `http://localhost:47120` fallback) with **no access code setup required**.
+  - Optional **Remote / LAN Server** mode in **Preferences → Connection Settings** for connecting over LAN or Tailscale using a custom Server URL + Access code (`mobile.token`) with per-origin host permission prompts.
 - **In-Page Drag & Drop Floating Collector Overlay** (isolated closed Shadow DOM):
   - Automatically appears when dragging any `<img>`, `<picture>`, `<video>`, media link, or image file on supported pages.
   - **Popup mode (default):** Centered translucent two-pane card with a dashed drop zone + scrollable quick-drop folder list (filterable, recent/default prioritized) + **`+ Create or select folder`** (creates new folders via `POST /api/folder/create`).
@@ -38,7 +38,7 @@ Zero-dependency Manifest V3 WebExtension for capturing images, videos, screensho
   - **Download through the browser:** fetches image bytes directly inside the active tab with browser credentials (`credentials: "include"` + canvas fallback) and uploads a `data:` URL so login-gated sites save reliably.
   - **Screenshot Format** (`PNG` / `JPEG`), **Retina 2x** toggle, and **Scroll delay** (`0.1s`–`5.0s`).
   - **Shortcuts:** `Save Bookmark` (`Alt+0`) and `Batch Save` (`Alt+1`) can be customized in Preferences; screenshot shortcuts use native browser commands for MV3 `activeTab`. Edit them in Preferences on Firefox or open Browser Shortcuts on Chromium. Safari shows manual setup guidance.
-  - **Download Debug Report:** exports a strictly sanitized JSON diagnostic bundle (never includes bearer tokens or `Authorization` headers).
+  - **Download Debug Report:** exports a strictly sanitized JSON diagnostic bundle (never includes access codes or `Authorization` headers).
 - **Right-Click Context Menus**:
   - **Save Image to Suzaku**, **Save Video to Suzaku**, and **Save Page Bookmark to Suzaku** — honoring **Download through the browser** and **Ask where to save**.
 
@@ -73,8 +73,8 @@ Suzaku ships ready-to-build Safari Web Extension projects that reuse `extensions
 ## Security Model
 
 - `suzakud` accepts browser extension origins (`chrome-extension://*`, `moz-extension://*`, `safari-web-extension://*`) **only** on seven narrow routes: `/health`, `/api/library/info`, `/api/folder/list`, `/api/folder/create`, `/api/item/addFromURL`, `/api/item/addFromURLs`, and `/api/item/addBookmark`.
-- **Local loopback zero-config:** when both the TCP peer and `Host` header are loopback (`127.0.0.1`, `localhost`, `[::1]`) and no `Authorization` header is sent, `suzakud` accepts requests with a browser extension `Origin` on those seven routes without a manually pasted bearer token (browsers forbid web pages from spoofing extension `Origin` headers). If an `Authorization` header IS sent, it is validated and invalid tokens return `401`.
-- **Remote / LAN security:** non-loopback peers or non-loopback `Host` headers **always** require a valid bearer token (`401` otherwise).
+- **Local loopback zero-config:** when both the TCP peer and `Host` header are loopback (`127.0.0.1`, `localhost`, `[::1]`) and no `Authorization` header is sent, `suzakud` accepts requests with a browser extension `Origin` on those seven routes without a manually pasted access code (browsers forbid web pages from spoofing extension `Origin` headers). If an `Authorization` header IS sent, it is validated and invalid credentials return `401`.
+- **Remote / LAN security:** non-loopback peers or non-loopback `Host` headers **always** require a valid access code (`Authorization: Bearer` header; `401` otherwise).
 - **Strict isolation:** extension requests always run untrusted (`trusted = false`) with `session_id = 0`, so password-protected folders remain hidden and inaccessible (`403`) even when unlocked in Suzaku Desktop or Mobile. Read-Only Mode (`423 Locked`) applies to all writes.
 - Regular web origins (`http://*`, `https://*`, `null`, `file://`) and requests carrying multiple `Origin` headers never receive CORS headers or preflight approval and are rejected on capture and folder-create routes.
 - Sensitive routes (`/rpc`, `/rpc/bin`, `/mcp`, `/api/server/pairing`, `/api/item/addFromPath`, `/api/item/deletePermanently`, `/api/folder/delete`, `/api/folder/rename`) always reject extension origins with `403`.

@@ -178,9 +178,12 @@ export async function initGitHubStars({
   function renderCount(count) {
     const formatted = formatStarCount(count);
     if (!formatted) return;
+    const starWord = count === 1 ? 'star' : 'stars';
     for (const el of targets) {
       el.textContent = formatted;
       el.hidden = false;
+      const link = el.closest?.('a');
+      link?.setAttribute?.('aria-label', `GitHub ${formatted} ${starWord} for Suzaku`);
     }
   }
 

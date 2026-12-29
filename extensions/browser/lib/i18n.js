@@ -2,16 +2,33 @@
 
 export const SUPPORTED_I18N_LANGS = Object.freeze(["en", "ja", "zh", "de"]);
 
+const DEFAULT_LOCAL_URL = "http://127.0.0.1:47120";
+
 const STRINGS = {
   en: {
     "common.back": "Back",
+    "common.retry": "Retry",
+    "common.refresh": "Refresh",
+    "common.show": "Show",
+    "common.hide": "Hide",
     "status.checking": "Connecting…",
+    "status.pillTitle": "Click to refresh or configure connection",
+    "status.defaultLibraryName": "Library",
+    "status.offline": "Offline",
     "status.localOfflineLabel": "Local offline",
     "status.connectionError": "Connection error",
     "status.localOffline": "Start Suzaku Desktop to connect",
     "status.remoteOffline": "Remote server unreachable",
-    "status.remoteTokenRequired": "Bearer token required",
+    "status.remoteAccessCodeRequired": "Access code required",
+    "status.remoteAccessCodeInvalid": "Check the access code in Desktop Sync.",
     "status.permissionNeeded": "Host permission needed",
+    "status.permissionNeededForOrigin": "Host permission required for {origin}.",
+    "status.readOnly": "Suzaku library is in read-only mode.",
+    "status.forbidden": "Action was rejected by Suzaku.",
+    "status.localAuthRejected": "Local Suzaku Desktop rejected this request. Reload Suzaku Clipper or restart Suzaku Desktop.",
+    "status.payloadTooLarge": "Media file exceeds the server size limit.",
+    "status.unsupportedMedia": "This media format is not supported by Suzaku.",
+    "action.menuLabel": "Capture actions",
     "action.saveUrl": "Save URL",
     "action.batchSave": "Batch Save",
     "action.captureArea": "Capture Area",
@@ -22,6 +39,12 @@ const STRINGS = {
     "drag.popup": "Popup",
     "drag.bottom": "Bottom",
     "drag.disabled": "Disabled",
+    "feedback.noActiveTab": "No active tab found.",
+    "feedback.bookmarkDuplicate": "Bookmark is already in your Suzaku library.",
+    "feedback.bookmarkSaved": "Saved \"{title}\".",
+    "feedback.bookmarkSaveFailed": "Failed to save bookmark.",
+    "feedback.screenshotHttpOnly": "Screenshots work on http:// and https:// pages.",
+    "feedback.captureStartFailed": "Could not start capture on this page.",
     "prefs.title": "Preferences",
     "prefs.interface": "Interface Settings",
     "prefs.theme": "Theme",
@@ -47,12 +70,27 @@ const STRINGS = {
     "prefs.connection": "Connection Settings",
     "prefs.modeLocal": "Local (Auto-detect)",
     "prefs.modeRemote": "Remote / LAN",
+    "prefs.localDetecting": "Auto-detecting http://127.0.0.1:47120…",
+    "prefs.localProbing": "Probing {url}…",
+    "prefs.localConnected": "Connected to {library} ({url})",
+    "prefs.localHint":
+      "Works automatically with Suzaku Desktop on this computer — no access code required.",
     "prefs.serverUrl": "Server URL",
-    "prefs.bearerToken": "Bearer Token",
+    "prefs.accessCode": "Access code",
+    "prefs.accessCodePlaceholder": "Paste access code from Desktop Sync",
+    "prefs.accessCodeRequired": "Access code is required for remote servers.",
+    "prefs.permissionDenied": "Host permission for {origin} was denied. Grant it to connect.",
+    "prefs.remoteConnected": "Connected to remote Suzaku server.",
+    "prefs.serverUrlRequired": "Server URL is required.",
+    "prefs.serverUrlInvalid": "Enter a valid http:// or https:// server URL.",
+    "prefs.serverUrlNoCredentials": "Server URL must not include embedded credentials.",
+    "prefs.serverUrlRootOnly":
+      "Server URL must point to the server root (no path, query, or fragment).",
     "prefs.saveAndTest": "Save & Test",
     "prefs.reconnect": "Reconnect",
     "prefs.defaultFolder": "Default Folder",
     "prefs.defaultTags": "Default Tags",
+    "prefs.defaultTagsPlaceholder": "reference, web, inspiration",
     "prefs.shortcuts": "Shortcuts Settings",
     "prefs.browserShortcuts": "Browser Shortcuts…",
     "prefs.resetShortcuts": "Reset Defaults",
@@ -75,6 +113,7 @@ const STRINGS = {
     "prefs.shortcutSafariTitle": "Configure in Safari Settings → Extensions → Suzaku Clipper",
     "prefs.support": "Support & Others",
     "prefs.debugReport": "Download Debug Report",
+    "prefs.debugReportFailed": "Could not generate debug report.",
     "shortcut.saveBookmark": "Save Bookmark",
     "shortcut.batchSave": "Batch Save",
     "shortcut.captureArea": "Capture Area",
@@ -87,7 +126,8 @@ const STRINGS = {
     "capture.confirm": "Capture",
     "capture.fullViewport": "Full viewport",
     "capture.twoClickMode": "Two-click mode",
-    "capture.instructions": "Drag or enable two-click mode. Arrows move, Shift+Arrows resize, Esc cancels.",
+    "capture.instructions":
+      "Drag or enable two-click mode. Arrows move, Shift+Arrows resize, Esc cancels.",
     "capture.selection": "Selection {w} by {h} pixels at {x}, {y}",
     "capture.first": "Click the first corner.",
     "capture.opposite": "Click the opposite corner.",
@@ -111,6 +151,8 @@ const STRINGS = {
     "batch.filterAll": "All",
     "batch.filterImages": "Images",
     "batch.filterVideos": "Videos",
+    "batch.kindImage": "Image",
+    "batch.kindVideo": "Video",
     "batch.sizeFilterLabel": "Minimum dimension",
     "batch.sizeAny": "Any size",
     "batch.selectAll": "All",
@@ -141,17 +183,33 @@ const STRINGS = {
     "batch.errSaveFailed": "Batch save failed.",
     "batch.folderCreated": "Created folder \"{name}\".",
     "batch.errCreateFolder": "Failed to create folder.",
+    "batch.errFolderNameRequired": "Enter a folder name.",
     "batch.videoLabel": "VIDEO",
   },
   ja: {
     "common.back": "戻る",
+    "common.retry": "再試行",
+    "common.refresh": "更新",
+    "common.show": "表示",
+    "common.hide": "隠す",
     "status.checking": "接続確認中…",
+    "status.pillTitle": "クリックして接続を更新または設定",
+    "status.defaultLibraryName": "ライブラリ",
+    "status.offline": "オフライン",
     "status.localOfflineLabel": "未接続",
     "status.connectionError": "接続エラー",
     "status.localOffline": "Suzaku Desktopを起動して接続",
     "status.remoteOffline": "リモートサーバーに接続できません",
-    "status.remoteTokenRequired": "ベアラートークンが必要です",
+    "status.remoteAccessCodeRequired": "アクセスコードが必要です",
+    "status.remoteAccessCodeInvalid": "「デスクトップ同期」でアクセスコードを確認してください。",
     "status.permissionNeeded": "ホスト権限が必要です",
+    "status.permissionNeededForOrigin": "{origin} へのホスト権限が必要です。",
+    "status.readOnly": "Suzaku ライブラリは読み取り専用モードです。",
+    "status.forbidden": "Suzaku により操作が拒否されました。",
+    "status.localAuthRejected": "ローカルの Suzaku Desktop によりリクエストが拒否されました。Suzaku Clipper を再読み込みするか Suzaku Desktop を再起動してください。",
+    "status.payloadTooLarge": "メディアファイルがサーバーのサイズ上限を超えています。",
+    "status.unsupportedMedia": "このメディア形式は Suzaku でサポートされていません。",
+    "action.menuLabel": "キャプチャ操作",
     "action.saveUrl": "URLを保存",
     "action.batchSave": "一括保存",
     "action.captureArea": "選択範囲をキャプチャ",
@@ -162,6 +220,12 @@ const STRINGS = {
     "drag.popup": "ポップアップ",
     "drag.bottom": "下部ドック",
     "drag.disabled": "オフ",
+    "feedback.noActiveTab": "アクティブなタブが見つかりません。",
+    "feedback.bookmarkDuplicate": "ブックマークはすでに Suzaku ライブラリに存在します。",
+    "feedback.bookmarkSaved": "「{title}」を保存しました。",
+    "feedback.bookmarkSaveFailed": "ブックマークの保存に失敗しました。",
+    "feedback.screenshotHttpOnly": "スクリーンショットは http:// および https:// ページでのみ利用できます。",
+    "feedback.captureStartFailed": "このページでキャプチャを開始できませんでした。",
     "prefs.title": "環境設定",
     "prefs.interface": "インターフェース設定",
     "prefs.theme": "テーマ",
@@ -187,12 +251,27 @@ const STRINGS = {
     "prefs.connection": "接続設定",
     "prefs.modeLocal": "ローカル (自動検出)",
     "prefs.modeRemote": "リモート / LAN",
+    "prefs.localDetecting": "http://127.0.0.1:47120 を自動検出中…",
+    "prefs.localProbing": "{url} を確認中…",
+    "prefs.localConnected": "{library}（{url}）に接続済み",
+    "prefs.localHint":
+      "このコンピュータ上の Suzaku Desktop と自動的に連携します（アクセスコード不要）。",
     "prefs.serverUrl": "サーバーURL",
-    "prefs.bearerToken": "ベアラートークン",
+    "prefs.accessCode": "アクセスコード",
+    "prefs.accessCodePlaceholder": "デスクトップ同期のアクセスコードを貼り付け",
+    "prefs.accessCodeRequired": "リモートサーバーにはアクセスコードが必要です。",
+    "prefs.permissionDenied": "{origin} へのホスト権限が拒否されました。接続するには許可してください。",
+    "prefs.remoteConnected": "リモート Suzaku サーバーに接続しました。",
+    "prefs.serverUrlRequired": "サーバーURLを入力してください。",
+    "prefs.serverUrlInvalid": "有効な http:// または https:// のサーバーURLを入力してください。",
+    "prefs.serverUrlNoCredentials": "サーバーURLに認証情報を含めることはできません。",
+    "prefs.serverUrlRootOnly":
+      "サーバーURLはルートアドレスのみを指定してください（パス・クエリ・フラグメント不可）。",
     "prefs.saveAndTest": "保存して接続テスト",
     "prefs.reconnect": "再接続",
     "prefs.defaultFolder": "デフォルトフォルダ",
     "prefs.defaultTags": "デフォルトタグ",
+    "prefs.defaultTagsPlaceholder": "資料, Web, インスピレーション",
     "prefs.shortcuts": "ショートカット設定",
     "prefs.browserShortcuts": "ブラウザのショートカット…",
     "prefs.resetShortcuts": "デフォルトに戻す",
@@ -215,6 +294,7 @@ const STRINGS = {
     "prefs.shortcutSafariTitle": "Safari 設定 → 機能拡張 → Suzaku Clipper で設定してください",
     "prefs.support": "サポートとその他",
     "prefs.debugReport": "デバッグレポートをダウンロード",
+    "prefs.debugReportFailed": "デバッグレポートを生成できませんでした。",
     "shortcut.saveBookmark": "ブックマークを保存",
     "shortcut.batchSave": "一括保存",
     "shortcut.captureArea": "選択範囲をキャプチャ",
@@ -227,7 +307,8 @@ const STRINGS = {
     "capture.confirm": "キャプチャ",
     "capture.fullViewport": "表示範囲全体",
     "capture.twoClickMode": "2クリックモード",
-    "capture.instructions": "ドラッグまたは2クリックモードで選択。矢印で移動、Shift＋矢印でサイズ変更、Escでキャンセル。",
+    "capture.instructions":
+      "ドラッグまたは2クリックモードで選択。矢印で移動、Shift＋矢印でサイズ変更、Escでキャンセル。",
     "capture.selection": "選択範囲 {w} × {h} ピクセル、位置 {x}、{y}",
     "capture.first": "最初の角をクリックしてください。",
     "capture.opposite": "反対側の角をクリックしてください。",
@@ -251,6 +332,8 @@ const STRINGS = {
     "batch.filterAll": "すべて",
     "batch.filterImages": "画像",
     "batch.filterVideos": "動画",
+    "batch.kindImage": "画像",
+    "batch.kindVideo": "動画",
     "batch.sizeFilterLabel": "最小サイズ",
     "batch.sizeAny": "すべてのサイズ",
     "batch.selectAll": "すべて選択",
@@ -281,17 +364,33 @@ const STRINGS = {
     "batch.errSaveFailed": "一括保存に失敗しました。",
     "batch.folderCreated": "フォルダ「{name}」を作成しました。",
     "batch.errCreateFolder": "フォルダの作成に失敗しました。",
+    "batch.errFolderNameRequired": "フォルダ名を入力してください。",
     "batch.videoLabel": "動画",
   },
   zh: {
     "common.back": "返回",
+    "common.retry": "重试",
+    "common.refresh": "刷新",
+    "common.show": "显示",
+    "common.hide": "隐藏",
     "status.checking": "正在连接…",
+    "status.pillTitle": "点击刷新或配置连接",
+    "status.defaultLibraryName": "资源库",
+    "status.offline": "离线",
     "status.localOfflineLabel": "本地离线",
     "status.connectionError": "连接错误",
     "status.localOffline": "请启动 Suzaku Desktop 以连接",
     "status.remoteOffline": "无法连接到远程服务器",
-    "status.remoteTokenRequired": "需要填写访问令牌",
+    "status.remoteAccessCodeRequired": "需要填写访问码",
+    "status.remoteAccessCodeInvalid": "请在“桌面同步”中检查访问码。",
     "status.permissionNeeded": "需要授予站点权限",
+    "status.permissionNeededForOrigin": "需要授予 {origin} 的站点权限。",
+    "status.readOnly": "Suzaku 资源库处于只读模式。",
+    "status.forbidden": "Suzaku 拒绝了此操作。",
+    "status.localAuthRejected": "本地 Suzaku Desktop 拒绝了此请求。请重新加载 Suzaku Clipper 或重启 Suzaku Desktop。",
+    "status.payloadTooLarge": "媒体文件超出服务器大小限制。",
+    "status.unsupportedMedia": "Suzaku 不支持此媒体格式。",
+    "action.menuLabel": "采集操作",
     "action.saveUrl": "保存网址",
     "action.batchSave": "批量收藏",
     "action.captureArea": "区域截图",
@@ -302,6 +401,12 @@ const STRINGS = {
     "drag.popup": "弹窗",
     "drag.bottom": "底部栏",
     "drag.disabled": "禁用",
+    "feedback.noActiveTab": "未找到活动标签页。",
+    "feedback.bookmarkDuplicate": "此书签已存在于您的 Suzaku 资源库中。",
+    "feedback.bookmarkSaved": "已保存“{title}”。",
+    "feedback.bookmarkSaveFailed": "保存书签失败。",
+    "feedback.screenshotHttpOnly": "截图仅适用于 http:// 和 https:// 页面。",
+    "feedback.captureStartFailed": "无法在此页面启动截图。",
     "prefs.title": "偏好设置",
     "prefs.interface": "界面设置",
     "prefs.theme": "外观主题",
@@ -325,12 +430,25 @@ const STRINGS = {
     "prefs.connection": "连接设置",
     "prefs.modeLocal": "本地（自动检测）",
     "prefs.modeRemote": "远程 / 局域网",
+    "prefs.localDetecting": "正在自动检测 http://127.0.0.1:47120…",
+    "prefs.localProbing": "正在检测 {url}…",
+    "prefs.localConnected": "已连接到 {library}（{url}）",
+    "prefs.localHint": "自动连接本机上的 Suzaku Desktop，无需填写访问码。",
     "prefs.serverUrl": "服务器地址",
-    "prefs.bearerToken": "访问令牌",
+    "prefs.accessCode": "访问码",
+    "prefs.accessCodePlaceholder": "粘贴桌面同步中的访问码",
+    "prefs.accessCodeRequired": "远程服务器需要填写访问码。",
+    "prefs.permissionDenied": "{origin} 的站点权限已被拒绝，请授予权限以连接。",
+    "prefs.remoteConnected": "已连接到远程 Suzaku 服务器。",
+    "prefs.serverUrlRequired": "请填写服务器地址。",
+    "prefs.serverUrlInvalid": "请输入有效的 http:// 或 https:// 服务器地址。",
+    "prefs.serverUrlNoCredentials": "服务器地址不能包含内嵌凭据。",
+    "prefs.serverUrlRootOnly": "服务器地址必须指向根路径（不能包含路径、查询参数或锚点）。",
     "prefs.saveAndTest": "保存并测试",
     "prefs.reconnect": "重新连接",
     "prefs.defaultFolder": "默认文件夹",
     "prefs.defaultTags": "默认标签",
+    "prefs.defaultTagsPlaceholder": "参考, 网页, 灵感",
     "prefs.shortcuts": "快捷键设置",
     "prefs.browserShortcuts": "浏览器快捷键…",
     "prefs.resetShortcuts": "恢复默认",
@@ -353,6 +471,7 @@ const STRINGS = {
     "prefs.shortcutSafariTitle": "请在 Safari 设置 → 扩展 → Suzaku Clipper 中配置",
     "prefs.support": "支持与其他",
     "prefs.debugReport": "下载调试报告",
+    "prefs.debugReportFailed": "无法生成调试报告。",
     "shortcut.saveBookmark": "保存书签",
     "shortcut.batchSave": "批量收藏",
     "shortcut.captureArea": "区域截图",
@@ -389,6 +508,8 @@ const STRINGS = {
     "batch.filterAll": "全部",
     "batch.filterImages": "图片",
     "batch.filterVideos": "视频",
+    "batch.kindImage": "图片",
+    "batch.kindVideo": "视频",
     "batch.sizeFilterLabel": "最小尺寸",
     "batch.sizeAny": "不限尺寸",
     "batch.selectAll": "全选",
@@ -419,17 +540,33 @@ const STRINGS = {
     "batch.errSaveFailed": "批量保存失败。",
     "batch.folderCreated": "已创建文件夹“{name}”。",
     "batch.errCreateFolder": "创建文件夹失败。",
+    "batch.errFolderNameRequired": "请输入文件夹名称。",
     "batch.videoLabel": "视频",
   },
   de: {
     "common.back": "Zurück",
+    "common.retry": "Erneut versuchen",
+    "common.refresh": "Aktualisieren",
+    "common.show": "Anzeigen",
+    "common.hide": "Ausblenden",
     "status.checking": "Verbinde…",
+    "status.pillTitle": "Klicken zum Aktualisieren oder Konfigurieren der Verbindung",
+    "status.defaultLibraryName": "Bibliothek",
+    "status.offline": "Offline",
     "status.localOfflineLabel": "Lokal offline",
     "status.connectionError": "Verbindungsfehler",
     "status.localOffline": "Suzaku Desktop starten zum Verbinden",
     "status.remoteOffline": "Remote-Server nicht erreichbar",
-    "status.remoteTokenRequired": "Bearer-Token erforderlich",
+    "status.remoteAccessCodeRequired": "Zugangscode erforderlich",
+    "status.remoteAccessCodeInvalid": "Prüfe den Zugangscode unter „Desktop-Sync“.",
     "status.permissionNeeded": "Host-Berechtigung erforderlich",
+    "status.permissionNeededForOrigin": "Host-Berechtigung für {origin} erforderlich.",
+    "status.readOnly": "Die Suzaku-Bibliothek befindet sich im Schreibschutzmodus.",
+    "status.forbidden": "Aktion wurde von Suzaku abgelehnt.",
+    "status.localAuthRejected": "Das lokale Suzaku Desktop hat diese Anfrage abgelehnt. Laden Sie Suzaku Clipper neu oder starten Sie Suzaku Desktop neu.",
+    "status.payloadTooLarge": "Die Mediendatei überschreitet das Server-Größenlimit.",
+    "status.unsupportedMedia": "Dieses Medienformat wird von Suzaku nicht unterstützt.",
+    "action.menuLabel": "Erfassungsaktionen",
     "action.saveUrl": "URL speichern",
     "action.batchSave": "Stapel-Speichern",
     "action.captureArea": "Bereich aufnehmen",
@@ -440,6 +577,12 @@ const STRINGS = {
     "drag.popup": "Popup",
     "drag.bottom": "Unten",
     "drag.disabled": "Deaktiviert",
+    "feedback.noActiveTab": "Kein aktiver Tab gefunden.",
+    "feedback.bookmarkDuplicate": "Lesezeichen ist bereits in Ihrer Suzaku-Bibliothek.",
+    "feedback.bookmarkSaved": "„{title}“ gespeichert.",
+    "feedback.bookmarkSaveFailed": "Lesezeichen konnte nicht gespeichert werden.",
+    "feedback.screenshotHttpOnly": "Screenshots funktionieren nur auf http://- und https://-Seiten.",
+    "feedback.captureStartFailed": "Aufnahme konnte auf dieser Seite nicht gestartet werden.",
     "prefs.title": "Einstellungen",
     "prefs.interface": "Oberfläche",
     "prefs.theme": "Design",
@@ -465,12 +608,29 @@ const STRINGS = {
     "prefs.connection": "Verbindung",
     "prefs.modeLocal": "Lokal (Automatisch)",
     "prefs.modeRemote": "Remote / LAN",
+    "prefs.localDetecting": "Suche automatisch nach http://127.0.0.1:47120…",
+    "prefs.localProbing": "Prüfe {url}…",
+    "prefs.localConnected": "Verbunden mit {library} ({url})",
+    "prefs.localHint":
+      "Funktioniert automatisch mit Suzaku Desktop auf diesem Computer — kein Zugangscode erforderlich.",
     "prefs.serverUrl": "Server-URL",
-    "prefs.bearerToken": "Bearer-Token",
+    "prefs.accessCode": "Zugangscode",
+    "prefs.accessCodePlaceholder": "Zugangscode aus Desktop-Sync einfügen",
+    "prefs.accessCodeRequired": "Für Remote-Server ist ein Zugangscode erforderlich.",
+    "prefs.permissionDenied":
+      "Host-Berechtigung für {origin} wurde verweigert. Erteilen Sie sie, um eine Verbindung herzustellen.",
+    "prefs.remoteConnected": "Mit dem Remote-Suzaku-Server verbunden.",
+    "prefs.serverUrlRequired": "Server-URL ist erforderlich.",
+    "prefs.serverUrlInvalid": "Geben Sie eine gültige http://- oder https://-Server-URL ein.",
+    "prefs.serverUrlNoCredentials":
+      "Die Server-URL darf keine eingebetteten Zugangsdaten enthalten.",
+    "prefs.serverUrlRootOnly":
+      "Die Server-URL muss auf das Stammverzeichnis zeigen (ohne Pfad, Abfrage oder Fragment).",
     "prefs.saveAndTest": "Speichern & Testen",
     "prefs.reconnect": "Neu verbinden",
     "prefs.defaultFolder": "Standardordner",
     "prefs.defaultTags": "Standard-Tags",
+    "prefs.defaultTagsPlaceholder": "Referenz, Web, Inspiration",
     "prefs.shortcuts": "Tastenkürzel",
     "prefs.browserShortcuts": "Browser-Tastenkürzel…",
     "prefs.resetShortcuts": "Zurücksetzen",
@@ -494,6 +654,7 @@ const STRINGS = {
     "prefs.shortcutSafariTitle": "In Safari-Einstellungen → Erweiterungen → Suzaku Clipper konfigurieren",
     "prefs.support": "Support & Sonstiges",
     "prefs.debugReport": "Debug-Bericht herunterladen",
+    "prefs.debugReportFailed": "Debug-Bericht konnte nicht erstellt werden.",
     "shortcut.saveBookmark": "Lesezeichen speichern",
     "shortcut.batchSave": "Stapel-Speichern",
     "shortcut.captureArea": "Bereich aufnehmen",
@@ -506,7 +667,8 @@ const STRINGS = {
     "capture.confirm": "Aufnehmen",
     "capture.fullViewport": "Gesamter Ausschnitt",
     "capture.twoClickMode": "Zwei-Klick-Modus",
-    "capture.instructions": "Ziehen oder Zwei-Klick-Modus wählen. Pfeile verschieben, Umschalt+Pfeile ändern die Größe, Esc bricht ab.",
+    "capture.instructions":
+      "Ziehen oder Zwei-Klick-Modus wählen. Pfeile verschieben, Umschalt+Pfeile ändern die Größe, Esc bricht ab.",
     "capture.selection": "Auswahl {w} mal {h} Pixel bei {x}, {y}",
     "capture.first": "Erste Ecke anklicken.",
     "capture.opposite": "Gegenüberliegende Ecke anklicken.",
@@ -530,6 +692,8 @@ const STRINGS = {
     "batch.filterAll": "Alle",
     "batch.filterImages": "Bilder",
     "batch.filterVideos": "Videos",
+    "batch.kindImage": "Bild",
+    "batch.kindVideo": "Video",
     "batch.sizeFilterLabel": "Mindestgröße",
     "batch.sizeAny": "Alle Größen",
     "batch.selectAll": "Alle",
@@ -560,6 +724,7 @@ const STRINGS = {
     "batch.errSaveFailed": "Stapel-Speichern fehlgeschlagen.",
     "batch.folderCreated": "Ordner „{name}“ erstellt.",
     "batch.errCreateFolder": "Ordner konnte nicht erstellt werden.",
+    "batch.errFolderNameRequired": "Bitte einen Ordnernamen eingeben.",
     "batch.videoLabel": "VIDEO",
   },
 };
@@ -600,4 +765,172 @@ export function getMessagesForLanguage(languagePref = "auto", browserLang = "") 
 
 export function getRawMessagesForLanguage(lang) {
   return STRINGS[lang] ? { ...STRINGS[lang] } : {};
+}
+
+export function formatAccessCodeToggleLabel(lang, visible) {
+  return t(lang, visible ? "common.hide" : "common.show");
+}
+
+export function localizeServerUrlError(lang, error) {
+  switch (error?.code) {
+    case "SERVER_URL_REQUIRED":
+      return t(lang, "prefs.serverUrlRequired");
+    case "SERVER_URL_CREDENTIALS":
+      return t(lang, "prefs.serverUrlNoCredentials");
+    case "SERVER_URL_ROOT_ONLY":
+      return t(lang, "prefs.serverUrlRootOnly");
+    default:
+      return t(lang, "prefs.serverUrlInvalid");
+  }
+}
+
+export function localizeErrorResponse(lang, res, fallbackKey) {
+  const code = res?.code;
+  const params = res?.params;
+  switch (code) {
+    case "LOCAL_OFFLINE":
+      return t(lang, "status.localOffline");
+    case "AUTH_REQUIRED":
+      return t(
+        lang,
+        params?.reason === "missing"
+          ? "prefs.accessCodeRequired"
+          : "status.remoteAccessCodeInvalid",
+      );
+    case "PERMISSION_REQUIRED":
+      return params?.origin
+        ? t(lang, "status.permissionNeededForOrigin", { origin: params.origin })
+        : t(lang, "status.permissionNeeded");
+    case "NETWORK_ERROR":
+      return t(lang, "status.remoteOffline");
+    case "READ_ONLY":
+      return t(lang, "status.readOnly");
+    case "FORBIDDEN":
+      return t(lang, "status.forbidden");
+    case "PAYLOAD_TOO_LARGE":
+      return t(lang, "status.payloadTooLarge");
+    case "UNSUPPORTED_MEDIA":
+      return t(lang, "status.unsupportedMedia");
+    case "FOLDER_NAME_REQUIRED":
+      return t(lang, "batch.errFolderNameRequired");
+    case "NO_ACTIVE_TAB":
+      return t(lang, "feedback.noActiveTab");
+    case "HTTP_ONLY":
+      return t(lang, "feedback.screenshotHttpOnly");
+    default:
+      return t(lang, fallbackKey);
+  }
+}
+
+export function formatConnectionStatus(lang, connectionState) {
+  const state = connectionState || { kind: "checking" };
+  if (state.kind === "checking") {
+    return {
+      pillState: "checking",
+      pillText: t(lang, "status.checking"),
+      showBanner: false,
+      bannerText: "",
+      localStatusText: t(lang, "prefs.localProbing", {
+        url: state.serverUrl || DEFAULT_LOCAL_URL,
+      }),
+    };
+  }
+
+  if (state.kind === "connected") {
+    const libraryName = state.libraryName || t(lang, "status.defaultLibraryName");
+    const total = Number.isFinite(state.totalItems)
+      ? ` · ${state.totalItems.toLocaleString()}`
+      : "";
+    return {
+      pillState: "connected",
+      pillText: `${libraryName}${total}`,
+      showBanner: false,
+      bannerText: "",
+      localStatusText: t(lang, "prefs.localConnected", {
+        library: libraryName,
+        url: state.serverUrl || DEFAULT_LOCAL_URL,
+      }),
+    };
+  }
+
+  const mode = state.mode === "remote" ? "remote" : "local";
+  const code = state.code || "ERROR";
+  const params = state.params || null;
+
+  if (mode === "local") {
+    if (code === "LOCAL_OFFLINE" || code === "NETWORK_ERROR") {
+      const detail = t(lang, "status.localOffline");
+      return {
+        pillState: "error",
+        pillText: t(lang, "status.localOfflineLabel"),
+        showBanner: true,
+        bannerText: detail,
+        localStatusText: detail,
+      };
+    }
+    if (code === "AUTH_REQUIRED") {
+      const detail = t(lang, "status.localAuthRejected");
+      return {
+        pillState: "error",
+        pillText: t(lang, "status.connectionError"),
+        showBanner: true,
+        bannerText: detail,
+        localStatusText: detail,
+      };
+    }
+    const detail = localizeErrorResponse(lang, { code, params }, "status.connectionError");
+    return {
+      pillState: "error",
+      pillText: t(lang, "status.connectionError"),
+      showBanner: true,
+      bannerText: detail,
+      localStatusText: detail,
+    };
+  }
+
+  if (code === "AUTH_REQUIRED") {
+    const missing = params?.reason === "missing" || state.hasToken === false;
+    return {
+      pillState: "warn",
+      pillText: t(lang, "status.remoteAccessCodeRequired"),
+      showBanner: true,
+      bannerText: t(
+        lang,
+        missing ? "prefs.accessCodeRequired" : "status.remoteAccessCodeInvalid",
+      ),
+      localStatusText: "",
+    };
+  }
+
+  if (code === "PERMISSION_REQUIRED") {
+    const detail = params?.origin
+      ? t(lang, "status.permissionNeededForOrigin", { origin: params.origin })
+      : t(lang, "status.permissionNeeded");
+    return {
+      pillState: "warn",
+      pillText: t(lang, "status.permissionNeeded"),
+      showBanner: true,
+      bannerText: detail,
+      localStatusText: "",
+    };
+  }
+
+  if (code === "NETWORK_ERROR") {
+    return {
+      pillState: "error",
+      pillText: t(lang, "status.offline"),
+      showBanner: true,
+      bannerText: t(lang, "status.remoteOffline"),
+      localStatusText: "",
+    };
+  }
+
+  const detail = localizeErrorResponse(lang, { code, params }, "status.connectionError");
+  return {
+    pillState: "error",
+    pillText: t(lang, "status.connectionError"),
+    showBanner: true,
+    bannerText: detail,
+    localStatusText: "",
+  };
 }

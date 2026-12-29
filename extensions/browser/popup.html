@@ -15,18 +15,18 @@
           <img class="brand-icon" src="icons/icon-32.png" alt="" width="22" height="22" />
           <span class="brand-name">Suzaku</span>
         </div>
-        <button id="status-pill" type="button" class="status-pill" data-state="checking" title="Click to refresh or configure connection">
+        <button id="status-pill" type="button" class="status-pill" data-state="checking" title="Click to refresh or configure connection" data-i18n-title="status.pillTitle">
           <span class="status-dot" aria-hidden="true"></span>
-          <span id="status-text" class="status-text">Connecting…</span>
+          <span id="status-text" class="status-text" data-i18n="status.checking">Connecting…</span>
         </button>
       </header>
 
       <div id="offline-banner" class="offline-banner" hidden>
-        <span id="offline-banner-text">Start Suzaku Desktop to connect</span>
-        <button id="offline-retry-btn" type="button" class="btn-link">Retry</button>
+        <span id="offline-banner-text" data-i18n="status.localOffline">Start Suzaku Desktop to connect</span>
+        <button id="offline-retry-btn" type="button" class="btn-link" data-i18n="common.retry">Retry</button>
       </div>
 
-      <nav class="action-menu" aria-label="Capture actions">
+      <nav class="action-menu" aria-label="Capture actions" data-i18n-aria-label="action.menuLabel">
         <button id="act-save-url" type="button" class="menu-row">
           <span class="menu-icon" aria-hidden="true">
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -99,7 +99,7 @@
             </svg>
           </span>
           <span class="menu-label" data-i18n="action.dragFeature">Drag Feature</span>
-          <select id="inline-drag-mode" class="inline-select" aria-label="Drag Feature Mode">
+          <select id="inline-drag-mode" class="inline-select" aria-label="Drag Feature Mode" data-i18n-aria-label="prefs.dragMode">
             <option value="popup" data-i18n="drag.popup">Popup</option>
             <option value="bottom" data-i18n="drag.bottom">Bottom</option>
             <option value="disabled" data-i18n="drag.disabled">Disabled</option>
@@ -365,13 +365,13 @@
 
           <div id="conn-local-box" class="conn-box">
             <div class="conn-status-row">
-              <span id="conn-local-status" class="hint">Auto-detecting http://127.0.0.1:47120…</span>
+              <span id="conn-local-status" class="hint" data-i18n="prefs.localDetecting">Auto-detecting http://127.0.0.1:47120…</span>
               <button id="conn-local-reconnect" type="button" class="btn-ghost btn-compact" data-i18n="prefs.reconnect">
                 Reconnect
               </button>
             </div>
-            <p class="hint">
-              Works automatically with Suzaku Desktop on this computer — no bearer token required.
+            <p class="hint" data-i18n="prefs.localHint">
+              Works automatically with Suzaku Desktop on this computer — no access code required.
             </p>
           </div>
 
@@ -389,17 +389,18 @@
               />
             </label>
             <label class="field">
-              <span class="pref-label" data-i18n="prefs.bearerToken">Bearer Token</span>
+              <span class="pref-label" data-i18n="prefs.accessCode">Access code</span>
               <div class="input-row">
                 <input
-                  id="pref-bearer-token"
+                  id="pref-access-code"
                   type="password"
                   class="input-field"
-                  placeholder="Paste Mobile Access Code or rpc.token"
+                  placeholder="Paste access code from Desktop Sync"
+                  data-i18n-placeholder="prefs.accessCodePlaceholder"
                   autocomplete="off"
                   spellcheck="false"
                 />
-                <button id="toggle-token-btn" type="button" class="btn-ghost btn-compact">Show</button>
+                <button id="toggle-token-btn" type="button" class="btn-ghost btn-compact" data-i18n="common.show">Show</button>
               </div>
             </label>
             <div class="row-end">
@@ -415,13 +416,13 @@
             <div class="field-header">
               <label for="pref-folder-select" class="pref-label" data-i18n="prefs.defaultFolder">Default Folder</label>
               <div class="inline-actions">
-                <button id="pref-new-folder-btn" type="button" class="btn-link">+ New</button>
+                <button id="pref-new-folder-btn" type="button" class="btn-link" title="Create folder" data-i18n="batch.newFolder" data-i18n-title="batch.newFolderTitle">+ New</button>
                 <span class="sep">·</span>
-                <button id="refresh-folders-btn" type="button" class="btn-link">Refresh</button>
+                <button id="refresh-folders-btn" type="button" class="btn-link" data-i18n="common.refresh">Refresh</button>
               </div>
             </div>
             <select id="pref-folder-select" class="input-field">
-              <option value="">(Library Root / Unfiled)</option>
+              <option value="" data-i18n="batch.folderRoot">(Library Root / Unfiled)</option>
             </select>
             <div id="pref-new-folder-row" class="input-row" hidden>
               <input
@@ -444,6 +445,7 @@
               type="text"
               class="input-field"
               placeholder="reference, web, inspiration"
+              data-i18n-placeholder="prefs.defaultTagsPlaceholder"
               autocomplete="off"
             />
           </label>

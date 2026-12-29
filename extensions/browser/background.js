@@ -165,13 +165,15 @@ async function resolveConnection(settings) {
         throw new SuzakuApiError(`Host permission required for ${pattern}.`, {
           status: 0,
           code: "PERMISSION_REQUIRED",
+          params: { origin: pattern },
         });
       }
     }
     if (!settings.token.trim()) {
-      throw new SuzakuApiError("Bearer token is required for remote servers.", {
+      throw new SuzakuApiError("Access code is required for remote servers.", {
         status: 401,
         code: "AUTH_REQUIRED",
+        params: { reason: "missing" },
       });
     }
   }
@@ -271,6 +273,7 @@ async function performCheckConnection({ forContentScript = false } = {}) {
       ok: false,
       code: error instanceof SuzakuApiError ? error.code : "ERROR",
       status: error instanceof SuzakuApiError ? error.status : 0,
+      params: error instanceof SuzakuApiError && error.params ? error.params : undefined,
       error: safeError,
       settings: safeSettings,
     };
@@ -304,7 +307,13 @@ async function performCreateFolder({ folderName, parent }) {
     );
     return {
       ok: false,
-      code: error instanceof SuzakuApiError ? error.code : "ERROR",
+      code:
+        error instanceof SuzakuApiError
+          ? error.code
+          : typeof error?.code === "string"
+            ? error.code
+            : "ERROR",
+      params: error instanceof SuzakuApiError && error.params ? error.params : undefined,
       error: message,
     };
   }
@@ -377,6 +386,7 @@ async function performSaveMedia(payload, tabId) {
       ok: false,
       code: error instanceof SuzakuApiError ? error.code : "ERROR",
       status: error instanceof SuzakuApiError ? error.status : 0,
+      params: error instanceof SuzakuApiError && error.params ? error.params : undefined,
       error: message,
     };
   }
@@ -435,6 +445,7 @@ async function performSaveBookmark(payload = {}) {
       ok: false,
       code: error instanceof SuzakuApiError ? error.code : "ERROR",
       status: error instanceof SuzakuApiError ? error.status : 0,
+      params: error instanceof SuzakuApiError && error.params ? error.params : undefined,
       error: message,
     };
   }
@@ -487,6 +498,7 @@ async function performBatchSave(payload, tabId) {
       ok: false,
       code: error instanceof SuzakuApiError ? error.code : "ERROR",
       status: error instanceof SuzakuApiError ? error.status : 0,
+      params: error instanceof SuzakuApiError && error.params ? error.params : undefined,
       error: message,
     };
   }
@@ -499,7 +511,7 @@ async function dispatchAction(action, explicitTabId = null) {
       : await getActiveTab();
   if (!tab || typeof tab.id !== "number") {
     await showNotification("Suzaku Clipper", "No active tab available.");
-    return { ok: false, error: "No active tab available." };
+    return { ok: false, code: "NO_ACTIVE_TAB", error: "No active tab available." };
   }
 
   if (action === "saveBookmark") {
@@ -522,7 +534,7 @@ async function dispatchAction(action, explicitTabId = null) {
   if (!tab.url || (!tab.url.startsWith("http://") && !tab.url.startsWith("https://"))) {
     const err = "This action is only supported on http:// and https:// pages.";
     await showNotification("Suzaku Clipper", err);
-    return { ok: false, error: err };
+    return { ok: false, code: "HTTP_ONLY", error: err };
   }
 
   try {
@@ -534,7 +546,7 @@ async function dispatchAction(action, explicitTabId = null) {
   } catch (error) {
     const msg = error?.message || "Cannot run on this page.";
     await showNotification("Suzaku Clipper", msg);
-    return { ok: false, error: msg };
+    return { ok: false, code: "CAPTURE_START_FAILED", error: msg };
   }
 }
 
