@@ -265,6 +265,34 @@ impl BackfillQueue {
         }
     }
 
+    fn total_deque_len(&self) -> usize {
+        self.viewport.len() + self.current_folder.len() + self.background_idle.len()
+    }
+
+    fn compact_deques(&mut self) {
+        if self.pending_index.is_empty() {
+            self.viewport.clear();
+            self.current_folder.clear();
+            self.background_idle.clear();
+            return;
+        }
+        let threshold = self.pending_index.len().saturating_mul(4).max(64);
+        if self.total_deque_len() <= threshold {
+            return;
+        }
+        let index = &self.pending_index;
+        for deque in [
+            &mut self.viewport,
+            &mut self.current_folder,
+            &mut self.background_idle,
+        ] {
+            deque.retain(|entry| {
+                let key = (entry.item_id, Arc::clone(&entry.model_id));
+                index.get(&key) == Some(&(entry.priority, entry.seq))
+            });
+        }
+    }
+
     fn pop_next_pending(&mut self) -> Option<(JobKey, BackfillJob)> {
         for tier in [
             BackfillPriority::ViewportNow,
@@ -280,6 +308,7 @@ impl BackfillQueue {
                 let key = (entry.item_id, Arc::clone(&entry.model_id));
                 if self.pending_index.get(&key) == Some(&(entry.priority, entry.seq)) {
                     self.pending_index.remove(&key);
+                    self.compact_deques();
                     let job = BackfillJob {
                         item_id: entry.item_id,
                         priority: entry.priority,
@@ -289,6 +318,7 @@ impl BackfillQueue {
                 }
             }
         }
+        self.compact_deques();
         None
     }
 
@@ -326,6 +356,7 @@ impl BackfillQueue {
                 let seq = self.next_seq;
                 self.next_seq += 1;
                 self.enqueue_pending_entry(key, job.priority, seq);
+                self.compact_deques();
             }
             return;
         }
@@ -1008,5 +1039,27 @@ mod tests {
         // Promoted items appear right at the tail of the ViewportNow tier (after initial viewport items).
         let viewport_count = (0..N).filter(|i| i % 10 == 0).count();
         assert_eq!(&seen[viewport_count..viewport_count + 3], &[3, 13, 23]);
+    }
+
+    #[test]
+    fn repeated_push_promote_finish_cycles_do_not_leak_tombstones() {
+        let mut q = BackfillQueue::new(config());
+        for i in 0..6_000u32 {
+            q.push(job(i, BackgroundIdle, "ocr"));
+            q.push(job(i, CurrentFolder, "ocr"));
+            q.push(job(i, ViewportNow, "ocr"));
+            let batch = q.claim_batch(1, true);
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].item_id, ItemId(i));
+            q.mark_succeeded(&batch[0]);
+            assert_eq!(
+                q.total_deque_len(),
+                0,
+                "deques must clear tombstones once pending_index empties (cycle {i})"
+            );
+        }
+        assert!(q.is_empty());
+        assert_eq!(q.total_deque_len(), 0);
+        assert_eq!(q.progress_snapshot().completed, 6_000);
     }
 }

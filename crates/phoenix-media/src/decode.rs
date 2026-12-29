@@ -413,8 +413,13 @@ pub const DEFAULT_ANIMATION_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum canvas width or height accepted when decoding animated images.
 const MAX_ANIMATION_DIMENSION: u32 = 16_384;
 
-/// Maximum single-frame allocation permitted inside an animation decoder before downscaling.
-const MAX_ANIMATION_DECODER_ALLOC: u64 = 256 * 1024 * 1024;
+/// Maximum single-frame decoded RGBA8 size accepted before downscaling (256 MiB).
+const MAX_ANIMATION_FRAME_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Multiplier applied to [`MAX_ANIMATION_FRAME_BYTES`] for `image::Limits::max_alloc`,
+/// accounting for internal canvas, disposal, and scratch buffers held simultaneously by
+/// GIF/APNG/WebP decoders so in-budget canvases do not hit spurious allocation failures.
+const ANIMATION_DECODER_ALLOC_MULTIPLIER: u64 = 3;
 
 fn resized_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
     let longest = width.max(height);
@@ -430,6 +435,22 @@ fn prepare_animation_decoder<D: image::ImageDecoder>(
     path: &Path,
     max_edge: u32,
     max_total_bytes: usize,
+) -> Result<()> {
+    prepare_animation_decoder_with_frame_cap(
+        decoder,
+        path,
+        max_edge,
+        max_total_bytes,
+        MAX_ANIMATION_FRAME_BYTES,
+    )
+}
+
+fn prepare_animation_decoder_with_frame_cap<D: image::ImageDecoder>(
+    decoder: &mut D,
+    path: &Path,
+    max_edge: u32,
+    max_total_bytes: usize,
+    max_frame_bytes: u64,
 ) -> Result<()> {
     if max_total_bytes == 0 {
         return Err(PhoenixError::InvalidInput(format!(
@@ -459,11 +480,9 @@ fn prepare_animation_decoder<D: image::ImageDecoder>(
                 path.display()
             ))
         })?;
-    if raw_frame_bytes > MAX_ANIMATION_DECODER_ALLOC
-        || decoder.total_bytes() > MAX_ANIMATION_DECODER_ALLOC
-    {
+    if raw_frame_bytes > max_frame_bytes || decoder.total_bytes() > max_frame_bytes {
         return Err(PhoenixError::InvalidInput(format!(
-            "{} animation canvas ({width}x{height}, {raw_frame_bytes} bytes) exceeds decode limit ({MAX_ANIMATION_DECODER_ALLOC} bytes)",
+            "{} animation canvas ({width}x{height}, {raw_frame_bytes} bytes) exceeds decode limit ({max_frame_bytes} bytes)",
             path.display()
         )));
     }
@@ -486,7 +505,7 @@ fn prepare_animation_decoder<D: image::ImageDecoder>(
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_ANIMATION_DIMENSION);
     limits.max_image_height = Some(MAX_ANIMATION_DIMENSION);
-    limits.max_alloc = Some(MAX_ANIMATION_DECODER_ALLOC);
+    limits.max_alloc = Some(max_frame_bytes.saturating_mul(ANIMATION_DECODER_ALLOC_MULTIPLIER));
     decoder.set_limits(limits).map_err(|err| {
         PhoenixError::InvalidInput(format!(
             "cannot apply animation decode limits to {}: {err}",
@@ -1448,5 +1467,61 @@ mod tests {
             .to_rgba8();
         assert_eq!(decoded.get_pixel(3, 5).0, [10, 200, 90, 128]);
         assert_eq!(decoded.get_pixel(0, 0).0, [220, 40, 60, 255]);
+    }
+
+    #[test]
+    fn animation_decoder_max_alloc_allows_in_budget_canvas_and_rejects_over_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gif_path = dir.path().join("canvas.gif");
+        // 128x128 RGBA8 = 65,536 bytes per frame. GIF decoders hold canvas + disposal + output
+        // buffers simultaneously (~2x-3x one frame). Setting `max_frame_bytes = 96 KiB` means
+        // this 64 KiB canvas is in-budget (max_alloc = 288 KiB), whereas a 1x `max_alloc` of
+        // 96 KiB would fail spuriously during multi-frame decode.
+        {
+            let file = std::fs::File::create(&gif_path).expect("create gif");
+            let mut enc = GifEncoder::new(file);
+            for c in [10_u8, 120, 240] {
+                let frame = image::RgbaImage::from_pixel(128, 128, image::Rgba([c, 50, 90, 255]));
+                enc.encode_frame(image::Frame::from_parts(
+                    frame,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(60, 1),
+                ))
+                .expect("encode frame");
+            }
+        }
+
+        let in_budget_cap: u64 = 96 * 1024;
+        let file = File::open(&gif_path).expect("open gif");
+        let mut decoder = GifDecoder::new(BufReader::new(file)).expect("gif decoder");
+        prepare_animation_decoder_with_frame_cap(
+            &mut decoder,
+            &gif_path,
+            64,
+            DEFAULT_ANIMATION_MAX_BYTES,
+            in_budget_cap,
+        )
+        .expect("in-budget canvas must pass pre-check");
+        let anim =
+            collect_frames_bounded(decoder.into_frames(), 10, 64, DEFAULT_ANIMATION_MAX_BYTES)
+                .expect("in-budget animation must decode without spurious max_alloc failure");
+        assert_eq!(anim.frames.len(), 3);
+
+        // A canvas whose single frame (64 KiB) exceeds `max_frame_bytes` (32 KiB) is rejected.
+        let file = File::open(&gif_path).expect("open gif");
+        let mut decoder = GifDecoder::new(BufReader::new(file)).expect("gif decoder");
+        let err = prepare_animation_decoder_with_frame_cap(
+            &mut decoder,
+            &gif_path,
+            64,
+            DEFAULT_ANIMATION_MAX_BYTES,
+            32 * 1024,
+        )
+        .expect_err("over-budget canvas must be rejected");
+        assert!(
+            err.to_string().contains("exceeds decode limit"),
+            "unexpected error: {err}"
+        );
     }
 }

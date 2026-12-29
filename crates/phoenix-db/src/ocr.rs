@@ -323,25 +323,7 @@ pub fn search_item_ids(conn: &Connection, query: &str, limit: usize) -> Result<V
             params_vec.push(p);
         }
         params_vec.push(&limit);
-        let like_filters = (0..patterns.len())
-            .map(|idx| format!("o.ocr_text LIKE ?{} ESCAPE '\\'", idx + 2))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        let limit_param = patterns.len() + 2;
-        let sql = format!(
-            "WITH fts_hits AS MATERIALIZED (
-                 SELECT f.rowid AS item_id, f.rank AS rank
-                 FROM item_ocr_fts f
-                 WHERE item_ocr_fts MATCH ?1
-             )
-             SELECT h.item_id
-             FROM fts_hits h
-             JOIN item_ocr o ON o.item_id = h.item_id
-             JOIN items i ON i.id = h.item_id
-             WHERE i.trashed_at_ms IS NULL AND o.has_text = 1 AND {like_filters}
-             ORDER BY h.rank, h.item_id
-             LIMIT ?{limit_param}"
-        );
+        let sql = build_ocr_hybrid_sql(patterns.len());
         let mut stmt = conn
             .prepare_cached(&sql)
             .map_err(storage("prepare ocr hybrid search"))?;
@@ -353,6 +335,28 @@ pub fn search_item_ids(conn: &Connection, query: &str, limit: usize) -> Result<V
         .map_err(storage("read ocr hybrid search"))?
     };
     Ok(ids.into_iter().map(|v| ItemId(v as u32)).collect())
+}
+
+fn build_ocr_hybrid_sql(short_count: usize) -> String {
+    let like_filters = (0..short_count)
+        .map(|idx| format!("o.ocr_text LIKE ?{} ESCAPE '\\'", idx + 2))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let limit_param = short_count + 2;
+    format!(
+        "WITH fts_hits AS MATERIALIZED (
+             SELECT f.rowid AS item_id, f.rank AS rank
+             FROM item_ocr_fts f
+             WHERE item_ocr_fts MATCH ?1
+         )
+         SELECT h.item_id
+         FROM fts_hits h
+         CROSS JOIN item_ocr o ON o.item_id = h.item_id
+         CROSS JOIN items i ON i.id = h.item_id
+         WHERE +i.trashed_at_ms IS NULL AND +o.has_text = 1 AND {like_filters}
+         ORDER BY h.rank, h.item_id
+         LIMIT ?{limit_param}"
+    )
 }
 
 #[cfg(test)]
@@ -745,6 +749,41 @@ mod tests {
             search_item_ids(&conn, "2D watercolor", 10)
                 .unwrap()
                 .is_empty()
+        );
+
+        // Wipe sqlite_stat1 and reload planner statistics so this tests the no-stat1 plan.
+        conn.execute_batch("DELETE FROM sqlite_stat1; ANALYZE sqlite_schema;")
+            .unwrap();
+        let stat1_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_stat1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stat1_rows, 0);
+
+        let sql = format!("EXPLAIN QUERY PLAN {}", build_ocr_hybrid_sql(1));
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let steps: Vec<String> = stmt
+            .query_map(params!["\"watercolor\"", "%AI%", 50i64], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let joined = steps.join(" | ");
+        let scan_h = steps
+            .iter()
+            .position(|s| s.contains("SCAN h"))
+            .unwrap_or_else(|| panic!("expected SCAN h in plan: {joined}"));
+        let search_o = steps
+            .iter()
+            .position(|s| s.contains("SEARCH o USING INTEGER PRIMARY KEY (rowid=?)"))
+            .unwrap_or_else(|| panic!("expected SEARCH o by PK in plan: {joined}"));
+        let search_i = steps
+            .iter()
+            .position(|s| s.contains("SEARCH i USING INTEGER PRIMARY KEY (rowid=?)"))
+            .unwrap_or_else(|| panic!("expected SEARCH i by PK in plan: {joined}"));
+        assert!(
+            scan_h < search_o && search_o < search_i,
+            "fts_hits must drive item_ocr and items PK probes without sqlite_stat1: {joined}"
         );
     }
 }

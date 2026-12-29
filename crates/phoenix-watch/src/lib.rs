@@ -256,7 +256,12 @@ mod native {
         pub(crate) fn with_debounce(root: PathBuf, window: Duration) -> Result<Self> {
             let (sender, events) = mpsc::channel();
             let mut watcher = RecommendedWatcher::new(
-                move |event| {
+                move |event: notify::Result<Event>| {
+                    // Drop Linux/OS access-only notifications before enqueueing so reading files
+                    // or traversing unchanged directories never consumes the poll burst budget.
+                    if matches!(&event, Ok(e) if e.kind.is_access() && !e.need_rescan()) {
+                        return;
+                    }
                     let _ = sender.send(event);
                 },
                 Config::default(),
@@ -282,68 +287,81 @@ mod native {
         /// Drain backend notifications into the debounce queue and return the events whose
         /// quiet period has elapsed.
         pub(crate) fn poll(&mut self) -> Result<Vec<WatchEvent>> {
-            let mut drained = 0usize;
-            loop {
-                if drained >= crate::MAX_EVENTS_PER_POLL
-                    || self.queue.pending_len() >= crate::MAX_PENDING_PATHS
-                {
-                    // Drain excess burst events (bounded per tick) and collapse to a single rescan.
-                    for _ in 0..crate::MAX_OVERFLOW_DISCARD_PER_POLL {
-                        match self.events.try_recv() {
-                            Ok(_) => {}
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Disconnected) => {
-                                return Err(PhoenixError::Protocol(
-                                    "filesystem watcher stopped unexpectedly".into(),
-                                ));
-                            }
+            poll_receiver(&self.events, &mut self.queue)
+        }
+    }
+
+    pub(crate) fn poll_receiver(
+        events: &Receiver<notify::Result<Event>>,
+        queue: &mut DebouncedWatchQueue,
+    ) -> Result<Vec<WatchEvent>> {
+        let mut drained = 0usize;
+        loop {
+            if drained >= crate::MAX_EVENTS_PER_POLL
+                || queue.pending_len() >= crate::MAX_PENDING_PATHS
+            {
+                // Drain excess burst events (bounded per tick) and collapse to a single rescan.
+                for _ in 0..crate::MAX_OVERFLOW_DISCARD_PER_POLL {
+                    match events.try_recv() {
+                        Ok(_) => {}
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            return Err(PhoenixError::Protocol(
+                                "filesystem watcher stopped unexpectedly".into(),
+                            ));
                         }
                     }
-                    self.queue.push(WatchEvent::RescanRequired {
-                        reason:
-                            "filesystem watcher event burst exceeded poll limit; rescan required"
-                                .into(),
-                    });
-                    break;
                 }
-                match self.events.try_recv() {
-                    Ok(Ok(event)) => {
-                        drained += 1;
-                        for mapped in map_event(&event) {
-                            // macOS FSEvents sets cumulative historical flags (e.g. ItemCreated +
-                            // ItemRemoved on deletion), causing notify to emit Create then Remove
-                            // in the same batch; without this guard DebouncedWatchQueue cancels
-                            // (Created, Removed) to None and drops real deletions. Use
-                            // `symlink_metadata` so newly created dangling symlinks are not
-                            // misclassified as removed.
-                            #[cfg(target_os = "macos")]
-                            let mapped = match mapped {
-                                WatchEvent::Created(path) | WatchEvent::Modified(path)
-                                    if std::fs::symlink_metadata(&path).is_err() =>
-                                {
-                                    WatchEvent::Removed(path)
-                                }
-                                other => other,
-                            };
-                            self.queue.push(mapped);
-                        }
+                queue.push(WatchEvent::RescanRequired {
+                    reason: "filesystem watcher event burst exceeded poll limit; rescan required"
+                        .into(),
+                });
+                break;
+            }
+            match events.try_recv() {
+                Ok(Ok(event)) => {
+                    if event.kind.is_access() && !event.need_rescan() {
+                        continue;
                     }
-                    Ok(Err(error)) => {
-                        drained += 1;
-                        self.queue.push(WatchEvent::RescanRequired {
-                            reason: format!("filesystem watcher error: {error}"),
-                        });
+                    let mapped_events = map_event(&event);
+                    if mapped_events.is_empty() {
+                        continue;
                     }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        return Err(PhoenixError::Protocol(
-                            "filesystem watcher stopped unexpectedly".into(),
-                        ));
+                    drained += 1;
+                    for mapped in mapped_events {
+                        // macOS FSEvents sets cumulative historical flags (e.g. ItemCreated +
+                        // ItemRemoved on deletion), causing notify to emit Create then Remove
+                        // in the same batch; without this guard DebouncedWatchQueue cancels
+                        // (Created, Removed) to None and drops real deletions. Use
+                        // `symlink_metadata` so newly created dangling symlinks are not
+                        // misclassified as removed.
+                        #[cfg(target_os = "macos")]
+                        let mapped = match mapped {
+                            WatchEvent::Created(path) | WatchEvent::Modified(path)
+                                if std::fs::symlink_metadata(&path).is_err() =>
+                            {
+                                WatchEvent::Removed(path)
+                            }
+                            other => other,
+                        };
+                        queue.push(mapped);
                     }
+                }
+                Ok(Err(error)) => {
+                    drained += 1;
+                    queue.push(WatchEvent::RescanRequired {
+                        reason: format!("filesystem watcher error: {error}"),
+                    });
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    return Err(PhoenixError::Protocol(
+                        "filesystem watcher stopped unexpectedly".into(),
+                    ));
                 }
             }
-            Ok(self.queue.drain_ready(Instant::now()))
         }
+        Ok(queue.drain_ready(Instant::now()))
     }
 
     pub(crate) fn map_event(event: &Event) -> Vec<WatchEvent> {
@@ -572,6 +590,80 @@ mod tests {
         }
 
         #[test]
+        fn access_events_do_not_trigger_rescan_required_even_past_poll_cap() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut queue = DebouncedWatchQueue::new(Duration::ZERO);
+            for i in 0..(crate::MAX_EVENTS_PER_POLL + 2_000) {
+                let mut ev = notify::Event::new(notify::EventKind::Access(
+                    notify::event::AccessKind::Open(notify::event::AccessMode::Read),
+                ));
+                ev.paths.push(PathBuf::from(format!("read_{i}.png")));
+                tx.send(Ok(ev)).unwrap();
+            }
+            let out = crate::native::poll_receiver(&rx, &mut queue).expect("poll access burst");
+            assert!(
+                out.is_empty(),
+                "access-only events must never trigger RescanRequired: {out:?}"
+            );
+            assert!(queue.is_empty());
+        }
+
+        #[test]
+        fn write_burst_past_poll_cap_collapses_to_rescan_required() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut queue = DebouncedWatchQueue::new(Duration::from_secs(10));
+            for i in 0..(crate::MAX_EVENTS_PER_POLL + 50) {
+                let mut ev =
+                    notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::File));
+                ev.paths.push(PathBuf::from(format!("created_{i}.png")));
+                tx.send(Ok(ev)).unwrap();
+            }
+            let out = crate::native::poll_receiver(&rx, &mut queue).expect("poll write burst");
+            assert_eq!(out.len(), 1);
+            assert!(matches!(out[0], WatchEvent::RescanRequired { .. }));
+            assert_eq!(
+                queue.pending_len(),
+                0,
+                "stale pending entries must be cleared on burst collapse"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        static INOTIFY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn reading_many_files_on_linux_does_not_trigger_rescan_required() {
+            let _guard = INOTIFY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let temp = tempfile::tempdir().expect("tempdir");
+            let root = temp.path().to_path_buf();
+            let mut files = Vec::with_capacity(64);
+            for i in 0..64 {
+                let p = root.join(format!("unchanged_{i}.txt"));
+                std::fs::write(&p, b"data").expect("seed file");
+                files.push(p);
+            }
+            let mut watcher = create_watcher(root).expect("create watcher");
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = watcher.poll_events().expect("initial poll");
+
+            // Read across the watched files > MAX_EVENTS_PER_POLL times (10,240 opens/reads).
+            for _ in 0..160 {
+                for p in &files {
+                    let _ = std::fs::read(p).expect("read watched file");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let events = watcher.poll_events().expect("poll after reads");
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, WatchEvent::RescanRequired { .. })),
+                "reading unchanged files must not emit RescanRequired: {events:?}"
+            );
+        }
+
+        #[test]
         fn create_watcher_rejects_a_missing_root() {
             let temp = tempfile::tempdir().expect("tempdir");
             let missing = temp.path().join("does-not-exist");
@@ -580,6 +672,8 @@ mod tests {
 
         #[test]
         fn create_watcher_detects_create_modify_and_remove() {
+            #[cfg(target_os = "linux")]
+            let _guard = INOTIFY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let temp = tempfile::tempdir().expect("tempdir");
             let root = temp.path().to_path_buf();
             let mut watcher = create_watcher(root.clone()).expect("create watcher");

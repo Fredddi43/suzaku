@@ -94,6 +94,30 @@ impl EagleScanner {
     /// failures into `skipped_items`.
     fn inspect_info_dir(info_dir: &Path) -> Result<ScannedEagleItem> {
         let metadata_path = info_dir.join("metadata.json");
+        // Stat before opening so a FIFO/named pipe or directory at `metadata.json` cannot block
+        // `File::open` indefinitely.
+        let pre_meta = match std::fs::metadata(&metadata_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PhoenixError::NotFound(format!(
+                    "metadata.json missing in {}",
+                    info_dir.display()
+                )));
+            }
+            Err(err) => return Err(PhoenixError::Io(err)),
+        };
+        if !pre_meta.is_file() {
+            return Err(PhoenixError::NotFound(format!(
+                "metadata.json is not a regular file in {}",
+                info_dir.display()
+            )));
+        }
+        if pre_meta.len() > MAX_METADATA_JSON_BYTES {
+            return Err(PhoenixError::InvalidInput(format!(
+                "metadata.json in {} exceeds {MAX_METADATA_JSON_BYTES} bytes",
+                info_dir.display()
+            )));
+        }
         let file = match File::open(&metadata_path) {
             Ok(f) => f,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -132,9 +156,10 @@ impl EagleScanner {
     }
 
     /// Scans every `.info` directory in parallel, reporting throttled progress
-    /// snapshots (and a guaranteed final snapshot) without holding a mutex across
-    /// worker threads. Directories whose `metadata.json` is missing, oversized, or
-    /// corrupt are counted in `skipped_items` and never abort the scan.
+    /// snapshots (and a guaranteed authoritative final snapshot after all workers finish)
+    /// without holding a mutex across worker threads. Directories whose `metadata.json` is
+    /// missing, non-regular, oversized, or corrupt are counted in `skipped_items` and never
+    /// abort the scan.
     pub fn scan_parallel<F>(&self, on_progress: F) -> Result<(Vec<ScannedEagleItem>, AdoptProgress)>
     where
         F: Fn(&AdoptProgress) + Sync,
@@ -143,6 +168,7 @@ impl EagleScanner {
         if dirs.is_empty() {
             return Ok((Vec::new(), AdoptProgress::default()));
         }
+        let total = dirs.len() as u64;
         let scanned_dirs = AtomicU64::new(0);
         let parsed_items = AtomicU64::new(0);
         let skipped_items = AtomicU64::new(0);
@@ -162,7 +188,10 @@ impl EagleScanner {
                     }
                 };
                 let scanned = scanned_dirs.fetch_add(1, Ordering::Relaxed) + 1;
-                if scanned.is_multiple_of(PROGRESS_CALLBACK_STRIDE) {
+                // Only emit intermediate snapshots from worker threads; the final authoritative
+                // snapshot is always emitted once after `collect()` so exact multiples of
+                // `PROGRESS_CALLBACK_STRIDE` never race out of order.
+                if scanned < total && scanned.is_multiple_of(PROGRESS_CALLBACK_STRIDE) {
                     let snapshot = AdoptProgress {
                         scanned_dirs: scanned,
                         parsed_items: parsed_items.load(Ordering::Relaxed),
@@ -179,13 +208,7 @@ impl EagleScanner {
             parsed_items: parsed_items.load(Ordering::Relaxed),
             skipped_items: skipped_items.load(Ordering::Relaxed),
         };
-        if final_progress.scanned_dirs > 0
-            && !final_progress
-                .scanned_dirs
-                .is_multiple_of(PROGRESS_CALLBACK_STRIDE)
-        {
-            on_progress(&final_progress);
-        }
+        on_progress(&final_progress);
         Ok((items, final_progress))
     }
 
@@ -740,5 +763,68 @@ mod tests {
             EagleScanner::stream_ndjson_cache(&dir.path().join("absent.txt"), |_meta| Ok(())),
             Err(PhoenixError::Io(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_parallel_skips_fifo_metadata_without_blocking() {
+        let root = tempdir().unwrap();
+        let fifo_dir = root.path().join("images/fifo.info");
+        fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo_path = fifo_dir.join("metadata.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        write_file(
+            root.path(),
+            "images/good.info/metadata.json",
+            VALID_META.as_bytes(),
+        );
+
+        let scanner = EagleScanner::new(root.path());
+        let (items, progress) = scanner.scan_parallel(|_| {}).expect("scan should not hang");
+        assert_eq!(items.len(), 1);
+        assert_eq!(progress.scanned_dirs, 2);
+        assert_eq!(progress.parsed_items, 1);
+        assert_eq!(progress.skipped_items, 1);
+    }
+
+    #[test]
+    fn scan_parallel_exact_stride_multiple_emits_final_progress_last() {
+        let root = tempdir().unwrap();
+        let count = PROGRESS_CALLBACK_STRIDE as usize;
+        for i in 0..count {
+            write_file(
+                root.path(),
+                &format!("images/item_{i:04}.info/metadata.json"),
+                VALID_META.as_bytes(),
+            );
+        }
+
+        let scanner = EagleScanner::new(root.path());
+        let snapshots = std::sync::Mutex::new(Vec::new());
+        let (items, final_progress) = scanner
+            .scan_parallel(|p| {
+                snapshots.lock().unwrap().push(p.clone());
+            })
+            .expect("scan");
+
+        assert_eq!(items.len(), count);
+        assert_eq!(
+            final_progress,
+            AdoptProgress {
+                scanned_dirs: count as u64,
+                parsed_items: count as u64,
+                skipped_items: 0,
+            }
+        );
+        let recorded = snapshots.into_inner().unwrap();
+        assert_eq!(
+            recorded.last(),
+            Some(&final_progress),
+            "last progress callback must always be the authoritative final snapshot"
+        );
     }
 }

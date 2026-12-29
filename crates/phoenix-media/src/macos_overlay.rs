@@ -32,8 +32,8 @@ pub fn apply_ns_view_overlay(
         return Err("missing NSView handle".to_string());
     }
     let ns_view = ns_view_addr as *const NSView;
-    if ns_view.is_null() {
-        return Err("missing NSView handle".to_string());
+    if !ns_view.is_aligned() {
+        return Err("misaligned NSView handle".to_string());
     }
     let clamped = if opacity.is_finite() {
         opacity.clamp(0.2, 1.0)

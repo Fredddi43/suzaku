@@ -34,11 +34,31 @@ const POSTER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum stdout bytes accepted for an extracted WebP poster (16 MiB).
 const MAX_POSTER_WEBP_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum wall-clock duration for lossless `+faststart` remuxing.
-const REMUX_TIMEOUT: Duration = Duration::from_secs(120);
+/// Minimum wall-clock duration for lossless `+faststart` remuxing.
+const REMUX_BASE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Additional remux timeout budget granted per GiB of input file size.
+const REMUX_SECS_PER_GIB: u64 = 30;
+
+/// Maximum wall-clock duration for lossless `+faststart` remuxing (30 minutes).
+const REMUX_MAX_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Maximum stdout bytes retained from `ffmpeg` during faststart remuxing (64 KiB).
 const MAX_REMUX_STDOUT_BYTES: usize = 64 * 1024;
+
+fn remux_timeout_for_bytes(size_bytes: u64) -> Duration {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let extra_gibs = size_bytes / GIB;
+    let extra_secs = extra_gibs.saturating_mul(REMUX_SECS_PER_GIB);
+    REMUX_BASE_TIMEOUT
+        .saturating_add(Duration::from_secs(extra_secs))
+        .min(REMUX_MAX_TIMEOUT)
+}
+
+fn remux_timeout_for_file(input: &Path) -> Duration {
+    let size_bytes = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    remux_timeout_for_bytes(size_bytes)
+}
 
 /// Maximum byte size accepted for a compact scrub-preview JPEG frame (4 MiB).
 pub const MAX_SCRUB_JPEG_BYTES: usize = 4 * 1024 * 1024;
@@ -664,11 +684,36 @@ fn run_cancellable(
     )
 }
 
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn kill_process_group(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGKILL: std::ffi::c_int = 9;
+    if let Ok(pgid) = std::ffi::c_int::try_from(pid)
+        && pgid > 0
+    {
+        // SAFETY: `kill(-pgid, SIGKILL)` terminates the child's process group created via
+        // `CommandExt::process_group(0)`. `SIGKILL` is 9 across Unix platforms.
+        unsafe {
+            let _ = kill(-pgid, SIGKILL);
+        }
+    }
+}
+
+fn terminate_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    kill_process_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Runs `command` capturing stdout (capped at `max_stdout_bytes`) and stderr (capped at
 /// `max_stderr_bytes`, draining any excess to avoid pipe deadlocks). Both pipes are drained on
 /// their own threads, and the child is polled every [`SCRUB_POLL`]: when `cancelled` reports
-/// `true`, `timeout` passes, or stdout exceeds `max_stdout_bytes`, the child is killed and reaped
-/// before returning so no process is left running or as a zombie.
+/// `true`, `timeout` passes, or stdout exceeds `max_stdout_bytes`, the child process group is
+/// killed and reaped before returning so neither the child nor any grandchild hangs the caller.
 fn run_cancellable_bounded(
     mut command: Command,
     cancelled: &dyn Fn() -> bool,
@@ -677,53 +722,64 @@ fn run_cancellable_bounded(
     max_stderr_bytes: usize,
 ) -> std::io::Result<RunOutcome> {
     use std::io::Read;
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
 
+    const PIPE_CLEANUP_GRACE: Duration = Duration::from_millis(150);
+
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command.spawn()?;
+    #[cfg(unix)]
+    let child_pid = child.id();
     let stdout_overflow = Arc::new(AtomicBool::new(false));
     fn drain_capped<R: Read + Send + 'static>(
         pipe: Option<R>,
         limit: usize,
         overflow_flag: Option<Arc<AtomicBool>>,
-    ) -> std::thread::JoinHandle<Vec<u8>> {
+    ) -> Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut buffer = Vec::new();
-            let Some(mut pipe) = pipe else {
-                return buffer;
-            };
-            let mut chunk = [0u8; 64 * 1024];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        let remaining = limit.saturating_sub(buffer.len());
-                        if remaining > 0 {
-                            buffer.extend_from_slice(&chunk[..read.min(remaining)]);
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 64 * 1024];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            let remaining = limit.saturating_sub(buffer.len());
+                            if remaining > 0 {
+                                buffer.extend_from_slice(&chunk[..read.min(remaining)]);
+                            }
+                            if read > remaining
+                                && let Some(ref flag) = overflow_flag
+                            {
+                                flag.store(true, Ordering::Release);
+                                break;
+                            }
                         }
-                        if read > remaining
-                            && let Some(ref flag) = overflow_flag
-                        {
-                            flag.store(true, Ordering::Release);
-                            break;
-                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
                 }
             }
-            buffer
-        })
+            let _ = tx.send(buffer);
+        });
+        rx
     }
-    let stdout = drain_capped(
+    let stdout_rx = drain_capped(
         child.stdout.take(),
         max_stdout_bytes,
         Some(Arc::clone(&stdout_overflow)),
     );
-    let stderr = drain_capped(child.stderr.take(), max_stderr_bytes, None);
+    let stderr_rx = drain_capped(child.stderr.take(), max_stderr_bytes, None);
     let deadline = Instant::now() + timeout;
     enum Stop {
         Exited(std::process::ExitStatus),
@@ -755,26 +811,55 @@ fn run_cancellable_bounded(
         std::thread::sleep(SCRUB_POLL);
     };
     if !matches!(stop, Stop::Exited(_)) {
-        // Closing the pipes (the child dies) ends the reader threads; waiting reaps the child.
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_child_tree(&mut child);
+        let grace_deadline = Instant::now() + PIPE_CLEANUP_GRACE;
+        let _ = stdout_rx.recv_timeout(grace_deadline.saturating_duration_since(Instant::now()));
+        let _ = stderr_rx.recv_timeout(grace_deadline.saturating_duration_since(Instant::now()));
+        if stdout_overflow.load(Ordering::Acquire) {
+            return Ok(RunOutcome::OutputTooLarge);
+        }
+        return match stop {
+            Stop::Cancelled => Ok(RunOutcome::Cancelled),
+            Stop::TimedOut => Ok(RunOutcome::TimedOut),
+            Stop::OutputTooLarge => Ok(RunOutcome::OutputTooLarge),
+            Stop::Failed(error) => Err(error),
+            Stop::Exited(_) => unreachable!(),
+        };
     }
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+
+    let status = match stop {
+        Stop::Exited(status) => status,
+        _ => unreachable!(),
+    };
+    let collect_deadline = deadline.max(Instant::now() + PIPE_CLEANUP_GRACE);
+    let stdout =
+        match stdout_rx.recv_timeout(collect_deadline.saturating_duration_since(Instant::now())) {
+            Ok(bytes) => bytes,
+            Err(RecvTimeoutError::Timeout) => {
+                #[cfg(unix)]
+                kill_process_group(child_pid);
+                return Ok(RunOutcome::TimedOut);
+            }
+            Err(RecvTimeoutError::Disconnected) => Vec::new(),
+        };
+    let stderr =
+        match stderr_rx.recv_timeout(collect_deadline.saturating_duration_since(Instant::now())) {
+            Ok(bytes) => bytes,
+            Err(RecvTimeoutError::Timeout) => {
+                #[cfg(unix)]
+                kill_process_group(child_pid);
+                return Ok(RunOutcome::TimedOut);
+            }
+            Err(RecvTimeoutError::Disconnected) => Vec::new(),
+        };
     if stdout_overflow.load(Ordering::Acquire) {
         return Ok(RunOutcome::OutputTooLarge);
     }
-    match stop {
-        Stop::Exited(status) => Ok(RunOutcome::Done(std::process::Output {
-            status,
-            stdout,
-            stderr,
-        })),
-        Stop::Cancelled => Ok(RunOutcome::Cancelled),
-        Stop::TimedOut => Ok(RunOutcome::TimedOut),
-        Stop::OutputTooLarge => Ok(RunOutcome::OutputTooLarge),
-        Stop::Failed(error) => Err(error),
-    }
+    Ok(RunOutcome::Done(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }))
 }
 
 /// Fills the `None` slots with the nearest decoded frame (the one before it, else the first
@@ -1179,6 +1264,7 @@ impl VideoPipeline for FfmpegVideoPipeline {
     }
 
     fn remux_faststart(&self, input: &Path, output: &Path) -> Result<()> {
+        let timeout = remux_timeout_for_file(input);
         let mut command = self.ffmpeg_command();
         command
             .arg("-hide_banner")
@@ -1194,16 +1280,28 @@ impl VideoPipeline for FfmpegVideoPipeline {
             .arg("-movflags")
             .arg("+faststart")
             .arg(output);
-        let result = Self::run_bounded_tool(
+        let cleanup_partial = || {
+            if output != input {
+                let _ = remove_file_if_present(output);
+            }
+        };
+        let result = match Self::run_bounded_tool(
             &self.ffmpeg_program,
             command,
-            REMUX_TIMEOUT,
+            timeout,
             MAX_REMUX_STDOUT_BYTES,
             FRAME_STDERR_CAP_BYTES,
             "ffmpeg faststart remux",
             input,
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                cleanup_partial();
+                return Err(err);
+            }
+        };
         if !result.status.success() {
+            cleanup_partial();
             return Err(PhoenixError::InvalidInput(format!(
                 "ffmpeg could not remux {} into {} ({}): {}",
                 input.display(),
@@ -1744,6 +1842,74 @@ mod tests {
             .status()
             .expect("kill -0");
         assert!(!status.success(), "dropped HLS handle must terminate child");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cancellable_bounded_timeout_kills_grandchild_without_hanging() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 6 & wait"]).stdin(Stdio::null());
+        let started = Instant::now();
+        let outcome =
+            run_cancellable_bounded(command, &|| false, Duration::from_millis(500), 4096, 4096)
+                .expect("run command");
+        assert!(matches!(outcome, RunOutcome::TimedOut));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must not block waiting on grandchild: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn remux_timeout_scales_with_file_size_and_caps() {
+        assert_eq!(remux_timeout_for_bytes(0), Duration::from_secs(120));
+        assert_eq!(
+            remux_timeout_for_bytes(500 * 1024 * 1024),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            remux_timeout_for_bytes(4 * 1024 * 1024 * 1024),
+            Duration::from_secs(240)
+        );
+        assert_eq!(
+            remux_timeout_for_bytes(200 * 1024 * 1024 * 1024),
+            REMUX_MAX_TIMEOUT
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remux_faststart_deletes_partial_output_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_ffmpeg = dir.path().join("fail-remux.sh");
+        std::fs::write(
+            &fake_ffmpeg,
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do last=\"$arg\"; done\n\
+             printf 'partial-bytes' > \"$last\"\n\
+             exit 1\n",
+        )
+        .expect("write script");
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let input = dir.path().join("in.mp4");
+        let output = dir.path().join("out.mp4");
+        std::fs::write(&input, b"input").expect("write input");
+
+        let pipeline = FfmpegVideoPipeline::with_programs(missing_binary("ffprobe"), &fake_ffmpeg);
+        let err = pipeline
+            .remux_faststart(&input, &output)
+            .expect_err("failing ffmpeg must error");
+        assert!(matches!(err, PhoenixError::InvalidInput(_)));
+        assert!(
+            !output.exists(),
+            "partial remux output must be cleaned up on failure"
+        );
+        assert!(input.exists(), "input file must remain untouched");
     }
 
     #[test]

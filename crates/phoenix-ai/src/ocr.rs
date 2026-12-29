@@ -519,6 +519,30 @@ impl OcrEngine for TesseractCliEngine {
     }
 }
 
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGKILL: std::ffi::c_int = 9;
+    if let Ok(pgid) = std::ffi::c_int::try_from(pid)
+        && pgid > 0
+    {
+        // SAFETY: `kill(-pgid, SIGKILL)` terminates the child's process group created via
+        // `CommandExt::process_group(0)`. `SIGKILL` is 9 across Unix platforms.
+        unsafe {
+            let _ = kill(-pgid, SIGKILL);
+        }
+    }
+}
+
+fn terminate_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    kill_process_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_bounded_command(
     binary: &Path,
     args: &[&OsStr],
@@ -528,7 +552,10 @@ fn run_bounded_command(
 ) -> Result<Output, OcrError> {
     use std::io::Read;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
     use std::time::Instant;
+
+    const PIPE_CLEANUP_GRACE: Duration = Duration::from_millis(150);
 
     let mut command = std::process::Command::new(binary);
     command
@@ -536,6 +563,11 @@ fn run_bounded_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -549,6 +581,8 @@ fn run_bounded_command(
             OcrError::Transient(format!("failed to spawn tesseract: {e}"))
         }
     })?;
+    #[cfg(unix)]
+    let child_pid = child.id();
 
     let limit = usize::try_from(output_limit).unwrap_or(usize::MAX);
     let overflow = Arc::new(AtomicBool::new(false));
@@ -556,36 +590,41 @@ fn run_bounded_command(
         pipe: Option<R>,
         limit: usize,
         overflow: Arc<AtomicBool>,
-    ) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
+    ) -> Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut out = Vec::new();
-            let Some(mut pipe) = pipe else {
-                return Ok(out);
-            };
-            let mut chunk = [0u8; 16 * 1024];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        let remaining = limit.saturating_sub(out.len());
-                        if remaining > 0 {
-                            out.extend_from_slice(&chunk[..read.min(remaining)]);
+            let result = (|| {
+                let Some(mut pipe) = pipe else {
+                    return Ok(out);
+                };
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            let remaining = limit.saturating_sub(out.len());
+                            if remaining > 0 {
+                                out.extend_from_slice(&chunk[..read.min(remaining)]);
+                            }
+                            if read > remaining {
+                                overflow.store(true, Ordering::Release);
+                                break;
+                            }
                         }
-                        if read > remaining {
-                            overflow.store(true, Ordering::Release);
-                            break;
-                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err),
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(err),
                 }
-            }
-            Ok(out)
-        })
+                Ok(out)
+            })();
+            let _ = tx.send(result);
+        });
+        rx
     }
 
-    let stdout_handle = drain_pipe(child.stdout.take(), limit, Arc::clone(&overflow));
-    let stderr_handle = drain_pipe(child.stderr.take(), limit, Arc::clone(&overflow));
+    let stdout_rx = drain_pipe(child.stdout.take(), limit, Arc::clone(&overflow));
+    let stderr_rx = drain_pipe(child.stderr.take(), limit, Arc::clone(&overflow));
     let deadline = Instant::now() + timeout;
 
     enum Stop {
@@ -616,30 +655,54 @@ fn run_bounded_command(
     };
 
     if !matches!(stop, Stop::Exited(_)) {
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_child_tree(&mut child);
+        // Bound pipe-thread collection so a surviving grandchild holding a descriptor open can
+        // never hang the caller; detached threads exit once the pipe closes.
+        let grace_deadline = Instant::now() + PIPE_CLEANUP_GRACE;
+        let _ = stdout_rx.recv_timeout(grace_deadline.saturating_duration_since(Instant::now()));
+        let _ = stderr_rx.recv_timeout(grace_deadline.saturating_duration_since(Instant::now()));
+        if overflow.load(Ordering::Acquire) || matches!(stop, Stop::Overflow) {
+            return Err(OcrError::Transient("OCR output exceeded limit".into()));
+        }
+        return match stop {
+            Stop::TimedOut => Err(OcrError::Transient(timeout_msg.into())),
+            Stop::Overflow => Err(OcrError::Transient("OCR output exceeded limit".into())),
+            Stop::Failed(e) => Err(OcrError::Transient(e.to_string())),
+            Stop::Exited(_) => unreachable!(),
+        };
     }
 
-    let stdout = stdout_handle
-        .join()
-        .unwrap_or_else(|_| Err(std::io::Error::other("OCR stdout reader thread panicked")));
-    let stderr = stderr_handle
-        .join()
-        .unwrap_or_else(|_| Err(std::io::Error::other("OCR stderr reader thread panicked")));
+    let status = match stop {
+        Stop::Exited(status) => status,
+        _ => unreachable!(),
+    };
+    let collect_deadline = deadline.max(Instant::now() + PIPE_CLEANUP_GRACE);
+    let recv_bounded =
+        |rx: Receiver<std::io::Result<Vec<u8>>>, label: &str| -> Result<Vec<u8>, OcrError> {
+            match rx.recv_timeout(collect_deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(bytes)) => Ok(bytes),
+                Ok(Err(e)) => Err(OcrError::Transient(e.to_string())),
+                Err(RecvTimeoutError::Timeout) => {
+                    #[cfg(unix)]
+                    kill_process_group(child_pid);
+                    Err(OcrError::Transient(timeout_msg.into()))
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    Err(OcrError::Transient(format!("OCR {label} reader exited")))
+                }
+            }
+        };
+    let stdout = recv_bounded(stdout_rx, "stdout")?;
+    let stderr = recv_bounded(stderr_rx, "stderr")?;
 
-    if overflow.load(Ordering::Acquire) || matches!(stop, Stop::Overflow) {
+    if overflow.load(Ordering::Acquire) {
         return Err(OcrError::Transient("OCR output exceeded limit".into()));
     }
-    match stop {
-        Stop::Exited(status) => Ok(Output {
-            status,
-            stdout: stdout.map_err(|e| OcrError::Transient(e.to_string()))?,
-            stderr: stderr.map_err(|e| OcrError::Transient(e.to_string()))?,
-        }),
-        Stop::TimedOut => Err(OcrError::Transient(timeout_msg.into())),
-        Stop::Overflow => Err(OcrError::Transient("OCR output exceeded limit".into())),
-        Stop::Failed(e) => Err(OcrError::Transient(e.to_string())),
-    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 // A corrupt image must not stall the library's only recognition worker or
@@ -1661,5 +1724,25 @@ snum
             .expect_err("must reject output exceeding limit");
             assert!(matches!(err, OcrError::Transient(msg) if msg.contains("limit")));
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_command_timeout_kills_grandchild_without_hanging() {
+        let started = std::time::Instant::now();
+        let err = run_bounded_command(
+            Path::new("/bin/sh"),
+            &[OsStr::new("-c"), OsStr::new("sleep 6 & wait")],
+            Duration::from_millis(500),
+            4096,
+            "ocr timed out",
+        )
+        .expect_err("must time out");
+        assert!(matches!(err, OcrError::Transient(msg) if msg == "ocr timed out"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must not block waiting on grandchild: {:?}",
+            started.elapsed()
+        );
     }
 }

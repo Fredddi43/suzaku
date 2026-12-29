@@ -1160,9 +1160,10 @@ impl ItemRepository for PhoenixDb {
 
         // The trigram tokenizer refuses tokens under 3 codepoints:
         // - all tokens < 3 chars: LIKE fallback across every FTS-indexed column + item_ocr.
-        // - all tokens >= 3 chars: pure FTS5 over items_fts + item_ocr_fts.
-        // - mixed (e.g. "AI watercolor"): drive via FTS5 on the >= 3-char tokens first and
-        //   apply LIKE post-filters only to those candidate rowids so we never full-table-scan.
+        // - >= 1 token with >= 3 chars: match each unique long token across `items_fts UNION
+        //   item_ocr_fts` inside a materialized `fts_hits` CTE, force `fts_hits -> items` join
+        //   order via `CROSS JOIN` + `+i.trashed_at_ms IS NULL` (preventing quadratic plans when
+        //   `sqlite_stat1` is absent), and apply short-token LIKE post-filters only to candidates.
         let ids = if fts_tokens.is_empty() {
             let patterns: Vec<String> = short_tokens
                 .iter()
@@ -1194,90 +1195,39 @@ impl ItemRepository for PhoenixDb {
             .map_err(storage("run fts fallback search"))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage("run fts fallback search"))?
-        } else if short_tokens.is_empty() {
-            // Quote and escape each token so `"` `*` `-` `:` are literals, never FTS operators.
-            let match_expr = fts_tokens
-                .iter()
-                .map(|t| crate::search::fts_phrase(t))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let mut stmt = self
-                .conn()
-                .prepare_cached(
-                    "SELECT id FROM (
-                         SELECT f.rowid AS id, f.rank AS rank FROM items_fts f
-                         JOIN items i ON i.id = f.rowid
-                         WHERE items_fts MATCH ?1 AND i.trashed_at_ms IS NULL
-                         UNION ALL
-                         SELECT o.rowid AS id, o.rank AS rank FROM item_ocr_fts o
-                         JOIN items i ON i.id = o.rowid
-                         WHERE item_ocr_fts MATCH ?1 AND i.trashed_at_ms IS NULL
-                     )
-                     GROUP BY id
-                     ORDER BY MIN(rank), id
-                     LIMIT ?2",
-                )
-                .map_err(storage("prepare fts search"))?;
-            stmt.query_map(rusqlite::params![match_expr, limit], |row| {
-                row.get::<_, i64>(0)
-            })
-            .map_err(storage("run fts search"))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage("run fts search"))?
         } else {
-            let match_expr = fts_tokens
+            let mut seen_fts = HashSet::with_capacity(fts_tokens.len());
+            let fts_phrases: Vec<String> = fts_tokens
                 .iter()
+                .filter(|t| seen_fts.insert(t.to_lowercase()))
                 .map(|t| crate::search::fts_phrase(t))
-                .collect::<Vec<_>>()
-                .join(" ");
+                .collect();
+            let mut seen_short = HashSet::with_capacity(short_tokens.len());
             let patterns: Vec<String> = short_tokens
                 .iter()
+                .filter(|t| seen_short.insert(t.to_lowercase()))
                 .map(|t| crate::search::like_pattern(t))
                 .collect();
-            let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(patterns.len() + 2);
-            params.push(&match_expr);
+            let sql = build_items_fts_sql(fts_phrases.len(), patterns.len());
+            let mut params: Vec<&dyn rusqlite::ToSql> =
+                Vec::with_capacity(fts_phrases.len() + patterns.len() + 1);
+            for phrase in &fts_phrases {
+                params.push(phrase);
+            }
             for p in &patterns {
                 params.push(p);
             }
             params.push(&limit);
-            let like_filters = (0..patterns.len())
-                .map(|idx| {
-                    let p = idx + 2;
-                    format!(
-                        "(i.name LIKE ?{p} ESCAPE '\\' OR i.annotation LIKE ?{p} ESCAPE '\\' OR i.url LIKE ?{p} ESCAPE '\\' OR i.tags_text LIKE ?{p} ESCAPE '\\' OR EXISTS (SELECT 1 FROM item_ocr o WHERE o.item_id = i.id AND o.has_text = 1 AND o.ocr_text LIKE ?{p} ESCAPE '\\'))"
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            let limit_param = patterns.len() + 2;
-            let sql = format!(
-                "WITH fts_hits AS MATERIALIZED (
-                     SELECT id, MIN(rank) AS rank FROM (
-                         SELECT f.rowid AS id, f.rank AS rank FROM items_fts f
-                         WHERE items_fts MATCH ?1
-                         UNION ALL
-                         SELECT o.rowid AS id, o.rank AS rank FROM item_ocr_fts o
-                         WHERE item_ocr_fts MATCH ?1
-                     )
-                     GROUP BY id
-                 )
-                 SELECT i.id
-                 FROM fts_hits h
-                 JOIN items i ON i.id = h.id
-                 WHERE i.trashed_at_ms IS NULL AND {like_filters}
-                 ORDER BY h.rank, i.id
-                 LIMIT ?{limit_param}"
-            );
             let mut stmt = self
                 .conn()
                 .prepare_cached(&sql)
-                .map_err(storage("prepare hybrid fts search"))?;
+                .map_err(storage("prepare fts search"))?;
             stmt.query_map(rusqlite::params_from_iter(params), |row| {
                 row.get::<_, i64>(0)
             })
-            .map_err(storage("run hybrid fts search"))?
+            .map_err(storage("run fts search"))?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage("run hybrid fts search"))?
+            .map_err(storage("run fts search"))?
         };
 
         Ok(ids.into_iter().map(|v| ItemId(v as u32)).collect())
@@ -1296,6 +1246,72 @@ impl ItemRepository for PhoenixDb {
             .map_err(storage("purge expired trash"))?;
         Ok(deleted as u64)
     }
+}
+
+/// Builds the FTS5 (and optional short-token LIKE post-filter) SQL for `search_fts`.
+///
+/// Each long token (`?1..=?fts_count`) is matched across `items_fts UNION ALL item_ocr_fts`
+/// individually so multi-word queries spanning title/metadata and OCR text match cleanly.
+/// `CROSS JOIN items i` + `+i.trashed_at_ms IS NULL` guarantees SQLite probes `items` by
+/// `INTEGER PRIMARY KEY` from the materialized `fts_hits` even without `sqlite_stat1`.
+fn build_items_fts_sql(fts_count: usize, short_count: usize) -> String {
+    debug_assert!(fts_count >= 1);
+    let fts_cte = if fts_count == 1 {
+        "SELECT id, MIN(rank) AS rank FROM (
+             SELECT f.rowid AS id, f.rank AS rank FROM items_fts f
+             WHERE items_fts MATCH ?1
+             UNION ALL
+             SELECT o.rowid AS id, o.rank AS rank FROM item_ocr_fts o
+             WHERE item_ocr_fts MATCH ?1
+         )
+         GROUP BY id"
+            .to_string()
+    } else {
+        let per_token = (1..=fts_count)
+            .map(|p| {
+                format!(
+                    "SELECT id, MIN(rank) AS rank FROM (
+                         SELECT f.rowid AS id, f.rank AS rank FROM items_fts f
+                         WHERE items_fts MATCH ?{p}
+                         UNION ALL
+                         SELECT o.rowid AS id, o.rank AS rank FROM item_ocr_fts o
+                         WHERE item_ocr_fts MATCH ?{p}
+                     )
+                     GROUP BY id"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        format!(
+            "SELECT id, SUM(rank) AS rank FROM ({per_token})
+             GROUP BY id
+             HAVING COUNT(*) = {fts_count}"
+        )
+    };
+    let like_clause = if short_count == 0 {
+        String::new()
+    } else {
+        let filters = (0..short_count)
+            .map(|idx| {
+                let p = fts_count + idx + 1;
+                format!(
+                    "(i.name LIKE ?{p} ESCAPE '\\' OR i.annotation LIKE ?{p} ESCAPE '\\' OR i.url LIKE ?{p} ESCAPE '\\' OR i.tags_text LIKE ?{p} ESCAPE '\\' OR EXISTS (SELECT 1 FROM item_ocr o WHERE o.item_id = i.id AND o.has_text = 1 AND o.ocr_text LIKE ?{p} ESCAPE '\\'))"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        format!(" AND {filters}")
+    };
+    let limit_param = fts_count + short_count + 1;
+    format!(
+        "WITH fts_hits AS MATERIALIZED ({fts_cte})
+         SELECT i.id
+         FROM fts_hits h
+         CROSS JOIN items i ON i.id = h.id
+         WHERE +i.trashed_at_ms IS NULL{like_clause}
+         ORDER BY h.rank, i.id
+         LIMIT ?{limit_param}"
+    )
 }
 
 #[cfg(test)]
@@ -3252,5 +3268,69 @@ mod tests {
         assert_eq!(db.search_fts("2D watercolor", 10).unwrap(), vec![ItemId(5)]);
         // Short CJK token in OCR ("東京") + long token in name ("figure").
         assert_eq!(db.search_fts("東京 figure", 10).unwrap(), vec![ItemId(5)]);
+
+        // Mixed query where long tokens span title/metadata ("2D watercolor") AND OCR ("chalk notes").
+        let span_item = base_item(7, "2D watercolor");
+        db.upsert_items_batch(&[span_item]).unwrap();
+        let span_ocr = crate::ocr::ItemOcrRow::from_extracted(
+            ItemId(7),
+            100,
+            1024,
+            "chalk notes",
+            "tesseract",
+            1000,
+        );
+        crate::ocr::upsert_item_ocr(db.conn(), &span_ocr).unwrap();
+        assert_eq!(
+            db.search_fts("2D watercolor chalk", 10).unwrap(),
+            vec![ItemId(7)]
+        );
+        assert_eq!(
+            db.search_fts("watercolor chalk", 10).unwrap(),
+            vec![ItemId(7)]
+        );
+    }
+
+    #[test]
+    fn search_fts_hybrid_plan_scans_fts_hits_first_without_sqlite_stat1() {
+        let mut db = PhoenixDb::open_in_memory().expect("db");
+        let item = base_item(1, "AI watercolor study");
+        db.upsert_items_batch(&[item]).unwrap();
+
+        // Wipe sqlite_stat1 and reload planner statistics so this tests the no-stat1 plan.
+        db.conn()
+            .execute_batch("DELETE FROM sqlite_stat1; ANALYZE sqlite_schema;")
+            .unwrap();
+        let stat1_rows: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM sqlite_stat1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stat1_rows, 0);
+
+        let sql = build_items_fts_sql(1, 1);
+        let plan_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = db.conn().prepare(&plan_sql).unwrap();
+        let steps: Vec<String> = stmt
+            .query_map(rusqlite::params!["\"watercolor\"", "%AI%", 50i64], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let joined = steps.join(" | ");
+        let scan_pos = steps
+            .iter()
+            .position(|s| s.contains("SCAN h"))
+            .unwrap_or_else(|| panic!("expected SCAN h in plan: {joined}"));
+        let pk_pos = steps
+            .iter()
+            .position(|s| s.contains("SEARCH i USING INTEGER PRIMARY KEY (rowid=?)"))
+            .unwrap_or_else(|| {
+                panic!("expected SEARCH i USING INTEGER PRIMARY KEY (rowid=?) in plan: {joined}")
+            });
+        assert!(
+            scan_pos < pk_pos,
+            "fts_hits must drive the outer loop before probing items by PK: {joined}"
+        );
     }
 }
