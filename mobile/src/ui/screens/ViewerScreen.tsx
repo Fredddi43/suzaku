@@ -40,7 +40,7 @@ import { useLayoutEffect, useCallback, useEffect, useMemo, useRef, useState, use
 import { GestureRecognizerState, List, PanGestureRecognizer, TapGestureRecognizer, View, ListDataSource, useSafeAreaInsets, type Animator, type ListItem, type ListRenderers, type ViewProps, type ViewRef } from "nitro-ui-renderer";
 import { useNavigation, useRoute, type StackNavigationProp } from "nitro-ui-navigation";
 import { DOUBLE_TAP_ZOOM, folderIndex, isAudioItem, isFavourite, isPdfItem, nextZoomStep } from "../logic.ts";
-import { formatCount, type PhoenixItem } from "../protocol.ts";
+import { formatCount, type PhoenixFolder, type PhoenixItem } from "../protocol.ts";
 import { constrainPan, dragAction, focalZoom, landingOffset, pageTranslation, showFilmstrip, SLIDE_GAP, type StageSize } from "../viewerMath.ts";
 import { storage } from "../storage.ts";
 import {
@@ -763,12 +763,19 @@ export function ViewerScreen() {
   const canEdit = item && item.width && item.height && (store.demoMode || store.libraryStats.imageEditVersion)
     && editAvailability(item.kind,item.ext,store.demoMode || !!store.libraryStats.extendedImageEdits) === "";
   const editImage = () => void guardInspector(() => { if (item && canEdit) navigation.push("Editor",{itemId:item.id}); });
-  const folderNames = useMemo(() => folderIndex(store.folders).byId,[store.folders]);
+  const folderNames = useMemo(() => folderIndex(store.folders).byId, [store.folders]);
+  const itemFolders = useMemo(
+    () => (item?.folders ?? []).map((fid) => folderNames.get(fid)).filter((f): f is PhoenixFolder => !!f),
+    [item?.folders, folderNames],
+  );
   const jumpFolder = async () => {
-    const options = item?.folders.map(id => folderNames.get(id)).filter(f => !!f) ?? [];
-    const labels = options.map((f,i) => (i+1) + " · " + f.name);
-    const folder = options.length === 1 ? options[0] : options[labels.indexOf(await choose(tr("viewerui.jump_to_folder"),labels))];
-    if (folder) void guardInspector(()=>jump.folder(folder.id,folder.name));
+    if (itemFolders.length === 0) return;
+    const labels = itemFolders.map((f, i) => `${i + 1} · ${f.name}`);
+    const folder =
+      itemFolders.length === 1
+        ? itemFolders[0]
+        : itemFolders[labels.indexOf(await choose(tr("viewerui.jump_to_folder"), labels))];
+    if (folder) void guardInspector(() => jump.folder(folder.id, folder.name));
   };
   const addToBoard = async () => {
     if (!item) return;
@@ -847,11 +854,34 @@ export function ViewerScreen() {
       onPress: toggleRating,
       onPressWithAnchor: toggleRatingAt,
     },
+    ...(itemFolders.length === 0 ? [] : [{
+      id: "folder",
+      label: itemFolders.length === 1
+        ? `${t("viewerui.jump_to_folder")} · ${itemFolders[0]!.name}`
+        : t("viewerui.jump_to_folder"),
+      icon: "folder" as const,
+      ...(itemFolders.length === 1
+        ? { onPress: () => void guardInspector(() => jump.folder(itemFolders[0]!.id, itemFolders[0]!.name)) }
+        : {
+            menu: itemFolders.map((folder) => ({
+              label: folder.name,
+              icon: "folder" as const,
+              onPress: () => void guardInspector(() => jump.folder(folder.id, folder.name)),
+            })),
+          }),
+    }]),
     {
       id: "more",
       label: t("viewerui.more"),
       icon: "ellipsis",
       menu: [
+        ...(itemFolders.length === 0 ? [] : [{
+          label: itemFolders.length === 1
+            ? `${t("viewerui.jump_to_folder")} · ${itemFolders[0]!.name}`
+            : t("viewerui.jump_to_folder"),
+          icon: "folder" as const,
+          onPress: () => void jumpFolder(),
+        }]),
         { label: t(item.kind === "video" ? "viewerui.save_video_to_photos" : "viewer.save_to_photos"), icon: "plus", onPress: () => void save() },
         {label:t("viewerui.share_menu"), icon:"share", onPress:() => void share()},
         ...(canEdit && frame.safeWidth < 340 ? [{label:t("viewer.edit"),icon:"crop" as const,onPress:editImage}] : []),
@@ -868,7 +898,6 @@ export function ViewerScreen() {
           onPress: () => void runResetThumbnail(false),
         }] : []),
         ...pluginActions,
-        ...(!item.folders.length ? [] : [{ label: t("viewerui.jump_to_folder"), icon: "folder" as const, onPress: () => void jumpFolder() }]),
         { label: t("viewer.move_to_trash"), icon: "trash", destructive: true, onPress: moveToTrash },
       ],
     },

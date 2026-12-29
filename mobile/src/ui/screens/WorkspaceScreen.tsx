@@ -331,7 +331,9 @@ export function WorkspaceScreen() {
           name: intent.name ?? folderIndex(folders).byId.get(intent.folderId)?.name ?? t("chrome.folder"),
         };
         if (intent.replace) prefs.replaceTopWorkspaceFolder(target);
-        else if (intent.folderId !== folderId) prefs.openWorkspaceFolder(target, "push");
+        else if (intent.folderId !== folderId || navigation.getState().routes.length > 1) {
+          prefs.openWorkspaceFolder(target, intent.folderId === folderId ? "replace" : "push");
+        }
         break;
       }
       case "randomFolder": {

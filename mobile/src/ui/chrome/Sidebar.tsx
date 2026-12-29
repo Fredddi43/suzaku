@@ -902,7 +902,7 @@ export const Sidebar = memo(function Sidebar({
           }}
         />
       </View>
-      <View layout={{ minHeight: 44, marginHorizontal: 12, marginTop: 4, justifyContent: "center" }}>
+      <View layout={{ minHeight: 44, marginHorizontal: 12, marginTop: 12, justifyContent: "center" }}>
         <SearchField embedded placeholder={t("chrome.filter_folders")} value={filter} onChange={setFilter} />
       </View>
       {keyboard > 0 ? null : (

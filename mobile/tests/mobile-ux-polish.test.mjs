@@ -174,3 +174,47 @@ test("main screen left-edge swipe tracks touch-down origin inside iOS EdgeDragRe
   const appFrameSrc = readSrc("ui/chrome/AppFrame.tsx");
   assert.match(appFrameSrc, /canEdgeOpenDocked/);
 });
+
+test("Viewer and Info expose direct folder jump actions, non-overlapping tag group rows, top-anchored add composers, and balanced sidebar filter spacing", () => {
+  const viewerSrc = readSrc("ui/screens/ViewerScreen.tsx");
+  // Direct folder action button in Viewer actions when item belongs to resolved folders.
+  assert.match(viewerSrc, /id:\s*"folder"/);
+  assert.match(viewerSrc, /itemFolders\.length === 1[\s\S]*?jump\.folder\(itemFolders\[0\]!\.id,\s*itemFolders\[0\]!\.name\)/);
+  // Jump to folder is promoted to the top of the More overflow menu (ahead of Save to Photos).
+  const moreMenu = viewerSrc.slice(viewerSrc.indexOf('id: "more"'));
+  const jumpIdx = moreMenu.indexOf('viewerui.jump_to_folder');
+  const saveIdx = moreMenu.indexOf('viewer.save_to_photos');
+  assert.ok(jumpIdx > 0 && saveIdx > 0 && jumpIdx < saveIdx, "Jump to folder appears at top of Viewer More menu");
+
+  const workspaceSrc = readSrc("ui/screens/WorkspaceScreen.tsx");
+  assert.match(workspaceSrc, /intent\.folderId !== folderId \|\| navigation\.getState\(\)\.routes\.length > 1/);
+
+  const infoSrc = readSrc("ui/screens/InfoScreen.tsx");
+  // Top summary exposes tappable containing-folder pills without scrolling past tags.
+  const summaryStart = infoSrc.indexOf('key="summary"');
+  const tagsStart = infoSrc.indexOf('key="tags"');
+  assert.ok(summaryStart > 0 && tagsStart > summaryStart);
+  assert.match(infoSrc.slice(summaryStart, tagsStart), /jump\.folder\(entry\.id,\s*entry\.name\)/);
+
+  // Add tag / folder / comment inputs open at the top of their section, right under the + Add header.
+  const tagsSection = infoSrc.slice(tagsStart, infoSrc.indexOf('key="edit-details"'));
+  const addingTagIdx = tagsSection.indexOf("{addingTag ?");
+  const groupsIdx = tagsSection.indexOf("{groups.map(");
+  assert.ok(addingTagIdx > 0 && groupsIdx > addingTagIdx, "addingTag composer renders above tag list and groups");
+
+  const foldersStart = infoSrc.indexOf('key="folders"');
+  const foldersSection = infoSrc.slice(foldersStart, foldersStart + 1200);
+  const addingFolderIdx = foldersSection.indexOf("{addingFolder ?");
+  const folderChipsIdx = foldersSection.indexOf("{itemFolders.map(");
+  assert.ok(addingFolderIdx > 0 && folderChipsIdx > addingFolderIdx, "addingFolder composer renders above folder chips");
+
+  // Grouped tag rows isolate the group label column (bounded flex + gap + lines={2}) so long names cannot overlap chips.
+  assert.match(tagsSection, /flexDirection:\s*"row",\s*alignItems:\s*"flex-start",\s*gap:\s*10/);
+  assert.match(tagsSection, /width:\s*112,\s*flexShrink:\s*0,\s*minHeight:\s*44/);
+  assert.match(tagsSection, /<View layout=\{\{\s*flex:\s*1,\s*minWidth:\s*0\s*\}\}>\s*<Label role="meta" weight=\{600\} lines=\{2\}/);
+  assert.match(tagsSection, /flex:\s*1,\s*minWidth:\s*0,\s*flexDirection:\s*"row",\s*flexWrap:\s*"wrap"/);
+
+  // Sidebar folder filter bar has balanced top spacing (12pt) instead of 4pt.
+  const sidebarSrc = readSrc("ui/chrome/Sidebar.tsx");
+  assert.match(sidebarSrc, /marginHorizontal:\s*12,\s*marginTop:\s*12,\s*justifyContent:\s*"center"[\s\S]{0,160}chrome\.filter_folders/);
+});
