@@ -274,7 +274,7 @@ impl DesktopState {
         self.cancel_active_board_drag();
         self.clear_ai_confirmations();
         self.board.clear_selection();
-        self.board.arrange_menu_open = false;
+        self.board.close_popovers();
         self.lock.locked = true;
         self.popup = None;
         self.detached_popup = None;
@@ -322,8 +322,12 @@ impl DesktopState {
         self.search_focused = false;
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
+        self.cancel_board_export();
         self.auto_filing.preview = None;
         self.dialog = None;
+        self.dialog_text.clear();
+        self.dialog_edit = TextEdit::default();
+        self.board.dialog_note_target = None;
         self.viewer_open = false;
         self.viewer_pane_open = false;
         self.viewer_fullscreen = false;
@@ -341,6 +345,13 @@ impl DesktopState {
         self.viewer_font_sample_edit = rune::TextEdit::default();
         self.reset_viewer_model3d_state();
         crate::inspector::stop_inspector_video_player();
+        if self.click_through || crate::window_pin::is_click_through() {
+            let res = crate::window_pin::apply_click_through(false);
+            if !matches!(res, crate::window_pin::OverlayApplyResult::Failed(_)) {
+                self.click_through = false;
+            }
+        }
+        self.sync_tray_menu();
     }
 
     fn spawn_lock_job(&mut self, work: impl FnOnce() -> LockJobResult + Send + 'static) {
@@ -1038,7 +1049,7 @@ impl DesktopState {
         crate::grid::cancel_copy_image(self);
         self.cancel_active_board_drag();
         self.board.clear_selection();
-        self.board.arrange_menu_open = false;
+        self.board.close_popovers();
         self.clear_selection();
         self.inspector_extra = None;
         self.invalidate_multi_meta();
@@ -1074,6 +1085,7 @@ impl DesktopState {
                     | crate::dialogs::Dialog::CreateBoard
                     | crate::dialogs::Dialog::RenameBoard
                     | crate::dialogs::Dialog::DeleteBoard
+                    | crate::dialogs::Dialog::EditBoardNote
             )
         ) {
             self.close_dialog();
@@ -1114,6 +1126,7 @@ impl DesktopState {
         self.detached_popup = None;
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
+        self.cancel_board_export();
         if self.viewer_detached {
             crate::viewer::close_detached_viewer(self);
         }

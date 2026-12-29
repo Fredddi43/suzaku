@@ -49,6 +49,7 @@ mod auto_filing_ui;
 mod auto_import;
 mod autotagger;
 mod board;
+mod board_export;
 mod bookmark_preview;
 mod command_palette;
 mod comments_ui;
@@ -1854,6 +1855,19 @@ fn global_shortcut_with_focus(state: &mut DesktopState, event: &KeyEvent, typing
             state.toggle_theme();
             return true;
         }
+        if state.matches_shortcut(SA::WindowOpacityUp, event) {
+            state.step_window_opacity(crate::window_pin::OPACITY_STEP);
+            return true;
+        }
+        if state.matches_shortcut(SA::WindowOpacityDown, event) {
+            state.step_window_opacity(-crate::window_pin::OPACITY_STEP);
+            return true;
+        }
+        if state.matches_shortcut(SA::ToggleClickThrough, event) {
+            let next = !state.click_through;
+            state.set_click_through(next);
+            return true;
+        }
     }
     // Alt+Left / Alt+Right: history, as in a browser or file manager.
     if event.mods.alt && !event.mods.cmd && !event.mods.ctrl && !state.viewer_open {
@@ -1964,8 +1978,8 @@ fn global_shortcut_with_focus(state: &mut DesktopState, event: &KeyEvent, typing
             } else if state.active_view == ActiveView::Board {
                 if state.cancel_active_board_drag() {
                     true
-                } else if state.board.arrange_menu_open {
-                    state.board.arrange_menu_open = false;
+                } else if state.board.has_open_popover() {
+                    state.board.close_popovers();
                     true
                 } else if state.board.has_selection() {
                     state.board.clear_selection();
@@ -3986,12 +4000,15 @@ fn on_setup(state: &mut DesktopState, waker: Waker) {
                 state.has_adopted_eagle_library(),
                 state.tray_server_status(),
                 state.tray_ready_update(),
+                state.click_through,
             ) {
                 eprintln!("suzaku: no system tray icon ({e})");
                 // Started hidden but nothing can bring the window back: show it now.
                 if let Some(handle) = tray_app::app_handle() {
                     handle.open();
                 }
+            } else {
+                tray_app::start_tray_host_probe(state.waker.clone());
             }
             state.reconcile_start_at_boot();
             state.eagle_watcher_enabled = true;
@@ -4251,7 +4268,7 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     let drained = state.drain_live_query();
     // Folder covers, selection detail, and batch metadata arrive the same way.
     let aux = state.drain_aux();
-    let board_saved = state.drain_board_autosave();
+    let board_saved = state.drain_board_autosave() | state.drain_board_export();
     state.sync_batch_edits_selection();
     if let Some(wait) = state.poll_scope_summary() {
         tx.wake_after(wait);
@@ -4302,6 +4319,16 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
         | runner_ui::drain(state, tx)
         | open_link::show_pending(state)
         | crate::grid::drain_copy_image(state, tx);
+    window_pin::reconcile();
+    if window_pin::take_reconcile_wake() {
+        tx.wake_after(std::time::Duration::from_millis(80));
+    }
+    if let Some(wait) = tray_app::poll_click_through_tray_host(state, now_s) {
+        tx.wake_after(wait);
+    }
+    if state.click_through && !window_pin::is_click_through() {
+        state.click_through = false;
+    }
     state.sync_tray_menu();
     // Transient toasts and the zoom badge dismiss themselves; keep waking until they have.
     let toast_ticked = state.tick_status_toast(now_s);
@@ -4464,7 +4491,7 @@ fn main() {
     // `keep_running`: closing the window hides it to the tray (catalog, GPU and watchers stay
     // warm); `tray_app::on_close_request` quits instead when Keep Running in Background is off
     // or no tray icon is up.
-    window_pin::init(saved.always_on_top);
+    window_pin::init(saved.always_on_top, saved.window_opacity);
     let mut app = rune::App::new(spec)
         .on_key_capture(viewer::capture_player_space)
         .titlebar(rune::Titlebar::new(TOOLBAR_HEIGHT))

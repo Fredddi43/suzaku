@@ -5074,24 +5074,40 @@ impl LiveLibrary {
         item_refs: &[String],
         locked_folders: &[FolderId],
     ) -> HashSet<String> {
+        let mut visible_sticky = false;
         let mut unique: Vec<&str> = Vec::new();
         let mut seen = HashSet::new();
         for raw in item_refs {
             let trimmed = raw.trim();
+            if trimmed == phoenix_core::board::BOARD_NOTE_ITEM_ID {
+                visible_sticky = true;
+                continue;
+            }
             if !trimmed.is_empty() && seen.insert(trimmed) {
                 unique.push(trimmed);
             }
         }
         if unique.is_empty() {
-            return HashSet::new();
+            let mut out = HashSet::new();
+            if visible_sticky {
+                out.insert(phoenix_core::board::BOARD_NOTE_ITEM_ID.to_string());
+            }
+            return out;
         }
         let locked_ids: Vec<u32> = locked_folders.iter().map(|f| f.0).collect();
         let Ok(locked_json) = serde_json::to_string(&locked_ids) else {
-            return HashSet::new();
+            let mut out = HashSet::new();
+            if visible_sticky {
+                out.insert(phoenix_core::board::BOARD_NOTE_ITEM_ID.to_string());
+            }
+            return out;
         };
 
         let query_on = |conn: &rusqlite::Connection| {
             let mut visible = HashSet::new();
+            if visible_sticky {
+                visible.insert(phoenix_core::board::BOARD_NOTE_ITEM_ID.to_string());
+            }
             let mut matched_refs = HashSet::new();
 
             if let Ok(refs_json) = serde_json::to_string(&unique)

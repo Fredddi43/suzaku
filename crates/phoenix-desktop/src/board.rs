@@ -6,21 +6,28 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use phoenix_core::board::{
-    BoardItem, MAX_BOARDS, MAX_COORD_ABS, MAX_ITEM_EXTENT, MAX_ITEMS_PER_BOARD, MAX_VIEWPORT_ZOOM,
-    MIN_ITEM_EXTENT, MIN_VIEWPORT_ZOOM, Moodboard, load_boards, mutate_boards, upsert_board,
+    BOARD_NOTE_ITEM_ID, BoardItem, DEFAULT_NOTE_HEIGHT, DEFAULT_NOTE_WIDTH, MAX_BOARDS,
+    MAX_COORD_ABS, MAX_ITEM_EXTENT, MAX_ITEMS_PER_BOARD, MAX_VIEWPORT_ZOOM, MIN_ITEM_EXTENT,
+    MIN_UI_OPACITY, MIN_VIEWPORT_ZOOM, Moodboard, load_boards, mutate_boards, sanitize_board_note,
+    upsert_board,
 };
 use phoenix_core::{FolderId, ItemEdit, ItemId, PhoenixError};
 use rune::{
-    Color, Cursor, Cx, Drag, El, Key, KeyEvent, MagnifyEvent, Phase, PointerButton, PointerPress,
-    PopupItem, PopupMenu, SurfaceFit, Tx, WheelEvent, col, el, icon, row, text,
+    Color, Cursor, Cx, Drag, El, FileDialogOptions, Key, KeyEvent, MagnifyEvent, Phase,
+    PointerButton, PointerPress, PopupItem, PopupMenu, SurfaceFit, Tx, WheelEvent, col, el, icon,
+    row, text,
 };
 
 use crate::assets;
+use crate::board_export::{
+    BoardExportError, BoardExportFormat, BoardExportItem, BoardExportReport, BoardExportSnapshot,
+    export_board_to_path_cancellable, suggested_board_export_filename,
+};
 use crate::filter_ui::PIN_TOP;
 use crate::library::BoardItemLookup;
 use crate::state::{ActiveView, AuxDelivery, DesktopState, JobSlot};
@@ -148,6 +155,38 @@ enum BoardDrag {
         start_rect: (f32, f32, f32, f32),
         before_snapshot: Vec<BoardItem>,
     },
+    AdjustOpacity {
+        items: Vec<(String, f32)>,
+        before_snapshot: Vec<BoardItem>,
+    },
+}
+
+/// Target of an open `Dialog::EditBoardNote` modal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoardNoteDialogTarget {
+    /// Creating a new standalone sticky note on the active board (near viewport center when
+    /// `world_pos` is `None`, or at the clicked world point from the canvas context menu).
+    New { world_pos: Option<(f32, f32)> },
+    /// Editing the note text of an existing sticky note or image card caption.
+    Existing {
+        board_id: String,
+        placement_id: String,
+    },
+}
+
+/// Completed offscreen PNG / PDF board export outcome drained on the UI thread.
+struct BoardExportOutcome {
+    export_epoch: u64,
+    result: Result<BoardExportReport, BoardExportError>,
+}
+
+/// Handle to an in-flight offscreen moodboard PNG / PDF export worker.
+#[derive(Clone)]
+struct BoardExportJob {
+    slot: JobSlot<BoardExportOutcome>,
+    cancel: Arc<AtomicBool>,
+    #[cfg(test)]
+    done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 /// Cached local library info for one `BoardItem::item_id` so 60fps canvas redraws avoid DB I/O.
@@ -215,6 +254,12 @@ pub struct BoardUiState {
     pub selection_anchor_id: Option<String>,
     /// Floating Align / Normalize / Pack popover state on the board toolbar.
     pub arrange_menu_open: bool,
+    /// Floating card-opacity slider & preset popover state on the board toolbar.
+    pub opacity_menu_open: bool,
+    /// Floating PNG / PDF board-export popover state on the board toolbar.
+    pub export_menu_open: bool,
+    /// Target for an open `Dialog::EditBoardNote` modal.
+    pub dialog_note_target: Option<BoardNoteDialogTarget>,
     /// Last measured canvas rect `[x, y, w, h]` in window points.
     pub canvas_rect: [f32; 4],
     /// Held Space key enables PureRef-style Space+drag canvas panning.
@@ -240,6 +285,11 @@ pub struct BoardUiState {
     autosave_store_epoch: u64,
     /// Single serialized in-flight background autosave job, if any.
     autosave_job: Option<BoardAutosaveJob>,
+    /// Monotonic counter bumped when a board export is cancelled or superseded so stale
+    /// outcomes are ignored and never display a toast.
+    export_epoch: u64,
+    /// In-flight offscreen PNG / PDF board export job, if any.
+    export_job: Option<BoardExportJob>,
     /// Items on disk before the first outstanding card edit, for immediate Undo.
     pending_item_bases: HashMap<String, Vec<BoardItem>>,
     /// Set when `boards.json` failed to load (e.g. corrupt or unsupported future schema) so
@@ -283,6 +333,7 @@ impl BoardUiState {
     pub fn clear_selection(&mut self) {
         self.selected_item_ids.clear();
         self.selection_anchor_id = None;
+        self.opacity_menu_open = false;
     }
 
     /// Replaces the current moodboard selection with a single placement ID.
@@ -297,6 +348,9 @@ impl BoardUiState {
         if self.selected_item_ids.remove(&id) {
             if self.selection_anchor_id.as_deref() == Some(id.as_str()) {
                 self.selection_anchor_id = self.selected_item_ids.iter().next().cloned();
+            }
+            if self.selected_item_ids.is_empty() {
+                self.opacity_menu_open = false;
             }
         } else {
             self.selected_item_ids.insert(id.clone());
@@ -317,6 +371,18 @@ impl BoardUiState {
     /// Number of currently selected placements.
     pub fn selected_count(&self) -> usize {
         self.selected_item_ids.len()
+    }
+
+    /// Closes all floating board toolbar popovers (Align, Opacity, Export).
+    pub fn close_popovers(&mut self) {
+        self.arrange_menu_open = false;
+        self.opacity_menu_open = false;
+        self.export_menu_open = false;
+    }
+
+    /// Returns `true` when any floating board toolbar popover is currently open.
+    pub fn has_open_popover(&self) -> bool {
+        self.arrange_menu_open || self.opacity_menu_open || self.export_menu_open
     }
 }
 
@@ -802,6 +868,7 @@ impl DesktopState {
     }
 
     fn reset_board_store_state(&mut self) {
+        self.cancel_board_export();
         self.purge_board_item_cache();
         self.board.autosave_store_epoch = self.board.autosave_store_epoch.wrapping_add(1);
         self.board.autosave_job = None;
@@ -811,7 +878,8 @@ impl DesktopState {
         self.board.pending_item_bases.clear();
         self.board.drag = None;
         self.board.clear_selection();
-        self.board.arrange_menu_open = false;
+        self.board.close_popovers();
+        self.board.dialog_note_target = None;
         self.board.load_failed = false;
     }
 
@@ -863,11 +931,19 @@ impl DesktopState {
             .board
             .boards
             .iter()
-            .flat_map(|b| b.items.iter().map(|i| i.item_id.clone()))
+            .flat_map(|b| {
+                b.items
+                    .iter()
+                    .filter(|i| !i.is_sticky_note())
+                    .map(|i| i.item_id.clone())
+            })
             .collect();
         if all_refs.is_empty() {
             for b in &self.board.boards {
-                self.board.visible_count_cache.insert(b.id.clone(), 0);
+                let sticky_count = b.items.iter().filter(|it| it.is_sticky_note()).count();
+                self.board
+                    .visible_count_cache
+                    .insert(b.id.clone(), sticky_count);
             }
             return;
         }
@@ -880,7 +956,7 @@ impl DesktopState {
             let count = b
                 .items
                 .iter()
-                .filter(|it| visible_refs.contains(&it.item_id))
+                .filter(|it| it.is_sticky_note() || visible_refs.contains(&it.item_id))
                 .count();
             self.board.visible_count_cache.insert(b.id.clone(), count);
         }
@@ -936,7 +1012,7 @@ impl DesktopState {
                 let mut seen = HashSet::new();
                 let mut refs = Vec::new();
                 for item in &b.items {
-                    if seen.insert(item.item_id.clone()) {
+                    if !item.is_sticky_note() && seen.insert(item.item_id.clone()) {
                         refs.push(item.item_id.clone());
                     }
                 }
@@ -1196,8 +1272,9 @@ impl DesktopState {
     }
 
     /// Returns `true` when `item` belongs to a folder currently locked in this desktop session.
+    /// Standalone sticky notes are never attached to a library folder and are never locked.
     pub fn board_item_is_locked(&self, item: &BoardItem, locked_folders: &[FolderId]) -> bool {
-        if locked_folders.is_empty() {
+        if locked_folders.is_empty() || item.is_sticky_note() {
             return false;
         }
         if let Some(meta) = self.board.item_meta_cache.get(&item.item_id) {
@@ -1361,6 +1438,15 @@ impl DesktopState {
                     it.height = start_rect.3;
                 }
             }
+            BoardDrag::AdjustOpacity { items, .. } => {
+                if let Some(board) = self.active_board_mut() {
+                    for (id, start_opacity) in items {
+                        if let Some(it) = board.items.iter_mut().find(|it| it.id == id) {
+                            it.opacity = start_opacity;
+                        }
+                    }
+                }
+            }
         }
         true
     }
@@ -1430,9 +1516,17 @@ impl DesktopState {
                 .filter(|it| prior.get(&it.id) != next.get(&it.id))
                 .collect();
             let blocked = if let Some(lib) = &self.live_library {
-                let refs: Vec<_> = changed.iter().map(|it| it.item_id.clone()).collect();
-                let visible = lib.visible_board_item_refs(&refs, &locked);
-                refs.iter().any(|id| !visible.contains(id))
+                let refs: Vec<_> = changed
+                    .iter()
+                    .filter(|it| !it.is_sticky_note())
+                    .map(|it| it.item_id.clone())
+                    .collect();
+                if refs.is_empty() {
+                    false
+                } else {
+                    let visible = lib.visible_board_item_refs(&refs, &locked);
+                    refs.iter().any(|id| !visible.contains(id))
+                }
             } else {
                 changed
                     .iter()
@@ -1545,7 +1639,8 @@ impl DesktopState {
     }
 
     /// Blocks until any in-flight background autosave worker finishes and reconciles its result.
-    /// Used at lifecycle boundaries (`flush_dirty_boards_save`, Undo/Redo, rename/delete, reload).
+    /// Used at lifecycle boundaries (`flush_dirty_boards_save`, quit, library switch, Undo/Redo,
+    /// rename/delete, reload), so it drains unconditionally even if a pointer drag was active.
     fn wait_for_in_flight_board_autosave(&mut self) {
         if let Some(job) = self.board.autosave_job.clone() {
             let (lock, cvar) = &*job.done;
@@ -1554,7 +1649,7 @@ impl DesktopState {
                 finished = cvar.wait(finished).unwrap_or_else(|e| e.into_inner());
             }
             drop(finished);
-            self.drain_board_autosave();
+            self.drain_board_autosave_inner(true);
         }
     }
 
@@ -1730,10 +1825,13 @@ impl DesktopState {
 
     /// Drains a completed background moodboard autosave job on the UI thread, reconciling
     /// per-board dirty epochs and applying any off-thread delta hydration without blocking.
-    /// Defers draining while an interactive drag is in progress so live card positions are never
-    /// overwritten mid-drag.
+    /// Defers during an active canvas drag on per-frame polls so drag geometry is never disturbed.
     pub fn drain_board_autosave(&mut self) -> bool {
-        if self.board.drag.is_some() {
+        self.drain_board_autosave_inner(false)
+    }
+
+    fn drain_board_autosave_inner(&mut self, allow_during_drag: bool) -> bool {
+        if !allow_during_drag && self.board.drag.is_some() {
             return false;
         }
         let Some(outcome) = self
@@ -1952,7 +2050,8 @@ impl DesktopState {
                     {
                         let mut seen = HashSet::new();
                         for it in &active.items {
-                            if !known_active_refs.contains(&it.item_id)
+                            if !it.is_sticky_note()
+                                && !known_active_refs.contains(&it.item_id)
                                 && seen.insert(it.item_id.clone())
                             {
                                 delta_queried_refs.push(it.item_id.clone());
@@ -2020,7 +2119,7 @@ impl DesktopState {
         self.active_view = ActiveView::Board;
         self.board.active_board_id = Some(board_id.to_string());
         self.board.clear_selection();
-        self.board.arrange_menu_open = false;
+        self.board.close_popovers();
         self.board.drag = None;
         self.board.space_panning = false;
         self.ensure_active_board_cache();
@@ -2137,6 +2236,7 @@ impl DesktopState {
             let existing_refs: Vec<String> = updated_board
                 .items
                 .iter()
+                .filter(|it| !it.is_sticky_note())
                 .map(|it| it.item_id.clone())
                 .collect();
             Some(lib.visible_board_item_refs(&existing_refs, &locked))
@@ -2146,9 +2246,12 @@ impl DesktopState {
         let visible_existing: Vec<&BoardItem> = updated_board
             .items
             .iter()
-            .filter(|it| match &closed_visible_refs {
-                Some(vis) => vis.contains(&it.item_id),
-                None => !self.board_item_is_locked(it, &locked),
+            .filter(|it| {
+                it.is_sticky_note()
+                    || match &closed_visible_refs {
+                        Some(vis) => vis.contains(&it.item_id),
+                        None => !self.board_item_is_locked(it, &locked),
+                    }
             })
             .collect();
         let base_x = visible_existing
@@ -2364,7 +2467,7 @@ impl DesktopState {
 
         if self.board.active_board_id.as_deref() == Some(board_id) {
             self.board.clear_selection();
-            self.board.arrange_menu_open = false;
+            self.board.close_popovers();
             self.board.drag = None;
             if let Some(next) = self.board.boards.first().map(|b| b.id.clone()) {
                 self.board.active_board_id = Some(next);
@@ -2405,6 +2508,7 @@ impl DesktopState {
             (board.id.clone(), before_items, board.items.clone(), removed)
         };
         self.board.clear_selection();
+        self.board.close_popovers();
         self.refresh_board_visible_counts();
         self.record_board_items_undo(
             if removed == 1 {
@@ -2547,6 +2651,684 @@ impl DesktopState {
         );
         self.mark_boards_dirty();
         true
+    }
+
+    /// Sets opacity for all currently selected unlocked placements on the active board, clamped to
+    /// [`MIN_UI_OPACITY`]`..=1.0`, recording a single undo step and scheduling autosave.
+    pub fn set_selected_board_items_opacity(&mut self, opacity: f32) -> bool {
+        if self.reject_if_read_only("edit moodboards") {
+            return false;
+        }
+        if !opacity.is_finite() {
+            return false;
+        }
+        let clamped = ((opacity.clamp(MIN_UI_OPACITY, 1.0) * 100.0).round() / 100.0)
+            .clamp(MIN_UI_OPACITY, 1.0);
+        let selected_ids = self.unlocked_selected_board_item_ids();
+        if selected_ids.is_empty() {
+            return false;
+        }
+        let sel_set: HashSet<String> = selected_ids.into_iter().collect();
+        let (board_id, before_items, after_items, count) = {
+            let Some(board) = self.active_board_mut() else {
+                return false;
+            };
+            let before_items = board.items.clone();
+            let mut changed = 0usize;
+            for item in board.items.iter_mut() {
+                if sel_set.contains(&item.id) && (item.opacity - clamped).abs() >= 1e-4 {
+                    item.opacity = clamped;
+                    changed += 1;
+                }
+            }
+            if changed == 0 {
+                return false;
+            }
+            (board.id.clone(), before_items, board.items.clone(), changed)
+        };
+        self.record_board_items_undo(
+            if count == 1 {
+                "Change card opacity"
+            } else {
+                "Change cards opacity"
+            },
+            board_id,
+            before_items,
+            after_items,
+        );
+        self.mark_boards_dirty();
+        self.status_toast = Some(format!("Opacity {}%", (clamped * 100.0).round() as u32));
+        true
+    }
+
+    /// Steps opacity of each currently selected unlocked placement independently by `delta`
+    /// (e.g. `±0.10`), preserving relative opacity differences across mixed selections and
+    /// clamping each card to [`MIN_UI_OPACITY`]`..=1.0`.
+    pub fn step_selected_board_items_opacity(&mut self, delta: f32) -> bool {
+        if self.reject_if_read_only("edit moodboards") {
+            return false;
+        }
+        if !delta.is_finite() {
+            return false;
+        }
+        let selected_ids = self.unlocked_selected_board_item_ids();
+        if selected_ids.is_empty() {
+            return false;
+        }
+        let sel_set: HashSet<String> = selected_ids.into_iter().collect();
+        let (board_id, before_items, after_items, changed, single_pct) = {
+            let Some(board) = self.active_board_mut() else {
+                return false;
+            };
+            let before_items = board.items.clone();
+            let mut changed = 0usize;
+            let mut first_pct: Option<u32> = None;
+            let mut all_same = true;
+            for item in board.items.iter_mut() {
+                if sel_set.contains(&item.id) {
+                    let next = (((item.opacity + delta).clamp(MIN_UI_OPACITY, 1.0) * 100.0)
+                        .round()
+                        / 100.0)
+                        .clamp(MIN_UI_OPACITY, 1.0);
+                    if (item.opacity - next).abs() >= 1e-4 {
+                        item.opacity = next;
+                        changed += 1;
+                    }
+                    let pct = (item.opacity * 100.0).round() as u32;
+                    match first_pct {
+                        None => first_pct = Some(pct),
+                        Some(prev) if prev != pct => all_same = false,
+                        _ => {}
+                    }
+                }
+            }
+            if changed == 0 {
+                return false;
+            }
+            (
+                board.id.clone(),
+                before_items,
+                board.items.clone(),
+                changed,
+                if all_same { first_pct } else { None },
+            )
+        };
+        self.record_board_items_undo(
+            if changed == 1 {
+                "Change card opacity"
+            } else {
+                "Change cards opacity"
+            },
+            board_id,
+            before_items,
+            after_items,
+        );
+        self.mark_boards_dirty();
+        self.status_toast = Some(match single_pct {
+            Some(pct) => format!("Opacity {pct}%"),
+            None => format!("Adjusted opacity for {changed} cards"),
+        });
+        true
+    }
+
+    /// Opens the note editor modal to create a new standalone sticky note on the active board
+    /// (placed near viewport center when `world_pos` is `None`).
+    pub fn open_create_board_note(&mut self, world_pos: Option<(f32, f32)>) -> bool {
+        if self.reject_if_read_only("edit moodboards") {
+            return false;
+        }
+        if self.board.load_failed {
+            self.status_toast =
+                Some("Cannot edit moodboards while boards.json could not be read".to_string());
+            return false;
+        }
+        let Some(item_count) = self.active_board().map(|b| b.items.len()) else {
+            return false;
+        };
+        if item_count >= MAX_ITEMS_PER_BOARD {
+            self.status_toast = Some(format!("Board is full (max {MAX_ITEMS_PER_BOARD} items)"));
+            return false;
+        }
+        self.board.close_popovers();
+        self.board.dialog_note_target = Some(BoardNoteDialogTarget::New { world_pos });
+        self.open_dialog(crate::dialogs::Dialog::EditBoardNote);
+        true
+    }
+
+    /// Opens the note editor modal for an existing unlocked sticky note or image card placement.
+    pub fn open_edit_board_note(&mut self, placement_id: &str) -> bool {
+        if self.reject_if_read_only("edit moodboards") {
+            return false;
+        }
+        if self.board.load_failed {
+            self.status_toast =
+                Some("Cannot edit moodboards while boards.json could not be read".to_string());
+            return false;
+        }
+        let locked = self.locked_folder_ids_set();
+        let Some(board_id) = self.active_board().and_then(|board| {
+            let item = board.items.iter().find(|it| it.id == placement_id)?;
+            if self.board_item_is_locked(item, &locked) {
+                return None;
+            }
+            Some(board.id.clone())
+        }) else {
+            return false;
+        };
+        self.board.close_popovers();
+        self.board.dialog_note_target = Some(BoardNoteDialogTarget::Existing {
+            board_id,
+            placement_id: placement_id.to_string(),
+        });
+        self.open_dialog(crate::dialogs::Dialog::EditBoardNote);
+        true
+    }
+
+    /// Adds a standalone sticky note (`item_id == BOARD_NOTE_ITEM_ID`) to the active moodboard
+    /// near the viewport center (or at `world_pos`), selects it, records undo, and marks dirty.
+    pub fn add_sticky_note_to_active_board(
+        &mut self,
+        note_text: &str,
+        world_pos: Option<(f32, f32)>,
+    ) -> Option<String> {
+        if self.reject_if_read_only("edit moodboards") {
+            return None;
+        }
+        if self.board.load_failed {
+            self.status_toast =
+                Some("Cannot edit moodboards while boards.json could not be read".to_string());
+            return None;
+        }
+        let clean = sanitize_board_note(note_text)?;
+        let (canvas_w, canvas_h) = self.board_viewport_size();
+        let (board_id, placement_id, before_items, after_items) = {
+            let board = self.active_board_mut()?;
+            if board.items.len() >= MAX_ITEMS_PER_BOARD {
+                self.status_toast =
+                    Some(format!("Board is full (max {MAX_ITEMS_PER_BOARD} items)"));
+                return None;
+            }
+            let before_items = board.items.clone();
+            let sticky_count = board.items.iter().filter(|it| it.is_sticky_note()).count();
+            let (x, y) = match world_pos {
+                Some((wx, wy)) => (
+                    wx.clamp(-MAX_COORD_ABS, MAX_COORD_ABS),
+                    wy.clamp(-MAX_COORD_ABS, MAX_COORD_ABS),
+                ),
+                None => {
+                    let (cx, cy) = screen_to_world(
+                        canvas_w * 0.5,
+                        canvas_h * 0.5,
+                        board.viewport_x,
+                        board.viewport_y,
+                        board.viewport_zoom,
+                    );
+                    let stagger = (sticky_count % 5) as f32 * 24.0;
+                    (
+                        (cx - DEFAULT_NOTE_WIDTH * 0.5 + stagger)
+                            .clamp(-MAX_COORD_ABS, MAX_COORD_ABS),
+                        (cy - DEFAULT_NOTE_HEIGHT * 0.5 + stagger)
+                            .clamp(-MAX_COORD_ABS, MAX_COORD_ABS),
+                    )
+                }
+            };
+            let placement_id = fresh_id("bi");
+            let z_index = board.max_z_index().saturating_add(1);
+            board.items.push(BoardItem {
+                id: placement_id.clone(),
+                item_id: BOARD_NOTE_ITEM_ID.to_string(),
+                x,
+                y,
+                width: DEFAULT_NOTE_WIDTH,
+                height: DEFAULT_NOTE_HEIGHT,
+                z_index,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                note: Some(clean),
+            });
+            normalize_z_order(&mut board.items);
+            (
+                board.id.clone(),
+                placement_id,
+                before_items,
+                board.items.clone(),
+            )
+        };
+        self.board.select_single(placement_id.clone());
+        self.refresh_board_visible_counts();
+        self.record_board_items_undo("Add sticky note", board_id, before_items, after_items);
+        self.mark_boards_dirty();
+        self.status_toast = Some("Added sticky note".to_string());
+        Some(placement_id)
+    }
+
+    /// Updates the note text on an unlocked sticky note or image card placement.
+    /// Clearing text on a standalone sticky note removes the sticky note; clearing text on an
+    /// image card removes only its caption while keeping the card.
+    pub fn set_board_item_note(
+        &mut self,
+        board_id: &str,
+        placement_id: &str,
+        note_text: &str,
+    ) -> bool {
+        if self.reject_if_read_only("edit moodboards") {
+            return false;
+        }
+        if self.board.load_failed {
+            self.status_toast =
+                Some("Cannot edit moodboards while boards.json could not be read".to_string());
+            return false;
+        }
+        let locked = self.locked_folder_ids_set();
+        let Some(board_idx) = self.board.boards.iter().position(|b| b.id == board_id) else {
+            self.status_toast =
+                Some("That moodboard was removed before your note could be saved.".to_string());
+            return false;
+        };
+        let Some(item) = self.board.boards[board_idx]
+            .items
+            .iter()
+            .find(|it| it.id == placement_id)
+        else {
+            self.status_toast = Some(
+                "That card was removed from the moodboard before your note could be saved."
+                    .to_string(),
+            );
+            return false;
+        };
+        if self.board_item_is_locked(item, &locked) {
+            self.status_toast = Some("Unlock this card before editing its note.".to_string());
+            return false;
+        }
+        let is_sticky = item.is_sticky_note();
+        let clean = sanitize_board_note(note_text);
+        let (before_items, after_items, label, toast, removed_sticky) = {
+            let board = &mut self.board.boards[board_idx];
+            let before_items = board.items.clone();
+            let Some(pos) = board.items.iter().position(|it| it.id == placement_id) else {
+                return false;
+            };
+            if is_sticky && clean.is_none() {
+                board.items.remove(pos);
+                (
+                    before_items,
+                    board.items.clone(),
+                    "Remove sticky note",
+                    "Removed sticky note",
+                    true,
+                )
+            } else if board.items[pos].note == clean {
+                return true;
+            } else {
+                let cleared = clean.is_none();
+                board.items[pos].note = clean;
+                let (label, toast) = if is_sticky {
+                    ("Edit sticky note", "Updated sticky note")
+                } else if cleared {
+                    ("Clear card caption", "Cleared card caption")
+                } else {
+                    ("Edit card caption", "Updated card caption")
+                };
+                (before_items, board.items.clone(), label, toast, false)
+            }
+        };
+        if removed_sticky {
+            self.board.selected_item_ids.remove(placement_id);
+            if self.board.selection_anchor_id.as_deref() == Some(placement_id) {
+                self.board.selection_anchor_id =
+                    self.board.selected_item_ids.iter().next().cloned();
+            }
+            self.refresh_board_visible_counts();
+        }
+        self.record_board_items_undo(label, board_id.to_string(), before_items, after_items);
+        self.mark_boards_dirty();
+        self.status_toast = Some(toast.to_string());
+        true
+    }
+
+    fn build_board_export_snapshot(&self, board_id: &str) -> Option<BoardExportSnapshot> {
+        if self.is_locked() {
+            return None;
+        }
+        let board = self.board.boards.iter().find(|b| b.id == board_id)?;
+        let locked = self.locked_folder_ids_set();
+        let cache_fresh_for_board = self.board.hydrated_generation == self.board.meta_generation
+            && self.board.hydrated_board_id.as_deref() == Some(board_id);
+        let mut items = Vec::new();
+        for item in &board.items {
+            if item.is_sticky_note() {
+                items.push(BoardExportItem {
+                    item: item.clone(),
+                    media_path: None,
+                    label: String::new(),
+                    swatch: (254, 243, 199),
+                });
+                continue;
+            }
+            let fresh_meta = cache_fresh_for_board
+                .then(|| self.board.item_meta_cache.get(&item.item_id))
+                .flatten();
+            let local_summary = item
+                .item_id
+                .parse::<u32>()
+                .ok()
+                .and_then(|num| self.store.get_by_id(ItemId(num)));
+            // Exclude cards known to be in locked folders immediately. When a live library is
+            // attached and metadata hydration is stale or for another board, pass unresolved
+            // cards to the export worker with `media_path: None` — the worker re-checks locks on
+            // SQLite (`visible_board_item_refs`, failing closed) and resolves fresh paths.
+            if !locked.is_empty() {
+                if let Some(meta) = fresh_meta {
+                    if meta.folders.iter().any(|f| locked.contains(f)) {
+                        continue;
+                    }
+                } else if let Some(summary) = local_summary {
+                    if summary.folders.iter().any(|f| locked.contains(f)) {
+                        continue;
+                    }
+                } else if self.live_library.is_none() {
+                    continue;
+                }
+            }
+            let media_path = fresh_meta.and_then(|m| m.media_path.clone()).or_else(|| {
+                (cache_fresh_for_board || self.live_library.is_none())
+                    .then(|| {
+                        local_summary
+                            .and_then(|s| self.item_media_paths.get(&s.id).map(|(p, _)| p.clone()))
+                    })
+                    .flatten()
+            });
+            let label = fresh_meta
+                .map(|m| m.name.clone())
+                .or_else(|| local_summary.map(|s| s.name.clone()))
+                .unwrap_or_else(|| item.item_id.clone());
+            let swatch = fresh_meta
+                .and_then(|m| m.swatch)
+                .or_else(|| local_summary.and_then(|s| s.palettes.first().map(|p| (p.r, p.g, p.b))))
+                .unwrap_or((64, 72, 88));
+            items.push(BoardExportItem {
+                item: item.clone(),
+                media_path,
+                label,
+                swatch,
+            });
+        }
+        if items.is_empty() {
+            return None;
+        }
+        let mut forbidden_roots = Vec::new();
+        if let Some(lib) = &self.live_library {
+            forbidden_roots.push(lib.uploads_dir());
+            if let Some(root) = &lib.library_root {
+                forbidden_roots.push(root.clone());
+            }
+        }
+        Some(BoardExportSnapshot {
+            background_hex: board.background_hex.clone(),
+            dark_theme: self.prefs.dark,
+            items,
+            live_library: self.live_library.clone(),
+            locked_folders: locked,
+            forbidden_roots,
+        })
+    }
+
+    /// Cancels any running offscreen moodboard export job (called on app lock, folder relock, and
+    /// library switch) and bumps `export_epoch` so late completions never surface a toast.
+    pub fn cancel_board_export(&mut self) {
+        self.board.export_epoch = self.board.export_epoch.wrapping_add(1);
+        if let Some(job) = self.board.export_job.take() {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Prompts for a destination with `tx.save_file` (falling back to `default_export_dir()`)
+    /// and exports the originating moodboard as PNG or single-page PDF off the UI thread. Captures
+    /// the originating `board_id` so switching boards while the save dialog is open still exports
+    /// the intended board (or aborts cleanly if that board was deleted or the library changed).
+    /// Allowed in read-only mode; excludes locked-folder items and rejects forbidden destinations.
+    pub fn begin_export_active_board(&mut self, format: BoardExportFormat, tx: &mut Tx) {
+        self.board.close_popovers();
+        if self.is_locked() {
+            return;
+        }
+        let Some((origin_board_id, board_name, has_any_items)) = self
+            .active_board()
+            .map(|b| (b.id.clone(), b.name.clone(), !b.items.is_empty()))
+        else {
+            return;
+        };
+        let hydration_pending = self.board.pending_hydration.is_some()
+            || self.board.hydrated_generation != self.board.meta_generation;
+        if self.visible_board_item_count() == 0 && !(has_any_items && hydration_pending) {
+            self.status_toast = Some("Add items to the moodboard before exporting".to_string());
+            return;
+        }
+        let suggested = suggested_board_export_filename(&board_name, format);
+        let fallback_dir = self.default_export_dir().or_else(|| {
+            self.board
+                .data_dir_override
+                .as_ref()
+                .map(|d| d.join("exports"))
+        });
+        let origin_library = self.live_library.as_ref().map(Arc::downgrade);
+        let origin_store_epoch = self.board.autosave_store_epoch;
+        let options = FileDialogOptions {
+            title: format.dialog_title().to_string(),
+            file_name: Some(suggested.clone()),
+            ..FileDialogOptions::default()
+        }
+        .filter(format.label(), &[format.extension()]);
+        tx.save_file(
+            options,
+            move |s: &mut DesktopState,
+                  result: Result<Option<PathBuf>, rune::FileDialogError>,
+                  _tx: &mut Tx| {
+                if matches!(result, Ok(None)) {
+                    return;
+                }
+                if s.is_locked() {
+                    return;
+                }
+                let same_library = match (&origin_library, &s.live_library) {
+                    (Some(old), Some(cur)) => old.ptr_eq(&Arc::downgrade(cur)),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same_library || s.board.autosave_store_epoch != origin_store_epoch {
+                    s.status_toast =
+                        Some("Export cancelled. The open library changed.".to_string());
+                    return;
+                }
+                if !s.board.boards.iter().any(|b| b.id == origin_board_id) {
+                    s.status_toast =
+                        Some("Could not export moodboard: the board was deleted.".to_string());
+                    return;
+                }
+                let (dest, confirmed) = match result {
+                    Ok(Some(dest)) => (dest, true),
+                    Ok(None) => return,
+                    Err(_) => match fallback_dir {
+                        Some(dir) => (dir.join(&suggested), false),
+                        None => {
+                            s.status_toast =
+                                Some("Could not open save dialog for moodboard export".to_string());
+                            return;
+                        }
+                    },
+                };
+                s.export_board_by_id_to_path(&origin_board_id, format, dest, confirmed);
+            },
+        );
+    }
+
+    /// Runs an offscreen PNG or PDF export of the active moodboard to `dest`. Uses a background
+    /// worker thread when `self.waker` is present, or runs synchronously in headless tests.
+    pub fn export_active_board_to_path(
+        &mut self,
+        format: BoardExportFormat,
+        dest: PathBuf,
+        dest_confirmed: bool,
+    ) -> bool {
+        let Some(board_id) = self.board.active_board_id.clone() else {
+            return false;
+        };
+        self.export_board_by_id_to_path(&board_id, format, dest, dest_confirmed)
+    }
+
+    /// Runs an offscreen PNG or PDF export of `board_id` to `dest`. Uses a background worker
+    /// thread with cooperative cancellation when `self.waker` is present, or runs synchronously
+    /// in headless tests.
+    pub fn export_board_by_id_to_path(
+        &mut self,
+        board_id: &str,
+        format: BoardExportFormat,
+        dest: PathBuf,
+        dest_confirmed: bool,
+    ) -> bool {
+        if self.is_locked() {
+            return false;
+        }
+        if self.board.export_job.is_some() {
+            self.status_toast = Some("A moodboard export is already running".to_string());
+            return false;
+        }
+        let Some(snapshot) = self.build_board_export_snapshot(board_id) else {
+            self.status_toast = Some("Add items to the moodboard before exporting".to_string());
+            return false;
+        };
+
+        let Some(waker) = self.waker.clone() else {
+            let result =
+                export_board_to_path_cancellable(&snapshot, format, &dest, dest_confirmed, None);
+            let ok = result.is_ok();
+            self.apply_board_export_outcome(result);
+            return ok;
+        };
+
+        self.board.export_epoch = self.board.export_epoch.wrapping_add(1);
+        let export_epoch = self.board.export_epoch;
+        let slot: JobSlot<BoardExportOutcome> = Arc::new(Mutex::new(None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let job = BoardExportJob {
+            slot: Arc::clone(&slot),
+            cancel: Arc::clone(&cancel),
+            #[cfg(test)]
+            done: Arc::clone(&done),
+        };
+        self.board.export_job = Some(job);
+        self.status_toast = Some(format!("Exporting moodboard as {}…", format.label()));
+
+        let worker_snapshot = snapshot.clone();
+        let worker_dest = dest.clone();
+        let worker_cancel = Arc::clone(&cancel);
+        let spawned = std::thread::Builder::new()
+            .name("suzaku-board-export".into())
+            .spawn(move || {
+                #[cfg(test)]
+                struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
+                #[cfg(test)]
+                impl Drop for DoneSignal {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *finished = true;
+                        cvar.notify_all();
+                    }
+                }
+                #[cfg(test)]
+                let _signal = DoneSignal(done);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    export_board_to_path_cancellable(
+                        &worker_snapshot,
+                        format,
+                        &worker_dest,
+                        dest_confirmed,
+                        Some(&worker_cancel),
+                    )
+                }))
+                .unwrap_or_else(|_| {
+                    Err(BoardExportError::Failed(
+                        "Moodboard export worker stopped unexpectedly.".to_string(),
+                    ))
+                });
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(BoardExportOutcome {
+                        export_epoch,
+                        result,
+                    });
+                }
+                #[cfg(test)]
+                drop(_signal);
+                waker();
+            });
+
+        if spawned.is_err() {
+            self.board.export_job = None;
+            let result =
+                export_board_to_path_cancellable(&snapshot, format, &dest, dest_confirmed, None);
+            let ok = result.is_ok();
+            self.apply_board_export_outcome(result);
+            return ok;
+        }
+        true
+    }
+
+    fn apply_board_export_outcome(&mut self, result: Result<BoardExportReport, BoardExportError>) {
+        if self.is_locked() {
+            return;
+        }
+        match result {
+            Ok(report) => {
+                self.status_toast = Some(format!(
+                    "Exported moodboard {} ({} × {}) to {}",
+                    report.format.label(),
+                    report.size.0,
+                    report.size.1,
+                    report.path.display()
+                ));
+            }
+            Err(BoardExportError::Cancelled) => {}
+            Err(BoardExportError::Failed(err)) => {
+                self.status_toast = Some(format!("Could not export moodboard: {err}"));
+            }
+        }
+    }
+
+    /// Drains a completed background moodboard PNG / PDF export on the UI thread, ignoring
+    /// cancelled or superseded outcomes (e.g. after app lock, folder relock, or library switch).
+    pub fn drain_board_export(&mut self) -> bool {
+        let Some(outcome) = self
+            .board
+            .export_job
+            .as_ref()
+            .and_then(|job| job.slot.lock().ok()?.take())
+        else {
+            return false;
+        };
+        self.board.export_job = None;
+        if self.is_locked() || outcome.export_epoch != self.board.export_epoch {
+            return false;
+        }
+        self.apply_board_export_outcome(outcome.result);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_in_flight_board_export(&mut self) {
+        if let Some(job) = self.board.export_job.clone() {
+            let (lock, cvar) = &*job.done;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
+                finished = cvar.wait(finished).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(finished);
+            self.drain_board_export();
+        }
     }
 
     pub fn bring_selected_board_items_to_front(&mut self) -> bool {
@@ -3045,6 +3827,10 @@ pub fn handle_board_key(state: &mut DesktopState, event: &KeyEvent) -> bool {
                 state.fit_active_board();
                 true
             }
+            "n" | "N" => {
+                state.open_create_board_note(None);
+                true
+            }
             "h" | "H" => state.toggle_selected_board_item_flip_h(),
             "g" | "G" => state.toggle_selected_board_item_grayscale(),
             "r" => state.rotate_selected_board_item(90.0),
@@ -3161,6 +3947,48 @@ pub fn board_canvas_view(
             }
             s.zoom_active_board_by(factor, Some((ev.x, ev.y)));
             true
+        })
+        .on_secondary_press(|s: &mut DesktopState, press: PointerPress, tx: &mut Tx| {
+            s.board.close_popovers();
+            let local_x = press.x - s.board.canvas_rect[0];
+            let local_y = press.y - s.board.canvas_rect[1];
+            let world_pos = s.active_board().map(|b| {
+                screen_to_world(
+                    local_x,
+                    local_y,
+                    b.viewport_x,
+                    b.viewport_y,
+                    b.viewport_zoom,
+                )
+            });
+            let writable = !s.prefs.read_only_mode && !s.board.load_failed;
+            let has_visible = s.visible_board_item_count() > 0;
+            let menu = PopupMenu::new()
+                .item(PopupItem::new("add-note", "Add Sticky Note…").enabled(writable))
+                .separator()
+                .item(PopupItem::new("fit", "Fit All").enabled(has_visible))
+                .item(
+                    PopupItem::new("arrange", "Auto-Arrange Grid").enabled(writable && has_visible),
+                )
+                .separator()
+                .item(PopupItem::new("export-png", "Export Board as PNG…").enabled(has_visible))
+                .item(PopupItem::new("export-pdf", "Export Board as PDF…").enabled(has_visible));
+            crate::popup::file_menu(s, tx, menu, press, move |s, picked, tx| match picked {
+                Some("add-note") => {
+                    s.open_create_board_note(world_pos);
+                }
+                Some("fit") => s.fit_active_board(),
+                Some("arrange") => {
+                    s.auto_arrange_active_board();
+                }
+                Some("export-png") => {
+                    s.begin_export_active_board(BoardExportFormat::Png, tx);
+                }
+                Some("export-pdf") => {
+                    s.begin_export_active_board(BoardExportFormat::Pdf, tx);
+                }
+                _ => {}
+            });
         });
 
     let (canvas_w, canvas_h) = state.board_viewport_size();
@@ -3225,6 +4053,10 @@ pub fn board_canvas_view(
 
     if state.board.arrange_menu_open {
         canvas = canvas.child(arrange_popover(state, board, &locked_folders, theme));
+    } else if state.board.opacity_menu_open {
+        canvas = canvas.child(opacity_popover(state, board, &locked_folders, theme));
+    } else if state.board.export_menu_open {
+        canvas = canvas.child(export_popover(state, board, &locked_folders, theme));
     }
 
     canvas = canvas.child(floating_board_toolbar(state, board, &locked_folders, theme));
@@ -3311,7 +4143,7 @@ fn update_marquee_selection(state: &mut DesktopState, cur_sx: f32, cur_sy: f32) 
 fn handle_canvas_pan_drag(state: &mut DesktopState, drag: &mut Drag, tx: &mut Tx) {
     match drag.phase {
         Phase::Down => {
-            state.board.arrange_menu_open = false;
+            state.board.close_popovers();
             let pan_gesture = tx.button() == PointerButton::Middle || state.board.space_panning;
             if pan_gesture {
                 if let Some(board) = state.active_board() {
@@ -3406,8 +4238,11 @@ fn render_board_item(
     let (sx, sy) = world_to_screen(item.x, item.y, vx, vy, zoom);
     let sw = (item.width * zoom).max(8.0);
     let sh = (item.height * zoom).max(8.0);
+    let is_sticky = item.is_sticky_note();
 
-    let meta = state.board.item_meta_cache.get(&item.item_id);
+    let meta = (!is_sticky)
+        .then(|| state.board.item_meta_cache.get(&item.item_id))
+        .flatten();
     // Decode capped tile-sized bitmaps (and optional Rec.709 grayscale conversion) off the UI
     // thread so multi-megapixel board items never stall pan/zoom/drag frames.
     let pixels = meta.and_then(|m| m.media_path.as_ref()).and_then(|path| {
@@ -3419,6 +4254,7 @@ fn render_board_item(
     });
 
     let item_id_for_drag = item.id.clone();
+    let item_id_for_dbl = item.id.clone();
     let item_id_for_menu = item.id.clone();
     let local_id = meta.and_then(|m| m.local_id);
 
@@ -3429,8 +4265,8 @@ fn render_board_item(
         .h(sh)
         .rotate(item.rotation_deg.to_radians())
         .opacity(item.opacity.clamp(0.0, 1.0))
-        .radius(4.0)
-        .clip_rounded(4.0)
+        .radius(if is_sticky { 8.0 } else { 4.0 })
+        .clip_rounded(if is_sticky { 8.0 } else { 4.0 })
         .shadow(
             if selected { 10.0 } else { 4.0 },
             if selected { 26.0 } else { 14.0 },
@@ -3440,6 +4276,8 @@ fn render_board_item(
             if selected { 2.0 } else { 1.0 },
             if selected {
                 theme.accent
+            } else if is_sticky {
+                rgba(217, 175, 65, 0.75)
             } else {
                 rgba(255, 255, 255, 0.14)
             },
@@ -3459,7 +4297,7 @@ fn render_board_item(
             }
             match drag.phase {
                 Phase::Down => {
-                    s.board.arrange_menu_open = false;
+                    s.board.close_popovers();
                     if tx.mods().shift {
                         s.board.toggle_selected(item_id_for_drag.clone());
                         s.board.drag = None;
@@ -3558,7 +4396,9 @@ fn render_board_item(
             }
         })
         .on_double_press(move |s: &mut DesktopState| {
-            if let Some(id) = local_id
+            if is_sticky {
+                s.open_edit_board_note(&item_id_for_dbl);
+            } else if let Some(id) = local_id
                 && s.store.get_by_id(id).is_some()
             {
                 s.select_single(id);
@@ -3567,7 +4407,7 @@ fn render_board_item(
         })
         .on_secondary_press(
             move |s: &mut DesktopState, press: PointerPress, tx: &mut Tx| {
-                s.board.arrange_menu_open = false;
+                s.board.close_popovers();
                 if !s.board.is_selected(&item_id_for_menu) {
                     s.board.select_single(item_id_for_menu.clone());
                 } else {
@@ -3576,30 +4416,84 @@ fn render_board_item(
                 let selected_ids = s.unlocked_selected_board_item_ids();
                 let sel_count = selected_ids.len();
                 let sel_set: HashSet<String> = selected_ids.into_iter().collect();
-                let (flip_on, gray_on) = s
+                let (flip_on, gray_on, common_opacity, has_existing_note) = s
                     .active_board()
                     .map(|b| {
                         let mut any = false;
                         let mut all_flip = true;
                         let mut all_gray = true;
+                        let mut first_op: Option<f32> = None;
+                        let mut same_op = true;
+                        let mut target_has_note = false;
                         for it in b.items.iter().filter(|it| sel_set.contains(&it.id)) {
                             any = true;
                             all_flip &= it.flip_h;
                             all_gray &= it.grayscale;
+                            if it.id == item_id_for_menu {
+                                target_has_note =
+                                    it.note.as_deref().is_some_and(|n| !n.trim().is_empty());
+                            }
+                            match first_op {
+                                None => first_op = Some(it.opacity),
+                                Some(prev) if (prev - it.opacity).abs() > 0.02 => same_op = false,
+                                _ => {}
+                            }
                         }
                         if any {
-                            (all_flip, all_gray)
+                            (
+                                all_flip,
+                                all_gray,
+                                if same_op { first_op } else { None },
+                                target_has_note,
+                            )
                         } else {
-                            (false, false)
+                            (false, false, None, false)
                         }
                     })
-                    .unwrap_or((false, false));
+                    .unwrap_or((false, false, None, false));
                 let remove_label = if sel_count > 1 {
                     format!("Remove {sel_count} Items from Board")
                 } else {
                     "Remove from Board".to_string()
                 };
-                let mut menu = PopupMenu::new()
+                let opacity_menu = PopupMenu::new()
+                    .item(
+                        PopupItem::new("opacity-100", "100%")
+                            .checked(common_opacity.is_some_and(|o| (o - 1.0).abs() <= 0.02)),
+                    )
+                    .item(
+                        PopupItem::new("opacity-75", "75%")
+                            .checked(common_opacity.is_some_and(|o| (o - 0.75).abs() <= 0.02)),
+                    )
+                    .item(
+                        PopupItem::new("opacity-50", "50%")
+                            .checked(common_opacity.is_some_and(|o| (o - 0.50).abs() <= 0.02)),
+                    )
+                    .item(
+                        PopupItem::new("opacity-25", "25%")
+                            .checked(common_opacity.is_some_and(|o| (o - 0.25).abs() <= 0.02)),
+                    )
+                    .item(
+                        PopupItem::new("opacity-10", "10%")
+                            .checked(common_opacity.is_some_and(|o| (o - 0.10).abs() <= 0.02)),
+                    );
+
+                let mut menu = PopupMenu::new();
+                if sel_count == 1 {
+                    let note_label = if is_sticky {
+                        "Edit Note…"
+                    } else if has_existing_note {
+                        "Edit Caption…"
+                    } else {
+                        "Add Caption…"
+                    };
+                    menu = menu
+                        .item(PopupItem::new("edit-note", note_label))
+                        .separator();
+                }
+                menu = menu
+                    .submenu("Opacity", opacity_menu)
+                    .separator()
                     .item(PopupItem::new("flip", "Flip Horizontal").checked(flip_on))
                     .item(PopupItem::new("grayscale", "Grayscale").checked(gray_on))
                     .item(PopupItem::new("rotate-cw", "Rotate 90° CW"))
@@ -3607,7 +4501,7 @@ fn render_board_item(
                     .separator()
                     .item(PopupItem::new("front", "Bring to Front"))
                     .item(PopupItem::new("back", "Send to Back"));
-                if local_id.is_some() {
+                if !is_sticky && local_id.is_some() {
                     menu = menu
                         .separator()
                         .item(PopupItem::new("open-viewer", "Open in Viewer"));
@@ -3624,6 +4518,24 @@ fn render_board_item(
                         s.board.select_single(target_id.clone());
                     }
                     match picked {
+                        "edit-note" => {
+                            s.open_edit_board_note(&target_id);
+                        }
+                        "opacity-100" => {
+                            s.set_selected_board_items_opacity(1.0);
+                        }
+                        "opacity-75" => {
+                            s.set_selected_board_items_opacity(0.75);
+                        }
+                        "opacity-50" => {
+                            s.set_selected_board_items_opacity(0.50);
+                        }
+                        "opacity-25" => {
+                            s.set_selected_board_items_opacity(0.25);
+                        }
+                        "opacity-10" => {
+                            s.set_selected_board_items_opacity(0.10);
+                        }
                         "flip" => {
                             s.toggle_selected_board_item_flip_h();
                         }
@@ -3659,7 +4571,57 @@ fn render_board_item(
             },
         );
 
-    if let Some(px) = pixels {
+    if is_sticky {
+        let to_gray = |r: u8, g: u8, b: u8| {
+            let l = ((u32::from(r) * 54 + u32::from(g) * 183 + u32::from(b) * 19 + 128) >> 8) as u8;
+            (l, l, l)
+        };
+        let (bg_r, bg_g, bg_b) = if item.grayscale {
+            to_gray(254, 243, 199)
+        } else {
+            (254, 243, 199)
+        };
+        let (hdr_r, hdr_g, hdr_b) = if item.grayscale {
+            to_gray(245, 222, 138)
+        } else {
+            (245, 222, 138)
+        };
+        let (ink_r, ink_g, ink_b) = if item.grayscale {
+            to_gray(38, 29, 12)
+        } else {
+            (38, 29, 12)
+        };
+        let note_body = item.note.as_deref().unwrap_or("");
+        card = card.fill(rgba(bg_r, bg_g, bg_b, 0.98)).child(
+            col()
+                .key(format!("board-note-card-{}", item.id))
+                .w_full()
+                .h_full()
+                .child(
+                    row()
+                        .w_full()
+                        .h(22.0)
+                        .px(8.0)
+                        .center_y()
+                        .fill(rgba(hdr_r, hdr_g, hdr_b, 0.95))
+                        .child(
+                            text("NOTE")
+                                .font(TYPE_MICRO)
+                                .color(rgba(ink_r, ink_g, ink_b, 0.65)),
+                        ),
+                )
+                .child(
+                    col().w_full().grow(1.0).min_h(0.0).padding(10.0).child(
+                        text(note_body.to_string())
+                            .key(format!("board-note-text-{}", item.id))
+                            .font(TYPE_BODY_MEDIUM)
+                            .color(rgba(ink_r, ink_g, ink_b, 0.94))
+                            .w_full()
+                            .wrap(),
+                    ),
+                ),
+        );
+    } else if let Some(px) = pixels {
         card = card.pixels_fit(&px, SurfaceFit::Fill);
     } else {
         let base_rgb = meta.and_then(|m| m.swatch).unwrap_or((64, 72, 88));
@@ -3705,7 +4667,7 @@ fn render_board_item(
         );
     }
 
-    if let Some(note) = item.note.as_deref().filter(|n| !n.trim().is_empty()) {
+    if !is_sticky && let Some(note) = item.note.as_deref().filter(|n| !n.trim().is_empty()) {
         card = card.child(
             el().pin(Some(6.0), None, Some(6.0), Some(6.0))
                 .px(6.0)
@@ -3791,12 +4753,17 @@ fn resize_handle(
                             .find(|b| Some(&b.id) == s.board.active_board_id.as_ref())
                     {
                         let z = board.viewport_zoom.max(MIN_VIEWPORT_ZOOM);
+                        let keep_aspect = board
+                            .items
+                            .iter()
+                            .find(|it| it.id == *drag_id)
+                            .is_none_or(|it| !it.is_sticky_note());
                         let (nx, ny, nw, nh) = apply_corner_resize(
                             *start_rect,
                             *drag_corner,
                             drag.dx / z,
                             drag.dy / z,
-                            true,
+                            keep_aspect,
                         );
                         if let Some(it) = board.items.iter_mut().find(|it| it.id == *drag_id) {
                             it.x = nx;
@@ -3870,6 +4837,22 @@ fn floating_board_toolbar(
     };
     let flip_on = has_sel && selected_items.iter().all(|i| i.flip_h);
     let gray_on = has_sel && selected_items.iter().all(|i| i.grayscale);
+    let avg_opacity = if has_sel {
+        selected_items
+            .iter()
+            .map(|i| i.opacity.clamp(0.0, 1.0))
+            .sum::<f32>()
+            / sel_count as f32
+    } else {
+        1.0
+    };
+    let opacity_pct = (avg_opacity * 100.0).round() as u32;
+    let opacity_label = if has_sel {
+        format!("{opacity_pct}%")
+    } else {
+        "Opacity".to_string()
+    };
+    let writable = !state.prefs.read_only_mode && !state.board.load_failed;
     let zoom_pct = (board.viewport_zoom * 100.0).round() as u32;
     let pin_on = state.prefs.always_on_top;
     let arrange_tooltip = if sel_count >= 2 {
@@ -3921,6 +4904,18 @@ fn floating_board_toolbar(
     }
 
     let bar = bar
+        .child(tool_text_button(
+            "board-tool-add-note",
+            "+ Note",
+            "Add Sticky Note (N)",
+            false,
+            writable,
+            theme,
+            |s| {
+                s.open_create_board_note(None);
+            },
+        ))
+        .child(toolbar_divider(theme))
         .child(tool_button(
             "board-tool-flip",
             "Flip Horizontal (H)",
@@ -3954,6 +4949,19 @@ fn floating_board_toolbar(
                 s.rotate_selected_board_item(90.0);
             },
         ))
+        .child(tool_text_button(
+            "board-tool-opacity",
+            &opacity_label,
+            "Adjust Card Opacity",
+            state.board.opacity_menu_open && has_sel,
+            has_sel && writable,
+            theme,
+            |s| {
+                let next = !s.board.opacity_menu_open;
+                s.board.close_popovers();
+                s.board.opacity_menu_open = next;
+            },
+        ))
         .child(tool_button(
             "board-tool-remove",
             "Remove from Board (Del — keeps library item)",
@@ -3978,7 +4986,9 @@ fn floating_board_toolbar(
             can_align,
             theme,
             |s| {
-                s.board.arrange_menu_open = !s.board.arrange_menu_open;
+                let next = !s.board.arrange_menu_open;
+                s.board.close_popovers();
+                s.board.arrange_menu_open = next;
             },
         ))
         .child(tool_button(
@@ -3989,7 +4999,7 @@ fn floating_board_toolbar(
             has_visible,
             theme,
             |s| {
-                s.board.arrange_menu_open = false;
+                s.board.close_popovers();
                 s.auto_arrange_active_board();
             },
         ))
@@ -4031,6 +5041,19 @@ fn floating_board_toolbar(
         ))
         .child(toolbar_divider(theme))
         .child(tool_button(
+            "board-tool-export",
+            "Export Moodboard (PNG / PDF)",
+            &assets::EXPORT,
+            state.board.export_menu_open,
+            has_visible,
+            theme,
+            |s| {
+                let next = !s.board.export_menu_open;
+                s.board.close_popovers();
+                s.board.export_menu_open = next;
+            },
+        ))
+        .child(tool_button(
             "board-tool-always-on-top",
             if pin_on {
                 "Always on Top: On"
@@ -4045,7 +5068,9 @@ fn floating_board_toolbar(
                 let next = !s.prefs.always_on_top;
                 s.set_always_on_top(next);
             },
-        ));
+        ))
+        .child(crate::header_menus::window_opacity_slider(state, theme))
+        .child(crate::header_menus::click_through_button(state, theme));
 
     row()
         .key("board-toolbar-wrap")
@@ -4230,6 +5255,401 @@ fn arrange_popover(
         .pin(Some(0.0), None, Some(0.0), Some(60.0))
         .center()
         .child(panel)
+}
+
+const OPACITY_RAIL_WIDTH: f32 = 160.0;
+const OPACITY_THUMB_SIZE: f32 = 12.0;
+
+fn opacity_popover(
+    state: &DesktopState,
+    board: &Moodboard,
+    locked_folders: &[FolderId],
+    theme: &PhoenixTheme,
+) -> El {
+    let selected_items: Vec<&BoardItem> = board
+        .items
+        .iter()
+        .filter(|it| {
+            state.board.is_selected(&it.id) && !state.board_item_is_locked(it, locked_folders)
+        })
+        .collect();
+    if selected_items.is_empty() {
+        return el();
+    }
+    let sel_count = selected_items.len();
+    let avg_opacity = (selected_items
+        .iter()
+        .map(|it| it.opacity.clamp(MIN_UI_OPACITY, 1.0))
+        .sum::<f32>()
+        / sel_count as f32)
+        .clamp(MIN_UI_OPACITY, 1.0);
+    let pct = (avg_opacity * 100.0).round() as u32;
+    let frac = ((avg_opacity - MIN_UI_OPACITY) / (1.0 - MIN_UI_OPACITY)).clamp(0.0, 1.0);
+    let thumb_x = (frac * (OPACITY_RAIL_WIDTH - OPACITY_THUMB_SIZE))
+        .clamp(0.0, OPACITY_RAIL_WIDTH - OPACITY_THUMB_SIZE);
+    let title = if sel_count > 1 {
+        format!("Opacity ({sel_count} selected)")
+    } else {
+        "Card Opacity".to_string()
+    };
+
+    let rail = el()
+        .key("board-opacity-slider")
+        .w(OPACITY_RAIL_WIDTH)
+        .h(20.0)
+        .cursor(Cursor::Pointer)
+        .instant_changes()
+        .on_drag(|s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
+            if s.prefs.read_only_mode {
+                return;
+            }
+            let x_to_opacity = |local_x: f32| -> f32 {
+                let usable = (OPACITY_RAIL_WIDTH - OPACITY_THUMB_SIZE).max(1.0);
+                let t = ((local_x - OPACITY_THUMB_SIZE * 0.5) / usable).clamp(0.0, 1.0);
+                let raw = MIN_UI_OPACITY + t * (1.0 - MIN_UI_OPACITY);
+                ((raw * 100.0).round() / 100.0).clamp(MIN_UI_OPACITY, 1.0)
+            };
+            match drag.phase {
+                Phase::Down => {
+                    let selected_ids = s.unlocked_selected_board_item_ids();
+                    if selected_ids.is_empty() {
+                        return;
+                    }
+                    let sel_set: HashSet<String> = selected_ids.into_iter().collect();
+                    let next_op = x_to_opacity(drag.start_x);
+                    if let Some(board) = s.active_board_mut() {
+                        let before_snapshot = board.items.clone();
+                        let items: Vec<(String, f32)> = board
+                            .items
+                            .iter()
+                            .filter(|it| sel_set.contains(&it.id))
+                            .map(|it| (it.id.clone(), it.opacity))
+                            .collect();
+                        for it in board.items.iter_mut() {
+                            if sel_set.contains(&it.id) {
+                                it.opacity = next_op;
+                            }
+                        }
+                        if !items.is_empty() {
+                            s.board.drag = Some(BoardDrag::AdjustOpacity {
+                                items,
+                                before_snapshot,
+                            });
+                        }
+                    }
+                }
+                Phase::Move => {
+                    let next_op = x_to_opacity(drag.start_x + drag.dx);
+                    let BoardUiState {
+                        boards,
+                        active_board_id,
+                        drag: active_drag,
+                        ..
+                    } = &mut s.board;
+                    if let Some(BoardDrag::AdjustOpacity { items, .. }) = active_drag
+                        && let Some(active_id) = active_board_id.as_deref()
+                        && let Some(board) = boards.iter_mut().find(|b| b.id == active_id)
+                    {
+                        for (id, _) in items.iter() {
+                            if let Some(it) = board.items.iter_mut().find(|it| it.id == *id) {
+                                it.opacity = next_op;
+                            }
+                        }
+                    }
+                }
+                Phase::Up => {
+                    if let Some(BoardDrag::AdjustOpacity {
+                        items,
+                        before_snapshot,
+                    }) = s.board.drag.take()
+                    {
+                        if drag.cancelled() {
+                            if let Some(board) = s.active_board_mut() {
+                                for (id, start_op) in items {
+                                    if let Some(it) = board.items.iter_mut().find(|it| it.id == id)
+                                    {
+                                        it.opacity = start_op;
+                                    }
+                                }
+                            }
+                        } else if let Some((board_id, after_snapshot)) =
+                            s.active_board().map(|b| (b.id.clone(), b.items.clone()))
+                            && before_snapshot != after_snapshot
+                        {
+                            let count = items.len();
+                            s.record_board_items_undo(
+                                if count == 1 {
+                                    "Change card opacity"
+                                } else {
+                                    "Change cards opacity"
+                                },
+                                board_id,
+                                before_snapshot,
+                                after_snapshot,
+                            );
+                            s.mark_boards_dirty();
+                        }
+                    }
+                }
+            }
+        })
+        .child(
+            el().absolute(0.0, 8.0)
+                .w(OPACITY_RAIL_WIDTH)
+                .h(4.0)
+                .radius(2.0)
+                .fill(theme.border),
+        )
+        .child(
+            el().absolute(0.0, 8.0)
+                .w((thumb_x + OPACITY_THUMB_SIZE * 0.5).clamp(4.0, OPACITY_RAIL_WIDTH))
+                .h(4.0)
+                .radius(2.0)
+                .fill(theme.accent),
+        )
+        .child(
+            el().absolute(thumb_x, 4.0)
+                .size(OPACITY_THUMB_SIZE, OPACITY_THUMB_SIZE)
+                .radius(OPACITY_THUMB_SIZE * 0.5)
+                .fill(theme.accent)
+                .border(1.5, rgba(255, 255, 255, 0.92)),
+        );
+
+    let panel = col()
+        .key("board-opacity-popover")
+        .padding(10.0)
+        .gap(8.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(if theme.dark {
+            rgba(28, 30, 36, 0.96)
+        } else {
+            rgba(255, 255, 255, 0.96)
+        })
+        .backdrop_blur(18.0)
+        .border(
+            1.0,
+            if theme.dark {
+                rgba(255, 255, 255, 0.14)
+            } else {
+                rgba(15, 23, 42, 0.12)
+            },
+        )
+        .shadow(10.0, 28.0, rgba(0, 0, 0, 0.36))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(text(title).font(TYPE_MICRO).color(theme.text_secondary))
+                .child(el().grow(1.0))
+                .child(
+                    text(format!("{pct}%"))
+                        .key("board-opacity-readout")
+                        .font(TYPE_MICRO_TABULAR)
+                        .color(theme.text_primary),
+                ),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(tool_button(
+                    "board-opacity-down",
+                    "Decrease Opacity (-10%)",
+                    &assets::MINUS,
+                    false,
+                    avg_opacity > MIN_UI_OPACITY + 0.005,
+                    theme,
+                    |s| {
+                        s.step_selected_board_items_opacity(-0.10);
+                    },
+                ))
+                .child(rail)
+                .child(tool_button(
+                    "board-opacity-up",
+                    "Increase Opacity (+10%)",
+                    &assets::PLUS,
+                    false,
+                    avg_opacity < 0.995,
+                    theme,
+                    |s| {
+                        s.step_selected_board_items_opacity(0.10);
+                    },
+                )),
+        )
+        .child(
+            row()
+                .gap(4.0)
+                .child(tool_text_button(
+                    "board-opacity-10",
+                    "10%",
+                    "Set Opacity to 10%",
+                    (avg_opacity - 0.10).abs() <= 0.02,
+                    true,
+                    theme,
+                    |s| {
+                        s.set_selected_board_items_opacity(0.10);
+                    },
+                ))
+                .child(tool_text_button(
+                    "board-opacity-25",
+                    "25%",
+                    "Set Opacity to 25%",
+                    (avg_opacity - 0.25).abs() <= 0.02,
+                    true,
+                    theme,
+                    |s| {
+                        s.set_selected_board_items_opacity(0.25);
+                    },
+                ))
+                .child(tool_text_button(
+                    "board-opacity-50",
+                    "50%",
+                    "Set Opacity to 50%",
+                    (avg_opacity - 0.50).abs() <= 0.02,
+                    true,
+                    theme,
+                    |s| {
+                        s.set_selected_board_items_opacity(0.50);
+                    },
+                ))
+                .child(tool_text_button(
+                    "board-opacity-75",
+                    "75%",
+                    "Set Opacity to 75%",
+                    (avg_opacity - 0.75).abs() <= 0.02,
+                    true,
+                    theme,
+                    |s| {
+                        s.set_selected_board_items_opacity(0.75);
+                    },
+                ))
+                .child(tool_text_button(
+                    "board-opacity-100",
+                    "100%",
+                    "Set Opacity to 100%",
+                    (avg_opacity - 1.0).abs() <= 0.02,
+                    true,
+                    theme,
+                    |s| {
+                        s.set_selected_board_items_opacity(1.0);
+                    },
+                )),
+        );
+
+    row()
+        .key("board-opacity-popover-wrap")
+        .instant_changes()
+        .pin(Some(0.0), None, Some(0.0), Some(60.0))
+        .center()
+        .child(panel)
+}
+
+fn export_popover(
+    state: &DesktopState,
+    board: &Moodboard,
+    locked_folders: &[FolderId],
+    theme: &PhoenixTheme,
+) -> El {
+    let visible_count = board
+        .items
+        .iter()
+        .filter(|it| !state.board_item_is_locked(it, locked_folders))
+        .count();
+    let subtitle = if visible_count == 1 {
+        "Export 1 visible item".to_string()
+    } else {
+        format!("Export {visible_count} visible items")
+    };
+
+    let panel = col()
+        .key("board-export-popover")
+        .padding(10.0)
+        .gap(8.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(if theme.dark {
+            rgba(28, 30, 36, 0.96)
+        } else {
+            rgba(255, 255, 255, 0.96)
+        })
+        .backdrop_blur(18.0)
+        .border(
+            1.0,
+            if theme.dark {
+                rgba(255, 255, 255, 0.14)
+            } else {
+                rgba(15, 23, 42, 0.12)
+            },
+        )
+        .shadow(10.0, 28.0, rgba(0, 0, 0, 0.36))
+        .child(text(subtitle).font(TYPE_MICRO).color(theme.text_secondary))
+        .child(
+            row()
+                .gap(6.0)
+                .child(tool_text_button_tx(
+                    "board-export-png",
+                    "Export PNG…",
+                    "Export Moodboard as PNG",
+                    visible_count > 0,
+                    theme,
+                    |s, tx| {
+                        s.begin_export_active_board(BoardExportFormat::Png, tx);
+                    },
+                ))
+                .child(tool_text_button_tx(
+                    "board-export-pdf",
+                    "Export PDF…",
+                    "Export Moodboard as PDF",
+                    visible_count > 0,
+                    theme,
+                    |s, tx| {
+                        s.begin_export_active_board(BoardExportFormat::Pdf, tx);
+                    },
+                )),
+        );
+
+    row()
+        .key("board-export-popover-wrap")
+        .instant_changes()
+        .pin(Some(0.0), None, Some(0.0), Some(60.0))
+        .center()
+        .child(panel)
+}
+
+fn tool_text_button_tx(
+    key: &'static str,
+    label: &str,
+    tooltip: &str,
+    enabled: bool,
+    theme: &PhoenixTheme,
+    on_press: fn(&mut DesktopState, &mut Tx),
+) -> El {
+    let mut btn = el()
+        .key(key)
+        .h(28.0)
+        .px(10.0)
+        .radius(ui::RADIUS_CONTROL)
+        .continuous_corners()
+        .center()
+        .role("button")
+        .label(tooltip.to_string())
+        .help(tooltip.to_string())
+        .opacity(if enabled { 1.0 } else { 0.35 })
+        .fill(Color::TRANSPARENT)
+        .border(1.0, theme.border)
+        .child(
+            text(label.to_string())
+                .font(TYPE_CONTROL_MEDIUM)
+                .color(theme.text_primary),
+        );
+    if enabled {
+        btn = btn
+            .hover_fill(theme.hover)
+            .press_scale(0.95)
+            .on_press_tx(on_press);
+    }
+    btn
 }
 
 fn toolbar_divider(theme: &PhoenixTheme) -> El {
@@ -4645,6 +6065,47 @@ mod tests {
         assert!(rt.state.prefs.always_on_top);
         click(&mut rt, "board-tool-always-on-top");
         assert!(!rt.state.prefs.always_on_top);
+
+        assert!(rt.presented("board-tool-window-opacity-rail").is_some());
+        assert!(rt.presented("board-tool-click-through").is_some());
+
+        // Dragging the opacity rail to its left edge clamps at 20%.
+        let rail = rt
+            .presented("board-tool-window-opacity-rail")
+            .expect("opacity rail")
+            .0;
+        let rail_y = rail[1] + rail[3] / 2.0;
+        rt.pointer_down(rail[0] + 1.0, rail_y);
+        rt.pointer_up(rail[0] + 1.0, rail_y);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.prefs.window_opacity < 0.35 && rt.state.prefs.window_opacity >= 0.2,
+            "opacity rail drag lowered opacity to {}",
+            rt.state.prefs.window_opacity
+        );
+
+        // Without a live tray, clicking click-through refuses safely; with a live tray + window it
+        // toggles on and explains how to exit via the system tray.
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
+        crate::tray_app::set_tray_live_for_test(Some(false));
+        click(&mut rt, "board-tool-click-through");
+        assert!(!rt.state.click_through);
+        crate::tray_app::set_tray_live_for_test(Some(true));
+        click(&mut rt, "board-tool-click-through");
+        assert!(rt.state.click_through);
+        assert!(
+            rt.state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("system tray"))
+        );
+        click(&mut rt, "board-tool-click-through");
+        assert!(!rt.state.click_through);
+        crate::tray_app::set_tray_live_for_test(None);
+        crate::window_pin::set_apply_override_for_test(None);
 
         click(&mut rt, "board-tool-arrange");
         assert!((rt.state.active_board().unwrap().items[0].rotation_deg - 0.0).abs() < 1e-3);
@@ -6747,5 +8208,1358 @@ mod tests {
             "viewport-only autosave re-queried already-checked missing item"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sticky_note_creation_rendering_editing_clearing_and_v1_mobile_roundtrip() {
+        use crate::dialogs::Dialog;
+        use phoenix_core::board::{
+            BOARD_NOTE_ITEM_ID, BOARDS_SCHEMA_VERSION, MAX_BOARD_NOTE_CHARS, boards_file_path,
+        };
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let waker_counter = Arc::clone(&wakes);
+        let mut state = DesktopState {
+            waker: Some(Arc::new(move || {
+                waker_counter.fetch_add(1, Ordering::SeqCst);
+            })),
+            ..DesktopState::default()
+        };
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+        let board_id = state
+            .create_board(Some("Story Notes".into()), &[ItemId(1)])
+            .expect("board");
+        let image_placement_id = state.active_board().unwrap().items[0].id.clone();
+
+        // 1. Pressing `N` shortcut opens Dialog::EditBoardNote for a new sticky note.
+        let n_key = KeyEvent {
+            key: Key::Text("n".into()),
+            mods: Mods::default(),
+        };
+        assert!(handle_board_key(&mut state, &n_key));
+        assert_eq!(state.dialog, Some(Dialog::EditBoardNote));
+
+        // Confirming with blank text does NOT add an empty sticky note.
+        state.dialog_text = "   \n\t  ".to_string();
+        assert!(!state.dialog_confirm());
+        assert_eq!(state.active_board().unwrap().items.len(), 1);
+
+        // Confirming with overlong text truncates cleanly at MAX_BOARD_NOTE_CHARS.
+        let overlong = format!("Warm key light\n{}", "a".repeat(MAX_BOARD_NOTE_CHARS + 50));
+        state.dialog_text = overlong;
+        assert!(state.dialog_confirm());
+        assert_eq!(state.dialog, None);
+        assert_eq!(state.active_board().unwrap().items.len(), 2);
+
+        let sticky = state
+            .active_board()
+            .unwrap()
+            .items
+            .iter()
+            .find(|it| it.is_sticky_note())
+            .expect("sticky note created")
+            .clone();
+        assert_eq!(sticky.item_id, BOARD_NOTE_ITEM_ID);
+        assert_eq!(
+            sticky.note.as_deref().unwrap().chars().count(),
+            MAX_BOARD_NOTE_CHARS
+        );
+
+        // 2. Edit the sticky note to concise multiline text and persist via Batch D async autosave.
+        assert!(state.open_edit_board_note(&sticky.id));
+        assert_eq!(state.dialog, Some(Dialog::EditBoardNote));
+        state.dialog_text = "Key light from upper left\nKeep shadows cool".to_string();
+        assert!(state.dialog_confirm());
+        let sticky_after_edit = state
+            .active_board()
+            .unwrap()
+            .items
+            .iter()
+            .find(|it| it.id == sticky.id)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            sticky_after_edit.note.as_deref(),
+            Some("Key light from upper left\nKeep shadows cool")
+        );
+
+        // Add and then clear a caption on the image card: card MUST remain, caption removed.
+        assert!(state.open_edit_board_note(&image_placement_id));
+        state.dialog_text = "Reference pose".to_string();
+        assert!(state.dialog_confirm());
+        assert_eq!(
+            state
+                .active_board()
+                .unwrap()
+                .items
+                .iter()
+                .find(|it| it.id == image_placement_id)
+                .and_then(|it| it.note.as_deref()),
+            Some("Reference pose")
+        );
+        assert!(state.open_edit_board_note(&image_placement_id));
+        state.dialog_text = "   ".to_string();
+        assert!(state.dialog_confirm());
+        assert!(
+            state
+                .active_board()
+                .unwrap()
+                .items
+                .iter()
+                .any(|it| it.id == image_placement_id && it.note.is_none()),
+            "clearing image caption must keep the image card and remove only its note"
+        );
+
+        // 3. Batch D async autosave writes v1 boards.json compatible with Suzaku Mobile.
+        let prev_wakes = wakes.load(Ordering::SeqCst);
+        state.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - 1.0);
+        assert!(state.poll_board_autosave());
+        wait_for_atomic_gt(&wakes, prev_wakes);
+        assert!(state.drain_board_autosave());
+
+        let raw_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(boards_file_path(dir.path())).expect("read boards.json"),
+        )
+        .expect("parse json");
+        assert_eq!(raw_json["version"], BOARDS_SCHEMA_VERSION);
+        let disk_boards = load_boards(dir.path()).expect("load boards");
+        assert_eq!(disk_boards.len(), 1);
+        assert!(disk_boards[0].items.iter().any(|it| it.is_sticky_note()));
+
+        // 4. Render in headless Rune runtime: sticky note renders dedicated note card (not
+        // missing-image placeholder), and clicking toolbar `+ Note` opens the note dialog.
+        state.fit_active_board();
+        let mut rt = Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                let theme = PhoenixTheme::from_state(s);
+                board_canvas_view(s, &theme, cx)
+            },
+            (1200.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.presented(&format!("board-note-card-{}", sticky.id))
+                .is_some(),
+            "sticky note must render dedicated styled note card"
+        );
+        assert!(
+            rt.presented(&format!("board-note-text-{}", sticky.id))
+                .is_some(),
+            "sticky note must render wrapped note text element"
+        );
+
+        let (nx, ny) = rt
+            .find("board-tool-add-note")
+            .expect("toolbar add-note button");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(0.0);
+        assert_eq!(rt.state.dialog, Some(Dialog::EditBoardNote));
+        rt.state.close_dialog();
+
+        // 5. Clearing text on a sticky note removes the sticky note, and Undo restores it.
+        assert!(rt.state.set_board_item_note(&board_id, &sticky.id, "  "));
+        assert!(
+            !rt.state
+                .active_board()
+                .unwrap()
+                .items
+                .iter()
+                .any(|it| it.id == sticky.id),
+            "clearing sticky note text must remove the sticky note"
+        );
+        assert!(rt.state.undo_last_edit());
+        assert!(
+            rt.state
+                .active_board()
+                .unwrap()
+                .items
+                .iter()
+                .any(|it| it.id == sticky.id
+                    && it.note.as_deref() == Some("Key light from upper left\nKeep shadows cool")),
+            "undo must restore removed sticky note"
+        );
+        assert!(rt.state.redo_last_edit());
+        assert!(
+            !rt.state
+                .active_board()
+                .unwrap()
+                .items
+                .iter()
+                .any(|it| it.id == sticky.id)
+        );
+    }
+
+    #[test]
+    fn card_opacity_toolbar_popover_presets_clamp_multiselect_and_undo() {
+        use phoenix_core::board::MIN_UI_OPACITY;
+        use rune::{Env, Runtime};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = DesktopState::default();
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+        let board_id = state
+            .create_board(Some("Layering".into()), &[ItemId(1), ItemId(2)])
+            .expect("board");
+        let id_a = state.active_board().unwrap().items[0].id.clone();
+        let id_b = state.active_board().unwrap().items[1].id.clone();
+        state.board.select_single(id_a.clone());
+
+        let mut rt = Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                let theme = PhoenixTheme::from_state(s);
+                board_canvas_view(s, &theme, cx)
+            },
+            (1200.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let click = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+        };
+
+        // Open opacity popover and pick 50% preset.
+        click(&mut rt, "board-tool-opacity");
+        assert!(rt.state.board.opacity_menu_open);
+        assert!(rt.presented("board-opacity-popover").is_some());
+        click(&mut rt, "board-opacity-50");
+        assert!((rt.state.active_board().unwrap().items[0].opacity - 0.50).abs() < 1e-3);
+        assert!((rt.state.active_board().unwrap().items[1].opacity - 1.0).abs() < 1e-3);
+
+        // Step down and clamp at visible minimum (0.10).
+        click(&mut rt, "board-opacity-10");
+        assert!((rt.state.active_board().unwrap().items[0].opacity - MIN_UI_OPACITY).abs() < 1e-3);
+        assert!(!rt.state.set_selected_board_items_opacity(0.0));
+        assert!((rt.state.active_board().unwrap().items[0].opacity - MIN_UI_OPACITY).abs() < 1e-3);
+        assert!(rt.state.step_selected_board_items_opacity(0.15));
+        assert!((rt.state.active_board().unwrap().items[0].opacity - 0.25).abs() < 1e-3);
+
+        // Multi-select both cards and set 75% in one atomic undoable step.
+        rt.state.board.toggle_selected(id_b.clone());
+        assert_eq!(rt.state.board.selected_count(), 2);
+        assert!(rt.state.set_selected_board_items_opacity(0.75));
+        assert!((rt.state.active_board().unwrap().items[0].opacity - 0.75).abs() < 1e-3);
+        assert!((rt.state.active_board().unwrap().items[1].opacity - 0.75).abs() < 1e-3);
+
+        // Undo restores distinct prior opacities (0.25 and 1.0); Redo reapplies 0.75.
+        assert!(rt.state.undo_last_edit());
+        assert!((rt.state.active_board().unwrap().items[0].opacity - 0.25).abs() < 1e-3);
+        assert!((rt.state.active_board().unwrap().items[1].opacity - 1.0).abs() < 1e-3);
+        assert!(rt.state.redo_last_edit());
+        assert!((rt.state.active_board().unwrap().items[0].opacity - 0.75).abs() < 1e-3);
+        assert!((rt.state.active_board().unwrap().items[1].opacity - 0.75).abs() < 1e-3);
+
+        // Persist cleanly to boards.json v1.
+        assert!(rt.state.flush_dirty_boards_save());
+        let saved = load_boards(dir.path()).expect("load boards");
+        let board = saved.iter().find(|b| b.id == board_id).unwrap();
+        assert!((board.items[0].opacity - 0.75).abs() < 1e-3);
+        assert!((board.items[1].opacity - 0.75).abs() < 1e-3);
+    }
+
+    #[test]
+    fn read_only_and_locked_folder_guards_for_notes_opacity_and_export() {
+        use phoenix_core::{ContentRating, Folder, MediaKind};
+        use phoenix_protocol::ItemSummary;
+
+        let out_dir = tempfile::tempdir().expect("out dir");
+        let mut state = DesktopState {
+            folders: vec![
+                Folder {
+                    id: FolderId(1),
+                    eagle_id: None,
+                    parent_id: None,
+                    name: "Public".into(),
+                    description: None,
+                    tags: Vec::new(),
+                    modified_at_ms: 0,
+                    sort_order: 0,
+                    cover_item_id: None,
+                    pinned: false,
+                    unseen_count: 0,
+                    item_count: 1,
+                    eagle_extra_json: None,
+                },
+                Folder {
+                    id: FolderId(2),
+                    eagle_id: None,
+                    parent_id: None,
+                    name: "Vault".into(),
+                    description: None,
+                    tags: Vec::new(),
+                    modified_at_ms: 0,
+                    sort_order: 1,
+                    cover_item_id: None,
+                    pinned: false,
+                    unseen_count: 0,
+                    item_count: 1,
+                    eagle_extra_json: Some(r#"{"password":"secret"}"#.into()),
+                },
+            ],
+            ..DesktopState::default()
+        };
+        let mk_summary = |id: u32, folder: FolderId, rgb: (u8, u8, u8)| ItemSummary {
+            id: ItemId(id),
+            name: format!("card-{id}"),
+            ext: "png".into(),
+            kind: MediaKind::Image,
+            size_bytes: 100,
+            width: 200,
+            height: 200,
+            duration_ms: None,
+            created_at_ms: 0,
+            rating: 0,
+            content_rating: ContentRating::Safe,
+            favourite: false,
+            seen: false,
+            folders: vec![folder],
+            thumbhash: None,
+            palettes: vec![phoenix_core::ColorSwatch {
+                r: rgb.0,
+                g: rgb.1,
+                b: rgb.2,
+                ratio: 1.0,
+                oklab_bin: 0,
+            }],
+        };
+        // Public card is bright blue; locked vault card is bright red.
+        state.set_window_items(vec![
+            mk_summary(1, FolderId(1), (20, 90, 220)),
+            mk_summary(2, FolderId(2), (240, 10, 10)),
+        ]);
+
+        let mut board = Moodboard::new("b-guard", "Guard Board", 0);
+        board.background_hex = Some("#101014".into());
+        board.items = vec![
+            BoardItem {
+                id: "bi-pub".into(),
+                item_id: "1".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 120.0,
+                z_index: 1,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                note: None,
+            },
+            BoardItem {
+                id: "bi-locked".into(),
+                item_id: "2".into(),
+                x: 200.0,
+                y: 0.0,
+                width: 120.0,
+                height: 120.0,
+                z_index: 2,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                note: Some("SECRET".into()),
+            },
+            BoardItem {
+                id: "bi-sticky".into(),
+                item_id: BOARD_NOTE_ITEM_ID.into(),
+                x: 0.0,
+                y: 150.0,
+                width: 180.0,
+                height: 100.0,
+                z_index: 3,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                note: Some("Public note".into()),
+            },
+        ];
+        state.board.boards = vec![board];
+        state.open_board("b-guard");
+
+        // Sticky note stays visible alongside public card even when a locked folder exists.
+        assert_eq!(state.visible_board_item_count(), 2);
+
+        // Locked item rejects note edits and opacity edits.
+        assert!(!state.open_edit_board_note("bi-locked"));
+        assert!(!state.set_board_item_note("b-guard", "bi-locked", "Tampered"));
+        state.board.select_single("bi-locked".into());
+        assert!(!state.set_selected_board_items_opacity(0.4));
+        assert_eq!(
+            state.active_board().unwrap().items[1].note.as_deref(),
+            Some("SECRET")
+        );
+        assert!((state.active_board().unwrap().items[1].opacity - 1.0).abs() < 1e-4);
+
+        // Read-only mode blocks all mutations, yet ALLOWS PNG and PDF export.
+        state.prefs.read_only_mode = true;
+        assert!(!state.open_create_board_note(None));
+        assert!(
+            state
+                .add_sticky_note_to_active_board("Blocked", None)
+                .is_none()
+        );
+        assert!(!state.open_edit_board_note("bi-sticky"));
+        assert!(!state.set_board_item_note("b-guard", "bi-sticky", "Blocked"));
+        state.board.select_single("bi-pub".into());
+        assert!(!state.set_selected_board_items_opacity(0.5));
+
+        let ro_png = out_dir.path().join("readonly-export.png");
+        let ro_pdf = out_dir.path().join("readonly-export.pdf");
+        assert!(state.export_active_board_to_path(BoardExportFormat::Png, ro_png.clone(), true));
+        assert!(state.export_active_board_to_path(BoardExportFormat::Pdf, ro_pdf.clone(), true));
+
+        // Verify exported PNG contains public blue & sticky note, and ZERO bright-red locked pixels!
+        let png_bytes = std::fs::read(&ro_png).expect("read exported png");
+        let decoded = image::load_from_memory(&png_bytes)
+            .expect("decode exported png")
+            .to_rgba8();
+        let has_locked_red = decoded
+            .pixels()
+            .any(|p| p[0] > 200 && p[1] < 40 && p[2] < 40);
+        assert!(
+            !has_locked_red,
+            "locked-folder item must never appear in exported PNG"
+        );
+        let has_public_blue = decoded
+            .pixels()
+            .any(|p| p[0] < 50 && p[1] > 60 && p[2] > 180);
+        assert!(has_public_blue, "public card must appear in exported PNG");
+        let has_sticky_yellow = decoded
+            .pixels()
+            .any(|p| p[0] > 235 && p[1] > 220 && p[2] > 170 && p[2] < 215);
+        assert!(has_sticky_yellow, "sticky note must appear in exported PNG");
+
+        let pdf_bytes = std::fs::read(&ro_pdf).expect("read exported pdf");
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf_bytes.ends_with(b"%%EOF\n"));
+    }
+
+    #[test]
+    fn offscreen_png_and_pdf_export_transforms_background_thread_scaling_and_forbidden_paths() {
+        use crate::board_export::{
+            MAX_EXPORT_EDGE_PX, MAX_EXPORT_PIXELS, compute_export_canvas, export_board_to_path,
+            suggested_board_export_filename,
+        };
+        use flate2::read::ZlibDecoder;
+        use image::{Rgba, RgbaImage};
+        use rune::{Env, Runtime};
+        use std::io::Read;
+        use std::sync::atomic::AtomicUsize;
+
+        assert_eq!(
+            suggested_board_export_filename("Hero / Ref: 01?", BoardExportFormat::Png),
+            "Hero Ref-01.png"
+        );
+        assert_eq!(
+            suggested_board_export_filename("   ...  ", BoardExportFormat::Pdf),
+            "moodboard.pdf"
+        );
+
+        // Oversized bounding box gracefully downscales within MAX_EXPORT_EDGE_PX and MAX_EXPORT_PIXELS.
+        let huge_items = vec![
+            item("far-a", -25_000.0, -10_000.0, 200.0, 200.0, 1),
+            item("far-b", 25_000.0, 10_000.0, 200.0, 200.0, 2),
+        ];
+        let spec = compute_export_canvas(&huge_items).expect("spec");
+        assert!(spec.width <= MAX_EXPORT_EDGE_PX);
+        assert!(spec.height <= MAX_EXPORT_EDGE_PX);
+        assert!(u64::from(spec.width) * u64::from(spec.height) <= MAX_EXPORT_PIXELS);
+        assert!(spec.scale < 0.2);
+
+        // Seed a live library + real source PNG with left=red, right=green to verify flip + grayscale.
+        let (lib, lib_dir) = crate::library::tests::seeded_library("moodboard-export");
+        let uploads_dir = lib.uploads_dir();
+        let out_dir = tempfile::tempdir().expect("export out dir");
+        let src_png = out_dir.path().join("source-card.png");
+        let mut src_img = RgbaImage::new(80, 80);
+        for (x, _, px) in src_img.enumerate_pixels_mut() {
+            *px = if x < 40 {
+                Rgba([240, 20, 20, 255])
+            } else {
+                Rgba([20, 220, 40, 255])
+            };
+        }
+        src_img.save(&src_png).expect("save source png");
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut state = DesktopState::from_library(Arc::new(lib), boot);
+        state.waker = Some(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+        state
+            .item_media_paths
+            .insert(ItemId(1), (src_png.clone(), 0));
+
+        let mut board = Moodboard::new("b-exp", "Lighting Export", 1);
+        board.background_hex = Some("#112233".into());
+        board.items = vec![
+            BoardItem {
+                id: "bi-img".into(),
+                item_id: "1".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 120.0,
+                z_index: 1,
+                flip_h: true,
+                grayscale: true,
+                rotation_deg: 15.0,
+                opacity: 0.75,
+                note: Some("Rim light".into()),
+            },
+            BoardItem {
+                id: "bi-note".into(),
+                item_id: BOARD_NOTE_ITEM_ID.into(),
+                x: 180.0,
+                y: 10.0,
+                width: 220.0,
+                height: 140.0,
+                z_index: 2,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                note: Some("Key Light\nWarm rim".into()),
+            },
+        ];
+        state.board.boards = vec![board];
+        state.open_board("b-exp");
+
+        // 1. Forbidden destination inside uploads_dir is rejected without creating files or dirs.
+        let forbidden_inside_uploads = uploads_dir.join("nested-forbidden").join("board.png");
+        let prev_wakes = wakes.load(Ordering::SeqCst);
+        assert!(state.export_active_board_to_path(
+            BoardExportFormat::Png,
+            forbidden_inside_uploads.clone(),
+            false
+        ));
+        wait_for_atomic_gt(&wakes, prev_wakes);
+        state.wait_for_in_flight_board_export();
+        assert!(!forbidden_inside_uploads.exists());
+        assert!(!forbidden_inside_uploads.parent().unwrap().exists());
+        assert!(
+            state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("Could not export moodboard"))
+        );
+
+        // Forbidden destination inside a library root is also rejected cleanly.
+        let fake_lib_root = out_dir.path().join("Fake.library");
+        std::fs::create_dir_all(&fake_lib_root).expect("fake library root");
+        let mut snap = state
+            .build_board_export_snapshot("b-exp")
+            .expect("export snapshot");
+        snap.forbidden_roots.push(fake_lib_root.clone());
+        let forbidden_inside_lib = fake_lib_root.join("out.pdf");
+        assert!(
+            export_board_to_path(&snap, BoardExportFormat::Pdf, &forbidden_inside_lib, true)
+                .is_err()
+        );
+        assert!(!forbidden_inside_lib.exists());
+
+        // 2. Background-thread PNG export succeeds and verifies background_hex + sticky note + ink.
+        let png_out = out_dir.path().join("lighting-board.png");
+        let prev_wakes = wakes.load(Ordering::SeqCst);
+        assert!(state.export_active_board_to_path(BoardExportFormat::Png, png_out.clone(), true));
+        wait_for_atomic_gt(&wakes, prev_wakes);
+        state.wait_for_in_flight_board_export();
+        assert!(
+            state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("Exported moodboard PNG")),
+            "toast: {:?}",
+            state.status_toast
+        );
+        let png_bytes = std::fs::read(&png_out).expect("read png");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&png_bytes)
+            .expect("decode png")
+            .to_rgba8();
+        assert_eq!(*decoded.get_pixel(2, 2), Rgba([0x11, 0x22, 0x33, 255]));
+        let has_sticky_paper = decoded
+            .pixels()
+            .any(|p| p[0] == 254 && p[1] == 243 && p[2] == 199);
+        assert!(has_sticky_paper, "sticky note paper pixels must be present");
+        let has_sticky_ink = decoded
+            .pixels()
+            .any(|p| p[0] < 65 && p[1] < 55 && p[2] < 35);
+        assert!(
+            has_sticky_ink,
+            "rasterized sticky note text ink must be present"
+        );
+
+        // 3. Background-thread single-page PDF export succeeds and contains valid zlib RGB24 stream.
+        let pdf_out = out_dir.path().join("lighting-board.pdf");
+        let prev_wakes = wakes.load(Ordering::SeqCst);
+        assert!(state.export_active_board_to_path(BoardExportFormat::Pdf, pdf_out.clone(), true));
+        wait_for_atomic_gt(&wakes, prev_wakes);
+        state.wait_for_in_flight_board_export();
+        assert!(
+            state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("Exported moodboard PDF")),
+            "toast: {:?}",
+            state.status_toast
+        );
+        let pdf_bytes = std::fs::read(&pdf_out).expect("read pdf");
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"));
+        let pdf_lossy = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_lossy.contains("/Type /Catalog"));
+        assert!(pdf_lossy.contains("/Type /Page"));
+        assert!(pdf_lossy.contains("/Subtype /Image"));
+        assert!(pdf_lossy.contains("/Filter /FlateDecode"));
+        assert!(pdf_lossy.contains("xref\n"));
+        assert!(pdf_bytes.ends_with(b"%%EOF\n"));
+
+        // Extract and decompress the Image XObject FlateDecode stream and verify pixel dimensions.
+        let img_obj_start = pdf_bytes
+            .windows(b"4 0 obj".len())
+            .position(|w| w == b"4 0 obj")
+            .expect("image object");
+        let stream_marker = b"stream\n";
+        let stream_pos = pdf_bytes[img_obj_start..]
+            .windows(stream_marker.len())
+            .position(|w| w == stream_marker)
+            .expect("stream marker")
+            + img_obj_start
+            + stream_marker.len();
+        let endstream_marker = b"\nendstream";
+        let endstream_pos = pdf_bytes[stream_pos..]
+            .windows(endstream_marker.len())
+            .position(|w| w == endstream_marker)
+            .expect("endstream marker")
+            + stream_pos;
+        let mut decoder = ZlibDecoder::new(&pdf_bytes[stream_pos..endstream_pos]);
+        let mut rgb = Vec::new();
+        decoder
+            .read_to_end(&mut rgb)
+            .expect("decompress PDF FlateDecode image stream");
+        assert_eq!(
+            rgb.len(),
+            (decoded.width() as usize) * (decoded.height() as usize) * 3
+        );
+        assert_eq!(&rgb[0..3], &[0x11, 0x22, 0x33]);
+
+        // 4. Toolbar Export button opens export popover with PNG and PDF buttons in Rune.
+        let mut rt = Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                let theme = PhoenixTheme::from_state(s);
+                board_canvas_view(s, &theme, cx)
+            },
+            (1200.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let (ex, ey) = rt.find("board-tool-export").expect("export toolbar button");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.board.export_menu_open);
+        assert!(rt.presented("board-export-popover").is_some());
+        assert!(rt.presented("board-export-png").is_some());
+        assert!(rt.presented("board-export-pdf").is_some());
+
+        let _ = std::fs::remove_dir_all(lib_dir);
+    }
+
+    #[test]
+    fn export_renders_japanese_cjk_punctuation_shrinks_and_ellipsizes_long_notes() {
+        use crate::board_export::{
+            BoardExportItem, BoardExportSnapshot, TARGET_EXPORT_SCALE, composite_board_rgba,
+            compute_export_canvas, fit_text_with_ellipsis, suggested_board_export_filename,
+        };
+        use rune::text::{FontSmoothing, TextSystem};
+
+        // L6: 80-emoji board name is capped by UTF-8 bytes (never exceeding filesystem limits).
+        let emoji_name = "🎨".repeat(80);
+        let suggested = suggested_board_export_filename(&emoji_name, BoardExportFormat::Png);
+        assert!(suggested.ends_with(".png"));
+        assert!(
+            suggested.len() <= 200,
+            "filename byte length {} exceeds safe UTF-8 cap",
+            suggested.len()
+        );
+
+        // H2: fit_text_with_ellipsis keeps short notes at 13pt, shrinks medium notes, and
+        // ellipsizes overflowing long notes cleanly with `…`.
+        let mut ts = TextSystem::default();
+        ts.set_font_smoothing(FontSmoothing::Off);
+        ts.begin_frame();
+        let steps = &[13.0, 11.5, 10.0, 9.0, 8.0];
+        let short = fit_text_with_ellipsis(&mut ts, "Short note", steps, 500.0, 2.0, 440.0, 200.0);
+        assert_eq!(short.font_pt, 13.0);
+        assert!(!short.ellipsized);
+        assert_eq!(short.text, "Short note");
+
+        let long_text =
+            "Detailed lighting & color key reminder for character turnaround. ".repeat(14);
+        let long = fit_text_with_ellipsis(&mut ts, &long_text, steps, 500.0, 2.0, 440.0, 200.0);
+        assert_eq!(long.font_pt, 8.0);
+        assert!(long.ellipsized);
+        assert!(
+            long.text.ends_with('…'),
+            "expected ellipsis on overflowing note: {:?}",
+            long.text
+        );
+        assert!(long.text.len() < long_text.len());
+
+        // M2: small board upscales crisply toward TARGET_EXPORT_SCALE instead of staying 1x.
+        let jp_note = BoardItem {
+            id: "bi-jp".into(),
+            item_id: BOARD_NOTE_ITEM_ID.into(),
+            x: 0.0,
+            y: 0.0,
+            width: 240.0,
+            height: 160.0,
+            z_index: 1,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: Some("撮影メモ … €\n日本語テスト".into()),
+        };
+        let spec = compute_export_canvas(std::slice::from_ref(&jp_note)).expect("canvas spec");
+        assert!(
+            (spec.scale - TARGET_EXPORT_SCALE).abs() < 1e-3,
+            "expected high-DPI upscale {}, got {}",
+            TARGET_EXPORT_SCALE,
+            spec.scale
+        );
+
+        let snap_for = |item: BoardItem| BoardExportSnapshot {
+            background_hex: Some("#101014".into()),
+            dark_theme: true,
+            items: vec![BoardExportItem {
+                item,
+                media_path: None,
+                label: String::new(),
+                swatch: (254, 243, 199),
+            }],
+            live_library: None,
+            locked_folders: Vec::new(),
+            forbidden_roots: Vec::new(),
+        };
+
+        // H1: Japanese + punctuation renders real ink glyphs, distinct from replacement boxes.
+        let (jp_img, _, _) = composite_board_rgba(&snap_for(jp_note.clone()), None).expect("jp");
+        let mut tofu_note = jp_note.clone();
+        tofu_note.note = Some("□□□□ □ □\n□□□□□□".into());
+        let (tofu_img, _, _) = composite_board_rgba(&snap_for(tofu_note), None).expect("tofu");
+        let mut empty_note = jp_note.clone();
+        empty_note.note = Some(" ".into());
+        let (empty_img, _, _) = composite_board_rgba(&snap_for(empty_note), None).expect("empty");
+
+        let ink_diff = |a: &image::RgbaImage, b: &image::RgbaImage| -> usize {
+            a.pixels()
+                .zip(b.pixels())
+                .filter(|(pa, pb)| pa != pb)
+                .count()
+        };
+        assert!(
+            ink_diff(&jp_img, &empty_img) > 200,
+            "Japanese note must render visible glyph ink"
+        );
+        assert!(
+            ink_diff(&jp_img, &tofu_img) > 200,
+            "Japanese note must render real CJK glyphs, not replacement boxes"
+        );
+
+        // L1: flip_h on a sticky note must NOT horizontally mirror the text (matches desktop UI).
+        let mut flipped_note = jp_note;
+        flipped_note.flip_h = true;
+        let (flipped_img, _, _) =
+            composite_board_rgba(&snap_for(flipped_note), None).expect("flipped");
+        assert_eq!(
+            jp_img.as_raw(),
+            flipped_img.as_raw(),
+            "sticky-note text must not be mirrored when flip_h is set"
+        );
+    }
+
+    #[test]
+    fn export_applies_exif_orientation_6_jpeg_upright() {
+        use crate::board_export::{BoardExportItem, BoardExportSnapshot, composite_board_rgba};
+        use image::{ImageFormat, Rgba, RgbaImage};
+
+        // Build a 40×20 landscape JPEG where raw top half (y < 10) is bright red and raw bottom
+        // half (y >= 10) is bright blue, then inject an EXIF APP1 Orientation=6 (90° CW) header.
+        // Upright (after 90° CW): width=20, height=40, LEFT half (x < 10) is blue and RIGHT half
+        // (x >= 10) is red!
+        let mut raw = RgbaImage::new(40, 20);
+        for (_, y, px) in raw.enumerate_pixels_mut() {
+            *px = if y < 10 {
+                Rgba([235, 25, 25, 255])
+            } else {
+                Rgba([25, 65, 235, 255])
+            };
+        }
+        let mut jpeg_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(raw)
+            .to_rgb8()
+            .write_to(&mut jpeg_buf, ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        let jpeg_plain = jpeg_buf.into_inner();
+        assert_eq!(&jpeg_plain[0..2], &[0xFF, 0xD8]);
+
+        // Minimal little-endian TIFF/EXIF APP1 segment with single IFD0 tag 0x0112 (Orientation) = 6.
+        let exif_payload: [u8; 32] = [
+            b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif\0\0
+            b'I', b'I', 0x2A, 0x00, // Little-endian TIFF magic 42
+            0x08, 0x00, 0x00, 0x00, // IFD0 offset = 8
+            0x01, 0x00, // 1 directory entry
+            0x12, 0x01, // Tag 0x0112 (Orientation)
+            0x03, 0x00, // Type SHORT (3)
+            0x01, 0x00, 0x00, 0x00, // Count = 1
+            0x06, 0x00, 0x00, 0x00, // Value = 6 (Rotate 90 CW)
+            0x00, 0x00, 0x00, 0x00, // Next IFD = 0
+        ];
+        let seg_len = (exif_payload.len() + 2) as u16;
+        let mut oriented_jpeg = Vec::with_capacity(jpeg_plain.len() + exif_payload.len() + 4);
+        oriented_jpeg.extend_from_slice(&jpeg_plain[0..2]); // SOI
+        oriented_jpeg.extend_from_slice(&[0xFF, 0xE1]); // APP1 marker
+        oriented_jpeg.extend_from_slice(&seg_len.to_be_bytes());
+        oriented_jpeg.extend_from_slice(&exif_payload);
+        oriented_jpeg.extend_from_slice(&jpeg_plain[2..]);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jpeg_path = dir.path().join("orient6.jpg");
+        std::fs::write(&jpeg_path, &oriented_jpeg).expect("write orient6 jpeg");
+
+        let decoded = crate::assets::open_board_export_image(&jpeg_path).expect("decode orient6");
+        assert_eq!(decoded.width(), 20);
+        assert_eq!(decoded.height(), 40);
+
+        let snap = BoardExportSnapshot {
+            background_hex: Some("#000000".into()),
+            dark_theme: true,
+            items: vec![BoardExportItem {
+                item: BoardItem {
+                    id: "bi-orient".into(),
+                    item_id: "1".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 200.0,
+                    z_index: 1,
+                    flip_h: false,
+                    grayscale: false,
+                    rotation_deg: 0.0,
+                    opacity: 1.0,
+                    note: None,
+                },
+                media_path: Some(jpeg_path),
+                label: "orient6".into(),
+                swatch: (50, 50, 50),
+            }],
+            live_library: None,
+            locked_folders: Vec::new(),
+            forbidden_roots: Vec::new(),
+        };
+        let (out, spec, _) = composite_board_rgba(&snap, None).expect("composite orient6");
+        let card_left_x = ((0.0 - spec.origin_x + 25.0) * spec.scale) as u32;
+        let card_right_x = ((0.0 - spec.origin_x + 75.0) * spec.scale) as u32;
+        let card_mid_y = ((0.0 - spec.origin_y + 100.0) * spec.scale) as u32;
+        let left_px = out.get_pixel(card_left_x, card_mid_y);
+        let right_px = out.get_pixel(card_right_x, card_mid_y);
+        assert!(
+            left_px[2] > 180 && left_px[0] < 80,
+            "left half of upright orientation-6 JPEG must be blue, got {left_px:?}"
+        );
+        assert!(
+            right_px[0] > 180 && right_px[2] < 80,
+            "right half of upright orientation-6 JPEG must be red, got {right_px:?}"
+        );
+    }
+
+    #[test]
+    fn export_cancel_on_lock_originating_board_capture_and_stale_hydration_export() {
+        use crate::board_export::{BoardExportError, export_board_to_path_cancellable};
+        use crate::dialogs::Dialog;
+        use phoenix_core::Folder;
+        use rune::{Env, Runtime};
+        use std::sync::atomic::AtomicBool;
+
+        // 1. H4: Pre-raised cancel flag aborts without writing output or `.part` files.
+        let out_dir = tempfile::tempdir().expect("out dir");
+        let mut state = DesktopState::default();
+        let board_a_id = state
+            .create_board(Some("Board A".into()), &[ItemId(1)])
+            .expect("board A");
+        state.active_board_mut().unwrap().background_hex = Some("#AA1111".into());
+        let snap_a = state
+            .build_board_export_snapshot(&board_a_id)
+            .expect("snap A");
+        let cancel_flag = AtomicBool::new(true);
+        let cancelled_path = out_dir.path().join("cancelled.png");
+        let res = export_board_to_path_cancellable(
+            &snap_a,
+            BoardExportFormat::Png,
+            &cancelled_path,
+            true,
+            Some(&cancel_flag),
+        );
+        assert_eq!(res, Err(BoardExportError::Cancelled));
+        assert!(!cancelled_path.exists());
+        assert_eq!(
+            std::fs::read_dir(out_dir.path()).unwrap().count(),
+            0,
+            "cancelled export must leave no .part temp files"
+        );
+
+        // H4 + N1: App lock cancels an in-flight export job, suppresses its toast, and clears
+        // open board note dialog state.
+        let fake_cancel = Arc::new(AtomicBool::new(false));
+        let fake_slot: JobSlot<BoardExportOutcome> =
+            Arc::new(Mutex::new(Some(BoardExportOutcome {
+                export_epoch: state.board.export_epoch,
+                result: Ok(BoardExportReport {
+                    format: BoardExportFormat::Png,
+                    path: out_dir.path().join("stale.png"),
+                    size: (100, 100),
+                    item_count: 1,
+                }),
+            })));
+        state.board.export_job = Some(BoardExportJob {
+            slot: fake_slot,
+            cancel: Arc::clone(&fake_cancel),
+            done: Arc::new((Mutex::new(true), Condvar::new())),
+        });
+        assert!(state.open_create_board_note(None));
+        state.dialog_text = "Sensitive draft note".to_string();
+        assert_eq!(state.dialog, Some(Dialog::EditBoardNote));
+
+        state.engage_lock_for_tests();
+        assert!(
+            fake_cancel.load(Ordering::SeqCst),
+            "app lock must raise board export cancel flag"
+        );
+        assert!(state.board.export_job.is_none());
+        assert!(state.board.dialog_note_target.is_none());
+        assert!(state.dialog_text.is_empty());
+        assert!(!state.drain_board_export());
+        assert!(state.status_toast.is_none());
+
+        // 2. M1: Opening save dialog on Board A, then switching to Board B before resolving,
+        // exports Board A (not Board B); deleting Board A before resolving aborts cleanly.
+        let mut s2 = DesktopState::default();
+        let id_a = s2
+            .create_board(Some("Crimson Board".into()), &[ItemId(1)])
+            .expect("A");
+        s2.active_board_mut().unwrap().background_hex = Some("#AA1111".into());
+        let id_b = s2
+            .create_board(Some("Emerald Board".into()), &[ItemId(2)])
+            .expect("B");
+        s2.active_board_mut().unwrap().background_hex = Some("#11AA11".into());
+        s2.open_board(&id_a);
+
+        let mut rt = Runtime::new(
+            s2,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                let theme = PhoenixTheme::from_state(s);
+                board_canvas_view(s, &theme, cx)
+            },
+            (1200.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // Open export popover -> click PNG to queue save_file dialog for Board A.
+        let (ex, ey) = rt.find("board-tool-export").expect("export button");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(0.0);
+        let (px, py) = rt.find("board-export-png").expect("export png button");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert!(rt.file_dialog().is_some());
+
+        // Switch active board to Board B while the native save dialog is open!
+        rt.state.open_board(&id_b);
+        assert_eq!(
+            rt.state.board.active_board_id.as_deref(),
+            Some(id_b.as_str())
+        );
+
+        let switched_out = out_dir.path().join("still-board-a.png");
+        rt.resolve_file_dialog(Some(switched_out.clone()))
+            .expect("resolve switched dialog");
+        rt.frame(0.0);
+        let decoded = image::open(&switched_out)
+            .expect("open board A export")
+            .to_rgba8();
+        assert_eq!(
+            *decoded.get_pixel(2, 2),
+            image::Rgba([0xAA, 0x11, 0x11, 255]),
+            "must export originating Board A even after switching to Board B"
+        );
+
+        // Now queue save dialog for Board B, delete Board B while dialog is open, then resolve.
+        let (ex, ey) = rt.find("board-tool-export").expect("export button");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(0.0);
+        let (px, py) = rt.find("board-export-png").expect("export png button");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert!(rt.file_dialog().is_some());
+        assert!(rt.state.delete_board(&id_b));
+
+        let deleted_out = out_dir.path().join("deleted-board-b.png");
+        rt.resolve_file_dialog(Some(deleted_out.clone()))
+            .expect("resolve deleted dialog");
+        rt.frame(0.0);
+        assert!(
+            !deleted_out.exists(),
+            "deleting originating board while save dialog is open must abort export"
+        );
+        assert!(
+            rt.state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("deleted"))
+        );
+
+        // 3. M3: Stale hydration with locked folders still exports unlocked items via worker
+        // SQLite recheck while excluding locked items.
+        let (lib, lib_dir) = crate::library::tests::seeded_library("moodboard-stale-export");
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut s3 = DesktopState::from_library(Arc::new(lib), boot);
+        // Add a locked folder (Vault) that item 1 is NOT in, while item_meta_cache is purged/stale.
+        s3.folders.push(Folder {
+            id: FolderId(999),
+            eagle_id: None,
+            parent_id: None,
+            name: "Vault".into(),
+            description: None,
+            tags: Vec::new(),
+            modified_at_ms: 0,
+            sort_order: 99,
+            cover_item_id: None,
+            pinned: false,
+            unseen_count: 0,
+            item_count: 0,
+            eagle_extra_json: Some(r#"{"password":"vault-pass"}"#.into()),
+        });
+        let mut b3 = Moodboard::new("b-stale", "Stale Hydration", 1);
+        b3.items.push(BoardItem {
+            id: "bi-1".into(),
+            item_id: "1".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 120.0,
+            height: 120.0,
+            z_index: 1,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: None,
+        });
+        s3.board.boards = vec![b3];
+        s3.board.active_board_id = Some("b-stale".into());
+        s3.active_view = ActiveView::Board;
+        // Force stale/unhydrated metadata cache (`hydrated_generation != meta_generation`).
+        s3.purge_board_item_cache();
+        assert_ne!(s3.board.hydrated_generation, s3.board.meta_generation);
+
+        let stale_out = out_dir.path().join("stale-hydration-unlocked.png");
+        assert!(
+            s3.export_active_board_to_path(BoardExportFormat::Png, stale_out.clone(), true),
+            "export must not silently drop unlocked cards when metadata hydration is stale"
+        );
+        assert!(stale_out.exists());
+
+        let _ = std::fs::remove_dir_all(lib_dir);
+    }
+
+    #[test]
+    fn opacity_slider_drag_single_undo_mixed_step_popover_close_deleted_card_and_shift_enter() {
+        use crate::dialogs::{Dialog, dialog_key_action};
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+        let mut state = DesktopState::default();
+        let board_id = state
+            .create_board(Some("Opacity & Notes".into()), &[ItemId(1), ItemId(2)])
+            .expect("board");
+        let id_a = state.active_board().unwrap().items[0].id.clone();
+        let id_b = state.active_board().unwrap().items[1].id.clone();
+
+        // L2: Stepping opacity on mixed selection preserves per-card relative differences.
+        {
+            let b = state.active_board_mut().unwrap();
+            b.items[0].opacity = 0.40;
+            b.items[1].opacity = 0.80;
+        }
+        state.board.select_single(id_a.clone());
+        state.board.toggle_selected(id_b.clone());
+        assert!(state.step_selected_board_items_opacity(0.10));
+        assert!((state.active_board().unwrap().items[0].opacity - 0.50).abs() < 1e-3);
+        assert!((state.active_board().unwrap().items[1].opacity - 0.90).abs() < 1e-3);
+        assert!(state.undo_last_edit());
+        assert!((state.active_board().unwrap().items[0].opacity - 0.40).abs() < 1e-3);
+        assert!((state.active_board().unwrap().items[1].opacity - 0.80).abs() < 1e-3);
+
+        // N2 + real opacity slider drag: clicking thumb at 10% stays at 10% (no jump to 13%),
+        // and dragging across multiple moves produces ONE undo step.
+        state.board.select_single(id_a.clone());
+        assert!(state.set_selected_board_items_opacity(0.10));
+        let mut rt = Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                let theme = PhoenixTheme::from_state(s);
+                board_canvas_view(s, &theme, cx)
+            },
+            (1200.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let (ox, oy) = rt.find("board-tool-opacity").expect("opacity btn");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.board.opacity_menu_open);
+
+        let (slider_rect, _) = rt
+            .presented("board-opacity-slider")
+            .expect("opacity slider");
+        let mid_y = slider_rect[1] + slider_rect[3] * 0.5;
+        let thumb_center_min_x = slider_rect[0] + OPACITY_THUMB_SIZE * 0.5;
+        let thumb_center_max_x = slider_rect[0] + OPACITY_RAIL_WIDTH - OPACITY_THUMB_SIZE * 0.5;
+
+        // N2: Pressing directly on the 10% thumb center keeps opacity at 0.10 (no jump to 0.13).
+        rt.pointer_down(thumb_center_min_x, mid_y);
+        rt.frame(0.0);
+        assert!(
+            (rt.state.active_board().unwrap().items[0].opacity - 0.10).abs() < 1e-3,
+            "clicking thumb at 10% jumped to {}",
+            rt.state.active_board().unwrap().items[0].opacity
+        );
+
+        // Drag through several intermediate positions to 100%, then release.
+        rt.pointer_move(slider_rect[0] + OPACITY_RAIL_WIDTH * 0.35, mid_y);
+        rt.frame(0.0);
+        rt.pointer_move(slider_rect[0] + OPACITY_RAIL_WIDTH * 0.70, mid_y);
+        rt.frame(0.0);
+        rt.pointer_move(thumb_center_max_x, mid_y);
+        rt.frame(0.0);
+        rt.pointer_up(thumb_center_max_x, mid_y);
+        rt.frame(0.0);
+        assert!((rt.state.active_board().unwrap().items[0].opacity - 1.0).abs() < 1e-3);
+
+        // A single Undo returns directly to 0.10 (proving the whole drag recorded ONE undo step).
+        assert!(rt.state.undo_last_edit());
+        assert!(
+            (rt.state.active_board().unwrap().items[0].opacity - 0.10).abs() < 1e-3,
+            "slider drag should coalesce into a single undo step"
+        );
+
+        // L3: Removing the selected card (emptying selection) closes opacity_menu_open cleanly.
+        assert!(rt.state.board.opacity_menu_open);
+        assert!(rt.state.remove_selected_board_item());
+        assert!(!rt.state.board.has_selection());
+        assert!(
+            !rt.state.board.opacity_menu_open,
+            "emptying selection must close opacity popover"
+        );
+
+        // Shift+Enter in Dialog::EditBoardNote returns false (lets Rune insert newline), while
+        // plain Enter confirms.
+        assert!(rt.state.open_edit_board_note(&id_b));
+        assert_eq!(rt.state.dialog, Some(Dialog::EditBoardNote));
+        rt.state.dialog_text = "Line one".to_string();
+        let shift_enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert!(
+            !dialog_key_action(&mut rt.state, &shift_enter),
+            "Shift+Enter must not submit Dialog::EditBoardNote"
+        );
+        assert_eq!(rt.state.dialog, Some(Dialog::EditBoardNote));
+
+        // L5: If the target card is concurrently removed by sync while Dialog::EditBoardNote is
+        // open, confirming shows a toast and preserves the user's typed text.
+        rt.state.dialog_text = "Unsaved precious note".to_string();
+        rt.state
+            .board
+            .boards
+            .iter_mut()
+            .find(|b| b.id == board_id)
+            .unwrap()
+            .items
+            .retain(|it| it.id != id_b);
+        let plain_enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        };
+        assert!(dialog_key_action(&mut rt.state, &plain_enter));
+        assert_eq!(
+            rt.state.dialog,
+            Some(Dialog::EditBoardNote),
+            "dialog should stay open so user can recover typed text"
+        );
+        assert_eq!(rt.state.dialog_text, "Unsaved precious note");
+        assert!(
+            rt.state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("removed"))
+        );
+    }
+
+    #[test]
+    fn library_switch_cancels_running_board_export() {
+        use std::sync::atomic::AtomicBool;
+
+        let (lib1, dir1) = crate::library::tests::seeded_library("moodboard-switch-cancel-1");
+        let (lib2, dir2) = crate::library::tests::seeded_library("moodboard-switch-cancel-2");
+        let lib2_db = lib2.db_path.clone();
+        let boot1 = lib1.bootstrap().expect("boot1");
+        let boot2 = lib2.bootstrap().expect("boot2");
+        let mut state = DesktopState::from_library(Arc::new(lib1), boot1);
+
+        // 1. `begin_library_switch` raises the running board export cancel flag immediately.
+        let cancel_begin = Arc::new(AtomicBool::new(false));
+        let slot_begin: JobSlot<BoardExportOutcome> = Arc::new(Mutex::new(None));
+        state.board.export_job = Some(BoardExportJob {
+            slot: slot_begin,
+            cancel: Arc::clone(&cancel_begin),
+            done: Arc::new((Mutex::new(false), Condvar::new())),
+        });
+        state.begin_library_switch(lib2_db);
+        assert!(
+            cancel_begin.load(Ordering::SeqCst),
+            "begin_library_switch must raise the board export cancel flag"
+        );
+        assert!(state.board.export_job.is_none());
+
+        // 2. `install_library` raises the running board export cancel flag before swapping in
+        // the new library state and suppresses any completion toast.
+        let cancel_install = Arc::new(AtomicBool::new(false));
+        let slot_install: JobSlot<BoardExportOutcome> =
+            Arc::new(Mutex::new(Some(BoardExportOutcome {
+                export_epoch: state.board.export_epoch,
+                result: Ok(BoardExportReport {
+                    format: BoardExportFormat::Png,
+                    path: dir1.join("stale.png"),
+                    size: (100, 100),
+                    item_count: 1,
+                }),
+            })));
+        state.board.export_job = Some(BoardExportJob {
+            slot: slot_install,
+            cancel: Arc::clone(&cancel_install),
+            done: Arc::new((Mutex::new(true), Condvar::new())),
+        });
+        state.status_toast = None;
+        state.install_library(Arc::new(lib2), boot2);
+        assert!(
+            cancel_install.load(Ordering::SeqCst),
+            "install_library must raise the board export cancel flag before replacing state"
+        );
+        assert!(state.board.export_job.is_none());
+        assert!(!state.drain_board_export());
+        assert!(
+            state
+                .status_toast
+                .as_deref()
+                .is_none_or(|t| !t.contains("Exported moodboard"))
+        );
+
+        let _ = std::fs::remove_dir_all(dir1);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn flush_dirty_boards_save_during_active_drag_drains_in_flight_autosave_and_persists_latest() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let mut state = DesktopState {
+            waker: Some(Arc::new(move || {
+                wakes_clone.fetch_add(1, Ordering::SeqCst);
+            })),
+            ..DesktopState::default()
+        };
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+        let board_id = state
+            .create_board(Some("Drag Flush".into()), &[ItemId(1)])
+            .expect("board");
+        let item_id = state.active_board().unwrap().items[0].id.clone();
+        state.board.select_single(item_id.clone());
+
+        // Edit #1: flip horizontally and dispatch debounced background autosave.
+        assert!(state.toggle_selected_board_item_flip_h());
+        let prev_wakes = wakes.load(Ordering::SeqCst);
+        state.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - 1.0);
+        assert!(state.poll_board_autosave());
+        wait_for_atomic_gt(&wakes, prev_wakes);
+
+        // Edit #2 while edit #1's autosave has finished on disk but hasn't drained yet.
+        assert!(state.toggle_selected_board_item_grayscale());
+        state.status_toast = None;
+
+        // Start an active pointer drag: per-frame `drain_board_autosave()` MUST defer.
+        let snap = state.active_board().unwrap().items.clone();
+        state.board.drag = Some(BoardDrag::MoveItems {
+            items: vec![(item_id, snap[0].x, snap[0].y)],
+            before_snapshot: snap,
+        });
+        assert!(
+            !state.drain_board_autosave(),
+            "per-frame drain_board_autosave must defer while a drag is active"
+        );
+
+        // Lifecycle flush (quit / library switch) during active drag MUST wait/drain the
+        // in-flight autosave unconditionally so edit #2 persists cleanly against the updated base.
+        assert!(
+            state.flush_dirty_boards_save(),
+            "flush_dirty_boards_save must succeed during active drag without stale-base conflict"
+        );
+        assert!(
+            state.status_toast.is_none(),
+            "unexpected error toast on flush: {:?}",
+            state.status_toast
+        );
+        let disk = load_boards(dir.path()).expect("load boards.json");
+        let saved = disk.iter().find(|b| b.id == board_id).expect("saved board");
+        assert!(saved.items[0].flip_h, "first edit must be persisted");
+        assert!(
+            saved.items[0].grayscale,
+            "second edit must be persisted without being lost to a stale base"
+        );
     }
 }

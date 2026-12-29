@@ -67,6 +67,7 @@ keyring = { version = "3", default-features = false, features = ["apple-native"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust", "vendored"] }
+x11rb = { version = "0.13", features = ["shape"] }
 
 [dev-dependencies]
 axum.workspace = true

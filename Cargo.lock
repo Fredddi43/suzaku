@@ -3866,6 +3866,7 @@ dependencies = [
  "tokio",
  "windows",
  "windows-registry",
+ "x11rb",
  "zip",
 ]
 
@@ -3910,6 +3911,7 @@ dependencies = [
  "icu_normalizer",
  "image",
  "kamadak-exif",
+ "objc2-app-kit 0.3.2",
  "phoenix-core",
  "phoenix-protocol",
  "rayon",
