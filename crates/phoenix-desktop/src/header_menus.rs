@@ -1273,7 +1273,10 @@ pub fn window_opacity_slider(state: &DesktopState, theme: &PhoenixTheme) -> El {
         })
         .on_drag(|s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
             if drag.cancelled() {
-                s.opacity_slider_dirty = false;
+                if s.opacity_slider_dirty {
+                    s.opacity_slider_dirty = false;
+                    s.save_prefs();
+                }
                 return;
             }
             let next = opacity_at(drag.x, drag.w);
@@ -1533,13 +1536,21 @@ impl DesktopState {
             );
             return false;
         }
-        if !crate::tray_app::tray_host_available() {
-            self.click_through = false;
-            self.status_toast = Some(
-                "Click-Through Overlay requires a visible system tray host (StatusNotifier) so you can exit safely"
-                    .to_string(),
-            );
-            return false;
+        match crate::tray_app::check_tray_host_for_enable(self.waker.clone()) {
+            crate::tray_app::TrayHostAvailability::Available => {}
+            crate::tray_app::TrayHostAvailability::Pending => {
+                self.click_through = false;
+                self.status_toast = Some("Checking system tray host…".to_string());
+                return false;
+            }
+            crate::tray_app::TrayHostAvailability::Unavailable => {
+                self.click_through = false;
+                self.status_toast = Some(
+                    "Click-Through Overlay requires a visible system tray host (StatusNotifier) so you can exit safely"
+                        .to_string(),
+                );
+                return false;
+            }
         }
         match crate::window_pin::apply_click_through(true) {
             crate::window_pin::OverlayApplyResult::Applied => {
@@ -1549,6 +1560,7 @@ impl DesktopState {
                     crate::window_pin::apply(true);
                 }
                 self.click_through = true;
+                crate::tray_app::begin_click_through_session(self.waker.clone());
                 self.sync_tray_menu();
                 self.status_toast = Some(
                     "Click-Through Overlay on — click the Suzaku system tray icon or uncheck Click-Through Overlay in the tray menu to exit"

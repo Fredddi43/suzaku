@@ -372,47 +372,268 @@ pub fn tray_is_live() -> bool {
     TRAY.with(|t| t.borrow().is_some())
 }
 
-/// Whether the desktop environment reports an active system tray host capable of showing the
-/// tray icon (on Linux, a registered `StatusNotifierWatcher` host; always `true` on Windows/macOS).
-pub fn tray_host_available() -> bool {
-    #[cfg(test)]
-    {
-        if let Some(host) = TEST_TRAY_HOST_LIVE.with(std::cell::Cell::get) {
-            return host;
+/// Cached availability of a native system tray host capable of showing the tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayHostAvailability {
+    /// Host confirmed present (always true on Windows/macOS, or confirmed via D-Bus on Linux).
+    Available,
+    /// No visible host registered (e.g. vanilla GNOME without AppIndicator, or timed out).
+    Unavailable,
+    /// Initial async probe is still running; caller should wait for poll wakeup.
+    #[cfg_attr(not(all(not(test), target_os = "linux")), allow(dead_code))]
+    Pending,
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct ClearInFlightGuard {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for ClearInFlightGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(wake) = &self.waker {
+            wake();
         }
-        TEST_TRAY_LIVE.with(std::cell::Cell::get) == Some(true)
-    }
-    #[cfg(not(test))]
-    {
-        phoenix_media::tray_host::status_notifier_host_registered()
     }
 }
 
-/// Background monitor state for verifying the Linux StatusNotifier host stays alive while
-/// click-through overlay mode is active.
-#[cfg(all(not(test), target_os = "linux"))]
+/// Non-blocking tray-host probe state shared with background worker threads.
+/// Uses a generation counter so a stale "host lost" result from an earlier session can never
+/// disable a newly enabled click-through session, and a [`ClearInFlightGuard`] so `in_flight`
+/// always clears on completion, timeout, panic, or spawn failure.
 struct TrayHostMonitor {
+    #[cfg_attr(not(all(not(test), target_os = "linux")), allow(dead_code))]
+    cached: Option<bool>,
+    generation: u64,
+    #[cfg(any(target_os = "linux", test))]
+    #[cfg_attr(test, allow(dead_code))]
     last_probe_s: f64,
-    in_flight: bool,
-    result: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    #[cfg(any(target_os = "linux", test))]
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    completed: std::sync::Arc<std::sync::Mutex<Option<(u64, bool)>>>,
+    pending_enable: bool,
 }
 
-#[cfg(all(not(test), target_os = "linux"))]
+impl TrayHostMonitor {
+    fn new() -> Self {
+        Self {
+            cached: None,
+            generation: 1,
+            #[cfg(any(target_os = "linux", test))]
+            last_probe_s: -10.0,
+            #[cfg(any(target_os = "linux", test))]
+            in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            completed: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            pending_enable: false,
+        }
+    }
+
+    fn drain_completed(&mut self) -> Option<(u64, bool)> {
+        let item = self
+            .completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((gen_id, alive)) = item
+            && gen_id == self.generation
+        {
+            self.cached = Some(alive);
+            return Some((gen_id, alive));
+        }
+        None
+    }
+
+    fn bump_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        *self.completed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.pending_enable = false;
+        self.generation
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn spawn_probe_with(
+        &mut self,
+        waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+        probe: impl FnOnce() -> bool + Send + 'static,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        let gen_id = self.generation;
+        let in_flight = std::sync::Arc::clone(&self.in_flight);
+        let completed = std::sync::Arc::clone(&self.completed);
+        let spawned = std::thread::Builder::new()
+            .name("suzaku-tray-host".into())
+            .spawn(move || {
+                let _guard = ClearInFlightGuard {
+                    flag: in_flight,
+                    waker,
+                };
+                let alive =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(probe)).unwrap_or(false);
+                *completed.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen_id, alive));
+            });
+        if spawned.is_err() {
+            self.in_flight.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+}
+
 thread_local! {
-    static TRAY_HOST_MONITOR: RefCell<TrayHostMonitor> = RefCell::new(TrayHostMonitor {
-        last_probe_s: -10.0,
-        in_flight: false,
-        result: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+    static TRAY_HOST_MONITOR: RefCell<TrayHostMonitor> = RefCell::new(TrayHostMonitor::new());
+}
+
+/// Starts an asynchronous tray-host check right after installing the tray icon so cached host
+/// availability is ready before the user toggles Click-Through Overlay. No-op off Linux.
+#[cfg_attr(test, allow(dead_code))]
+pub fn start_tray_host_probe(waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    #[cfg(all(not(test), target_os = "linux"))]
+    {
+        TRAY_HOST_MONITOR.with(|cell| {
+            let mut m = cell.borrow_mut();
+            m.spawn_probe_with(
+                waker,
+                phoenix_media::tray_host::status_notifier_host_registered,
+            );
+        });
+    }
+    #[cfg(not(all(not(test), target_os = "linux")))]
+    {
+        let _ = waker;
+    }
+}
+
+/// Marks the start of a new click-through session, invalidating any in-flight or buffered
+/// "host lost" probe result from an earlier session.
+pub fn begin_click_through_session(waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    TRAY_HOST_MONITOR.with(|cell| {
+        let mut m = cell.borrow_mut();
+        m.bump_generation();
+        #[cfg(all(not(test), target_os = "linux"))]
+        {
+            m.last_probe_s = -10.0;
+            m.spawn_probe_with(
+                waker,
+                phoenix_media::tray_host::status_notifier_host_registered,
+            );
+        }
+        #[cfg(not(all(not(test), target_os = "linux")))]
+        let _ = waker;
     });
 }
 
-/// Polls Linux system tray host liveness while click-through is active so disappearing panels
-/// automatically disable click-through instead of trapping input. Returns a wake duration while
-/// monitoring is active.
+/// Non-blocking check for whether a visible system tray host is registered. Never runs a
+/// blocking D-Bus call on the UI thread when a waker is present: returns
+/// [`TrayHostAvailability::Pending`] while the first background probe is in flight and arms
+/// `pending_enable` so [`poll_click_through_tray_host`] finishes enabling once confirmed.
+pub fn check_tray_host_for_enable(
+    waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> TrayHostAvailability {
+    #[cfg(test)]
+    {
+        if let Some(host) = TEST_TRAY_HOST_LIVE.with(std::cell::Cell::get) {
+            return if host {
+                TrayHostAvailability::Available
+            } else {
+                TrayHostAvailability::Unavailable
+            };
+        }
+        if TEST_TRAY_LIVE.with(std::cell::Cell::get) == Some(true) {
+            return TrayHostAvailability::Available;
+        }
+        let _ = waker;
+        TrayHostAvailability::Unavailable
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = waker;
+            TrayHostAvailability::Available
+        }
+        #[cfg(target_os = "linux")]
+        {
+            TRAY_HOST_MONITOR.with(|cell| {
+                let mut m = cell.borrow_mut();
+                let _ = m.drain_completed();
+                match m.cached {
+                    Some(true) => TrayHostAvailability::Available,
+                    Some(false) => {
+                        // Trigger an async re-probe in case a tray extension was just enabled.
+                        m.spawn_probe_with(
+                            waker,
+                            phoenix_media::tray_host::status_notifier_host_registered,
+                        );
+                        TrayHostAvailability::Unavailable
+                    }
+                    None => {
+                        if let Some(w) = waker {
+                            m.pending_enable = true;
+                            m.spawn_probe_with(
+                                Some(w),
+                                phoenix_media::tray_host::status_notifier_host_registered,
+                            );
+                            TrayHostAvailability::Pending
+                        } else {
+                            // Headless/no-waker fallback (still strictly bounded to 500 ms).
+                            let alive = phoenix_media::tray_host::status_notifier_host_registered();
+                            m.cached = Some(alive);
+                            if alive {
+                                TrayHostAvailability::Available
+                            } else {
+                                TrayHostAvailability::Unavailable
+                            }
+                        }
+                    }
+                }
+            })
+        }
+    }
+}
+
+/// Polls Linux system tray host liveness while click-through is active (or while an initial
+/// async enable check is pending) so disappearing panels automatically disable click-through
+/// instead of trapping input. Returns a wake duration while monitoring is active.
 pub fn poll_click_through_tray_host(
     state: &mut DesktopState,
     now_s: f64,
 ) -> Option<std::time::Duration> {
+    // First apply any completed async probe result for the current generation.
+    let (drained, pending_enable) = TRAY_HOST_MONITOR.with(|cell| {
+        let mut m = cell.borrow_mut();
+        let drained = m.drain_completed();
+        let pending = m.pending_enable;
+        if pending && drained.is_some() {
+            m.pending_enable = false;
+        }
+        (drained, pending)
+    });
+
+    if pending_enable {
+        if let Some((_, alive)) = drained {
+            if alive {
+                let _ = state.set_click_through(true);
+            } else {
+                state.status_toast = Some(
+                    "Click-Through Overlay requires a visible system tray host (StatusNotifier) so you can exit safely"
+                        .to_string(),
+                );
+            }
+        } else {
+            return Some(std::time::Duration::from_millis(100));
+        }
+    }
+
     if !state.click_through {
         return None;
     }
@@ -425,10 +646,23 @@ pub fn poll_click_through_tray_host(
         }
         return None;
     }
+
+    if let Some((_, false)) = drained {
+        if state.set_click_through(false) {
+            state.status_toast = Some(
+                "Click-Through Overlay turned off because the system tray host disappeared"
+                    .to_string(),
+            );
+        }
+        return None;
+    }
+
     #[cfg(test)]
     {
         let _ = now_s;
-        if !tray_host_available() && state.set_click_through(false) {
+        if TEST_TRAY_HOST_LIVE.with(std::cell::Cell::get) == Some(false)
+            && state.set_click_through(false)
+        {
             state.status_toast = Some(
                 "Click-Through Overlay turned off because the system tray host disappeared"
                     .to_string(),
@@ -445,44 +679,17 @@ pub fn poll_click_through_tray_host(
         }
         #[cfg(target_os = "linux")]
         {
-            use std::sync::atomic::Ordering;
             const PROBE_INTERVAL_S: f64 = 2.0;
-            let mut host_lost = false;
             TRAY_HOST_MONITOR.with(|cell| {
                 let mut m = cell.borrow_mut();
-                let observed = m.result.swap(0, Ordering::SeqCst);
-                if observed == 1 {
-                    m.in_flight = false;
-                    host_lost = true;
-                    return;
-                } else if observed == 2 {
-                    m.in_flight = false;
-                }
-                if !m.in_flight
-                    && (now_s - m.last_probe_s >= PROBE_INTERVAL_S || now_s < m.last_probe_s)
-                {
+                if now_s - m.last_probe_s >= PROBE_INTERVAL_S || now_s < m.last_probe_s {
                     m.last_probe_s = now_s;
-                    m.in_flight = true;
-                    let slot = std::sync::Arc::clone(&m.result);
-                    let waker = state.waker.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("suzaku-tray-host".into())
-                        .spawn(move || {
-                            let alive = phoenix_media::tray_host::status_notifier_host_registered();
-                            slot.store(if alive { 2 } else { 1 }, Ordering::SeqCst);
-                            if !alive && let Some(wake) = waker {
-                                wake();
-                            }
-                        });
+                    m.spawn_probe_with(
+                        state.waker.clone(),
+                        phoenix_media::tray_host::status_notifier_host_registered,
+                    );
                 }
             });
-            if host_lost && state.set_click_through(false) {
-                state.status_toast = Some(
-                    "Click-Through Overlay turned off because the system tray host disappeared"
-                        .to_string(),
-                );
-                return None;
-            }
             Some(std::time::Duration::from_secs(2))
         }
     }
@@ -1450,6 +1657,82 @@ mod tests {
             "Click-Through Overlay",
             true
         )));
+        set_tray_host_live_for_test(None);
+        set_tray_live_for_test(None);
+        crate::window_pin::set_apply_override_for_test(None);
+    }
+
+    #[test]
+    fn stale_host_lost_result_is_ignored_after_new_click_through_session() {
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
+        set_tray_live_for_test(Some(true));
+        set_tray_host_live_for_test(Some(true));
+
+        let mut s = DesktopState::default();
+        assert!(s.set_click_through(true));
+        let old_gen = TRAY_HOST_MONITOR.with(|c| c.borrow().generation);
+
+        // Start a fresh click-through session (bumps generation).
+        assert!(s.set_click_through(false));
+        assert!(s.set_click_through(true));
+        let new_gen = TRAY_HOST_MONITOR.with(|c| c.borrow().generation);
+        assert!(new_gen > old_gen);
+
+        // Deliver a stale "host lost" result tagged with the old generation: must be ignored!
+        TRAY_HOST_MONITOR.with(|c| {
+            let m = c.borrow();
+            *m.completed.lock().unwrap() = Some((old_gen, false));
+        });
+        let _ = poll_click_through_tray_host(&mut s, 10.0);
+        assert!(
+            s.click_through,
+            "stale host-lost result from an earlier session must not disable the new session"
+        );
+
+        // Deliver a current-generation "host lost" result: MUST disable click-through.
+        TRAY_HOST_MONITOR.with(|c| {
+            let m = c.borrow();
+            *m.completed.lock().unwrap() = Some((new_gen, false));
+        });
+        let _ = poll_click_through_tray_host(&mut s, 12.0);
+        assert!(
+            !s.click_through,
+            "current-generation host-lost result must disable click-through"
+        );
+
+        // Drop guard clears `in_flight` even if the probe panics.
+        let woke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let woke_clone = std::sync::Arc::clone(&woke);
+        TRAY_HOST_MONITOR.with(|c| {
+            let mut m = c.borrow_mut();
+            m.in_flight
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            assert!(m.spawn_probe_with(
+                Some(std::sync::Arc::new(move || {
+                    woke_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                })),
+                || panic!("simulated tray-host probe panic"),
+            ));
+        });
+        for _ in 0..50 {
+            if woke.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(woke.load(std::sync::atomic::Ordering::SeqCst));
+        let still_in_flight = TRAY_HOST_MONITOR.with(|c| {
+            c.borrow()
+                .in_flight
+                .load(std::sync::atomic::Ordering::SeqCst)
+        });
+        assert!(
+            !still_in_flight,
+            "drop guard must clear in_flight even when the probe panics"
+        );
+
         set_tray_host_live_for_test(None);
         set_tray_live_for_test(None);
         crate::window_pin::set_apply_override_for_test(None);

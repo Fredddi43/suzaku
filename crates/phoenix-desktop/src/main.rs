@@ -4007,6 +4007,8 @@ fn on_setup(state: &mut DesktopState, waker: Waker) {
                 if let Some(handle) = tray_app::app_handle() {
                     handle.open();
                 }
+            } else {
+                tray_app::start_tray_host_probe(state.waker.clone());
             }
             state.reconcile_start_at_boot();
             state.eagle_watcher_enabled = true;
