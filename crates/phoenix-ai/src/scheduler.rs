@@ -234,6 +234,15 @@ impl BackfillQueue {
         self.completed += 1;
     }
 
+    /// Releases an in-flight `job` without changing `completed` or `failed` counters (used when
+    /// a library re-index invalidates results that were extracted before the clear).
+    pub fn discard_in_flight(&mut self, job: &BackfillJob) {
+        if !self.remove_in_flight(job) {
+            return;
+        }
+        self.attempts.remove(&job_key(job.item_id, &job.model_id));
+    }
+
     /// Record `job` as failed: it is re-queued at the back of its tier until
     /// it has failed `max_retries` times, then moved to the dead letter.
     pub fn mark_failed(&mut self, job: &BackfillJob) {
@@ -268,6 +277,46 @@ impl BackfillQueue {
     /// Jobs permanently failed after exhausting `max_retries`.
     pub fn dead_letter(&self) -> &[BackfillJob] {
         &self.dead_letter
+    }
+
+    /// Re-queues all dead-lettered jobs with fresh retry budgets and resets the failed counter.
+    /// Returns the number of dead-lettered jobs moved back to pending.
+    pub fn retry_dead_letter(&mut self) -> usize {
+        let jobs = std::mem::take(&mut self.dead_letter);
+        self.failed = 0;
+        let mut requeued = 0usize;
+        for job in jobs {
+            let key = job_key(job.item_id, &job.model_id);
+            let already_active = self
+                .in_flight
+                .iter()
+                .any(|j| j.item_id == job.item_id && j.model_id == job.model_id);
+            if !already_active {
+                self.attempts.remove(&key);
+                let before = self.pending.len();
+                self.push(job);
+                if self.pending.len() > before {
+                    requeued += 1;
+                }
+            }
+        }
+        requeued
+    }
+
+    /// Clears pending and dead-lettered jobs and resets completed/failed counters for a full
+    /// library re-index. Any currently in-flight jobs remain tracked so their workers release
+    /// cleanly without leaking slots.
+    pub fn reset_for_reindex(&mut self) {
+        self.pending.clear();
+        self.dead_letter.clear();
+        self.completed = 0;
+        self.failed = 0;
+        let active_keys: std::collections::HashSet<JobKey> = self
+            .in_flight
+            .iter()
+            .map(|j| job_key(j.item_id, &j.model_id))
+            .collect();
+        self.attempts.retain(|k, _| active_keys.contains(k));
     }
 
     /// Jobs still waiting to be claimed.
@@ -701,5 +750,76 @@ mod tests {
     #[test]
     fn restored_checkpoint_rejects_garbage() {
         assert!(BackfillQueue::restore(b"not a queue").is_err());
+    }
+
+    #[test]
+    fn retry_dead_letter_requeues_failed_jobs_with_fresh_retry_budget() {
+        let mut q = BackfillQueue::new(SchedulerConfig {
+            max_retries: 1,
+            ..config()
+        });
+        q.push(job(1, BackgroundIdle, "ocr"));
+        q.push(job(2, CurrentFolder, "ocr"));
+
+        // Exhaust retries for both items.
+        for _ in 0..2 {
+            let batch = q.claim_batch(2, true);
+            for j in &batch {
+                q.mark_failed(j);
+            }
+        }
+        assert!(q.is_empty());
+        assert_eq!(q.dead_letter().len(), 2);
+        assert_eq!(q.progress_snapshot().failed, 2);
+
+        // Retry moves both back to pending and resets failed counter.
+        let retried = q.retry_dead_letter();
+        assert_eq!(retried, 2);
+        assert!(q.dead_letter().is_empty());
+        assert_eq!(q.progress_snapshot().failed, 0);
+        assert_eq!(q.progress_snapshot().pending, 2);
+
+        // Item 2 (higher priority) gets a fresh retry budget (needs 2 failures to dead-letter again).
+        let first = q.claim_batch(1, true);
+        assert_eq!(first[0].item_id, ItemId(2));
+        q.mark_failed(&first[0]);
+        assert!(
+            q.dead_letter().is_empty(),
+            "first failure after retry must re-queue"
+        );
+        let second = q.claim_batch(1, true);
+        assert_eq!(second[0].item_id, ItemId(2));
+        q.mark_succeeded(&second[0]);
+        assert_eq!(q.progress_snapshot().completed, 1);
+    }
+
+    #[test]
+    fn reset_for_reindex_clears_pending_dead_letter_and_counters_safely() {
+        let mut q = BackfillQueue::new(SchedulerConfig {
+            max_retries: 0,
+            ..config()
+        });
+        q.push(job(1, BackgroundIdle, "ocr"));
+        q.push(job(2, BackgroundIdle, "ocr"));
+        q.push(job(3, BackgroundIdle, "ocr"));
+
+        let claimed = q.claim_batch(2, true);
+        q.mark_succeeded(&claimed[0]);
+        // claimed[1] stays in_flight while job 3 stays pending.
+        q.push(job(4, BackgroundIdle, "ocr"));
+        let fail_batch = q.claim_batch(1, true);
+        q.mark_failed(&fail_batch[0]);
+        assert_eq!(q.progress_snapshot().failed, 1);
+
+        q.reset_for_reindex();
+        assert_eq!(q.progress_snapshot().pending, 0);
+        assert_eq!(q.progress_snapshot().completed, 0);
+        assert_eq!(q.progress_snapshot().failed, 0);
+        assert!(q.dead_letter().is_empty());
+        assert_eq!(q.progress_snapshot().in_flight, 1);
+
+        // In-flight worker can still release cleanly.
+        q.mark_succeeded(&claimed[1]);
+        assert_eq!(q.progress_snapshot().in_flight, 0);
     }
 }

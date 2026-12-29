@@ -988,6 +988,21 @@ pub enum AuxDelivery {
         generation: u64,
         snapshot: crate::inspector::MultiMetaSnapshot,
     },
+    /// Active moodboard item metadata hydrated off the UI thread on a dedicated read-only SQLite
+    /// connection for `(board_id, meta_generation, request_id)`. `lookups: None` indicates a
+    /// transient lookup error or worker unwind so `pending_hydration` is cleared without caching.
+    BoardHydration {
+        board_id: String,
+        meta_generation: u64,
+        request_id: u64,
+        queried_refs: Vec<String>,
+        lookups: Option<HashMap<String, crate::library::BoardItemLookup>>,
+    },
+    /// Background OCR re-index completed for `lib_db_path`.
+    OcrReindexDone {
+        lib_db_path: PathBuf,
+        result: std::result::Result<usize, String>,
+    },
     /// Background pHash backfill wrote new hashes; refresh Similar mode if it is open.
     PhashBackfillDone,
     /// Background camera-EXIF backfill indexed new EXIF metadata; refresh active EXIF view.
@@ -1732,6 +1747,13 @@ pub struct DesktopState {
     /// when it arrives (it was read from older counts, and may not know a new folder yet).
     pub tree_pending_counts: HashMap<FolderId, u32>,
     pub duplicates_worker: Arc<CoalescingWorker>,
+    /// Dedicated coalescing worker for off-thread moodboard item hydration.
+    pub board_worker: Arc<CoalescingWorker>,
+    /// Shared atomic mirror of `board.meta_generation` so `board_worker` cancels promptly on
+    /// lock, folder-lock, item mutation, or library switch.
+    pub board_meta_generation: Arc<AtomicU64>,
+    /// Monotonic id of the newest active moodboard hydration request; older completions drop.
+    pub board_hydration_req: Arc<AtomicU64>,
     pub originals_worker: Arc<CoalescingWorker>,
     /// Raised on library switch so an in-flight batch file/image export stops promptly.
     pub export_cancel: Arc<AtomicBool>,
@@ -1940,8 +1962,14 @@ pub struct DesktopState {
     pub inspector_extra: Option<InspectorExtraMeta>,
     /// Whether the collapsible "Image text (OCR)" section in the docked inspector is collapsed.
     pub inspector_ocr_collapsed: bool,
+    /// Item whose Inspector OCR text box is currently expanded past the default height cap.
+    pub inspector_ocr_expanded_item: Option<ItemId>,
     /// Item currently running a manual "Re-run OCR" job on a background worker.
     pub ocr_running_item: Option<ItemId>,
+    /// Test-only override for [`Self::ocr_backfill_status`] so Settings/Inspector UI tests stay
+    /// deterministic regardless of host OCR packages.
+    #[cfg(test)]
+    pub ocr_status_override: Option<crate::library::OcrBackfillStatus>,
 
     // ── Live library & Eagle/Muse feature parity state ──────────────────────────────────
     /// Optional live local Phoenix SQLite library (100% read-only on source Eagle `.library`).
@@ -3709,6 +3737,9 @@ impl Default for DesktopState {
             tree_generation: 0,
             tree_pending_counts: HashMap::new(),
             duplicates_worker: CoalescingWorker::new("suzaku-dups"),
+            board_worker: CoalescingWorker::new("suzaku-board-hydrate"),
+            board_meta_generation: Arc::new(AtomicU64::new(0)),
+            board_hydration_req: Arc::new(AtomicU64::new(0)),
             originals_worker: CoalescingWorker::new("suzaku-originals"),
             export_cancel: Arc::new(AtomicBool::new(false)),
             tags_worker: CoalescingWorker::new("suzaku-tags"),
@@ -3834,7 +3865,10 @@ impl Default for DesktopState {
             active_tag_group: None,
             inspector_extra: None,
             inspector_ocr_collapsed: false,
+            inspector_ocr_expanded_item: None,
             ocr_running_item: None,
+            #[cfg(test)]
+            ocr_status_override: None,
             live_library: None,
             library_name: "Suzaku".to_string(),
             waker: None,
@@ -4600,6 +4634,23 @@ impl DesktopState {
                         changed = true;
                     }
                 }
+                AuxDelivery::BoardHydration {
+                    board_id,
+                    meta_generation,
+                    request_id,
+                    queried_refs,
+                    lookups,
+                } => {
+                    if self.apply_board_hydration_delivery(
+                        board_id,
+                        meta_generation,
+                        request_id,
+                        queried_refs,
+                        lookups,
+                    ) {
+                        changed = true;
+                    }
+                }
                 AuxDelivery::PhashBackfillDone => {
                     if self.active_view == ActiveView::Duplicates
                         && matches!(self.duplicates_mode, DuplicateMode::Similar(_))
@@ -4620,7 +4671,37 @@ impl DesktopState {
                         changed = true;
                     }
                 }
-                AuxDelivery::OcrQueued => self.start_ocr_worker(false),
+                AuxDelivery::OcrReindexDone {
+                    lib_db_path,
+                    result,
+                } => {
+                    if self
+                        .live_library
+                        .as_ref()
+                        .is_some_and(|l| l.db_path == lib_db_path)
+                    {
+                        match result {
+                            Ok(_) => {
+                                if let Some(extra) = self.inspector_extra.as_mut() {
+                                    extra.ocr_text = None;
+                                    extra.ocr_indexed = false;
+                                }
+                                if self.prefs.ai_models.ocr.enabled {
+                                    self.spawn_ocr_backfill_if_allowed();
+                                    self.status_toast =
+                                        Some("Cleared OCR cache — re-indexing library".to_string());
+                                } else {
+                                    self.status_toast = Some("Cleared OCR cache".to_string());
+                                }
+                            }
+                            Err(e) => {
+                                self.status_toast = Some(format!("Could not re-index OCR: {e}"));
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                AuxDelivery::OcrQueued => self.start_ocr_worker(true),
                 AuxDelivery::OcrUpdated {
                     manual,
                     refresh_search,
@@ -6519,7 +6600,7 @@ impl DesktopState {
         }
         state.load_smart_folders_from_library();
         state.load_item_edits_from_library();
-        state.load_boards_from_library();
+        state.apply_loaded_boards(boot.boards);
         state
     }
 
@@ -6564,6 +6645,9 @@ impl DesktopState {
         boot: crate::library::LoadedLibraryBootstrap,
     ) {
         self.flush_dirty_boards_save();
+        self.clear_ai_confirmations();
+        self.board_meta_generation.fetch_add(1, Ordering::SeqCst);
+        self.board_hydration_req.fetch_add(1, Ordering::SeqCst);
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
         self.auto_import.cancel_batch();
@@ -8919,9 +9003,16 @@ impl DesktopState {
         }
     }
 
+    /// Opens Settings directly on AI Models → Local (where Image Text OCR controls live).
+    pub fn open_ocr_settings(&mut self) {
+        self.ai_ui.section = crate::ai_settings::AiSection::Local;
+        self.open_settings(SettingsTab::AiModels);
+    }
+
     pub fn close_settings(&mut self) {
         self.auto_import.editor = Default::default();
         self.auto_import.confirm_remove = None;
+        self.clear_ai_confirmations();
         self.capturing_shortcut = None;
         self.paired_device_confirm_revoke = None;
         self.pairing_modal_open = false;
@@ -8959,6 +9050,15 @@ impl DesktopState {
         };
         self.settings_language_open = false;
         self.save_prefs();
+        let resolved = self.locale();
+        if let Some(lib) = &self.live_library {
+            lib.set_ocr_language_prefs_only(&self.prefs.ai_models.ocr.languages, resolved);
+            if self.waker.is_some() {
+                self.refresh_ai_disk();
+            } else {
+                let _ = lib.refresh_ocr_environment();
+            }
+        }
     }
 
     pub fn save_prefs(&self) {
@@ -8986,12 +9086,16 @@ impl DesktopState {
         self.viewer_edit.background =
             crate::viewer::edit::StageBackground::from_viewer_bg(prefs.preview.background);
         self.prefs = prefs;
-        if let Some(lib) = &self.live_library {
+        if let Some(lib) = self.live_library.clone() {
             lib.set_read_only_mode(self.prefs.read_only_mode);
             lib.set_ocr_enabled(self.prefs.ai_models.ocr.enabled);
+            lib.set_ocr_language_prefs_only(&self.prefs.ai_models.ocr.languages, self.locale());
+            if self.waker.is_some() {
+                self.refresh_ai_disk();
+            }
             #[cfg(not(test))]
             if !self.prefs.read_only_mode {
-                LiveLibrary::spawn_exif_backfill(lib);
+                LiveLibrary::spawn_exif_backfill(&lib);
             }
         }
         self.spawn_ocr_backfill_if_allowed();
@@ -9042,14 +9146,30 @@ impl DesktopState {
         }
     }
 
-    /// Current OCR engine status and backfill progress for AI Settings.
+    /// Current OCR engine status and backfill progress for AI Settings and the Inspector.
     pub fn ocr_backfill_status(&self) -> crate::library::OcrBackfillStatus {
+        #[cfg(test)]
+        if let Some(ref overridden) = self.ocr_status_override {
+            return overridden.clone();
+        }
         if let Some(lib) = &self.live_library {
             lib.ocr_status()
         } else {
-            crate::library::OcrBackfillStatus {
-                enabled: self.prefs.ai_models.ocr.enabled,
-                ..Default::default()
+            let probed = self.ai_rt.lock().ocr_probe.clone();
+            if let Some((avail, languages)) = probed {
+                crate::library::OcrBackfillStatus {
+                    enabled: self.prefs.ai_models.ocr.enabled,
+                    available: avail.is_available(),
+                    engine_label: avail.label().to_string(),
+                    setup_hint: avail.setup_hint().map(ToString::to_string),
+                    languages,
+                    ..Default::default()
+                }
+            } else {
+                crate::library::OcrBackfillStatus {
+                    enabled: self.prefs.ai_models.ocr.enabled,
+                    ..Default::default()
+                }
             }
         }
     }
@@ -9078,6 +9198,160 @@ impl DesktopState {
         }
     }
 
+    /// Re-queues all dead-lettered OCR jobs with fresh retry budgets and wakes the worker.
+    pub fn retry_failed_ocr(&mut self) {
+        if self.is_locked() || self.reject_if_read_only("retry failed OCR") {
+            return;
+        }
+        let Some(lib) = self.live_library.clone() else {
+            self.status_toast = Some("No library is open".to_string());
+            return;
+        };
+        let status = lib.ocr_status();
+        if !status.available {
+            self.status_toast = Some(
+                status
+                    .setup_hint
+                    .unwrap_or_else(|| "Local OCR engine is not available".to_string()),
+            );
+            return;
+        }
+        let retried = lib.retry_failed_ocr();
+        if retried > 0 {
+            if !self.prefs.ai_models.ocr.enabled {
+                self.prefs.ai_models.ocr.enabled = true;
+                self.save_prefs();
+                lib.set_ocr_enabled(true);
+            }
+            self.start_ocr_worker(false);
+            self.status_toast = Some(format!(
+                "Retrying {retried} failed OCR {}",
+                if retried == 1 { "image" } else { "images" }
+            ));
+        } else {
+            self.status_toast = Some("No failed OCR items to retry".to_string());
+        }
+    }
+
+    /// Opens inline confirmation for clearing cached OCR text and re-indexing the library.
+    pub fn request_reindex_ocr(&mut self) {
+        if self.is_locked() || self.reject_if_read_only("re-index OCR") {
+            return;
+        }
+        self.clear_ai_confirmations();
+        self.ai_ui.ocr_reindex_confirm = true;
+    }
+
+    /// Dismisses inline confirmation for re-indexing OCR.
+    pub fn cancel_reindex_ocr(&mut self) {
+        self.ai_ui.ocr_reindex_confirm = false;
+    }
+
+    /// Clears persisted `item_ocr` rows, refreshes cached progress counts, and starts a fresh
+    /// background OCR scan when automatic OCR is enabled (honouring Read-Only Mode and
+    /// locked-library guards). Runs off the UI thread when an interactive `waker` is present.
+    pub fn confirm_reindex_ocr(&mut self) {
+        self.ai_ui.ocr_reindex_confirm = false;
+        if self.is_locked() || self.reject_if_read_only("re-index OCR") {
+            return;
+        }
+        let Some(lib) = self.live_library.clone() else {
+            self.status_toast = Some("No library is open".to_string());
+            return;
+        };
+        let status = lib.ocr_status();
+        if !status.available {
+            self.status_toast = Some(
+                status
+                    .setup_hint
+                    .unwrap_or_else(|| "Local OCR engine is not available".to_string()),
+            );
+            return;
+        }
+        if let Some(waker) = self.waker.clone() {
+            let inbox = Arc::clone(&self.aux_inbox);
+            let lib_db_path = lib.db_path.clone();
+            self.status_toast = Some("Clearing OCR cache…".to_string());
+            let _ = std::thread::Builder::new()
+                .name("suzaku-ocr-reindex".into())
+                .spawn(move || {
+                    let result = lib.reindex_ocr().map_err(|e| e.to_string());
+                    inbox.lock().unwrap_or_else(|e| e.into_inner()).push(
+                        AuxDelivery::OcrReindexDone {
+                            lib_db_path,
+                            result,
+                        },
+                    );
+                    waker();
+                });
+            return;
+        }
+        match lib.reindex_ocr() {
+            Ok(_) => {
+                if let Some(extra) = self.inspector_extra.as_mut() {
+                    extra.ocr_text = None;
+                    extra.ocr_indexed = false;
+                }
+                if self.prefs.ai_models.ocr.enabled {
+                    self.spawn_ocr_backfill_if_allowed();
+                    self.status_toast = Some("Cleared OCR cache — re-indexing library".to_string());
+                } else {
+                    self.status_toast = Some("Cleared OCR cache".to_string());
+                }
+            }
+            Err(e) => {
+                self.status_toast = Some(format!("Could not re-index OCR: {e}"));
+            }
+        }
+    }
+
+    /// Updates Linux Tesseract language pack preferences (`empty` = automatic detection) without
+    /// clearing existing OCR rows.
+    pub fn set_ocr_languages(&mut self, languages: Vec<String>) {
+        let mut clean = Vec::new();
+        for raw in languages {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !clean.iter().any(|c| c == trimmed) {
+                clean.push(trimmed.to_string());
+            }
+        }
+        self.prefs.ai_models.ocr.languages = clean;
+        self.save_prefs();
+        let locale = self.locale();
+        if let Some(lib) = &self.live_library {
+            lib.set_ocr_language_prefs_only(&self.prefs.ai_models.ocr.languages, locale);
+            if self.waker.is_some() {
+                self.refresh_ai_disk();
+            } else {
+                let _ = lib.refresh_ocr_environment();
+            }
+        } else if self.waker.is_some() {
+            self.refresh_ai_disk();
+        } else {
+            use phoenix_ai::ocr::{NativeOcrEngine, OcrEngine};
+            let engine = NativeOcrEngine::new();
+            engine.set_language_preferences(&self.prefs.ai_models.ocr.languages, locale);
+            let avail = engine.availability();
+            let info = engine.language_info();
+            self.ai_rt.lock().ocr_probe = Some((avail, info));
+        }
+    }
+
+    /// Toggles a single Linux Tesseract language pack in [`OcrPrefs::languages`].
+    pub fn toggle_ocr_language(&mut self, code: &str) {
+        let code = code.trim();
+        if code.is_empty() {
+            return;
+        }
+        let mut next = self.prefs.ai_models.ocr.languages.clone();
+        if let Some(pos) = next.iter().position(|c| c == code) {
+            next.remove(pos);
+        } else {
+            next.push(code.to_string());
+        }
+        self.set_ocr_languages(next);
+    }
+
     /// Forces a fresh on-device OCR extraction for `item_id` off the UI thread.
     /// Honours Read-Only Mode (`reject_if_read_only`).
     pub fn rerun_item_ocr(&mut self, item_id: ItemId) {
@@ -9092,12 +9366,12 @@ impl DesktopState {
             self.status_toast = Some("No library is open".to_string());
             return;
         };
-        if !lib.ocr_availability().is_available() {
+        let status = lib.ocr_status();
+        if !status.available {
             self.status_toast = Some(
-                lib.ocr_availability()
-                    .setup_hint()
-                    .unwrap_or("Local OCR engine is not available")
-                    .to_string(),
+                status
+                    .setup_hint
+                    .unwrap_or_else(|| "Local OCR engine is not available".to_string()),
             );
             return;
         }

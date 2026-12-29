@@ -453,6 +453,7 @@ pub fn settings_matching_tabs(query: &str) -> Vec<SettingsTab> {
 fn select_settings_tab(state: &mut DesktopState, tab: SettingsTab) {
     state.paired_device_confirm_revoke = None;
     state.auto_import.confirm_remove = None;
+    state.clear_ai_confirmations();
     state.settings_language_open = false;
     state.settings_tab = tab;
     if tab == SettingsTab::AutoTagging {

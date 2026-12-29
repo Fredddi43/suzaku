@@ -1205,6 +1205,7 @@ fn on_key_inner(state: &mut DesktopState, event: &KeyEvent, tx: &mut Tx) -> bool
     // field and Ctrl+Q work.
     if state.lock.locked {
         if is_quit_shortcut(event) {
+            state.flush_dirty_boards_save();
             phoenix_ai::llama_runtime::kill_all_servers();
             plugin_jobs::global().shutdown();
             tx.quit();
@@ -1241,6 +1242,7 @@ fn on_key_inner(state: &mut DesktopState, event: &KeyEvent, tx: &mut Tx) -> bool
     }
     // Ctrl/Cmd+Q always quits, also with Keep Running in Background on (closing only hides).
     if is_quit_shortcut(event) {
+        state.flush_dirty_boards_save();
         phoenix_ai::llama_runtime::kill_all_servers();
         plugin_jobs::global().shutdown();
         tx.quit();
@@ -4249,6 +4251,7 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     let drained = state.drain_live_query();
     // Folder covers, selection detail, and batch metadata arrive the same way.
     let aux = state.drain_aux();
+    let board_saved = state.drain_board_autosave();
     state.sync_batch_edits_selection();
     if let Some(wait) = state.poll_scope_summary() {
         tx.wake_after(wait);
@@ -4305,12 +4308,17 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     if state.has_pending_auto_dismiss() {
         tx.wake_after(std::time::Duration::from_millis(150));
     }
-    on_poll_inner(state, now_s)
+    let inner = on_poll_inner(state, now_s);
+    if let Some(wait) = state.poll_board_autosave_wait() {
+        tx.wake_after(wait);
+    }
+    inner
         || overlay_closed
         || image_search_ran
         || new_day
         || switched
         || snapshot_saved
+        || board_saved
         || eagle_synced
         || login_item
         || lock_job

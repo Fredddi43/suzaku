@@ -1157,3 +1157,259 @@ fn ai_settings_ocr_card_toggles_and_shows_platform_status() {
         );
     }
 }
+
+#[test]
+fn ai_models_tasks_tab_hides_unused_embeddings_picker_and_disclaimer() {
+    let mut state = demo();
+    state.open_settings(SettingsTab::AiModels);
+    state.set_ai_section(crate::ai_settings::AiSection::Tasks);
+    let mut rt = Runtime::new(state, crate::view, (1440.0, 1400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    assert!(live(&rt, "set-ai-task-chat"), "Chat task slot is shown");
+    assert!(live(&rt, "set-ai-task-vision"), "Vision task slot is shown");
+    assert!(
+        !live(&rt, "set-ai-task-embed"),
+        "unused Embeddings task picker must not render"
+    );
+    assert!(
+        !shows_text(&rt, "Embeddings"),
+        "Embeddings heading/note must not appear in Task models"
+    );
+    assert!(
+        !shows_text(&rt, "nothing in Suzaku uses embeddings"),
+        "unused embeddings disclaimer must be removed"
+    );
+}
+
+#[test]
+fn ai_models_inline_delete_confirmations_require_two_clicks_and_clear_on_subtab_switch() {
+    use crate::ai_keys::{KeyStore, MemoryKeyStore, key_account};
+    use crate::ai_settings::{AiSection, AiTask, ServerPhase};
+    use crate::prefs_ext::{AiProvider, CustomLocalModel};
+
+    let store = std::sync::Arc::new(MemoryKeyStore::default());
+    let mut state = demo();
+    state.ai_ui.key_store = store.clone();
+    state.prefs.ai_models.providers.push(AiProvider {
+        id: "openai".into(),
+        name: "OpenAI".into(),
+        base_url: "https://api.openai.com/v1".into(),
+        api_key_env: String::new(),
+        models: vec!["gpt-4o".into()],
+        kind: "openai".into(),
+        key_hint: String::new(),
+    });
+    state.save_ai_key("openai", "sk-test-NOT-A-REAL-KEY-1234".into());
+    state.set_ai_task_model(AiTask::Chat, "openai", "gpt-4o");
+    let account = key_account("openai", "https://api.openai.com/v1");
+    state.open_settings(SettingsTab::AiModels);
+    state.set_ai_section(AiSection::Providers);
+
+    let mut rt = Runtime::new(state, crate::view, (1440.0, 1600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    // Provider remove: first click opens inline bar; Keep leaves provider & keychain intact.
+    click(&mut rt, "set-ai-remove-openai");
+    assert!(
+        rt.state.ai_provider("openai").is_some(),
+        "single click must not remove provider"
+    );
+    assert!(live(&rt, "set-ai-remove-confirm-bar-openai"));
+    assert!(shows_text(&rt, "Remove OpenAI?"));
+    click(&mut rt, "set-ai-remove-cancel-openai");
+    assert!(!live(&rt, "set-ai-remove-confirm-bar-openai"));
+    assert!(rt.state.ai_provider("openai").is_some());
+    assert!(store.get(&account).unwrap().is_some());
+
+    // Saved key remove: first click opens inline bar; switching sub-tabs clears confirmation.
+    click(&mut rt, "set-ai-delkey-openai");
+    assert!(live(&rt, "set-ai-delkey-confirm-bar-openai"));
+    assert!(
+        store.get(&account).unwrap().is_some(),
+        "single click must not delete keychain key"
+    );
+    click(&mut rt, "set-ai-section-Task models");
+    assert!(rt.state.ai_ui.pending_delete.is_none());
+
+    // Back to Providers: confirmation stays cleared, then confirm saved key deletion.
+    click(&mut rt, "set-ai-section-Providers");
+    assert!(!live(&rt, "set-ai-delkey-confirm-bar-openai"));
+    click(&mut rt, "set-ai-delkey-openai");
+    assert!(live(&rt, "set-ai-delkey-confirm-bar-openai"));
+    click(&mut rt, "set-ai-delkey-confirm-openai");
+    assert!(!live(&rt, "set-ai-delkey-confirm-bar-openai"));
+    assert_eq!(rt.state.ai_provider("openai").unwrap().key_hint, "");
+    assert!(store.get(&account).unwrap().is_none());
+
+    // Confirm provider removal.
+    click(&mut rt, "set-ai-remove-openai");
+    assert!(live(&rt, "set-ai-remove-confirm-bar-openai"));
+    click(&mut rt, "set-ai-remove-confirm-openai");
+    assert!(rt.state.ai_provider("openai").is_none());
+
+    // Custom local model removal while server is running: first click shows warning without
+    // stopping server; Keep leaves both intact; Confirm stops server and removes model.
+    rt.state
+        .prefs
+        .ai_models
+        .local
+        .custom
+        .push(CustomLocalModel {
+            name: "Gemma Local".into(),
+            model_path: "/tmp/gemma.gguf".into(),
+            mmproj_path: String::new(),
+        });
+    rt.state.ai_rt.lock().server_phase = ServerPhase::Running {
+        label: "Gemma Local".into(),
+        url: "http://127.0.0.1:40213/v1".into(),
+    };
+    click(&mut rt, "set-ai-section-Files & servers");
+
+    click(&mut rt, "set-ai-custom-remove-0");
+    assert_eq!(rt.state.prefs.ai_models.local.custom.len(), 1);
+    assert!(matches!(
+        rt.state.ai_rt.lock().server_phase,
+        ServerPhase::Running { .. }
+    ));
+    assert!(live(&rt, "set-ai-custom-remove-confirm-bar-0"));
+    assert!(shows_text(&rt, "stop its running local server"));
+    click(&mut rt, "set-ai-custom-remove-cancel-0");
+    assert!(!live(&rt, "set-ai-custom-remove-confirm-bar-0"));
+    assert_eq!(rt.state.prefs.ai_models.local.custom.len(), 1);
+
+    click(&mut rt, "set-ai-custom-remove-0");
+    click(&mut rt, "set-ai-custom-remove-confirm-0");
+    assert!(rt.state.prefs.ai_models.local.custom.is_empty());
+    assert_eq!(rt.state.ai_rt.lock().server_phase, ServerPhase::Idle);
+}
+
+#[test]
+fn ai_settings_ocr_card_shows_progress_failures_up_to_date_and_reindex_confirm() {
+    let mut state = demo();
+    state.open_settings(SettingsTab::AiModels);
+    state.set_ai_section(crate::ai_settings::AiSection::Local);
+
+    // Active run with failures: progress bar, Pause button, failure count, Retry failed, Re-index.
+    state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
+        enabled: true,
+        paused: false,
+        running: true,
+        available: true,
+        engine_label: "Test OCR".to_string(),
+        setup_hint: None,
+        languages: None,
+        total_eligible: 10,
+        indexed: 6,
+        with_text: 4,
+        pending: 3,
+        in_flight: 1,
+        completed: 6,
+        failed: 2,
+    });
+    let mut rt = runtime(state);
+
+    assert!(live(&rt, "set-ai-ocr-progress"), "progress bar renders");
+    assert!(live(&rt, "set-ai-ocr-failed"), "failure count renders");
+    assert!(
+        live(&rt, "set-ai-ocr-pause-resume"),
+        "Pause button renders while running/incomplete"
+    );
+    assert!(
+        !live(&rt, "set-ai-ocr-up-to-date"),
+        "Up to date badge hidden while incomplete"
+    );
+    assert!(
+        live(&rt, "set-ai-ocr-retry-failed"),
+        "Retry failed button renders when failed > 0"
+    );
+    assert!(
+        live(&rt, "set-ai-ocr-reindex"),
+        "Re-index library button renders"
+    );
+
+    // Inline confirmation for Re-index library.
+    click(&mut rt, "set-ai-ocr-reindex");
+    assert!(rt.state.ai_ui.ocr_reindex_confirm);
+    assert!(live(&rt, "set-ai-ocr-reindex-confirm"));
+    assert!(live(&rt, "set-ai-ocr-reindex-cancel"));
+    click(&mut rt, "set-ai-ocr-reindex-cancel");
+    assert!(!rt.state.ai_ui.ocr_reindex_confirm);
+    assert!(live(&rt, "set-ai-ocr-reindex"));
+
+    // Complete & idle with zero failures: Pause hidden, Up to date badge shown, Retry failed hidden.
+    rt.state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
+        enabled: true,
+        paused: false,
+        running: false,
+        available: true,
+        engine_label: "Test OCR".to_string(),
+        setup_hint: None,
+        languages: None,
+        total_eligible: 10,
+        indexed: 10,
+        with_text: 7,
+        pending: 0,
+        in_flight: 0,
+        completed: 10,
+        failed: 0,
+    });
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(
+        live(&rt, "set-ai-ocr-up-to-date"),
+        "Up to date badge renders when complete and idle"
+    );
+    assert!(
+        !live(&rt, "set-ai-ocr-pause-resume"),
+        "stale Pause button must be hidden when Up to date"
+    );
+    assert!(!live(&rt, "set-ai-ocr-failed"));
+    assert!(!live(&rt, "set-ai-ocr-retry-failed"));
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+#[test]
+fn ai_settings_ocr_card_linux_language_picker_toggles_and_warns_missing() {
+    let mut state = demo();
+    state.open_settings(SettingsTab::AiModels);
+    state.set_ai_section(crate::ai_settings::AiSection::Local);
+    state.prefs.ai_models.ocr.languages = vec!["eng".into(), "deu".into()];
+    state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
+        enabled: true,
+        available: true,
+        engine_label: "Tesseract OCR (eng)".to_string(),
+        languages: Some(phoenix_ai::ocr::OcrLanguageInfo {
+            installed: vec!["eng".into(), "jpn".into()],
+            active: vec!["eng".into()],
+            missing: vec!["deu".into()],
+            auto_mode: false,
+        }),
+        ..Default::default()
+    });
+    let mut rt = runtime(state);
+
+    assert!(live(&rt, "set-ai-ocr-languages"));
+    assert!(live(&rt, "set-ai-ocr-lang-auto"));
+    assert!(live(&rt, "set-ai-ocr-lang-eng"));
+    assert!(live(&rt, "set-ai-ocr-lang-jpn"));
+    assert!(
+        live(&rt, "set-ai-ocr-lang-missing"),
+        "missing selected language pack must render caution notice"
+    );
+
+    click(&mut rt, "set-ai-ocr-lang-jpn");
+    assert!(
+        rt.state
+            .prefs
+            .ai_models
+            .ocr
+            .languages
+            .contains(&"jpn".to_string())
+    );
+
+    click(&mut rt, "set-ai-ocr-lang-auto");
+    assert!(rt.state.prefs.ai_models.ocr.languages.is_empty());
+}

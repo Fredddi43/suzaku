@@ -8,18 +8,43 @@
 //! - **Linux / other Unix**: optional local `tesseract` CLI adapter; degrades cleanly when
 //!   `tesseract` is not installed.
 
+#[cfg(any(windows, test))]
+use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use phoenix_core::ItemId;
+use phoenix_core::{ItemId, Locale};
 use serde::{Deserialize, Serialize};
 
 use crate::scheduler::{BackfillJob, BackfillPriority, BackfillQueue};
 
 /// Canonical model identifier used for OCR jobs in [`BackfillQueue`].
 pub const OCR_MODEL_ID: &str = "native-ocr";
+
+/// Maximum number of Tesseract language packs combined in automatic mode so systems with
+/// `tesseract-ocr-all` stay fast and within memory limits.
+pub const MAX_AUTO_TESSERACT_LANGS: usize = 4;
+
+const TESSERACT_LIST_LANGS_TIMEOUT: Duration = Duration::from_secs(5);
+const TESSERACT_LIST_LANGS_OUTPUT_LIMIT: u64 = 256 * 1024;
+const TESSERACT_OCR_OUTPUT_LIMIT: u64 = 1024 * 1024;
+
+/// Language pack detection and selection snapshot for configurable CLI OCR engines (Linux Tesseract).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrLanguageInfo {
+    /// Usable traineddata packs detected on the host (`osd`, `equ`, `snum` excluded).
+    pub installed: Vec<String>,
+    /// Packs actively passed to Tesseract via `-l` (joined with `+`).
+    pub active: Vec<String>,
+    /// User-configured packs that are not currently installed on the host.
+    pub missing: Vec<String>,
+    /// `true` when automatic selection is active (either no user selection was configured, or
+    /// every selected pack was uninstalled and we fell back to automatic detection).
+    pub auto_mode: bool,
+}
 
 /// Availability of the host platform's local OCR engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +115,15 @@ pub trait OcrEngine: Send + Sync {
 
     /// Extracts visible text from `image_path` on disk. Returns empty string when no text is found.
     fn extract_text(&self, image_path: &Path) -> std::result::Result<String, OcrError>;
+
+    /// Returns detected and active language pack info when the engine supports configurable packs
+    /// (Linux Tesseract). Returns `None` for OS-managed engines (macOS Apple Vision, Windows OCR).
+    fn language_info(&self) -> Option<OcrLanguageInfo> {
+        None
+    }
+
+    /// Updates user-configured language pack codes (empty = automatic mode) and active UI locale.
+    fn set_language_preferences(&self, _preferred: &[String], _ui_locale: Locale) {}
 }
 
 /// Enqueues an OCR extraction job for `item_id` into `queue` with the given [`BackfillPriority`].
@@ -180,26 +214,184 @@ impl OcrEngine for NativeOcrEngine {
             self.tesseract.extract_text(image_path)
         }
     }
+
+    fn language_info(&self) -> Option<OcrLanguageInfo> {
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            self.tesseract.language_info()
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            None
+        }
+    }
+
+    fn set_language_preferences(&self, preferred: &[String], ui_locale: Locale) {
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            self.tesseract
+                .set_language_preferences(preferred, ui_locale);
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let _ = (preferred, ui_locale);
+        }
+    }
 }
+
+#[derive(Clone)]
+enum BinarySource {
+    /// Auto-detects `tesseract` on `PATH` using a positive-only process cache.
+    Auto,
+    /// Uses an explicit path (or `None` to force unavailable), isolated from global cache.
+    Fixed(Option<PathBuf>),
+    /// Test-only positive-only probe with isolated cache.
+    #[cfg(all(test, unix))]
+    Probe {
+        cache: Arc<Mutex<Option<PathBuf>>>,
+        probe: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    },
+}
+
+impl std::fmt::Debug for BinarySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("Auto"),
+            Self::Fixed(p) => f.debug_tuple("Fixed").field(p).finish(),
+            #[cfg(all(test, unix))]
+            Self::Probe { .. } => f.write_str("Probe"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TesseractConfig {
+    preferred_languages: Vec<String>,
+    ui_locale: Locale,
+}
+
+impl Default for TesseractConfig {
+    fn default() -> Self {
+        Self {
+            preferred_languages: Vec::new(),
+            ui_locale: Locale::System,
+        }
+    }
+}
+
+type InstalledLangsCache = Arc<RwLock<Option<(PathBuf, Vec<String>)>>>;
 
 /// Optional local `tesseract` CLI adapter (used on Linux and also testable on any Unix host).
 #[derive(Debug, Clone)]
 pub struct TesseractCliEngine {
-    binary: Option<PathBuf>,
+    source: BinarySource,
+    config: Arc<RwLock<TesseractConfig>>,
+    cached_installed: InstalledLangsCache,
 }
 
 impl Default for TesseractCliEngine {
     fn default() -> Self {
-        static DETECTED: OnceLock<Option<PathBuf>> = OnceLock::new();
-        let binary = DETECTED.get_or_init(detect_tesseract_binary).clone();
-        Self { binary }
+        Self {
+            source: BinarySource::Auto,
+            config: Arc::new(RwLock::new(TesseractConfig::default())),
+            cached_installed: Arc::new(RwLock::new(None)),
+        }
     }
 }
 
 impl TesseractCliEngine {
     /// Creates an adapter targeting a specific executable path (useful for tests or custom installs).
     pub fn with_binary(path: Option<PathBuf>) -> Self {
-        Self { binary: path }
+        Self {
+            source: BinarySource::Fixed(path),
+            config: Arc::new(RwLock::new(TesseractConfig::default())),
+            cached_installed: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn with_probe(probe: impl Fn() -> Option<PathBuf> + Send + Sync + 'static) -> Self {
+        Self {
+            source: BinarySource::Probe {
+                cache: Arc::new(Mutex::new(None)),
+                probe: Arc::new(probe),
+            },
+            config: Arc::new(RwLock::new(TesseractConfig::default())),
+            cached_installed: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    fn resolve_binary(&self) -> Option<PathBuf> {
+        match &self.source {
+            BinarySource::Auto => {
+                static DETECTED: Mutex<Option<PathBuf>> = Mutex::new(None);
+                cached_tesseract_binary_with(&DETECTED, detect_tesseract_binary)
+            }
+            BinarySource::Fixed(path) => path.as_ref().filter(|p| is_executable_file(p)).cloned(),
+            #[cfg(all(test, unix))]
+            BinarySource::Probe { cache, probe } => cached_tesseract_binary_with(cache, || probe()),
+        }
+    }
+
+    fn clear_binary_cache(&self) {
+        #[cfg(all(test, unix))]
+        if let BinarySource::Probe { cache, .. } = &self.source {
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        *self
+            .cached_installed
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn refresh_installed_langs(&self, binary: &Path) -> Result<Vec<String>, OcrError> {
+        let installed = probe_tesseract_languages(binary, TESSERACT_LIST_LANGS_TIMEOUT)?;
+        *self
+            .cached_installed
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some((binary.to_path_buf(), installed.clone()));
+        Ok(installed)
+    }
+
+    fn installed_langs_cached_or_probe(&self, binary: &Path) -> Result<Vec<String>, OcrError> {
+        if let Some((cached_bin, langs)) = self
+            .cached_installed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && cached_bin == binary
+        {
+            return Ok(langs.clone());
+        }
+        self.refresh_installed_langs(binary)
+    }
+
+    fn compute_language_info(&self, installed: &[String]) -> OcrLanguageInfo {
+        let cfg = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        select_tesseract_languages(
+            installed,
+            &cfg.preferred_languages,
+            cfg.ui_locale,
+            MAX_AUTO_TESSERACT_LANGS,
+        )
+    }
+
+    fn missing_binary_availability() -> OcrAvailability {
+        OcrAvailability::Unavailable {
+            reason: "No local OCR engine detected".to_string(),
+            setup_hint: "Install Tesseract OCR and language packs (for example: sudo apt install tesseract-ocr tesseract-ocr-eng, plus packs like tesseract-ocr-jpn for other languages). Suzaku detects Tesseract automatically without a restart.".to_string(),
+        }
+    }
+
+    fn missing_langs_availability() -> OcrAvailability {
+        OcrAvailability::Unavailable {
+            reason: "Tesseract OCR has no usable language packs installed".to_string(),
+            setup_hint: "Install at least one Tesseract language pack (for example: sudo apt install tesseract-ocr-eng or tesseract-ocr-jpn). Suzaku detects newly installed packs automatically.".to_string(),
+        }
     }
 }
 
@@ -209,21 +401,41 @@ impl OcrEngine for TesseractCliEngine {
     }
 
     fn availability(&self) -> OcrAvailability {
-        if self.binary.is_some() {
-            OcrAvailability::Available {
-                engine_id: "tesseract".to_string(),
-                label: "Tesseract OCR (local CLI)".to_string(),
+        let Some(binary) = self.resolve_binary() else {
+            self.clear_binary_cache();
+            return Self::missing_binary_availability();
+        };
+        let installed = match self.refresh_installed_langs(&binary) {
+            Ok(langs) => langs,
+            Err(OcrError::Unavailable(_)) => {
+                self.clear_binary_cache();
+                return Self::missing_binary_availability();
             }
+            Err(OcrError::Transient(msg)) => {
+                return OcrAvailability::Unavailable {
+                    reason: format!("Tesseract language check failed: {msg}"),
+                    setup_hint: "Tesseract did not respond while listing language packs. Try again or verify your local tesseract installation.".to_string(),
+                };
+            }
+            Err(_) => Vec::new(),
+        };
+        if installed.is_empty() {
+            return Self::missing_langs_availability();
+        }
+        let info = self.compute_language_info(&installed);
+        let label = if info.active.is_empty() {
+            "Tesseract OCR (local CLI)".to_string()
         } else {
-            OcrAvailability::Unavailable {
-                reason: "No local OCR engine detected".to_string(),
-                setup_hint: "Install Tesseract OCR (for example: sudo apt install tesseract-ocr) and restart Suzaku to enable automatic local image text search on Linux.".to_string(),
-            }
+            format!("Tesseract OCR ({})", info.active.join("+"))
+        };
+        OcrAvailability::Available {
+            engine_id: "tesseract".to_string(),
+            label,
         }
     }
 
     fn extract_text(&self, image_path: &Path) -> std::result::Result<String, OcrError> {
-        let Some(binary) = &self.binary else {
+        let Some(binary) = self.resolve_binary() else {
             return Err(OcrError::Unavailable(
                 "tesseract binary is not installed".to_string(),
             ));
@@ -234,10 +446,45 @@ impl OcrEngine for TesseractCliEngine {
                 image_path.display()
             )));
         }
-        let output = run_tesseract(binary, image_path, Duration::from_secs(60))?;
+        let installed = match self.installed_langs_cached_or_probe(&binary) {
+            Ok(langs) => langs,
+            Err(OcrError::Unavailable(msg)) => {
+                self.clear_binary_cache();
+                return Err(OcrError::Unavailable(msg));
+            }
+            Err(err) => return Err(err),
+        };
+        if installed.is_empty() {
+            return Err(OcrError::Unavailable(
+                "tesseract has no usable language packs installed".to_string(),
+            ));
+        }
+        let info = self.compute_language_info(&installed);
+        let langs_arg = info.active.join("+");
+        let output = match run_tesseract(
+            &binary,
+            image_path,
+            Some(&langs_arg),
+            Duration::from_secs(60),
+        ) {
+            Ok(out) => out,
+            Err(OcrError::Unavailable(msg)) => {
+                self.clear_binary_cache();
+                return Err(OcrError::Unavailable(msg));
+            }
+            Err(err) => return Err(err),
+        };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let lower = stderr.to_ascii_lowercase();
+            if lower.contains("error opening data file")
+                || lower.contains("failed loading language")
+            {
+                *self
+                    .cached_installed
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
             if lower.contains("unsupported")
                 || lower.contains("cannot read")
                 || lower.contains("pix")
@@ -254,18 +501,37 @@ impl OcrEngine for TesseractCliEngine {
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(normalize_ocr_text(&stdout))
     }
+
+    fn language_info(&self) -> Option<OcrLanguageInfo> {
+        let binary = self.resolve_binary()?;
+        let installed = self.installed_langs_cached_or_probe(&binary).ok()?;
+        Some(self.compute_language_info(&installed))
+    }
+
+    fn set_language_preferences(&self, preferred: &[String], ui_locale: Locale) {
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        cfg.preferred_languages = preferred
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        cfg.ui_locale = ui_locale;
+    }
 }
 
-// A corrupt image must not stall the library's only recognition worker or
-// exhaust its memory. Drain both pipes concurrently and reap the child on error.
-fn run_tesseract(binary: &Path, path: &Path, timeout: Duration) -> Result<Output, OcrError> {
+fn run_bounded_command(
+    binary: &Path,
+    args: &[&OsStr],
+    timeout: Duration,
+    output_limit: u64,
+    timeout_msg: &str,
+) -> Result<Output, OcrError> {
     use tokio::io::{AsyncRead, AsyncReadExt};
-    async fn read_output(pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
-        const LIMIT: u64 = 1024 * 1024;
+    async fn read_output(pipe: impl AsyncRead + Unpin, limit: u64) -> std::io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        pipe.take(LIMIT + 1).read_to_end(&mut bytes).await?;
-        if bytes.len() as u64 > LIMIT {
-            return Err(std::io::Error::other("OCR output exceeded 1 MiB"));
+        pipe.take(limit + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > limit {
+            return Err(std::io::Error::other("OCR output exceeded limit"));
         }
         Ok(bytes)
     }
@@ -276,8 +542,7 @@ fn run_tesseract(binary: &Path, path: &Path, timeout: Duration) -> Result<Output
         .map_err(|e| OcrError::Transient(e.to_string()))?;
     runtime.block_on(async {
         let mut child = tokio::process::Command::new(binary)
-            .arg(path)
-            .args(["stdout", "--psm", "3"])
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -293,7 +558,11 @@ fn run_tesseract(binary: &Path, path: &Path, timeout: Duration) -> Result<Output
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let result = tokio::time::timeout(timeout, async {
-            tokio::try_join!(child.wait(), read_output(stdout), read_output(stderr))
+            tokio::try_join!(
+                child.wait(),
+                read_output(stdout, output_limit),
+                read_output(stderr, output_limit),
+            )
         })
         .await;
         match result {
@@ -307,22 +576,253 @@ fn run_tesseract(binary: &Path, path: &Path, timeout: Duration) -> Result<Output
                 let _ = child.wait().await;
                 match failure {
                     Ok(Err(e)) => Err(OcrError::Transient(e.to_string())),
-                    _ => Err(OcrError::Transient("Tesseract timed out".into())),
+                    _ => Err(OcrError::Transient(timeout_msg.into())),
                 }
             }
         }
     })
 }
 
-fn detect_tesseract_binary() -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join("tesseract");
-        if candidate.is_file() {
+// A corrupt image must not stall the library's only recognition worker or
+// exhaust its memory. Drain both pipes concurrently and reap the child on error.
+fn run_tesseract(
+    binary: &Path,
+    path: &Path,
+    langs: Option<&str>,
+    timeout: Duration,
+) -> Result<Output, OcrError> {
+    let mut args: Vec<&OsStr> = Vec::with_capacity(6);
+    args.push(path.as_os_str());
+    args.push(OsStr::new("stdout"));
+    if let Some(langs) = langs.filter(|l| !l.is_empty()) {
+        args.push(OsStr::new("-l"));
+        args.push(OsStr::new(langs));
+    }
+    args.push(OsStr::new("--psm"));
+    args.push(OsStr::new("3"));
+    run_bounded_command(
+        binary,
+        &args,
+        timeout,
+        TESSERACT_OCR_OUTPUT_LIMIT,
+        "Tesseract timed out",
+    )
+}
+
+fn probe_tesseract_languages(binary: &Path, timeout: Duration) -> Result<Vec<String>, OcrError> {
+    let args = [OsStr::new("--list-langs")];
+    let output = run_bounded_command(
+        binary,
+        &args,
+        timeout,
+        TESSERACT_LIST_LANGS_OUTPUT_LIMIT,
+        "Tesseract --list-langs timed out",
+    )?;
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut combined = String::with_capacity(stdout.len() + stderr.len() + 1);
+    combined.push_str(&stdout);
+    combined.push('\n');
+    combined.push_str(&stderr);
+    Ok(parse_tesseract_list_langs(&combined))
+}
+
+fn is_valid_tesseract_lang_code(token: &str) -> bool {
+    !token.is_empty()
+        && !token.starts_with('-')
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/'))
+}
+
+fn is_utility_tesseract_pack(code: &str) -> bool {
+    matches!(code.to_ascii_lowercase().as_str(), "osd" | "equ" | "snum")
+}
+
+/// Parses `tesseract --list-langs` output, stripping header lines and utility packs (`osd`, `equ`, `snum`).
+pub fn parse_tesseract_list_langs(raw: &str) -> Vec<String> {
+    let mut langs = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("list of available languages")
+            || trimmed.contains(':')
+            || trimmed.chars().any(char::is_whitespace)
+        {
+            continue;
+        }
+        if !is_valid_tesseract_lang_code(trimmed) || is_utility_tesseract_pack(trimmed) {
+            continue;
+        }
+        langs.push(trimmed.to_string());
+    }
+    langs.sort();
+    langs.dedup();
+    langs
+}
+
+/// Maps a Suzaku UI [`Locale`] to its corresponding Tesseract traineddata code.
+pub fn locale_to_tesseract_lang(locale: Locale) -> &'static str {
+    match locale.resolve() {
+        Locale::En | Locale::System => "eng",
+        Locale::ZhHans => "chi_sim",
+        Locale::ZhHant => "chi_tra",
+        Locale::Ja => "jpn",
+        Locale::Ko => "kor",
+        Locale::Es => "spa",
+        Locale::De => "deu",
+        Locale::Fr => "fra",
+        Locale::PtBr => "por",
+        Locale::Ru => "rus",
+        Locale::It => "ita",
+    }
+}
+
+/// Builds a deterministic active Tesseract language selection from installed packs, optional user
+/// preferences, and the active UI/system locale, capping automatic mode at `max_auto` packs.
+pub fn select_tesseract_languages(
+    installed: &[String],
+    preferred: &[String],
+    ui_locale: Locale,
+    max_auto: usize,
+) -> OcrLanguageInfo {
+    let mut normalized_installed = installed.to_vec();
+    normalized_installed.sort();
+    normalized_installed.dedup();
+
+    let mut clean_preferred: Vec<String> = Vec::new();
+    for raw in preferred {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_utility_tesseract_pack(trimmed) {
+            continue;
+        }
+        if !clean_preferred.iter().any(|p| p == trimmed) {
+            clean_preferred.push(trimmed.to_string());
+        }
+    }
+
+    let mut missing = Vec::new();
+    if !clean_preferred.is_empty() {
+        let mut active = Vec::new();
+        for code in clean_preferred {
+            if normalized_installed.iter().any(|inst| inst == &code) {
+                active.push(code);
+            } else {
+                missing.push(code);
+            }
+        }
+        if !active.is_empty() {
+            return OcrLanguageInfo {
+                installed: normalized_installed,
+                active,
+                missing,
+                auto_mode: false,
+            };
+        }
+    }
+
+    let cap = max_auto.max(1);
+    let mut active = Vec::new();
+    let push_if_installed = |code: &str, out: &mut Vec<String>| {
+        if out.len() < cap
+            && normalized_installed.iter().any(|inst| inst == code)
+            && !out.iter().any(|existing| existing == code)
+        {
+            out.push(code.to_string());
+        }
+    };
+
+    let locale_lang = locale_to_tesseract_lang(ui_locale);
+    push_if_installed(locale_lang, &mut active);
+    push_if_installed("eng", &mut active);
+
+    // Prefer standard horizontal packs before vertical/script packs when filling remaining slots.
+    for code in &normalized_installed {
+        if active.len() >= cap {
+            break;
+        }
+        if !code.ends_with("_vert")
+            && !code.starts_with("script/")
+            && !active.iter().any(|existing| existing == code)
+        {
+            active.push(code.clone());
+        }
+    }
+    for code in &normalized_installed {
+        if active.len() >= cap {
+            break;
+        }
+        if !active.iter().any(|existing| existing == code) {
+            active.push(code.clone());
+        }
+    }
+
+    OcrLanguageInfo {
+        installed: normalized_installed,
+        active,
+        missing,
+        auto_mode: true,
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn cached_tesseract_binary_with(
+    cache: &Mutex<Option<PathBuf>>,
+    probe: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            if is_executable_file(cached) {
+                return Some(cached.clone());
+            }
+            *guard = None;
+        }
+    }
+    let found = probe().filter(|p| is_executable_file(p));
+    if let Some(ref path) = found {
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+    }
+    found
+}
+
+fn detect_tesseract_binary_in_paths(path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    let bin_name = format!("tesseract{}", std::env::consts::EXE_SUFFIX);
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(&bin_name);
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+fn detect_tesseract_binary() -> Option<PathBuf> {
+    detect_tesseract_binary_in_paths(std::env::var_os("PATH").as_deref())
 }
 
 // ── macOS: Apple Vision (`VNRecognizeTextRequest`) ──────────────────────────────────────────
@@ -603,6 +1103,24 @@ mod apple_vision {
 
 // ── Windows: `Windows.Media.Ocr` ────────────────────────────────────────────────────────────
 
+/// Normalizes a canonicalized Windows path for `StorageFile::GetFileFromPathAsync`, which
+/// rejects extended-length `\\?\` prefixes. Converts verbatim UNC prefixes (`\\?\UNC\server\share`)
+/// case-insensitively to standard UNC paths (`\\server\share`) before stripping `\\?\`, preserving
+/// exact case and Unicode characters in server, share, and file segments.
+#[cfg(any(windows, test))]
+fn normalize_windows_ocr_path(raw: &str) -> Cow<'_, str> {
+    if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        return Cow::Owned(format!(r"\\{}", &raw[8..]));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return Cow::Borrowed(rest);
+    }
+    Cow::Borrowed(raw)
+}
+
 #[cfg(windows)]
 mod windows_ocr {
     use std::path::Path;
@@ -653,9 +1171,10 @@ mod windows_ocr {
 
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let raw_path = abs.to_string_lossy();
-        // StorageFile::GetFileFromPathAsync rejects extended-length `\\?\` prefixes.
-        let win_path = raw_path.strip_prefix(r"\\?\").unwrap_or(&raw_path);
-        let hpath = HSTRING::from(win_path);
+        // StorageFile::GetFileFromPathAsync rejects extended-length `\\?\` prefixes and needs
+        // verbatim UNC prefixes (`\\?\UNC\server\share`) normalized back to `\\server\share`.
+        let win_path = super::normalize_windows_ocr_path(&raw_path);
+        let hpath = HSTRING::from(win_path.as_ref());
 
         let file = StorageFile::GetFileFromPathAsync(&hpath)
             .and_then(|op| op.join())
@@ -750,40 +1269,275 @@ mod tests {
     fn tesseract_has_time_and_output_limits() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("ocr");
-        for (script, timeout, message) in [
+        for (idx, (script, timeout, message)) in [
             ("exec sleep 30", Duration::from_millis(100), "timed out"),
             ("exec yes", Duration::from_secs(5), "exceeded"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let exe = dir.path().join(format!("ocr-{idx}"));
             std::fs::write(&exe, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let error = run_tesseract(&exe, &exe, timeout).unwrap_err();
+            let error = run_tesseract(&exe, &exe, Some("eng"), timeout).unwrap_err();
             assert!(error.to_string().contains(message), "{error}");
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn tesseract_cli_adapter_extracts_stdout_and_maps_errors() {
+    fn tesseract_cli_adapter_extracts_stdout_passes_langs_and_maps_errors() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let fake_img = dir.path().join("shot.png");
         std::fs::write(&fake_img, b"fake png bytes").expect("write img");
 
+        let args_log = dir.path().join("args.txt");
         let script = dir.path().join("fake-tesseract");
         std::fs::write(
             &script,
-            "#!/bin/sh\necho '  Error: ECONNREFUSED  '\necho ''\necho '  Retry now  '\n",
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--list-langs\" ]; then\n\
+                   echo 'List of available languages in \"/usr/share/tessdata/\" (4):'\n\
+                   echo 'eng'\n\
+                   echo 'jpn'\n\
+                   echo 'osd'\n\
+                   echo 'equ'\n\
+                   exit 0\n\
+                 fi\n\
+                 printf '%s\\n' \"$@\" > '{}'\n\
+                 echo '  Error: ECONNREFUSED  '\n\
+                 echo ''\n\
+                 echo '  Retry now  '\n",
+                args_log.display()
+            ),
         )
         .expect("write script");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("chmod +x");
 
         let engine = TesseractCliEngine::with_binary(Some(script));
-        assert!(engine.availability().is_available());
+        engine.set_language_preferences(&[], Locale::Ja);
+        let avail = engine.availability();
+        assert!(avail.is_available());
+        assert!(avail.label().contains("jpn+eng"), "got {}", avail.label());
+
         let extracted = engine.extract_text(&fake_img).expect("extract");
         assert_eq!(extracted, "Error: ECONNREFUSED\nRetry now");
+
+        let logged = std::fs::read_to_string(&args_log).expect("read args");
+        let args: Vec<&str> = logged.lines().collect();
+        let l_idx = args.iter().position(|a| *a == "-l").expect("-l flag");
+        assert_eq!(args.get(l_idx + 1).copied(), Some("jpn+eng"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tesseract_non_english_only_and_zero_usable_packs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_img = dir.path().join("shot.png");
+        std::fs::write(&fake_img, b"fake png bytes").expect("write img");
+
+        // Only `jpn` installed (no `eng`).
+        let jpn_only = dir.path().join("tesseract-jpn");
+        std::fs::write(
+            &jpn_only,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--list-langs\" ]; then\n\
+               echo 'List of available languages (2):'\n\
+               echo 'jpn'\n\
+               echo 'osd'\n\
+               exit 0\n\
+             fi\n\
+             echo \"LANGS:$4\"\n",
+        )
+        .expect("write jpn script");
+        std::fs::set_permissions(&jpn_only, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let engine = TesseractCliEngine::with_binary(Some(jpn_only));
+        assert!(engine.availability().is_available());
+        let extracted = engine.extract_text(&fake_img).expect("extract jpn");
+        assert_eq!(extracted, "LANGS:jpn");
+
+        // Only utility packs (`osd`, `snum`, `equ`) installed -> Unavailable with setup hint.
+        let empty_packs = dir.path().join("tesseract-empty");
+        std::fs::write(
+            &empty_packs,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--list-langs\" ]; then\n\
+               echo 'List of available languages (3):'\n\
+               echo 'osd'\n\
+               echo 'equ'\n\
+               echo 'snum'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        )
+        .expect("write empty script");
+        std::fs::set_permissions(&empty_packs, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let engine = TesseractCliEngine::with_binary(Some(empty_packs));
+        let avail = engine.availability();
+        assert!(!avail.is_available());
+        assert!(
+            avail
+                .setup_hint()
+                .is_some_and(|h| h.contains("tesseract-ocr-eng")),
+            "expected language-pack hint, got {avail:?}"
+        );
+        assert!(matches!(
+            engine.extract_text(&fake_img),
+            Err(OcrError::Unavailable(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_tesseract_ignores_non_executable_and_reprobes_until_found() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir1 = tempfile::tempdir().expect("dir1");
+        let dir2 = tempfile::tempdir().expect("dir2");
+
+        // Non-executable file named `tesseract` in dir1 must be ignored.
+        let non_exec = dir1.path().join("tesseract");
+        std::fs::write(&non_exec, "#!/bin/sh\necho nope\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path_only_non_exec = std::env::join_paths([dir1.path()]).unwrap();
+        assert_eq!(
+            detect_tesseract_binary_in_paths(Some(&path_only_non_exec)),
+            None
+        );
+
+        // Executable file in dir2 is found after skipping non-executable in dir1.
+        let exec = dir2.path().join("tesseract");
+        std::fs::write(
+            &exec,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--list-langs\" ]; then\n\
+               echo 'List of available languages (1):'\n\
+               echo 'eng'\n\
+               exit 0\n\
+             fi\n\
+             echo ok\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let joined = std::env::join_paths([dir1.path(), dir2.path()]).unwrap();
+        assert_eq!(
+            detect_tesseract_binary_in_paths(Some(&joined)),
+            Some(exec.clone())
+        );
+
+        // Positive-only caching: misses re-probe, positive result is cached.
+        let installed = Arc::new(AtomicBool::new(false));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let installed_c = Arc::clone(&installed);
+        let probes_c = Arc::clone(&probes);
+        let exec_c = exec.clone();
+        let engine = TesseractCliEngine::with_probe(move || {
+            probes_c.fetch_add(1, Ordering::SeqCst);
+            installed_c.load(Ordering::SeqCst).then(|| exec_c.clone())
+        });
+
+        assert!(!engine.availability().is_available());
+        assert!(!engine.availability().is_available());
+        assert_eq!(probes.load(Ordering::SeqCst), 2, "must re-probe after miss");
+
+        // Now user installs tesseract without restarting Suzaku.
+        installed.store(true, Ordering::SeqCst);
+        assert!(engine.availability().is_available());
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+
+        // Subsequent availability check reuses cached binary without re-probing PATH.
+        assert!(engine.availability().is_available());
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn parse_and_select_tesseract_languages_filters_caps_and_falls_back() {
+        let raw = "\
+List of available languages in \"/usr/share/tesseract-ocr/5/tessdata/\" (9):
+chi_sim
+deu
+eng
+equ
+fra
+jpn
+jpn_vert
+kor
+osd
+rus
+snum
+";
+        let installed = parse_tesseract_list_langs(raw);
+        assert_eq!(
+            installed,
+            vec![
+                "chi_sim", "deu", "eng", "fra", "jpn", "jpn_vert", "kor", "rus"
+            ]
+        );
+
+        // Auto mode prioritizes UI locale + eng, excludes _vert until horizontal slots are filled,
+        // and caps at MAX_AUTO_TESSERACT_LANGS (4).
+        let auto_ja = select_tesseract_languages(&installed, &[], Locale::Ja, 4);
+        assert!(auto_ja.auto_mode);
+        assert!(auto_ja.missing.is_empty());
+        assert_eq!(auto_ja.active, vec!["jpn", "eng", "chi_sim", "deu"]);
+
+        // Custom mode uses user selection and reports uninstalled packs.
+        let custom = select_tesseract_languages(
+            &installed,
+            &["eng".into(), "spa".into(), "kor".into()],
+            Locale::En,
+            4,
+        );
+        assert!(!custom.auto_mode);
+        assert_eq!(custom.active, vec!["eng", "kor"]);
+        assert_eq!(custom.missing, vec!["spa"]);
+
+        // If every selected pack was uninstalled, fall back safely to auto mode while reporting missing.
+        let fallback =
+            select_tesseract_languages(&installed, &["spa".into(), "ita".into()], Locale::Ru, 4);
+        assert!(fallback.auto_mode);
+        assert_eq!(fallback.missing, vec!["spa", "ita"]);
+        assert_eq!(fallback.active, vec!["rus", "eng", "chi_sim", "deu"]);
+    }
+
+    #[test]
+    fn normalize_windows_ocr_path_handles_unc_verbatim_local_and_unicode() {
+        assert_eq!(
+            normalize_windows_ocr_path(r"\\?\UNC\server\share\img.png"),
+            r"\\server\share\img.png"
+        );
+        assert_eq!(
+            normalize_windows_ocr_path(r"\\?\unc\NAS01\PhotoShare\Sub\IMG_001.PNG"),
+            r"\\NAS01\PhotoShare\Sub\IMG_001.PNG"
+        );
+        assert_eq!(
+            normalize_windows_ocr_path(r"\\?\Unc\nas\share\東京\写真.png"),
+            r"\\nas\share\東京\写真.png"
+        );
+        assert_eq!(
+            normalize_windows_ocr_path(r"\\?\C:\dir\img.png"),
+            r"C:\dir\img.png"
+        );
+        assert_eq!(
+            normalize_windows_ocr_path(r"\\server\share\img.png"),
+            r"\\server\share\img.png"
+        );
+        assert_eq!(
+            normalize_windows_ocr_path(r"C:\dir\img.png"),
+            r"C:\dir\img.png"
+        );
+        assert_eq!(normalize_windows_ocr_path("日本語.png"), "日本語.png");
     }
 
     #[test]

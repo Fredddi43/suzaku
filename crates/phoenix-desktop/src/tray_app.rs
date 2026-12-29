@@ -178,9 +178,12 @@ fn dispatch(handle: &AppHandle<DesktopState>, command: TrayCommand) {
             });
         }
         TrayCommand::Quit => {
-            phoenix_ai::llama_runtime::kill_all_servers();
-            crate::plugin_jobs::global().shutdown();
-            handle.quit()
+            handle.update(|s, tx| {
+                s.flush_dirty_boards_save();
+                phoenix_ai::llama_runtime::kill_all_servers();
+                crate::plugin_jobs::global().shutdown();
+                tx.quit();
+            });
         }
     }
 }
@@ -436,6 +439,7 @@ fn close_response(state: &mut DesktopState, tray_live: bool) -> CloseAction {
 
 /// `App::on_close`: the same decision for every close path (its `Tx::quit` always quits).
 pub fn on_close(state: &mut DesktopState, tx: &mut Tx) {
+    state.flush_dirty_boards_save();
     handle_close(state, || {
         phoenix_ai::llama_runtime::kill_all_servers();
         tx.quit()

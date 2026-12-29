@@ -272,6 +272,7 @@ impl DesktopState {
     fn engage_lock(&mut self) {
         crate::grid::cancel_copy_image(self);
         self.cancel_active_board_drag();
+        self.clear_ai_confirmations();
         self.board.clear_selection();
         self.board.arrange_menu_open = false;
         self.lock.locked = true;

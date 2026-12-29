@@ -7,8 +7,8 @@ use phoenix_ai::providers::{ProviderGroup, REGISTRY, Verification};
 use rune::{Tx, col, el, icon, row, text, text_input};
 
 use crate::ai_settings::{
-    AiTask, DlPhase, LocalSelection, ServerPhase, catalog_summary, human_bytes, provider_host,
-    provider_is_remote,
+    AiPendingDelete, AiTask, DlPhase, LocalSelection, ServerPhase, catalog_summary, human_bytes,
+    provider_host, provider_is_remote,
 };
 use crate::assets;
 use crate::prefs_ext::AiProvider;
@@ -51,6 +51,49 @@ fn note(label: impl Into<String>, color: rune::Color) -> rune::El {
         .color(color)
         .w_full()
         .wrap()
+}
+
+fn delete_confirm_bar(
+    bar_key: String,
+    message: String,
+    confirm_key: String,
+    confirm_label: &'static str,
+    cancel_key: String,
+    on_confirm: impl Fn(&mut DesktopState) + 'static,
+    theme: &PhoenixTheme,
+) -> rune::El {
+    col()
+        .key(bar_key)
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .radius(7.0)
+        .fill(rgba(239, 68, 68, 0.10))
+        .border(1.0, rgba(239, 68, 68, 0.35))
+        .child(
+            text(message)
+                .font(TYPE_META)
+                .color(theme.text_primary)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(ui::GAP_INLINE)
+                .child(
+                    small_button(confirm_key, confirm_label, &assets::TRASH, theme)
+                        .on_press(on_confirm),
+                )
+                .child(
+                    small_button(cancel_key, "Keep", &assets::X_MARK, theme)
+                        .on_press(|s: &mut DesktopState| s.cancel_pending_ai_delete()),
+                ),
+        )
 }
 
 fn badge(label: impl Into<String>, theme: &PhoenixTheme) -> rune::El {
@@ -263,9 +306,42 @@ pub fn providers_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                     &assets::LOCK_OPEN,
                     theme,
                 )
-                .on_press(move |s: &mut DesktopState| s.delete_ai_key(&id4)),
+                .on_press(move |s: &mut DesktopState| s.request_delete_ai_key(&id4)),
             );
         }
+        let confirm_bar = match state.ai_ui.pending_delete.as_ref() {
+            Some(AiPendingDelete::Provider(pid)) if pid == &p.id => {
+                let confirm_id = p.id.clone();
+                Some(delete_confirm_bar(
+                    format!("set-ai-remove-confirm-bar-{}", p.id),
+                    format!(
+                        "Remove {}? Its saved key and any task assignments using it will be cleared.",
+                        p.name
+                    ),
+                    format!("set-ai-remove-confirm-{}", p.id),
+                    "Confirm remove",
+                    format!("set-ai-remove-cancel-{}", p.id),
+                    move |s: &mut DesktopState| s.confirm_remove_ai_provider(&confirm_id),
+                    theme,
+                ))
+            }
+            Some(AiPendingDelete::ProviderKey(pid)) if pid == &p.id && !p.key_hint.is_empty() => {
+                let confirm_id = p.id.clone();
+                Some(delete_confirm_bar(
+                    format!("set-ai-delkey-confirm-bar-{}", p.id),
+                    format!(
+                        "Remove the saved keychain key ({}) for {}?",
+                        p.key_hint, p.name
+                    ),
+                    format!("set-ai-delkey-confirm-{}", p.id),
+                    "Confirm remove key",
+                    format!("set-ai-delkey-cancel-{}", p.id),
+                    move |s: &mut DesktopState| s.confirm_delete_ai_key(&confirm_id),
+                    theme,
+                ))
+            }
+            _ => None,
+        };
         card_el = card_el.child(
             col()
                 .key(format!("set-ai-provider-{}", p.id))
@@ -296,7 +372,9 @@ pub fn providers_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                                 .label(format!("Remove provider {}", p.name))
                                 .focusable(true)
                                 .hover_fill(theme.hover)
-                                .on_press(move |s: &mut DesktopState| s.remove_ai_provider(&id5))
+                                .on_press(move |s: &mut DesktopState| {
+                                    s.request_remove_ai_provider(&id5)
+                                })
                                 .child(icon(&assets::X_MARK, 12.0).color(theme.text_secondary)),
                         ),
                 )
@@ -308,7 +386,8 @@ pub fn providers_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                         .wrap(),
                 )
                 .children(status)
-                .child(actions),
+                .child(actions)
+                .children(confirm_bar),
         );
     }
     card_el
@@ -684,10 +763,10 @@ pub fn tasks_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
         .key("settings-ai-defaults")
         .child(card_title("Models for Each Task", theme))
         .child(note(
-            "Chat answers in the sidebar assistant (with none picked it stays on this computer). Vision writes image descriptions from the inspector. Embeddings is recorded only: nothing in Suzaku uses embeddings yet. Local stays the default: library images go only to the account chosen for vision, after you confirm when it is not this computer.",
+            "Chat answers in the sidebar assistant (with none picked it stays on this computer). Vision writes image descriptions from the inspector. Local stays the default: library images go only to the account chosen for vision, after you confirm when it is not this computer.",
             theme.text_tertiary,
         ));
-    for (i, task) in AiTask::ALL.into_iter().enumerate() {
+    for (i, task) in AiTask::ACTIVE.into_iter().enumerate() {
         if i > 0 {
             card_el = card_el.child(divider(theme));
         }
@@ -1237,9 +1316,21 @@ pub fn local_models_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El
     card_el
 }
 
-/// On-device native OS OCR indexing controls, progress indicator, and Linux setup hint.
+/// On-device native OS OCR indexing controls, progress indicator, recovery actions,
+/// Linux Tesseract language selector, and setup hint.
 pub fn ocr_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
     let status = state.ocr_backfill_status();
+    let up_to_date = status.indexed >= status.total_eligible
+        && status.pending == 0
+        && status.in_flight == 0
+        && !status.paused
+        && !status.running;
+    let needs_pause_control = status.paused
+        || status.running
+        || status.pending > 0
+        || status.in_flight > 0
+        || status.indexed < status.total_eligible;
+
     let progress_text = if !status.available {
         format!("Engine: {}", status.engine_label)
     } else if status.total_eligible == 0 {
@@ -1251,7 +1342,7 @@ pub fn ocr_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
             "Paused"
         } else if status.running {
             "Indexing…"
-        } else if status.indexed >= status.total_eligible {
+        } else if up_to_date {
             "Up to date"
         } else {
             "Idle"
@@ -1264,6 +1355,24 @@ pub fn ocr_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
             status.with_text,
             state_word
         )
+    };
+
+    let progress_control = if state.is_read_only() {
+        badge("Read-only", theme)
+    } else if !status.available {
+        badge("Unavailable", theme)
+    } else if !status.enabled {
+        badge("Off", theme)
+    } else if needs_pause_control {
+        let (label, glyph) = if status.paused {
+            ("Resume", &assets::PLAY_FILLED)
+        } else {
+            ("Pause", &assets::PAUSE_FILLED)
+        };
+        small_button("set-ai-ocr-pause-resume", label, glyph, theme)
+            .on_press(|s: &mut DesktopState| s.toggle_ocr_paused())
+    } else {
+        badge("Up to date", theme).key("set-ai-ocr-up-to-date")
     };
 
     let mut card_el = card(theme)
@@ -1292,28 +1401,201 @@ pub fn ocr_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
         .child(setting_row(
             "Backfill progress",
             &progress_text,
-            if status.enabled && status.available && !state.is_read_only() {
-                let (label, glyph) = if status.paused {
-                    ("Resume", &assets::PLAY_FILLED)
-                } else {
-                    ("Pause", &assets::PAUSE_FILLED)
-                };
-                small_button("set-ai-ocr-pause-resume", label, glyph, theme)
-                    .on_press(|s: &mut DesktopState| s.toggle_ocr_paused())
-            } else {
-                badge(
-                    if state.is_read_only() {
-                        "Read-only"
-                    } else if !status.available {
-                        "Unavailable"
-                    } else {
-                        "Off"
-                    },
-                    theme,
-                )
-            },
+            progress_control,
             theme,
         ));
+
+    if status.available && status.total_eligible > 0 {
+        let fraction =
+            (status.indexed.min(status.total_eligible) as f32) / (status.total_eligible as f32);
+        card_el = card_el.child(progress_bar(fraction, theme).key("set-ai-ocr-progress"));
+    }
+
+    if status.failed > 0 {
+        card_el = card_el.child(
+            note(
+                format!(
+                    "{} {} failed OCR indexing and will not retry automatically.",
+                    status.failed,
+                    if status.failed == 1 {
+                        "image"
+                    } else {
+                        "images"
+                    }
+                ),
+                caution(theme),
+            )
+            .key("set-ai-ocr-failed"),
+        );
+    }
+
+    if status.available && !state.is_read_only() && !state.is_locked() {
+        let mut actions = row()
+            .key("set-ai-ocr-actions")
+            .w_full()
+            .flex_wrap()
+            .gap(ui::GAP_INLINE);
+
+        if status.failed > 0 {
+            actions = actions.child(
+                small_button(
+                    "set-ai-ocr-retry-failed",
+                    format!("Retry failed ({})", status.failed),
+                    &assets::REFRESH,
+                    theme,
+                )
+                .on_press(|s: &mut DesktopState| s.retry_failed_ocr()),
+            );
+        }
+
+        if state.ai_ui.ocr_reindex_confirm {
+            actions = actions
+                .child(
+                    small_button(
+                        "set-ai-ocr-reindex-confirm",
+                        "Confirm re-index",
+                        &assets::REFRESH,
+                        theme,
+                    )
+                    .on_press(|s: &mut DesktopState| s.confirm_reindex_ocr()),
+                )
+                .child(
+                    small_button(
+                        "set-ai-ocr-reindex-cancel",
+                        "Cancel",
+                        &assets::X_MARK,
+                        theme,
+                    )
+                    .on_press(|s: &mut DesktopState| s.cancel_reindex_ocr()),
+                );
+            card_el = card_el
+                .child(
+                    note(
+                        "Clear cached OCR text for all images in this library and start a fresh background scan?",
+                        caution(theme),
+                    )
+                    .key("set-ai-ocr-reindex-warning"),
+                )
+                .child(actions);
+        } else {
+            actions = actions.child(
+                small_button(
+                    "set-ai-ocr-reindex",
+                    "Re-index library…",
+                    &assets::REFRESH,
+                    theme,
+                )
+                .on_press(|s: &mut DesktopState| s.request_reindex_ocr()),
+            );
+            card_el = card_el.child(actions);
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    if let Some(ref lang_info) = status.languages
+        && (!lang_info.installed.is_empty() || !lang_info.missing.is_empty())
+    {
+        let active_summary = if lang_info.active.is_empty() {
+            "None".to_string()
+        } else if lang_info.auto_mode {
+            format!("Auto ({})", lang_info.active.join("+"))
+        } else {
+            format!("Custom ({})", lang_info.active.join("+"))
+        };
+        let is_auto_pref = state.prefs.ai_models.ocr.languages.is_empty();
+        let mut lang_chips = row()
+            .key("set-ai-ocr-languages")
+            .w_full()
+            .flex_wrap()
+            .gap(ui::GAP_INLINE)
+            .child(
+                chip(
+                    "set-ai-ocr-lang-auto".to_string(),
+                    "Auto".to_string(),
+                    is_auto_pref,
+                    theme,
+                )
+                .on_press(|s: &mut DesktopState| s.set_ocr_languages(Vec::new())),
+            );
+        for code in &lang_info.installed {
+            let selected = state
+                .prefs
+                .ai_models
+                .ocr
+                .languages
+                .iter()
+                .any(|c| c == code);
+            let code_owned = code.clone();
+            lang_chips = lang_chips.child(
+                chip(
+                    format!("set-ai-ocr-lang-{code}"),
+                    code.clone(),
+                    selected,
+                    theme,
+                )
+                .on_press(move |s: &mut DesktopState| s.toggle_ocr_language(&code_owned)),
+            );
+        }
+        for code in &lang_info.missing {
+            let code_owned = code.clone();
+            lang_chips = lang_chips.child(
+                chip(
+                    format!("set-ai-ocr-lang-missing-{code}"),
+                    format!("{code} (missing)"),
+                    true,
+                    theme,
+                )
+                .on_press(move |s: &mut DesktopState| s.toggle_ocr_language(&code_owned)),
+            );
+        }
+
+        card_el = card_el
+            .child(divider(theme))
+            .child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(ui::GAP_INLINE)
+                            .child(
+                                text("OCR languages (Tesseract)")
+                                    .font(TYPE_BODY_MEDIUM)
+                                    .color(theme.text_primary),
+                            )
+                            .child(el().grow(1.0))
+                            .child(
+                                badge(active_summary, theme).key("set-ai-ocr-lang-active"),
+                            ),
+                    )
+                    .child(note(
+                        "Auto detects installed Tesseract packs for your locale and English (up to 4 packs). Select specific packs to narrow recognition, then use Re-index library to rescan existing images.",
+                        theme.text_tertiary,
+                    ))
+                    .child(lang_chips),
+            );
+
+        if !lang_info.missing.is_empty() {
+            let fallback_note = if lang_info.auto_mode {
+                "Falling back to automatic detection."
+            } else {
+                "Using remaining installed packs."
+            };
+            card_el = card_el.child(
+                note(
+                    format!(
+                        "Selected Tesseract language pack(s) not installed: {}. {}",
+                        lang_info.missing.join(", "),
+                        fallback_note
+                    ),
+                    caution(theme),
+                )
+                .key("set-ai-ocr-lang-missing"),
+            );
+        }
+    }
 
     if let Some(hint) = status.setup_hint {
         card_el = card_el
@@ -1392,7 +1674,10 @@ fn custom_model_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
     }
     for (index, c) in state.prefs.ai_models.local.custom.iter().enumerate() {
         let running = matches!(&state.ai_rt.lock().server_phase, ServerPhase::Running { label, .. } if label == &c.name);
+        let stopping_server = state.ai_running_selection() == Some(LocalSelection::Custom(index));
         let vision = !c.mmproj_path.is_empty();
+        let confirming_remove =
+            state.ai_ui.pending_delete == Some(AiPendingDelete::CustomModel(index));
         card_el = card_el.child(divider(theme)).child(
             row()
                 .key(format!("set-ai-custom-{index}"))
@@ -1449,10 +1734,34 @@ fn custom_model_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                         .label(format!("Remove {}", c.name))
                         .focusable(true)
                         .hover_fill(theme.hover)
-                        .on_press(move |s: &mut DesktopState| s.remove_custom_ai_model(index))
+                        .on_press(move |s: &mut DesktopState| {
+                            s.request_remove_custom_ai_model(index)
+                        })
                         .child(icon(&assets::X_MARK, 12.0).color(theme.text_secondary)),
                 ),
         );
+        if confirming_remove {
+            let message = if stopping_server {
+                format!(
+                    "Remove {}? Confirming will stop its running local server before removing the entry. The file on disk is not deleted.",
+                    c.name
+                )
+            } else {
+                format!(
+                    "Remove {} from this list? The file on disk is not deleted.",
+                    c.name
+                )
+            };
+            card_el = card_el.child(delete_confirm_bar(
+                format!("set-ai-custom-remove-confirm-bar-{index}"),
+                message,
+                format!("set-ai-custom-remove-confirm-{index}"),
+                "Confirm remove",
+                format!("set-ai-custom-remove-cancel-{index}"),
+                move |s: &mut DesktopState| s.confirm_remove_custom_ai_model(index),
+                theme,
+            ));
+        }
     }
     card_el
 }

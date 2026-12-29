@@ -213,6 +213,48 @@ pub enum TagMark {
     Exclude,
 }
 
+/// Cache key for [`FilterUi::tag_index`].
+#[derive(Clone)]
+struct TagIndexKey {
+    catalog_len: usize,
+    tags_rev: u64,
+    usage: std::sync::Arc<std::collections::HashMap<TagId, u32>>,
+    usage_len: usize,
+}
+
+impl PartialEq for TagIndexKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.catalog_len == other.catalog_len
+            && self.tags_rev == other.tags_rev
+            && self.usage_len == other.usage_len
+            && std::sync::Arc::ptr_eq(&self.usage, &other.usage)
+    }
+}
+
+impl Eq for TagIndexKey {}
+
+/// One pre-folded, usage-annotated tag entry kept sorted by usage count descending then original
+/// name ascending so per-keystroke ranking never re-folds or sorts.
+#[derive(Debug, Clone)]
+struct IndexedTag {
+    id: TagId,
+    name: String,
+    lower: String,
+    group: String,
+    count: u32,
+}
+
+impl IndexedTag {
+    fn to_row(&self) -> TagRow {
+        TagRow {
+            id: self.id,
+            name: self.name.clone(),
+            group: self.group.clone(),
+            count: self.count,
+        }
+    }
+}
+
 /// Everything the filter popovers keep between frames.
 #[derive(Clone, Default)]
 pub struct FilterUi {
@@ -259,6 +301,8 @@ pub struct FilterUi {
     pub tag_usage: std::sync::Arc<std::collections::HashMap<TagId, u32>>,
     /// The off-thread count that will replace `tag_usage`.
     pub tag_usage_job: Option<crate::state::JobSlot<std::collections::HashMap<TagId, u32>>>,
+    /// Pre-folded, usage-sorted tag catalog cached across keystrokes in the tag picker.
+    tag_index: Option<(TagIndexKey, std::sync::Arc<Vec<IndexedTag>>)>,
 }
 
 impl FilterUi {
@@ -645,65 +689,106 @@ impl DesktopState {
         true
     }
 
+    fn tag_index_key(&self) -> TagIndexKey {
+        TagIndexKey {
+            catalog_len: self.tag_catalog.len(),
+            tags_rev: self.tags_browser_rev,
+            usage: std::sync::Arc::clone(&self.filter_ui.tag_usage),
+            usage_len: self.filter_ui.tag_usage.len(),
+        }
+    }
+
+    fn ensure_tag_index(&mut self) -> std::sync::Arc<Vec<IndexedTag>> {
+        let key = self.tag_index_key();
+        if let Some((cached_key, index)) = &self.filter_ui.tag_index
+            && *cached_key == key
+        {
+            return std::sync::Arc::clone(index);
+        }
+        let usage = &self.filter_ui.tag_usage;
+        let mut indexed: Vec<IndexedTag> = self
+            .tag_catalog
+            .iter()
+            .map(|(&id, info)| IndexedTag {
+                id,
+                name: info.name.clone(),
+                lower: info.name.to_lowercase(),
+                group: info.group.clone(),
+                count: usage.get(&id).copied().unwrap_or(0),
+            })
+            .collect();
+        indexed.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
+        let index = std::sync::Arc::new(indexed);
+        self.filter_ui.tag_index = Some((key, std::sync::Arc::clone(&index)));
+        index
+    }
+
     /// Ranks the tag picker: matching names (exact, prefix, word start, substring), or the most
     /// used tags while the search box is empty. At most [`PICKER_ROWS`] rows. The counts are the
-    /// ones cached when the picker opened ([`Self::load_tag_usage`]): typing never recounts.
+    /// ones cached when the picker opened ([`Self::load_tag_usage`]): typing never recounts, and
+    /// the pre-folded, usage-sorted catalog is cached across keystrokes so typing does a single
+    /// linear 4-tier bucketed pass with no sorting or lowercase allocations.
     pub fn refresh_filter_tag_rows(&mut self) {
+        let index = self.ensure_tag_index();
         let needle = self.filter_ui.tag_edit.text.trim().to_lowercase();
-        let usage = std::sync::Arc::clone(&self.filter_ui.tag_usage);
-        let mut scored: Vec<(i64, TagId)> = Vec::new();
-        for (id, info) in &self.tag_catalog {
-            let count = i64::from(usage.get(id).copied().unwrap_or(0));
-            if needle.is_empty() {
-                scored.push((count, *id));
+        if needle.is_empty() {
+            self.filter_ui.tag_rows = index
+                .iter()
+                .take(PICKER_ROWS)
+                .map(IndexedTag::to_row)
+                .collect();
+            return;
+        }
+        // 0 = Exact, 1 = Prefix, 2 = WordStart, 3 = Substring.
+        // `index` is pre-sorted by usage count desc then original name asc, so the first
+        // `PICKER_ROWS` matches in each tier are already its best.
+        let mut buckets: [Vec<&IndexedTag>; 4] = Default::default();
+        for tag in index.iter() {
+            if buckets[0].len() + buckets[1].len() >= PICKER_ROWS {
+                // Only an exact match can still enter the top `PICKER_ROWS`.
+                if tag.lower == needle {
+                    buckets[0].push(tag);
+                    if buckets[0].len() == PICKER_ROWS {
+                        break;
+                    }
+                }
                 continue;
             }
-            let lower = info.name.to_lowercase();
-            let Some(pos) = lower.find(&needle) else {
+            let Some(pos) = tag.lower.find(&needle) else {
                 continue;
             };
-            let base: i64 = if lower == needle {
-                1_000_000
+            let tier = if tag.lower == needle {
+                0
             } else if pos == 0 {
-                700_000
-            } else if lower
+                1
+            } else if tag
+                .lower
                 .as_bytes()
                 .get(pos.saturating_sub(1))
                 .is_some_and(|b| matches!(b, b' ' | b'_' | b'-' | b':'))
             {
-                450_000
+                2
             } else {
-                200_000
+                3
             };
-            scored.push((base + count.min(99_999), *id));
+            let bucket = &mut buckets[tier];
+            if bucket.len() < PICKER_ROWS {
+                bucket.push(tag);
+                if tier == 0 && bucket.len() == PICKER_ROWS {
+                    break;
+                }
+            }
         }
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0).then_with(|| {
-                let an = self
-                    .tag_catalog
-                    .get(&a.1)
-                    .map(|t| t.name.as_str())
-                    .unwrap_or("");
-                let bn = self
-                    .tag_catalog
-                    .get(&b.1)
-                    .map(|t| t.name.as_str())
-                    .unwrap_or("");
-                an.cmp(bn)
-            })
-        });
-        scored.truncate(PICKER_ROWS);
-        self.filter_ui.tag_rows = scored
+        self.filter_ui.tag_rows = buckets
             .into_iter()
-            .filter_map(|(_, id)| {
-                let info = self.tag_catalog.get(&id)?;
-                Some(TagRow {
-                    id,
-                    name: info.name.clone(),
-                    group: info.group.clone(),
-                    count: usage.get(&id).copied().unwrap_or(0),
-                })
-            })
+            .flatten()
+            .take(PICKER_ROWS)
+            .map(IndexedTag::to_row)
             .collect();
     }
 
@@ -3624,16 +3709,16 @@ mod tests {
             );
         }
         s.filter_ui.tag_edit = TextEdit::new("tag");
-        // Ranking 12k tags must stay one linear pass plus a sort, never anything per-pair. The
-        // guard is calibrated against the plain pass it has to do anyway (lowercase, find and
-        // sort the names), timed beside it, so a loaded machine slows both and only a real
-        // blow-up (a quadratic rank, a lookup per row) trips it: that is hundreds of times the
-        // reference, against a handful when healthy.
+        // Warm the cached pre-folded tag index once, then guard warm keystrokes against a full
+        // lowercase-and-sort pass over 12k tags: if per-keystroke sorting or re-folding ever
+        // returns, the warm call approaches or exceeds the reference time instead of staying well
+        // below it.
+        s.refresh_filter_tag_rows();
         let names: Vec<String> = s.tag_catalog.values().map(|t| t.name.clone()).collect();
-        crate::perf_guard::assert_fast(
-            "12k tags rank quickly",
-            std::time::Duration::from_millis(500),
-            60.0,
+        let sample = crate::perf_guard::assert_fast(
+            "12k tags rank quickly on warm keystrokes",
+            std::time::Duration::ZERO,
+            0.5,
             5,
             || {
                 let mut hits: Vec<String> = names
@@ -3647,9 +3732,176 @@ mod tests {
             || s.refresh_filter_tag_rows(),
         );
         assert!(s.filter_ui.tag_rows.len() <= PICKER_ROWS);
+        // Record warm median latencies for 12k tags (non-empty and empty queries).
+        let measure_median = |state: &mut DesktopState, query: &str| {
+            state.filter_ui.tag_edit = TextEdit::new(query);
+            state.refresh_filter_tag_rows(); // warm
+            let mut times = Vec::with_capacity(11);
+            for _ in 0..11 {
+                let start = std::time::Instant::now();
+                state.refresh_filter_tag_rows();
+                times.push(start.elapsed());
+            }
+            times.sort();
+            times[times.len() / 2]
+        };
+        let non_empty_med = measure_median(&mut s, "tag");
+        let empty_med = measure_median(&mut s, "");
+        eprintln!(
+            "[tag-picker-12k] warm non-empty median={:?}, empty median={:?} (guard op={:?} vs ref={:?}, ratio={:.3}x)",
+            non_empty_med,
+            empty_med,
+            sample.op,
+            sample.reference,
+            sample.ratio()
+        );
         s.filter_ui.tag_edit = TextEdit::default();
         s.refresh_filter_tag_rows();
         assert_eq!(s.filter_ui.tag_rows.len(), PICKER_ROWS);
+    }
+
+    #[test]
+    fn the_tag_picker_four_tier_ranking_word_separators_and_tie_breaking() {
+        let mut s = DesktopState::default();
+        let entries: &[(u32, &str, &str, u32)] = &[
+            // Exact (same lower, original-case tie-break: "Cat" < "cat")
+            (1, "cat", "Animals", 5),
+            (2, "Cat", "Animals", 5),
+            // Prefix (higher usage count beats lower even when name sorts later)
+            (3, "category", "Meta", 2),
+            (4, "caterpillar", "Animals", 200_000),
+            // WordStart with all four separators: ' ', '_', '-', ':'
+            (5, "black cat", "Animals", 10),
+            (6, "big_cat", "Animals", 10),
+            (7, "wild-cat", "Animals", 10),
+            (8, "animal:cat", "Animals", 10),
+            // Substring (non-word-start) with huge usage count must never outrank higher tiers
+            (9, "education", "Study", 500_000),
+            (10, "scattered", "Misc", 1),
+            // Non-match
+            (11, "dog", "Animals", 999_999),
+        ];
+        let mut usage = std::collections::HashMap::new();
+        for &(id, name, group, count) in entries {
+            s.tag_catalog.insert(
+                TagId(id),
+                TagDisplayInfo {
+                    name: name.into(),
+                    group: group.into(),
+                },
+            );
+            usage.insert(TagId(id), count);
+        }
+        s.filter_ui.tag_usage = std::sync::Arc::new(usage);
+
+        // Non-empty query (trimmed + case-folded).
+        s.filter_ui.tag_edit = TextEdit::new("  CAT  ");
+        s.refresh_filter_tag_rows();
+        let names: Vec<&str> = s
+            .filter_ui
+            .tag_rows
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                // Exact: equal count -> original case ASCII order ("Cat" < "cat")
+                "Cat",
+                "cat",
+                // Prefix: 200_000 > 2
+                "caterpillar",
+                "category",
+                // WordStart (':', '_', ' ', '-'): equal count 10 -> original name ascending
+                "animal:cat",
+                "big_cat",
+                "black cat",
+                "wild-cat",
+                // Substring: 500_000 > 1 (never crosses into WordStart or Exact!)
+                "education",
+                "scattered",
+            ]
+        );
+        assert_eq!(s.filter_ui.tag_rows[2].count, 200_000);
+        assert_eq!(s.filter_ui.tag_rows[8].group, "Study");
+
+        // Empty / whitespace query returns usage-descending then original-name-ascending.
+        s.filter_ui.tag_edit = TextEdit::new("   ");
+        s.refresh_filter_tag_rows();
+        let empty_names: Vec<&str> = s
+            .filter_ui
+            .tag_rows
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(
+            empty_names,
+            vec![
+                "dog",
+                "education",
+                "caterpillar",
+                "animal:cat",
+                "big_cat",
+                "black cat",
+                "wild-cat",
+                "Cat",
+                "cat",
+                "category",
+                "scattered",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tag_picker_index_cache_invalidates_on_catalog_revision_and_usage_changes() {
+        let mut s = tagged_state();
+        s.filter_ui.tag_edit = TextEdit::new("kyoto");
+        s.refresh_filter_tag_rows();
+        let ptr_initial =
+            std::sync::Arc::as_ptr(&s.filter_ui.tag_index.as_ref().expect("index built").1);
+
+        // Another keystroke reuses the exact same cached Arc without rebuilding.
+        s.filter_ui.tag_edit = TextEdit::new("kyo");
+        s.refresh_filter_tag_rows();
+        let ptr_warm =
+            std::sync::Arc::as_ptr(&s.filter_ui.tag_index.as_ref().expect("index cached").1);
+        assert_eq!(ptr_initial, ptr_warm, "warm keystrokes reuse cached index");
+
+        // 1. Adding a tag (catalog_len changes) invalidates the cache.
+        s.tag_catalog.insert(
+            TagId(99),
+            TagDisplayInfo {
+                name: "kyoto shrine".into(),
+                group: "Places".into(),
+            },
+        );
+        s.refresh_filter_tag_rows();
+        assert!(
+            s.filter_ui.tag_rows.iter().any(|r| r.id == TagId(99)),
+            "new tag appears after catalog length changes"
+        );
+
+        // 2. Renaming a tag in-place (same catalog_len) with tags_browser_rev bump invalidates.
+        s.tag_catalog.get_mut(&TagId(99)).unwrap().name = "kyoto temple".into();
+        s.tags_browser_rev += 1;
+        s.refresh_filter_tag_rows();
+        let renamed = s
+            .filter_ui
+            .tag_rows
+            .iter()
+            .find(|r| r.id == TagId(99))
+            .expect("renamed tag");
+        assert_eq!(renamed.name, "kyoto temple");
+
+        // 3. Replacing tag_usage (even with the same or different length) invalidates and re-ranks.
+        s.filter_ui.tag_usage = std::sync::Arc::new(std::collections::HashMap::from([
+            (TagId(99), 42),
+            (TagId(2), 1),
+        ]));
+        s.filter_ui.tag_edit = TextEdit::default();
+        s.refresh_filter_tag_rows();
+        assert_eq!(s.filter_ui.tag_rows[0].id, TagId(99));
+        assert_eq!(s.filter_ui.tag_rows[0].count, 42);
     }
 
     #[test]

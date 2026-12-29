@@ -521,6 +521,7 @@ impl DesktopState {
         else {
             return;
         };
+        self.cancel_pending_ai_delete();
         self.ai_form = AiModelForm {
             kind: if phoenix_ai::providers::find(&p.kind).is_some() {
                 p.kind.clone()
@@ -549,6 +550,14 @@ impl DesktopState {
     }
 
     pub fn remove_ai_provider(&mut self, id: &str) {
+        self.ai_ui.pending_delete.take_if(|p| {
+            matches!(
+                p,
+                crate::ai_settings::AiPendingDelete::Provider(pid)
+                    | crate::ai_settings::AiPendingDelete::ProviderKey(pid)
+                    if pid == id
+            )
+        });
         let key_account = self
             .prefs
             .ai_models

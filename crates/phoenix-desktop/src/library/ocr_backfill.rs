@@ -15,9 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use phoenix_ai::ocr::{NativeOcrEngine, OcrAvailability, OcrEngine, OcrError, enqueue_ocr_job};
+use phoenix_ai::ocr::{
+    NativeOcrEngine, OcrAvailability, OcrEngine, OcrError, OcrLanguageInfo, enqueue_ocr_job,
+};
 use phoenix_ai::scheduler::{BackfillJob, BackfillPriority, BackfillQueue, SchedulerConfig};
-use phoenix_core::{FolderId, ItemId, MediaKind, Result};
+use phoenix_core::{FolderId, ItemId, Locale, MediaKind, Result};
 use phoenix_db::ocr::{ItemOcrRow, OCR_CAPABLE_EXTS_SQL, OCR_STALE_SQL, OcrProgressCounts};
 use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
@@ -47,6 +49,7 @@ pub struct OcrBackfillStatus {
     pub available: bool,
     pub engine_label: String,
     pub setup_hint: Option<String>,
+    pub languages: Option<OcrLanguageInfo>,
     pub total_eligible: u64,
     pub indexed: u64,
     pub with_text: u64,
@@ -58,14 +61,14 @@ pub struct OcrBackfillStatus {
 
 impl Default for OcrBackfillStatus {
     fn default() -> Self {
-        let avail = NativeOcrEngine::new().availability();
         Self {
             enabled: true,
             paused: false,
             running: false,
-            available: avail.is_available(),
-            engine_label: avail.label().to_string(),
-            setup_hint: avail.setup_hint().map(ToString::to_string),
+            available: false,
+            engine_label: String::new(),
+            setup_hint: None,
+            languages: None,
             total_eligible: 0,
             indexed: 0,
             with_text: 0,
@@ -82,7 +85,10 @@ pub(crate) struct OcrBackfillState {
     pub(crate) queue: BackfillQueue,
     pub(crate) enabled: bool,
     pub(crate) engine: Arc<dyn OcrEngine>,
+    cached_availability: OcrAvailability,
+    cached_languages: Option<OcrLanguageInfo>,
     pub(crate) counts: OcrProgressCounts,
+    generation: u64,
     running: bool,
     scan_requested: bool,
     wake_requested: bool,
@@ -91,6 +97,9 @@ pub(crate) struct OcrBackfillState {
 
 impl Default for OcrBackfillState {
     fn default() -> Self {
+        let engine: Arc<dyn OcrEngine> = Arc::new(NativeOcrEngine::new());
+        let cached_availability = engine.availability();
+        let cached_languages = engine.language_info();
         Self {
             queue: BackfillQueue::new(SchedulerConfig {
                 max_concurrency: OCR_COMMIT_BATCH,
@@ -99,8 +108,11 @@ impl Default for OcrBackfillState {
                 paused: false,
             }),
             enabled: true,
-            engine: Arc::new(NativeOcrEngine::new()),
+            engine,
+            cached_availability,
+            cached_languages,
             counts: OcrProgressCounts::default(),
+            generation: 0,
             running: false,
             scan_requested: false,
             wake_requested: false,
@@ -152,17 +164,126 @@ impl LiveLibrary {
     /// Replaces the OCR engine (for deterministic unit/integration tests without OS OCR).
     #[cfg(test)]
     pub(crate) fn set_ocr_engine_for_test(&self, engine: Arc<dyn OcrEngine>) {
+        let avail = engine.availability();
+        let langs = engine.language_info();
         let mut state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
         state.engine = engine;
+        state.cached_availability = avail;
+        state.cached_languages = langs;
     }
 
-    /// Returns the host OCR engine's availability.
-    pub fn ocr_availability(&self) -> OcrAvailability {
+    /// Re-probes the host OCR engine availability and installed language packs off the UI lock
+    /// and updates the cached snapshot read by [`Self::ocr_status`].
+    /// Returns `(availability, became_available_and_should_wake)`.
+    pub fn refresh_ocr_environment_with_transition(&self) -> (OcrAvailability, bool) {
         let engine = {
             let state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(&state.engine)
         };
-        engine.availability()
+        let avail = engine.availability();
+        let langs = engine.language_info();
+        let mut state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_available = state.cached_availability.is_available();
+        state.cached_availability = avail.clone();
+        state.cached_languages = langs;
+        let became_available = !was_available && avail.is_available();
+        let should_wake = if became_available && state.enabled && !self.is_read_only() {
+            state.queue.resume();
+            state.scan_requested = true;
+            state.wake_requested = true;
+            true
+        } else {
+            false
+        };
+        (avail, should_wake)
+    }
+
+    /// Re-probes the host OCR engine availability and installed language packs off the UI lock
+    /// and updates the cached snapshot read by [`Self::ocr_status`].
+    pub fn refresh_ocr_environment(&self) -> OcrAvailability {
+        self.refresh_ocr_environment_with_transition().0
+    }
+
+    /// Returns the host OCR engine's availability (probing and refreshing the cached snapshot).
+    pub fn ocr_availability(&self) -> OcrAvailability {
+        self.refresh_ocr_environment()
+    }
+
+    /// Updates Linux Tesseract language preferences and active UI locale on the engine without
+    /// spawning subprocesses. Callers should trigger an off-thread `refresh_ocr_environment` (or
+    /// `set_ocr_languages` off the UI thread) to refresh cached language info.
+    pub fn set_ocr_language_prefs_only(&self, languages: &[String], ui_locale: Locale) {
+        let engine = {
+            let state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&state.engine)
+        };
+        engine.set_language_preferences(languages, ui_locale);
+    }
+
+    /// Updates Linux Tesseract language preferences and active UI locale on the engine, then
+    /// refreshes cached language info.
+    pub fn set_ocr_languages(&self, languages: &[String], ui_locale: Locale) {
+        self.set_ocr_language_prefs_only(languages, ui_locale);
+        let _ = self.refresh_ocr_environment();
+    }
+
+    /// Re-queues all dead-lettered OCR jobs with fresh retry budgets and resets the failed count.
+    /// Returns the number of jobs moved back to pending. No-op in Read-Only Mode or when the
+    /// local OCR engine is unavailable (reads cached availability so UI callers never block).
+    pub fn retry_failed_ocr(&self) -> usize {
+        if self.is_read_only() {
+            return 0;
+        }
+        let mut state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.cached_availability.is_available() {
+            return 0;
+        }
+        let retried = state.queue.retry_dead_letter();
+        if retried > 0 {
+            state.queue.resume();
+            state.wake_requested = true;
+        }
+        retried
+    }
+
+    /// Clears all persisted `item_ocr` rows, resets in-memory queue/counters, and prepares for a
+    /// fresh background scan. Blocked in Read-Only Mode or when the OCR engine is unavailable.
+    pub fn reindex_ocr(&self) -> Result<usize> {
+        if self.is_read_only() {
+            return Ok(0);
+        }
+        if !self.refresh_ocr_environment().is_available() {
+            return Ok(0);
+        }
+        let mut db = self.lock_writer_ready()?;
+        if self.is_read_only() {
+            return Ok(0);
+        }
+        let removed = Self::with_backfill_pragmas(&mut db, |db| {
+            let (removed, _) = self.run_bookkeeping_tx(db, |tx| {
+                let removed = phoenix_db::ocr::clear_all_item_ocr(tx)?;
+                Ok((removed > 0, removed))
+            })?;
+            Ok::<_, phoenix_core::PhoenixError>(removed)
+        })?;
+        // Bump generation and reset queue BEFORE releasing the SQLite writer lock so any
+        // in-flight OCR worker blocked on `lock_writer_ready` sees the new generation and drops
+        // its pre-reindex rows instead of writing stale results back into the cleared table.
+        {
+            let mut state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            state.queue.reset_for_reindex();
+            if state.enabled {
+                state.queue.resume();
+                state.scan_requested = true;
+                state.wake_requested = true;
+            }
+            state.counts.indexed = 0;
+            state.counts.with_text = 0;
+        }
+        drop(db);
+        let _ = self.refresh_ocr_counts();
+        Ok(removed)
     }
 
     /// Enables or disables automatic background OCR indexing.
@@ -189,10 +310,11 @@ impl LiveLibrary {
         }
     }
 
-    /// Current OCR backfill status and progress counts for Settings UI.
+    /// Current OCR backfill status and progress counts for Settings UI (reads cached availability
+    /// and counts so UI render frames never spawn subprocesses or run SQLite queries).
     pub fn ocr_status(&self) -> OcrBackfillStatus {
         let state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
-        let avail = state.engine.availability();
+        let avail = &state.cached_availability;
         let snap = state.queue.progress_snapshot();
         OcrBackfillStatus {
             enabled: state.enabled,
@@ -201,6 +323,7 @@ impl LiveLibrary {
             available: avail.is_available(),
             engine_label: avail.label().to_string(),
             setup_hint: avail.setup_hint().map(ToString::to_string),
+            languages: state.cached_languages.clone(),
             total_eligible: state.counts.total_eligible,
             indexed: state.counts.indexed,
             with_text: state.counts.with_text,
@@ -576,20 +699,20 @@ impl LiveLibrary {
         &self,
         prepared: &[PreparedOcrRow],
         force: bool,
+        expected_gen: Option<u64>,
     ) -> Result<Vec<OcrJobOutcome>> {
         if prepared.is_empty() {
             return Ok(Vec::new());
         }
         let mut db = self.lock_writer_ready()?;
-        if self.is_read_only()
-            || (!force
-                && !self
-                    .ocr_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .enabled)
         {
-            return Ok(vec![OcrJobOutcome::Skipped; prepared.len()]);
+            let state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_read_only()
+                || (!force && !state.enabled)
+                || expected_gen.is_some_and(|g| state.generation != g)
+            {
+                return Ok(vec![OcrJobOutcome::Skipped; prepared.len()]);
+            }
         }
 
         let mut outcomes: Vec<Option<OcrJobOutcome>> = vec![None; prepared.len()];
@@ -710,7 +833,7 @@ impl LiveLibrary {
         match self.extract_ocr_item_on(conn, item_id, engine, force, &locked_folders)? {
             ExtractOutcome::Done(outcome) => Ok(outcome),
             ExtractOutcome::Ready(prepared) => Ok(self
-                .commit_ocr_batch(&[prepared], force)?
+                .commit_ocr_batch(&[prepared], force, None)?
                 .into_iter()
                 .next()
                 .unwrap_or(OcrJobOutcome::Skipped)),
@@ -746,13 +869,29 @@ impl LiveLibrary {
             .name("suzaku-ocr-backfill".into())
             .spawn(move || {
                 while let Some(lib) = weak.upgrade() {
+                    let should_probe = {
+                        let mut state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !state.wake_requested
+                            || !state.enabled
+                            || state.queue.config().paused
+                            || lib.is_read_only()
+                        {
+                            state.running = false;
+                            break;
+                        }
+                        true
+                    };
+                    let _ = should_probe;
+                    // Probe outside `ocr_state` mutex so `ocr_status()` on the UI thread never
+                    // blocks behind a subprocess (`tesseract --list-langs`).
+                    let avail = lib.refresh_ocr_environment();
                     let scan = {
                         let mut state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
                         if !state.wake_requested
                             || !state.enabled
                             || state.queue.config().paused
                             || lib.is_read_only()
-                            || !state.engine.availability().is_available()
+                            || !avail.is_available()
                         {
                             state.running = false;
                             break;
@@ -778,6 +917,7 @@ impl LiveLibrary {
 
     fn flush_pending_ocr_batch(
         lib: &Self,
+        expected_gen: u64,
         pending: &mut Vec<(BackfillJob, PreparedOcrRow)>,
         pending_since: &mut Option<Instant>,
         on_update: &mut dyn FnMut(Option<(ItemId, String)>),
@@ -791,19 +931,51 @@ impl LiveLibrary {
         *pending_since = None;
         let batch = std::mem::take(pending);
         let (jobs, rows): (Vec<BackfillJob>, Vec<PreparedOcrRow>) = batch.into_iter().unzip();
-        let mut commit_res = lib.commit_ocr_batch(&rows, false);
+        if lib
+            .ocr_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+            != expected_gen
+        {
+            let mut state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+            for job in &jobs {
+                state.queue.discard_in_flight(job);
+            }
+            return false;
+        }
+        let mut commit_res = lib.commit_ocr_batch(&rows, false, Some(expected_gen));
         for attempt in 0..OCR_COMMIT_RETRIES {
             if commit_res.is_ok() {
                 break;
             }
+            if lib
+                .ocr_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation
+                != expected_gen
+            {
+                let mut state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+                for job in &jobs {
+                    state.queue.discard_in_flight(job);
+                }
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(50 * (attempt as u64 + 1)));
-            commit_res = lib.commit_ocr_batch(&rows, false);
+            commit_res = lib.commit_ocr_batch(&rows, false, Some(expected_gen));
         }
         match commit_res {
             Ok(outcomes) => {
                 let mut updates = Vec::new();
                 {
                     let mut state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.generation != expected_gen {
+                        for job in &jobs {
+                            state.queue.discard_in_flight(job);
+                        }
+                        return false;
+                    }
                     for (job, outcome) in jobs.into_iter().zip(outcomes) {
                         match outcome {
                             OcrJobOutcome::Indexed { item_id, text } => {
@@ -865,6 +1037,11 @@ impl LiveLibrary {
         if scan {
             let _ = first_lib.refresh_ocr_counts();
         }
+        let loop_gen = first_lib
+            .ocr_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
         drop(first_lib);
 
         // Each new scan includes lower IDs invalidated by Eagle or a folder unlock.
@@ -880,6 +1057,7 @@ impl LiveLibrary {
             if lib.is_read_only() {
                 Self::flush_pending_ocr_batch(
                     &lib,
+                    loop_gen,
                     &mut pending,
                     &mut pending_since,
                     on_update,
@@ -888,18 +1066,32 @@ impl LiveLibrary {
                 );
                 break;
             }
-            let (enabled, paused, queue_empty, flush_requested) = {
+            let (enabled, paused, queue_empty, flush_requested, current_gen) = {
                 let mut state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     state.enabled,
                     state.queue.config().paused,
                     state.queue.is_empty(),
                     std::mem::take(&mut state.flush_requested),
+                    state.generation,
                 )
             };
+            if current_gen != loop_gen {
+                Self::flush_pending_ocr_batch(
+                    &lib,
+                    loop_gen,
+                    &mut pending,
+                    &mut pending_since,
+                    on_update,
+                    &mut writes_since_checkpoint,
+                    &checkpointer,
+                );
+                break;
+            }
             if !enabled || paused {
                 Self::flush_pending_ocr_batch(
                     &lib,
+                    loop_gen,
                     &mut pending,
                     &mut pending_since,
                     on_update,
@@ -914,6 +1106,7 @@ impl LiveLibrary {
             {
                 let had_commit_err = Self::flush_pending_ocr_batch(
                     &lib,
+                    loop_gen,
                     &mut pending,
                     &mut pending_since,
                     on_update,
@@ -936,6 +1129,7 @@ impl LiveLibrary {
                 if !seeded {
                     let had_commit_err = Self::flush_pending_ocr_batch(
                         &lib,
+                        loop_gen,
                         &mut pending,
                         &mut pending_since,
                         on_update,
@@ -960,13 +1154,14 @@ impl LiveLibrary {
 
             let (job, engine) = {
                 let mut state = lib.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
-                if !state.enabled || state.queue.config().paused {
+                if !state.enabled || state.queue.config().paused || state.generation != loop_gen {
                     continue;
                 }
                 let Some(job) = state.queue.claim_batch(1, true).into_iter().next() else {
                     drop(state);
                     Self::flush_pending_ocr_batch(
                         &lib,
+                        loop_gen,
                         &mut pending,
                         &mut pending_since,
                         on_update,
@@ -994,6 +1189,7 @@ impl LiveLibrary {
                             .mark_failed(&job);
                         Self::flush_pending_ocr_batch(
                             &lib,
+                            loop_gen,
                             &mut pending,
                             &mut pending_since,
                             on_update,
@@ -1041,6 +1237,7 @@ impl LiveLibrary {
                     if flush_now {
                         let had_commit_err = Self::flush_pending_ocr_batch(
                             &lib,
+                            loop_gen,
                             &mut pending,
                             &mut pending_since,
                             on_update,
@@ -1073,6 +1270,7 @@ impl LiveLibrary {
                 ExtractOutcome::Done(OcrJobOutcome::EngineUnavailable(_)) => {
                     Self::flush_pending_ocr_batch(
                         &lib,
+                        loop_gen,
                         &mut pending,
                         &mut pending_since,
                         on_update,
@@ -1827,5 +2025,139 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_failed_ocr_requeues_dead_letter_jobs_and_honours_read_only() {
+        let (lib, dir) = make_ocr_fixture("retry-failed", &[(1, "flaky", "png", b"data")]);
+        let flaky = Arc::new(MockOcrEngine::new(vec![(
+            "flaky.png",
+            Err(OcrError::Transient("busy".into())),
+        )]));
+        lib.set_ocr_engine_for_test(flaky);
+        lib.enqueue_ocr_items(&[ItemId(1)], BackfillPriority::BackgroundIdle);
+
+        let conn = open_read_only(&lib.db_path).expect("ro");
+        for _ in 0..3 {
+            let _ = lib.run_next_ocr_job_on(&conn, true).expect("run");
+        }
+        assert_eq!(lib.ocr_status().failed, 1);
+        assert_eq!(lib.ocr_status().pending, 0);
+
+        // Read-Only Mode refuses to retry.
+        lib.set_read_only_mode(true);
+        assert_eq!(lib.retry_failed_ocr(), 0);
+        assert_eq!(lib.ocr_status().failed, 1);
+        lib.set_read_only_mode(false);
+
+        // Once the source is readable again, Retry failed re-queues and resets failed to 0.
+        lib.set_ocr_engine_for_test(Arc::new(MockOcrEngine::new(vec![(
+            "flaky.png",
+            Ok("Recovered text"),
+        )])));
+        assert_eq!(lib.retry_failed_ocr(), 1);
+        assert_eq!(lib.ocr_status().failed, 0);
+        assert_eq!(lib.ocr_status().pending, 1);
+
+        let (_, outcome) = lib
+            .run_next_ocr_job_on(&conn, true)
+            .expect("retry run")
+            .expect("job");
+        assert!(matches!(outcome, OcrJobOutcome::Indexed { .. }));
+        assert_eq!(
+            lib.item_ocr_for_test(ItemId(1)).expect("row").ocr_text,
+            "Recovered text"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reindex_ocr_clears_rows_resets_counts_and_honours_read_only() {
+        let (lib, dir) = make_ocr_fixture(
+            "reindex-ocr",
+            &[(1, "first", "png", b"a"), (2, "second", "png", b"b")],
+        );
+        lib.set_ocr_engine_for_test(Arc::new(MockOcrEngine::new(vec![
+            ("first.png", Ok("Alpha")),
+            ("second.png", Ok("Beta")),
+        ])));
+        lib.run_ocr_for_item_now(ItemId(1), true).expect("ocr 1");
+        lib.run_ocr_for_item_now(ItemId(2), true).expect("ocr 2");
+        lib.refresh_ocr_counts().expect("counts");
+        assert_eq!(lib.ocr_status().indexed, 2);
+        assert_eq!(lib.ocr_status().with_text, 2);
+
+        // Read-Only Mode performs zero writes.
+        lib.set_read_only_mode(true);
+        assert_eq!(lib.reindex_ocr().expect("ro reindex"), 0);
+        assert!(lib.item_ocr_for_test(ItemId(1)).is_some());
+        lib.set_read_only_mode(false);
+
+        // Writable re-index clears all rows and resets progress counts.
+        let cleared = lib.reindex_ocr().expect("reindex");
+        assert_eq!(cleared, 2);
+        assert!(lib.item_ocr_for_test(ItemId(1)).is_none());
+        assert!(lib.item_ocr_for_test(ItemId(2)).is_none());
+        let status = lib.ocr_status();
+        assert_eq!(status.total_eligible, 2);
+        assert_eq!(status.indexed, 0);
+        assert_eq!(status.with_text, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reindex_race_never_leaves_stale_rows_from_blocked_worker() {
+        for round in 0..20 {
+            let (lib, dir) =
+                make_ocr_fixture(&format!("reindex-race-{round}"), &[(1, "one", "png", b"a")]);
+            let lib = Arc::new(lib);
+            let engine: Arc<dyn OcrEngine> =
+                Arc::new(MockOcrEngine::new(vec![("one.png", Ok("OLD"))]));
+            lib.set_ocr_engine_for_test(Arc::clone(&engine));
+            lib.enqueue_ocr_items(&[ItemId(1)], BackfillPriority::BackgroundIdle);
+            let job = lib
+                .ocr_state
+                .lock()
+                .unwrap()
+                .queue
+                .claim_batch(1, true)
+                .remove(0);
+            let conn = open_read_only(&lib.db_path).unwrap();
+            let ExtractOutcome::Ready(row) = lib
+                .extract_ocr_item_on(&conn, ItemId(1), engine.as_ref(), false, &[])
+                .unwrap()
+            else {
+                panic!("expected ready OCR row")
+            };
+            let loop_gen = lib.ocr_state.lock().unwrap().generation;
+            // Hold the writer lock while both reindex and worker commit arrive.
+            let writer = lib.lock_writer_ready().unwrap();
+            let (a, b) = (Arc::clone(&lib), Arc::clone(&lib));
+            let ui = std::thread::spawn(move || b.reindex_ocr().unwrap());
+            std::thread::sleep(Duration::from_millis(10));
+            let worker = std::thread::spawn(move || {
+                let mut pending = vec![(job, row)];
+                LiveLibrary::flush_pending_ocr_batch(
+                    &a,
+                    loop_gen,
+                    &mut pending,
+                    &mut None,
+                    &mut |_| {},
+                    &mut 0,
+                    &None,
+                );
+            });
+            std::thread::sleep(Duration::from_millis(10));
+            drop(writer);
+            ui.join().unwrap();
+            worker.join().unwrap();
+            assert!(
+                lib.item_ocr_for_test(ItemId(1)).is_none(),
+                "stale pre-reindex row survived in round {round}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

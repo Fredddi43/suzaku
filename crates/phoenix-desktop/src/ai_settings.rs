@@ -55,6 +55,8 @@ pub enum AiTask {
 
 impl AiTask {
     pub const ALL: [AiTask; 3] = [AiTask::Chat, AiTask::Vision, AiTask::Embeddings];
+    /// Tasks currently wired to active Suzaku features and shown in Settings → AI Models → Task models.
+    pub const ACTIVE: [AiTask; 2] = [AiTask::Chat, AiTask::Vision];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -264,6 +266,11 @@ pub struct AiShared {
     /// Finished descriptions by item id (see `ai_vision`), and the items being described.
     pub captions: HashMap<u32, Result<crate::ai_vision::CaptionEntry, String>>,
     pub caption_busy: HashSet<u32>,
+    /// Cached fallback OCR environment probe for demo mode (when no live library is open).
+    pub ocr_probe: Option<(
+        phoenix_ai::ocr::OcrAvailability,
+        Option<phoenix_ai::ocr::OcrLanguageInfo>,
+    )>,
 }
 
 /// Facts about the disk the Local page needs, gathered off the UI thread.
@@ -327,6 +334,18 @@ pub enum AiSection {
     Config,
 }
 
+/// A pending inline confirmation for a destructive AI Models action.
+/// At most one confirmation is open at a time across the AI Models tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiPendingDelete {
+    /// Removing a provider account (`id`), its saved keychain key, and any task defaults.
+    Provider(String),
+    /// Removing only the saved keychain key of a provider account (`id`).
+    ProviderKey(String),
+    /// Removing a custom local model entry by index in `prefs.ai_models.local.custom`.
+    CustomModel(usize),
+}
+
 /// UI-thread state that is not shared with workers.
 #[derive(Clone)]
 pub struct AiUi {
@@ -346,6 +365,10 @@ pub struct AiUi {
     pub pending_mmproj: Option<PathBuf>,
     /// A describe request waiting for the user to confirm sending an image to a remote host.
     pub caption_confirm: Option<crate::ai_vision::CaptionConfirm>,
+    /// Inline two-step confirmation for removing a provider, saved key, or custom local model.
+    pub pending_delete: Option<AiPendingDelete>,
+    /// Inline confirmation state for "Re-index library" in the OCR Settings card.
+    pub ocr_reindex_confirm: bool,
 }
 
 impl Default for AiUi {
@@ -361,6 +384,8 @@ impl Default for AiUi {
             pending_model: None,
             pending_mmproj: None,
             caption_confirm: None,
+            pending_delete: None,
+            ocr_reindex_confirm: false,
         }
     }
 }
@@ -443,15 +468,23 @@ impl DesktopState {
         self.ai_rt.lock().disk.installed.contains(id)
     }
 
-    /// Re-reads the disk facts on a worker (the runtime's folder, the catalogue's files). Called
-    /// when the Local page opens and after anything that changes them: never from rendering,
-    /// because stat-ing and walking folders stalls on a slow or network disk.
+    /// Re-reads the disk facts on a worker (the runtime's folder, the catalogue's files, and
+    /// host OCR engine availability/languages). Called when the Local page opens and after
+    /// anything that changes them: never from rendering, because stat-ing and probing stalls on
+    /// slow disks or subprocess calls.
     pub fn refresh_ai_disk(&mut self) {
         let own = self.prefs.ai_models.local.server_path.trim().to_string();
         let runtimes = self.ai_runtimes_dir();
         let plan_dir = self.ai_runtime_plan().map(|p| p.dir_name());
         let models = self.ai_models_dir();
-        let (rt, waker) = (self.ai_rt.clone(), self.waker.clone());
+        let live_lib = self.live_library.clone();
+        let ocr_langs = self.prefs.ai_models.ocr.languages.clone();
+        let ui_locale = self.locale();
+        let (rt, waker, inbox) = (
+            self.ai_rt.clone(),
+            self.waker.clone(),
+            Arc::clone(&self.aux_inbox),
+        );
         self.spawn_ai_job("disk", move || {
             let server = find_runtime_server(&own, runtimes.as_deref(), plan_dir.as_deref());
             let installed = models
@@ -464,20 +497,131 @@ impl DesktopState {
                         .collect()
                 })
                 .unwrap_or_default();
-            rt.lock().disk = DiskState {
+            let mut wake_ocr_worker = false;
+            let ocr_probe = if let Some(lib) = live_lib {
+                let (avail, should_wake) = lib.refresh_ocr_environment_with_transition();
+                wake_ocr_worker = should_wake;
+                let langs = lib.ocr_status().languages;
+                Some((avail, langs))
+            } else {
+                use phoenix_ai::ocr::{NativeOcrEngine, OcrEngine};
+                let engine = NativeOcrEngine::new();
+                engine.set_language_preferences(&ocr_langs, ui_locale);
+                let avail = engine.availability();
+                let langs = engine.language_info();
+                Some((avail, langs))
+            };
+            let mut shared = rt.lock();
+            shared.disk = DiskState {
                 known: true,
                 server,
                 installed,
             };
+            shared.ocr_probe = ocr_probe;
+            drop(shared);
+            if wake_ocr_worker {
+                inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(crate::state::AuxDelivery::OcrQueued);
+            }
             wake(&waker);
         });
     }
 
-    /// Switches the AI Models page; the Local page's disk facts refresh as it opens.
+    /// Switches the AI Models page; clears any open inline delete confirmation and refreshes
+    /// the Local page's disk facts as it opens.
     pub fn set_ai_section(&mut self, section: AiSection) {
+        self.clear_all_pending_ai_deletes();
         self.ai_ui.section = section;
         if section == AiSection::Local {
             self.refresh_ai_disk();
+        }
+    }
+
+    fn clear_local_pending_deletes(&mut self) {
+        let mut shared = self.ai_rt.lock();
+        shared.pending_delete_model = None;
+        shared.pending_discard_download = None;
+    }
+
+    /// Cancels any open inline delete or OCR re-index confirmation across the AI Models tab.
+    pub fn clear_ai_confirmations(&mut self) {
+        self.ai_ui.pending_delete = None;
+        self.ai_ui.ocr_reindex_confirm = false;
+        self.clear_local_pending_deletes();
+    }
+
+    /// Cancels any open inline delete confirmation across the AI Models tab.
+    pub fn clear_all_pending_ai_deletes(&mut self) {
+        self.clear_ai_confirmations();
+    }
+
+    /// Cancels the active inline confirmation for removing a provider, saved key, or custom model.
+    pub fn cancel_pending_ai_delete(&mut self) {
+        self.ai_ui.pending_delete = None;
+    }
+
+    /// Opens an inline confirmation bar before removing provider `id`.
+    pub fn request_remove_ai_provider(&mut self, id: &str) {
+        if self.ai_provider(id).is_some() {
+            self.clear_ai_confirmations();
+            self.ai_ui.pending_delete = Some(AiPendingDelete::Provider(id.to_string()));
+        }
+    }
+
+    /// Confirms and executes the pending removal of provider `id`.
+    pub fn confirm_remove_ai_provider(&mut self, id: &str) {
+        if self
+            .ai_ui
+            .pending_delete
+            .take_if(|p| matches!(p, AiPendingDelete::Provider(pid) if pid == id))
+            .is_some()
+        {
+            self.remove_ai_provider(id);
+        }
+    }
+
+    /// Opens an inline confirmation bar before deleting the saved keychain key of `provider_id`.
+    pub fn request_delete_ai_key(&mut self, provider_id: &str) {
+        if self
+            .ai_provider(provider_id)
+            .is_some_and(|p| !p.key_hint.is_empty())
+        {
+            self.clear_ai_confirmations();
+            self.ai_ui.pending_delete = Some(AiPendingDelete::ProviderKey(provider_id.to_string()));
+        }
+    }
+
+    /// Confirms and executes the pending keychain key removal for `provider_id`.
+    pub fn confirm_delete_ai_key(&mut self, provider_id: &str) {
+        if self
+            .ai_ui
+            .pending_delete
+            .take_if(|p| matches!(p, AiPendingDelete::ProviderKey(pid) if pid == provider_id))
+            .is_some()
+        {
+            self.delete_ai_key(provider_id);
+        }
+    }
+
+    /// Opens an inline confirmation bar before removing custom local model `index`.
+    pub fn request_remove_custom_ai_model(&mut self, index: usize) {
+        if index < self.prefs.ai_models.local.custom.len() {
+            self.clear_ai_confirmations();
+            self.ai_ui.pending_delete = Some(AiPendingDelete::CustomModel(index));
+        }
+    }
+
+    /// Confirms and executes the pending removal of custom local model `index`.
+    pub fn confirm_remove_custom_ai_model(&mut self, index: usize) {
+        if self
+            .ai_ui
+            .pending_delete
+            .take_if(|p| matches!(p, AiPendingDelete::CustomModel(i) if *i == index))
+            .is_some()
+        {
+            self.remove_custom_ai_model(index);
         }
     }
 
@@ -596,6 +740,9 @@ impl DesktopState {
 
     /// Removes the saved key of `provider_id` (the one for its current address) from the keychain.
     pub fn delete_ai_key(&mut self, provider_id: &str) {
+        self.ai_ui
+            .pending_delete
+            .take_if(|p| matches!(p, AiPendingDelete::ProviderKey(pid) if pid == provider_id));
         let Some(base_url) = self.ai_provider(provider_id).map(|p| p.base_url.clone()) else {
             return;
         };
@@ -1348,9 +1495,9 @@ impl DesktopState {
     }
 
     pub fn request_discard_ai_download(&mut self, model_id: &str) {
+        self.clear_ai_confirmations();
         let mut shared = self.ai_rt.lock();
         shared.pending_discard_download = Some(model_id.to_string());
-        shared.pending_delete_model = None;
     }
 
     pub fn cancel_discard_ai_download(&mut self) {
@@ -1386,9 +1533,9 @@ impl DesktopState {
     }
 
     pub fn request_delete_ai_model(&mut self, model_id: &str) {
+        self.clear_ai_confirmations();
         let mut shared = self.ai_rt.lock();
         shared.pending_delete_model = Some(model_id.to_string());
-        shared.pending_discard_download = None;
     }
 
     pub fn cancel_delete_ai_model(&mut self) {
@@ -1650,6 +1797,9 @@ impl DesktopState {
     }
 
     pub fn remove_custom_ai_model(&mut self, index: usize) {
+        self.ai_ui
+            .pending_delete
+            .take_if(|p| matches!(p, AiPendingDelete::CustomModel(_)));
         if self.ai_running_selection() == Some(LocalSelection::Custom(index)) {
             self.stop_ai_server();
         }
@@ -2648,5 +2798,137 @@ mod tests {
         assert!((8_000_000.0..=12_000_000.0).contains(&rate), "rate={rate}");
         let eta = entry.eta_secs().expect("eta");
         assert!((35..=50).contains(&eta), "eta={eta}");
+    }
+
+    #[test]
+    fn inline_delete_confirmations_guard_provider_key_and_custom_model_removal() {
+        let mut s = state_with(provider(
+            "openai",
+            "openai",
+            "https://api.openai.com/v1",
+            &["gpt-4o", "text-embedding-3-small"],
+        ));
+        s.save_ai_key("openai", KEY.to_string());
+        s.set_ai_task_model(AiTask::Chat, "openai", "gpt-4o");
+        s.set_ai_task_model(AiTask::Vision, "openai", "gpt-4o");
+        s.set_ai_task_model(AiTask::Embeddings, "openai", "text-embedding-3-small");
+        let account = key_account("openai", "https://api.openai.com/v1");
+
+        // 1. Saved key removal: request -> cancel leaves intact; request -> confirm deletes key.
+        s.request_delete_ai_key("openai");
+        assert_eq!(
+            s.ai_ui.pending_delete,
+            Some(AiPendingDelete::ProviderKey("openai".into()))
+        );
+        assert_eq!(
+            s.ai_ui.key_store.get(&account).unwrap().as_deref(),
+            Some(KEY),
+            "requesting key deletion must not touch keychain yet"
+        );
+        s.cancel_pending_ai_delete();
+        assert_eq!(s.ai_ui.pending_delete, None);
+        assert_eq!(s.ai_provider("openai").unwrap().key_hint, "…1234");
+
+        // Confirming with no pending request is a no-op.
+        s.confirm_delete_ai_key("openai");
+        assert_eq!(s.ai_provider("openai").unwrap().key_hint, "…1234");
+
+        s.request_delete_ai_key("openai");
+        s.confirm_delete_ai_key("openai");
+        assert_eq!(s.ai_ui.pending_delete, None);
+        assert_eq!(s.ai_provider("openai").unwrap().key_hint, "");
+        assert_eq!(s.ai_ui.key_store.get(&account).unwrap(), None);
+
+        // 2. Provider removal: re-save key, request -> cancel leaves intact; request -> confirm
+        //    deletes provider, keychain entry, and all task assignments (including embeddings).
+        s.save_ai_key("openai", KEY.to_string());
+        s.request_remove_ai_provider("openai");
+        assert_eq!(
+            s.ai_ui.pending_delete,
+            Some(AiPendingDelete::Provider("openai".into()))
+        );
+        assert!(s.ai_provider("openai").is_some());
+        s.cancel_pending_ai_delete();
+        assert!(s.ai_provider("openai").is_some());
+        assert!(s.ai_task_pick(AiTask::Embeddings).is_some());
+
+        s.request_remove_ai_provider("openai");
+        s.confirm_remove_ai_provider("openai");
+        assert_eq!(s.ai_ui.pending_delete, None);
+        assert!(s.ai_provider("openai").is_none());
+        assert!(s.ai_task_pick(AiTask::Chat).is_none());
+        assert!(s.ai_task_pick(AiTask::Vision).is_none());
+        assert!(s.ai_task_pick(AiTask::Embeddings).is_none());
+        assert_eq!(s.ai_ui.key_store.get(&account).unwrap(), None);
+
+        // 3. Custom local model removal: request -> cancel keeps entry; request -> confirm removes.
+        s.prefs.ai_models.local.custom.push(CustomLocalModel {
+            name: "Local GGUF".into(),
+            model_path: "/tmp/local.gguf".into(),
+            mmproj_path: String::new(),
+        });
+        s.request_remove_custom_ai_model(0);
+        assert_eq!(
+            s.ai_ui.pending_delete,
+            Some(AiPendingDelete::CustomModel(0))
+        );
+        assert_eq!(s.prefs.ai_models.local.custom.len(), 1);
+        s.cancel_pending_ai_delete();
+        assert_eq!(s.prefs.ai_models.local.custom.len(), 1);
+
+        s.request_remove_custom_ai_model(0);
+        s.confirm_remove_custom_ai_model(0);
+        assert_eq!(s.ai_ui.pending_delete, None);
+        assert!(s.prefs.ai_models.local.custom.is_empty());
+    }
+
+    #[test]
+    fn at_most_one_ai_delete_confirmation_is_active_and_navigation_or_edit_clears_it() {
+        let mut s = state_with(provider(
+            "openai",
+            "openai",
+            "https://api.openai.com/v1",
+            &["gpt-4o"],
+        ));
+        s.save_ai_key("openai", KEY.to_string());
+        s.prefs.ai_models.local.custom.push(CustomLocalModel {
+            name: "Local GGUF".into(),
+            model_path: "/tmp/local.gguf".into(),
+            mmproj_path: String::new(),
+        });
+
+        // Opening another confirmation replaces the previous one, including Local catalog deletes.
+        s.request_remove_ai_provider("openai");
+        s.request_delete_ai_key("openai");
+        assert_eq!(
+            s.ai_ui.pending_delete,
+            Some(AiPendingDelete::ProviderKey("openai".into()))
+        );
+        s.request_delete_ai_model("qwen3-1.7b");
+        assert_eq!(s.ai_ui.pending_delete, None);
+        assert_eq!(
+            s.ai_rt.lock().pending_delete_model.as_deref(),
+            Some("qwen3-1.7b")
+        );
+        s.request_remove_custom_ai_model(0);
+        assert!(s.ai_rt.lock().pending_delete_model.is_none());
+        assert_eq!(
+            s.ai_ui.pending_delete,
+            Some(AiPendingDelete::CustomModel(0))
+        );
+
+        // Switching AI Models sub-tabs clears any pending confirmation.
+        s.set_ai_section(AiSection::Tasks);
+        assert_eq!(s.ai_ui.pending_delete, None);
+
+        // Starting to edit a provider clears any pending confirmation.
+        s.set_ai_section(AiSection::Providers);
+        s.request_remove_ai_provider("openai");
+        assert_eq!(
+            s.ai_ui.pending_delete,
+            Some(AiPendingDelete::Provider("openai".into()))
+        );
+        s.edit_ai_provider("openai");
+        assert_eq!(s.ai_ui.pending_delete, None);
     }
 }
