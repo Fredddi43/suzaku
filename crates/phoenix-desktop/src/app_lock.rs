@@ -346,8 +346,10 @@ impl DesktopState {
         self.reset_viewer_model3d_state();
         crate::inspector::stop_inspector_video_player();
         if self.click_through || crate::window_pin::is_click_through() {
-            self.click_through = false;
-            let _ = crate::window_pin::apply_click_through(false);
+            let res = crate::window_pin::apply_click_through(false);
+            if !matches!(res, crate::window_pin::OverlayApplyResult::Failed(_)) {
+                self.click_through = false;
+            }
         }
         self.sync_tray_menu();
     }

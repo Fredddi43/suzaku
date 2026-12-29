@@ -4317,6 +4317,13 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
         | runner_ui::drain(state, tx)
         | open_link::show_pending(state)
         | crate::grid::drain_copy_image(state, tx);
+    window_pin::reconcile();
+    if window_pin::take_reconcile_wake() {
+        tx.wake_after(std::time::Duration::from_millis(80));
+    }
+    if let Some(wait) = tray_app::poll_click_through_tray_host(state, now_s) {
+        tx.wake_after(wait);
+    }
     if state.click_through && !window_pin::is_click_through() {
         state.click_through = false;
     }

@@ -2043,6 +2043,8 @@ pub struct DesktopState {
     pub viewer_chrome_hidden: bool,
     /// Transient mouse click-through overlay mode (never persisted across restarts).
     pub click_through: bool,
+    /// Set during an active window-opacity slider drag until `Phase::Up` flushes `save_prefs()`.
+    pub opacity_slider_dirty: bool,
     /// Non-destructive per-item image edits (orientation + crop), keyed by item. Sparse: only
     /// edited items are present. Loaded from the library when it attaches, applied wherever
     /// the picture is shown (viewer, grid, inspector, filmstrip, exports).
@@ -2765,20 +2767,20 @@ impl ShortcutAction {
             Self::GridFewerColumns => KeyChord::ctrl("-"),
             Self::WindowOpacityUp => KeyChord {
                 key: "Up".to_string(),
-                ctrl: true,
-                shift: false,
+                ctrl: false,
+                shift: true,
                 alt: true,
             },
             Self::WindowOpacityDown => KeyChord {
                 key: "Down".to_string(),
-                ctrl: true,
-                shift: false,
+                ctrl: false,
+                shift: true,
                 alt: true,
             },
             Self::ToggleClickThrough => KeyChord {
                 key: "T".to_string(),
-                ctrl: true,
-                shift: false,
+                ctrl: false,
+                shift: true,
                 alt: true,
             },
         }
@@ -3950,6 +3952,7 @@ impl Default for DesktopState {
             viewer_fullscreen: false,
             viewer_chrome_hidden: false,
             click_through: false,
+            opacity_slider_dirty: false,
             item_edits: HashMap::new(),
             viewer_edit: crate::viewer::edit::ViewerEditState::default(),
             comments: crate::comments_ui::CommentsUi::default(),
@@ -9099,9 +9102,24 @@ impl DesktopState {
             }
         }
     }
+}
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SAVE_PREFS_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+impl DesktopState {
     pub fn save_prefs(&self) {
+        #[cfg(test)]
+        TEST_SAVE_PREFS_COUNT.with(|c| c.set(c.get() + 1));
         self.prefs.save();
+    }
+
+    /// Resets and returns how many times [`Self::save_prefs`] ran on this test thread.
+    #[cfg(test)]
+    pub fn take_save_prefs_count_for_test() -> u32 {
+        TEST_SAVE_PREFS_COUNT.with(|c| c.replace(0))
     }
 
     pub fn apply_loaded_prefs(&mut self, mut prefs: DesktopPreferences) {

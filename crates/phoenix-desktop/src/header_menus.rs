@@ -1180,14 +1180,18 @@ fn step_opacity_cycle(state: &mut DesktopState) {
 }
 
 /// Compact window opacity slider (`20%..100%`) placed beside the moodboard's Always on Top pin.
-/// Follows the header column-count slider's drag and keyboard pattern.
+/// Follows the header column-count slider's drag and keyboard pattern. Mutes to `100%` and
+/// disables interaction when the active windowing system (e.g. Wayland) ignores client opacity.
 pub fn window_opacity_slider(state: &DesktopState, theme: &PhoenixTheme) -> El {
-    let opacity = crate::window_pin::clamp_opacity(state.prefs.window_opacity);
+    let supported = crate::window_pin::overlay_supported();
+    let opacity = crate::window_pin::effective_opacity(state.prefs.window_opacity);
     let pct = (opacity * 100.0).round() as u32;
     let value = opacity_fraction(opacity);
     let filled = OPACITY_TRACK_W * value;
     let thumb_x = (filled - OPACITY_THUMB / 2.0).clamp(0.0, OPACITY_TRACK_W - OPACITY_THUMB);
-    let thumb_fill = if theme.dark {
+    let thumb_fill = if !supported {
+        theme.ctl_strong
+    } else if theme.dark {
         rgba(255, 255, 255, 0.92)
     } else {
         rgba(255, 255, 255, 1.0)
@@ -1203,6 +1207,93 @@ pub fn window_opacity_slider(state: &DesktopState, theme: &PhoenixTheme) -> El {
         rgba(15, 23, 42, 0.18)
     };
 
+    let rail = el()
+        .key("board-tool-window-opacity-rail")
+        .h(26.0)
+        .w(OPACITY_TRACK_W)
+        .center_y()
+        .role("button")
+        .label(if supported {
+            format!("Window opacity: {pct}%")
+        } else {
+            "Window opacity: unsupported on Wayland".to_string()
+        })
+        .disabled(!supported)
+        .opacity(if supported { 1.0 } else { 0.45 })
+        .focusable(supported)
+        .focus_ring(2.0, 1.0, theme.selection)
+        .help(if supported {
+            "Drag to adjust window opacity (20%–100%)"
+        } else {
+            "Window opacity is not supported on Wayland"
+        })
+        .child(
+            el().key("board-tool-window-opacity-track")
+                .w(OPACITY_TRACK_W)
+                .h(3.0)
+                .radius(1.5)
+                .fill(theme.ctl_strong)
+                .child(
+                    el().key("board-tool-window-opacity-fill")
+                        .absolute(0.0, 0.0)
+                        .w(filled)
+                        .h(3.0)
+                        .radius(1.5)
+                        .fill(if supported {
+                            theme.accent
+                        } else {
+                            theme.text_tertiary
+                        }),
+                )
+                .child(
+                    el().key("board-tool-window-opacity-thumb")
+                        .pin(Some(thumb_x), Some(OPACITY_THUMB_OFFSET), None, None)
+                        .size(OPACITY_THUMB, OPACITY_THUMB)
+                        .radius(OPACITY_THUMB / 2.0)
+                        .fill(thumb_fill)
+                        .border(1.0, thumb_border)
+                        .shadow(0.0, 2.0, thumb_shadow),
+                ),
+        );
+
+    let rail = if supported {
+        rail.on_key(|s: &mut DesktopState, event: &KeyEvent, _tx: &mut Tx| {
+            match &event.key {
+                Key::Enter => step_opacity_cycle(s),
+                Key::Text(t) if t == " " => step_opacity_cycle(s),
+                Key::Left => {
+                    s.step_window_opacity(-crate::window_pin::OPACITY_STEP);
+                }
+                Key::Right => {
+                    s.step_window_opacity(crate::window_pin::OPACITY_STEP);
+                }
+                _ => return false,
+            }
+            true
+        })
+        .on_drag(|s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
+            if drag.cancelled() {
+                s.opacity_slider_dirty = false;
+                return;
+            }
+            let next = opacity_at(drag.x, drag.w);
+            match drag.phase {
+                Phase::Down | Phase::Move => {
+                    s.preview_window_opacity(next);
+                }
+                Phase::Up => {
+                    s.preview_window_opacity(next);
+                    if s.opacity_slider_dirty {
+                        s.opacity_slider_dirty = false;
+                        s.save_prefs();
+                    }
+                }
+            }
+        })
+    } else {
+        rail
+    };
+
     row()
         .key("board-tool-window-opacity")
         .h(26.0)
@@ -1210,62 +1301,7 @@ pub fn window_opacity_slider(state: &DesktopState, theme: &PhoenixTheme) -> El {
         .gap(6.0)
         .center_y()
         .no_window_drag()
-        .child(
-            el().key("board-tool-window-opacity-rail")
-                .h(26.0)
-                .w(OPACITY_TRACK_W)
-                .center_y()
-                .role("button")
-                .label(format!("Window opacity: {pct}%"))
-                .focusable(true)
-                .focus_ring(2.0, 1.0, theme.selection)
-                .help("Drag to adjust window opacity (20%–100%)")
-                .on_key(|s: &mut DesktopState, event: &KeyEvent, _tx: &mut Tx| {
-                    match &event.key {
-                        Key::Enter => step_opacity_cycle(s),
-                        Key::Text(t) if t == " " => step_opacity_cycle(s),
-                        Key::Left => {
-                            s.step_window_opacity(-crate::window_pin::OPACITY_STEP);
-                        }
-                        Key::Right => {
-                            s.step_window_opacity(crate::window_pin::OPACITY_STEP);
-                        }
-                        _ => return false,
-                    }
-                    true
-                })
-                .on_drag(|s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
-                    if drag.cancelled() {
-                        return;
-                    }
-                    let _ = matches!(drag.phase, Phase::Down | Phase::Move | Phase::Up);
-                    s.set_window_opacity(opacity_at(drag.x, drag.w));
-                })
-                .child(
-                    el().key("board-tool-window-opacity-track")
-                        .w(OPACITY_TRACK_W)
-                        .h(3.0)
-                        .radius(1.5)
-                        .fill(theme.ctl_strong)
-                        .child(
-                            el().key("board-tool-window-opacity-fill")
-                                .absolute(0.0, 0.0)
-                                .w(filled)
-                                .h(3.0)
-                                .radius(1.5)
-                                .fill(theme.accent),
-                        )
-                        .child(
-                            el().key("board-tool-window-opacity-thumb")
-                                .pin(Some(thumb_x), Some(OPACITY_THUMB_OFFSET), None, None)
-                                .size(OPACITY_THUMB, OPACITY_THUMB)
-                                .radius(OPACITY_THUMB / 2.0)
-                                .fill(thumb_fill)
-                                .border(1.0, thumb_border)
-                                .shadow(0.0, 2.0, thumb_shadow),
-                        ),
-                ),
-        )
+        .child(rail)
         .child(
             el().key("board-tool-window-opacity-label")
                 .min_w(30.0)
@@ -1273,25 +1309,38 @@ pub fn window_opacity_slider(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 .child(
                     text(format!("{pct}%"))
                         .font(TYPE_MICRO_TABULAR)
-                        .color(theme.text_secondary),
+                        .color(if supported {
+                            theme.text_secondary
+                        } else {
+                            theme.text_tertiary
+                        }),
                 ),
         )
 }
 
 /// Click-through overlay toggle placed beside the moodboard's Always on Top pin.
 pub fn click_through_button(state: &DesktopState, theme: &PhoenixTheme) -> El {
+    let supported = crate::window_pin::overlay_supported();
     let on = state.click_through;
-    let label = if on {
+    let enabled = on || (supported && !state.viewer_fullscreen);
+    let label = if !supported && !on {
+        "Click-Through Overlay: Unsupported"
+    } else if on {
         "Click-Through Overlay: On"
     } else {
         "Click-Through Overlay"
     };
-    let help = if on {
+    let help = if !supported && !on {
+        "Click-Through Overlay is not supported on Wayland"
+    } else if state.viewer_fullscreen && !on {
+        "Exit full screen to enable Click-Through Overlay"
+    } else if on {
         "Click-Through Overlay: On (click the system tray icon to exit)"
     } else {
         "Click-Through Overlay (let mouse clicks pass through)"
     };
-    el().key("board-tool-click-through")
+    let btn = el()
+        .key("board-tool-click-through")
         .size(28.0, 26.0)
         .radius(ui::RADIUS_CONTROL)
         .continuous_corners()
@@ -1299,7 +1348,9 @@ pub fn click_through_button(state: &DesktopState, theme: &PhoenixTheme) -> El {
         .role("button")
         .label(label)
         .help(help)
-        .focusable(true)
+        .disabled(!enabled)
+        .opacity(if enabled { 1.0 } else { 0.35 })
+        .focusable(enabled)
         .checked(on)
         .press_scale(0.96)
         .fill(if on {
@@ -1315,22 +1366,34 @@ pub fn click_through_button(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 Color::TRANSPARENT
             },
         )
-        .hover_fill(if on {
+        .hover_fill(if !enabled {
+            Color::TRANSPARENT
+        } else if on {
             theme.accent.alpha(0.28)
         } else {
             theme.hover
         })
-        .press_fill(theme.ctl_strong)
-        .focus_ring(2.0, 1.0, theme.selection)
-        .on_press(|s: &mut DesktopState| {
-            let next = !s.click_through;
-            s.set_click_through(next);
+        .press_fill(if enabled {
+            theme.ctl_strong
+        } else {
+            Color::TRANSPARENT
         })
-        .child(icon(&assets::CURSOR_ARROW, 14.0).color(if on {
+        .focus_ring(2.0, 1.0, theme.selection)
+        .child(icon(&assets::CURSOR_ARROW, 14.0).color(if !enabled {
+            theme.text_tertiary
+        } else if on {
             theme.accent
         } else {
             theme.text_secondary
-        }))
+        }));
+    if enabled {
+        btn.on_press(|s: &mut DesktopState| {
+            let next = !s.click_through;
+            s.set_click_through(next);
+        })
+    } else {
+        btn
+    }
 }
 
 impl DesktopState {
@@ -1338,14 +1401,15 @@ impl DesktopState {
     /// window created later picks the saved choice up in `crate::window_pin`). Turning Always on
     /// Top off also disables transient click-through mode so pointer input cannot be trapped.
     pub fn set_always_on_top(&mut self, on: bool) {
+        if !on
+            && (self.click_through || crate::window_pin::is_click_through())
+            && !self.set_click_through(false)
+        {
+            return;
+        }
         self.prefs.always_on_top = on;
         self.save_prefs();
         crate::window_pin::apply(on);
-        if !on && (self.click_through || crate::window_pin::is_click_through()) {
-            self.click_through = false;
-            let _ = crate::window_pin::apply_click_through(false);
-            self.sync_tray_menu();
-        }
         self.status_toast = Some(if on {
             "Window stays on top".to_string()
         } else {
@@ -1353,14 +1417,50 @@ impl DesktopState {
         });
     }
 
-    /// Sets and persists the main window's opacity (`0.2..=1.0`). Returns `false` if the active
-    /// platform does not support window opacity (e.g. Wayland).
-    pub fn set_window_opacity(&mut self, opacity: f32) -> bool {
+    /// Updates main-window opacity live during a slider drag without writing `desktop_settings.json`
+    /// on every mouse move. Skips unchanged values and marks `opacity_slider_dirty` so `Phase::Up`
+    /// persists once.
+    pub fn preview_window_opacity(&mut self, opacity: f32) -> bool {
         let clamped = crate::window_pin::clamp_opacity(opacity);
+        if (self.prefs.window_opacity - clamped).abs() < 1e-4 {
+            return true;
+        }
         match crate::window_pin::apply_opacity(clamped) {
             crate::window_pin::OverlayApplyResult::Applied
             | crate::window_pin::OverlayApplyResult::PendingWindow => {
                 self.prefs.window_opacity = clamped;
+                self.opacity_slider_dirty = true;
+                let pct = (clamped * 100.0).round() as u32;
+                self.status_toast = Some(format!("Window opacity: {pct}%"));
+                true
+            }
+            crate::window_pin::OverlayApplyResult::Unsupported(reason) => {
+                self.status_toast = Some(reason.to_string());
+                false
+            }
+            crate::window_pin::OverlayApplyResult::Failed(err) => {
+                self.status_toast = Some(format!("Could not change window opacity: {err}"));
+                false
+            }
+        }
+    }
+
+    /// Sets and persists the main window's opacity (`0.2..=1.0`). Returns `false` if the active
+    /// platform does not support window opacity (e.g. Wayland).
+    pub fn set_window_opacity(&mut self, opacity: f32) -> bool {
+        let clamped = crate::window_pin::clamp_opacity(opacity);
+        if (self.prefs.window_opacity - clamped).abs() < 1e-4 {
+            if self.opacity_slider_dirty {
+                self.opacity_slider_dirty = false;
+                self.save_prefs();
+            }
+            return true;
+        }
+        match crate::window_pin::apply_opacity(clamped) {
+            crate::window_pin::OverlayApplyResult::Applied
+            | crate::window_pin::OverlayApplyResult::PendingWindow => {
+                self.prefs.window_opacity = clamped;
+                self.opacity_slider_dirty = false;
                 self.save_prefs();
                 let pct = (clamped * 100.0).round() as u32;
                 self.status_toast = Some(format!("Window opacity: {pct}%"));
@@ -1384,23 +1484,45 @@ impl DesktopState {
     }
 
     /// Enables or disables transient mouse click-through overlay mode (never persisted).
-    /// Refuses activation when password-locked, when no live system tray icon exists to act as
-    /// an escape hatch, or when the platform does not support click-through.
+    /// Refuses activation when password-locked, fullscreen, without a live native window, without
+    /// a visible system tray host escape hatch, or when unsupported (e.g. Wayland).
+    /// When disabling, keeps `click_through` armed if the native OS disable fails so the tray
+    /// escape hatch stays enabled for retries.
     pub fn set_click_through(&mut self, on: bool) -> bool {
         if !on {
             let was = self.click_through;
-            self.click_through = false;
-            let _ = crate::window_pin::apply_click_through(false);
-            self.sync_tray_menu();
-            if was && !self.is_locked() {
-                self.status_toast = Some("Click-Through Overlay off".to_string());
+            match crate::window_pin::apply_click_through(false) {
+                crate::window_pin::OverlayApplyResult::Failed(err) => {
+                    self.sync_tray_menu();
+                    if !self.is_locked() {
+                        self.status_toast = Some(format!(
+                            "Could not disable Click-Through Overlay ({err}) — retry from the system tray"
+                        ));
+                    }
+                    return false;
+                }
+                crate::window_pin::OverlayApplyResult::Applied
+                | crate::window_pin::OverlayApplyResult::PendingWindow
+                | crate::window_pin::OverlayApplyResult::Unsupported(_) => {
+                    self.click_through = false;
+                    self.sync_tray_menu();
+                    if was && !self.is_locked() {
+                        self.status_toast = Some("Click-Through Overlay off".to_string());
+                    }
+                    return true;
+                }
             }
-            return true;
         }
         if self.is_locked() {
             self.click_through = false;
             self.status_toast =
                 Some("Unlock Suzaku before enabling Click-Through Overlay".to_string());
+            return false;
+        }
+        if self.viewer_fullscreen {
+            self.click_through = false;
+            self.status_toast =
+                Some("Exit full screen before enabling Click-Through Overlay".to_string());
             return false;
         }
         if !crate::tray_app::tray_is_live() {
@@ -1411,9 +1533,16 @@ impl DesktopState {
             );
             return false;
         }
+        if !crate::tray_app::tray_host_available() {
+            self.click_through = false;
+            self.status_toast = Some(
+                "Click-Through Overlay requires a visible system tray host (StatusNotifier) so you can exit safely"
+                    .to_string(),
+            );
+            return false;
+        }
         match crate::window_pin::apply_click_through(true) {
-            crate::window_pin::OverlayApplyResult::Applied
-            | crate::window_pin::OverlayApplyResult::PendingWindow => {
+            crate::window_pin::OverlayApplyResult::Applied => {
                 if !self.prefs.always_on_top {
                     self.prefs.always_on_top = true;
                     self.save_prefs();
@@ -1426,6 +1555,13 @@ impl DesktopState {
                         .to_string(),
                 );
                 true
+            }
+            crate::window_pin::OverlayApplyResult::PendingWindow => {
+                self.click_through = false;
+                self.status_toast = Some(
+                    "Open the Suzaku window before enabling Click-Through Overlay".to_string(),
+                );
+                false
             }
             crate::window_pin::OverlayApplyResult::Unsupported(reason) => {
                 self.click_through = false;
@@ -1822,7 +1958,9 @@ mod tests {
     #[test]
     fn click_through_requires_live_tray_and_resets_on_unpin_or_password_lock() {
         crate::window_pin::set_apply_override_for_test(None);
+        crate::window_pin::set_overlay_supported_for_test(None);
         crate::tray_app::set_tray_live_for_test(Some(false));
+        crate::tray_app::set_tray_host_live_for_test(None);
 
         let mut state = DesktopState::default();
         assert!(
@@ -1837,7 +1975,47 @@ mod tests {
                 .is_some_and(|t| t.contains("system tray"))
         );
 
+        // Live tray icon, but missing Linux StatusNotifier host: refused (H2).
         crate::tray_app::set_tray_live_for_test(Some(true));
+        crate::tray_app::set_tray_host_live_for_test(Some(false));
+        assert!(
+            !state.set_click_through(true),
+            "refused when no StatusNotifier host is registered"
+        );
+        assert!(
+            state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("tray host"))
+        );
+
+        // Live tray + host, but no live native window (PendingWindow): refused (L1).
+        crate::tray_app::set_tray_host_live_for_test(Some(true));
+        assert!(
+            !state.set_click_through(true),
+            "refused without a live window (PendingWindow)"
+        );
+        assert!(!state.click_through);
+
+        // Fullscreen blocks enabling click-through (H3).
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
+        state.viewer_fullscreen = true;
+        assert!(
+            !state.set_click_through(true),
+            "refused while already fullscreen"
+        );
+        assert!(!state.click_through);
+        assert!(
+            state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("full screen"))
+        );
+        state.viewer_fullscreen = false;
+
+        // With live window, live tray, live host, unlocked, non-fullscreen: succeeds.
         assert!(state.set_click_through(true));
         assert!(state.click_through);
         assert!(
@@ -1851,7 +2029,22 @@ mod tests {
                 .is_some_and(|t| t.contains("system tray"))
         );
 
-        // Turning Always on Top off automatically disables click-through.
+        // Failed disable keeps click_through armed so the escape hatch stays clickable (H1).
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Failed("native error".into()),
+        ));
+        assert!(!state.set_click_through(false));
+        assert!(state.click_through);
+        assert!(crate::window_pin::is_click_through());
+        // Turning Always on Top off does not silently clear click-through if disable fails.
+        state.set_always_on_top(false);
+        assert!(state.click_through);
+        assert!(state.prefs.always_on_top);
+
+        // Turning Always on Top off automatically disables click-through once disable succeeds.
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
         state.set_always_on_top(false);
         assert!(!state.click_through);
         assert!(!crate::window_pin::is_click_through());
@@ -1879,6 +2072,71 @@ mod tests {
         assert_eq!(state.status_toast.as_deref(), Some("Wayland unsupported"));
 
         crate::window_pin::set_apply_override_for_test(None);
+        crate::tray_app::set_tray_host_live_for_test(None);
         crate::tray_app::set_tray_live_for_test(None);
+    }
+
+    #[test]
+    fn opacity_slider_drag_does_not_save_on_move_and_saves_once_on_release() {
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
+        crate::window_pin::set_overlay_supported_for_test(Some(true));
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            |s: &DesktopState, _cx: &mut Cx<DesktopState>| {
+                let theme = crate::theme::PhoenixTheme::for_mode(s.dark);
+                row()
+                    .key("test-root")
+                    .child(window_opacity_slider(s, &theme))
+            },
+            (220.0, 60.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let rail = rt
+            .presented("board-tool-window-opacity-rail")
+            .expect("opacity rail")
+            .0;
+        let y = rail[1] + rail[3] / 2.0;
+
+        let _ = DesktopState::take_save_prefs_count_for_test();
+        rt.pointer_down(rail[0] + rail[2] * 0.5, y);
+        rt.frame(0.0);
+        rt.pointer_move(rail[0] + rail[2] * 0.25, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(rail[0] + rail[2] * 0.1, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            DesktopState::take_save_prefs_count_for_test(),
+            0,
+            "drag down/move must not call save_prefs on every move (M2)"
+        );
+        assert!(rt.state.prefs.window_opacity < 0.4);
+
+        rt.pointer_up(rail[0] + rail[2] * 0.1, y);
+        rt.frame(0.0);
+        assert_eq!(
+            DesktopState::take_save_prefs_count_for_test(),
+            1,
+            "releasing the slider persists once on Phase::Up"
+        );
+
+        // On unsupported Wayland, the slider displays 100% rather than a misleading saved < 100%.
+        crate::window_pin::set_overlay_supported_for_test(Some(false));
+        rt.update(|_, _| {});
+        rt.frame(0.0);
+        let label_text = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some("100%"))
+            .and_then(|e| e.text);
+        assert_eq!(
+            label_text.as_deref(),
+            Some("100%"),
+            "unsupported platform shows 100% instead of misleading saved opacity (L2)"
+        );
+        crate::window_pin::set_overlay_supported_for_test(None);
+        crate::window_pin::set_apply_override_for_test(None);
     }
 }

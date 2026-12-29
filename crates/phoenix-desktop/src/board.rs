@@ -6085,8 +6085,11 @@ mod tests {
             rt.state.prefs.window_opacity
         );
 
-        // Without a live tray, clicking click-through refuses safely; with a live tray it toggles on
-        // and explains how to exit via the system tray.
+        // Without a live tray, clicking click-through refuses safely; with a live tray + window it
+        // toggles on and explains how to exit via the system tray.
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
         crate::tray_app::set_tray_live_for_test(Some(false));
         click(&mut rt, "board-tool-click-through");
         assert!(!rt.state.click_through);
@@ -6102,6 +6105,7 @@ mod tests {
         click(&mut rt, "board-tool-click-through");
         assert!(!rt.state.click_through);
         crate::tray_app::set_tray_live_for_test(None);
+        crate::window_pin::set_apply_override_for_test(None);
 
         click(&mut rt, "board-tool-arrange");
         assert!((rt.state.active_board().unwrap().items[0].rotation_deg - 0.0).abs() < 1e-3);

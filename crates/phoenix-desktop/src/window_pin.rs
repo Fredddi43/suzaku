@@ -6,17 +6,21 @@
 //! stacking, whole-window opacity (`0.2..=1.0`), and pointer pass-through.
 //!
 //! Platform notes:
-//! - Windows: `WS_EX_LAYERED` + `SetLayeredWindowAttributes(LWA_ALPHA)` + `WS_EX_TRANSPARENT`.
+//! - Windows: `handle.set_click_through` (so winit tracks `IGNORE_CURSOR_EVENT`) paired with
+//!   `WS_EX_LAYERED` + `SetLayeredWindowAttributes(LWA_ALPHA)` + `WS_EX_TRANSPARENT` and an
+//!   idempotent [`reconcile`] pass after Always on Top, fullscreen, and maximize/restore changes.
 //! - macOS: `NSWindow.alphaValue` + `NSWindow.ignoresMouseEvents`.
-//! - Linux X11: `_NET_WM_WINDOW_OPACITY` (`CARDINAL`) + X11 SHAPE input region via `x11rb`.
+//! - Linux X11: `_NET_WM_WINDOW_OPACITY` (`CARDINAL`) + X11 SHAPE input region over a reusable
+//!   `x11rb` connection, checking every request with `.check()` and calling `conn.sync()` before
+//!   reporting success.
 //! - Linux Wayland: compositors ignore client-requested window opacity and always-on-top; overlay
-//!   calls report unsupported cleanly without trapping pointer input.
+//!   controls are disabled and calls report unsupported cleanly without trapping pointer input.
 //!
 //! Click-through is intentionally never persisted and resets to `false` whenever the native
 //! window is recreated or enters fullscreen.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// Minimum allowed main-window opacity (20% so the window stays visible).
 pub const MIN_OPACITY: f32 = 0.2;
@@ -27,19 +31,36 @@ pub const DEFAULT_OPACITY: f32 = 1.0;
 /// Keyboard and View menu step size (10%).
 pub const OPACITY_STEP: f32 = 0.1;
 
+const SUPPORT_UNKNOWN: u8 = 0;
+const SUPPORT_SUPPORTED: u8 = 1;
+const SUPPORT_UNSUPPORTED: u8 = 2;
+
 /// What the user chose for Always on Top (the saved preference), readable from `on_window`.
 static DESIRED: AtomicBool = AtomicBool::new(false);
 /// Persisted desired opacity (`0.2..=1.0`) stored as `f32::to_bits()`.
 static DESIRED_OPACITY_BITS: AtomicU32 = AtomicU32::new(DEFAULT_OPACITY.to_bits());
 /// Non-persisted runtime click-through overlay state.
 static CLICK_THROUGH: AtomicBool = AtomicBool::new(false);
+/// Whether the live windowing backend supports overlay opacity and click-through.
+static OVERLAY_SUPPORT: AtomicU8 = AtomicU8::new(SUPPORT_UNKNOWN);
+/// Set when a winit style change (pin, fullscreen, focus, overlay) needs a deferred reconcile wake.
+static RECONCILE_WAKE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// The main window's handle, set on the UI thread by [`on_window`].
     static HANDLE: RefCell<Option<rune::WindowHandle>> = const { RefCell::new(None) };
-    /// Optional test override to simulate native backend outcomes (e.g. Wayland unsupported).
+    /// Reusable X11 connection so requests are synced rather than dropped with a closed socket.
+    #[cfg(target_os = "linux")]
+    static X11_CONN: RefCell<Option<x11rb::rust_connection::RustConnection>> = const { RefCell::new(None) };
+    /// Optional test override to simulate native backend outcomes (e.g. Wayland unsupported or failure).
     #[cfg(test)]
     static TEST_APPLY_OVERRIDE: RefCell<Option<OverlayApplyResult>> = const { RefCell::new(None) };
+    /// Optional test override for [`overlay_supported`].
+    #[cfg(test)]
+    static TEST_SUPPORT_OVERRIDE: RefCell<Option<bool>> = const { RefCell::new(None) };
+    /// Count of native disable attempts observed on this test thread.
+    #[cfg(test)]
+    static TEST_DISABLE_ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Outcome of applying native window opacity or click-through.
@@ -47,7 +68,7 @@ thread_local! {
 pub enum OverlayApplyResult {
     /// Applied to the live native window.
     Applied,
-    /// No native window exists yet (headless, minimized-to-tray, or unit test); stored for later.
+    /// No native window exists yet (headless, minimized-to-tray, or unit test).
     PendingWindow,
     /// The active windowing system does not support this overlay control (e.g. Wayland).
     Unsupported(&'static str),
@@ -56,8 +77,8 @@ pub enum OverlayApplyResult {
 }
 
 impl OverlayApplyResult {
-    /// Whether the requested state took effect (immediately or queued for window creation).
-    pub fn is_accepted(&self) -> bool {
+    /// Whether an opacity update may be persisted (live apply succeeded, or queued before window creation).
+    pub fn is_accepted_for_opacity(&self) -> bool {
         matches!(self, Self::Applied | Self::PendingWindow)
     }
 }
@@ -81,6 +102,26 @@ pub fn opacity_to_x11_cardinal(opacity: f32) -> u32 {
         .clamp(0.0, f64::from(u32::MAX)) as u32
 }
 
+/// Whether the active windowing backend supports window opacity and click-through controls.
+/// Returns `false` once a Wayland (or otherwise unsupported) main window is detected.
+pub fn overlay_supported() -> bool {
+    #[cfg(test)]
+    if let Some(supported) = TEST_SUPPORT_OVERRIDE.with(|slot| *slot.borrow()) {
+        return supported;
+    }
+    OVERLAY_SUPPORT.load(Ordering::SeqCst) != SUPPORT_UNSUPPORTED
+}
+
+/// Effective window opacity shown in UI readouts: `1.0` when the active platform ignores client
+/// window opacity (e.g. Wayland), otherwise the clamped saved preference.
+pub fn effective_opacity(saved: f32) -> f32 {
+    if overlay_supported() {
+        clamp_opacity(saved)
+    } else {
+        DEFAULT_OPACITY
+    }
+}
+
 /// Current desired main-window opacity (`0.2..=1.0`).
 pub fn desired_opacity() -> f32 {
     clamp_opacity(f32::from_bits(DESIRED_OPACITY_BITS.load(Ordering::SeqCst)))
@@ -91,25 +132,49 @@ pub fn is_click_through() -> bool {
     CLICK_THROUGH.load(Ordering::SeqCst)
 }
 
+/// Requests a short deferred wake in `on_poll` so [`reconcile`] runs after queued winit style diffs.
+fn schedule_reconcile_wake() {
+    RECONCILE_WAKE.store(true, Ordering::SeqCst);
+}
+
+/// Takes and clears the pending reconcile wake request (called from `main::on_poll`).
+pub fn take_reconcile_wake() -> bool {
+    RECONCILE_WAKE.swap(false, Ordering::SeqCst)
+}
+
 /// Seeds the wanted state from the saved preferences before the window exists.
 /// Click-through is never restored across restarts and always starts `false`.
 pub fn init(always_on_top: bool, window_opacity: f32) {
     DESIRED.store(always_on_top, Ordering::SeqCst);
     DESIRED_OPACITY_BITS.store(clamp_opacity(window_opacity).to_bits(), Ordering::SeqCst);
     CLICK_THROUGH.store(false, Ordering::SeqCst);
+    OVERLAY_SUPPORT.store(SUPPORT_UNKNOWN, Ordering::SeqCst);
 }
 
-/// `App::on_window`: remember the new native window, re-apply always-on-top and saved opacity,
-/// and reset transient click-through to `false` so a recreated window never traps pointer input.
+/// `App::on_window`: remember the new native window, probe overlay support, re-apply always-on-top
+/// and saved opacity when supported, and reset transient click-through to `false` so a recreated
+/// window never traps pointer input.
 pub fn on_window(handle: &rune::WindowHandle) {
     HANDLE.with(|slot| *slot.borrow_mut() = Some(handle.clone()));
     CLICK_THROUGH.store(false, Ordering::SeqCst);
+    let supported = probe_handle_overlay_support(handle);
+    OVERLAY_SUPPORT.store(
+        if supported {
+            SUPPORT_SUPPORTED
+        } else {
+            SUPPORT_UNSUPPORTED
+        },
+        Ordering::SeqCst,
+    );
     if DESIRED.load(Ordering::SeqCst) {
         handle.set_always_on_top(true);
     }
-    let opacity = desired_opacity();
-    if opacity < MAX_OPACITY - f32::EPSILON {
-        let _ = apply_native_overlay(handle, opacity, false);
+    if supported {
+        let opacity = desired_opacity();
+        if opacity < MAX_OPACITY - f32::EPSILON {
+            let _ = apply_native_overlay(handle, opacity, false);
+        }
+        schedule_reconcile_wake();
     }
 }
 
@@ -147,15 +212,8 @@ fn main_hwnd() -> isize {
 /// or dock cannot stay on top of it; leaving gives that back unless Always on Top is wanted and
 /// cancels the delayed steps of an enter that is still running.
 pub fn set_full_screen(tx: &mut rune::Tx, on: bool) {
-    if on {
-        let was_click_through = CLICK_THROUGH.swap(false, Ordering::SeqCst);
-        if was_click_through {
-            HANDLE.with(|slot| {
-                if let Some(handle) = slot.borrow().as_ref() {
-                    let _ = apply_native_overlay(handle, desired_opacity(), false);
-                }
-            });
-        }
+    if on && CLICK_THROUGH.load(Ordering::SeqCst) {
+        let _ = apply_click_through(false);
     }
     tx.set_full_screen(on);
     let keep = DESIRED.load(Ordering::SeqCst);
@@ -164,6 +222,7 @@ pub fn set_full_screen(tx: &mut rune::Tx, on: bool) {
     } else {
         phoenix_media::win_fullscreen::schedule_release_fullscreen(main_hwnd(), keep);
     }
+    schedule_reconcile_wake();
 }
 
 /// Fullscreen of the detached viewer's own window: plain OS fullscreen, no stacking tweaks.
@@ -174,6 +233,9 @@ pub fn set_detached_full_screen(tx: &mut rune::Tx, on: bool) {
 /// The main window was activated or deactivated (see `fullscreen_focus_changed`).
 pub fn window_focus_changed(focused: bool) {
     phoenix_media::win_fullscreen::fullscreen_focus_changed(focused);
+    if desired_opacity() < MAX_OPACITY - f32::EPSILON || is_click_through() {
+        schedule_reconcile_wake();
+    }
 }
 
 /// Sets the wanted Always on Top state and applies it to the live window, if there is one.
@@ -186,6 +248,27 @@ pub fn apply(on: bool) {
             handle.set_always_on_top(on);
         }
     });
+    if desired_opacity() < MAX_OPACITY - f32::EPSILON || is_click_through() {
+        schedule_reconcile_wake();
+    }
+}
+
+/// Idempotently reconciles native window overlay styles after queued winit transitions
+/// (Always on Top, fullscreen, maximize/restore). Cheap no-op when styles already match or off Windows.
+pub fn reconcile() {
+    #[cfg(target_os = "windows")]
+    {
+        let opacity = desired_opacity();
+        let click_through = is_click_through();
+        if opacity >= MAX_OPACITY - f32::EPSILON && !click_through {
+            return;
+        }
+        let hwnd = main_hwnd();
+        if hwnd != 0 {
+            let _ =
+                phoenix_media::win_overlay::reconcile_window_overlay(hwnd, opacity, click_through);
+        }
+    }
 }
 
 /// Updates the desired main-window opacity (`0.2..=1.0`) and applies it to the live window.
@@ -193,10 +276,16 @@ pub fn apply_opacity(opacity: f32) -> OverlayApplyResult {
     let clamped = clamp_opacity(opacity);
     #[cfg(test)]
     if let Some(result) = TEST_APPLY_OVERRIDE.with(|slot| slot.borrow().clone()) {
-        if result.is_accepted() {
+        if result.is_accepted_for_opacity() {
             DESIRED_OPACITY_BITS.store(clamped.to_bits(), Ordering::SeqCst);
         }
         return result;
+    }
+
+    if !overlay_supported() {
+        return OverlayApplyResult::Unsupported(
+            "Window opacity and click-through overlay are not supported on Wayland",
+        );
     }
 
     let click_through = is_click_through();
@@ -204,32 +293,62 @@ pub fn apply_opacity(opacity: f32) -> OverlayApplyResult {
         Some(handle) => apply_native_overlay(handle, clamped, click_through),
         None => OverlayApplyResult::PendingWindow,
     });
-    if result.is_accepted() {
+    if result.is_accepted_for_opacity() {
         DESIRED_OPACITY_BITS.store(clamped.to_bits(), Ordering::SeqCst);
+        if matches!(result, OverlayApplyResult::Applied) {
+            schedule_reconcile_wake();
+        }
     }
     result
 }
 
 /// Enables or disables runtime mouse click-through on the main window.
-/// Turning click-through off always clears the stored flag even if the window is closed or
-/// the platform reports unsupported. Turning it on only sets the flag when accepted.
+///
+/// - Turning click-through **on** requires a live native window (`OverlayApplyResult::Applied`);
+///   `PendingWindow`, `Unsupported`, and `Failed` all refuse activation without setting the flag.
+/// - Turning click-through **off** ALWAYS attempts the native disable call unconditionally and
+///   only clears `CLICK_THROUGH` when the native disable does not fail, keeping escape hatches
+///   armed if a transient OS/X11 error occurs.
 pub fn apply_click_through(on: bool) -> OverlayApplyResult {
+    #[cfg(test)]
+    if !on {
+        TEST_DISABLE_ATTEMPTS.with(|c| c.set(c.get() + 1));
+    }
+
     #[cfg(test)]
     if let Some(result) = TEST_APPLY_OVERRIDE.with(|slot| slot.borrow().clone()) {
         if !on {
-            CLICK_THROUGH.store(false, Ordering::SeqCst);
-        } else if result.is_accepted() {
+            if !matches!(result, OverlayApplyResult::Failed(_)) {
+                CLICK_THROUGH.store(false, Ordering::SeqCst);
+            }
+        } else if matches!(result, OverlayApplyResult::Applied) {
             CLICK_THROUGH.store(true, Ordering::SeqCst);
+        } else {
+            CLICK_THROUGH.store(false, Ordering::SeqCst);
         }
         return result;
     }
 
     if !on {
-        CLICK_THROUGH.store(false, Ordering::SeqCst);
-        return HANDLE.with(|slot| match slot.borrow().as_ref() {
-            Some(handle) => apply_native_overlay(handle, desired_opacity(), false),
+        let opacity = desired_opacity();
+        let result = HANDLE.with(|slot| match slot.borrow().as_ref() {
+            Some(handle) => apply_native_overlay(handle, opacity, false),
             None => OverlayApplyResult::PendingWindow,
         });
+        if !matches!(result, OverlayApplyResult::Failed(_)) {
+            CLICK_THROUGH.store(false, Ordering::SeqCst);
+            if matches!(result, OverlayApplyResult::Applied) {
+                schedule_reconcile_wake();
+            }
+        }
+        return result;
+    }
+
+    if !overlay_supported() {
+        CLICK_THROUGH.store(false, Ordering::SeqCst);
+        return OverlayApplyResult::Unsupported(
+            "Window opacity and click-through overlay are not supported on Wayland",
+        );
     }
 
     let opacity = desired_opacity();
@@ -237,8 +356,9 @@ pub fn apply_click_through(on: bool) -> OverlayApplyResult {
         Some(handle) => apply_native_overlay(handle, opacity, true),
         None => OverlayApplyResult::PendingWindow,
     });
-    if result.is_accepted() {
+    if matches!(result, OverlayApplyResult::Applied) {
         CLICK_THROUGH.store(true, Ordering::SeqCst);
+        schedule_reconcile_wake();
     } else {
         CLICK_THROUGH.store(false, Ordering::SeqCst);
     }
@@ -251,6 +371,33 @@ pub fn set_apply_override_for_test(result: Option<OverlayApplyResult>) {
     TEST_APPLY_OVERRIDE.with(|slot| *slot.borrow_mut() = result);
 }
 
+/// Test hook: overrides [`overlay_supported`] on the current thread.
+#[cfg(test)]
+pub fn set_overlay_supported_for_test(supported: Option<bool>) {
+    TEST_SUPPORT_OVERRIDE.with(|slot| *slot.borrow_mut() = supported);
+}
+
+/// Test hook: resets and returns the count of native click-through disable attempts on this thread.
+#[cfg(test)]
+pub fn take_disable_attempts_for_test() -> u32 {
+    TEST_DISABLE_ATTEMPTS.with(|c| c.replace(0))
+}
+
+fn probe_handle_overlay_support(handle: &rune::WindowHandle) -> bool {
+    use rune::raw_window_handle::RawWindowHandle;
+    handle
+        .with_raw_handle(|raw| match raw.as_raw() {
+            #[cfg(target_os = "windows")]
+            RawWindowHandle::Win32(_) => true,
+            #[cfg(target_os = "macos")]
+            RawWindowHandle::AppKit(_) => true,
+            #[cfg(target_os = "linux")]
+            RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_) => true,
+            _ => false,
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(target_os = "windows")]
 fn apply_native_overlay(
     handle: &rune::WindowHandle,
@@ -258,23 +405,29 @@ fn apply_native_overlay(
     click_through: bool,
 ) -> OverlayApplyResult {
     use rune::raw_window_handle::RawWindowHandle;
-    match handle.with_raw_handle(|raw| match raw.as_raw() {
-        RawWindowHandle::Win32(win32) => {
-            match phoenix_media::win_overlay::apply_window_overlay(
-                win32.hwnd.get(),
-                opacity,
-                click_through,
-            ) {
-                Ok(()) => OverlayApplyResult::Applied,
-                Err(err) => OverlayApplyResult::Failed(err),
-            }
-        }
-        _ => OverlayApplyResult::Unsupported(
-            "Window opacity and click-through overlay require a Win32 window",
-        ),
+    let hwnd = match handle.with_raw_handle(|raw| match raw.as_raw() {
+        RawWindowHandle::Win32(win32) => Ok(win32.hwnd.get()),
+        _ => Err("Window opacity and click-through overlay require a Win32 window"),
     }) {
-        Ok(res) => res,
-        Err(_) => OverlayApplyResult::PendingWindow,
+        Ok(Ok(hwnd)) => hwnd,
+        Ok(Err(msg)) => return OverlayApplyResult::Unsupported(msg),
+        Err(_) => return OverlayApplyResult::PendingWindow,
+    };
+
+    // Let Rune/winit track `IGNORE_CURSOR_EVENT` directly so `WindowFlags::apply_diff` preserves
+    // `WS_EX_TRANSPARENT` across Always on Top, maximize/restore, and focus transitions.
+    if let Err(err) = handle.set_click_through(click_through) {
+        return OverlayApplyResult::Failed(err);
+    }
+
+    match phoenix_media::win_overlay::apply_window_overlay(hwnd, opacity, click_through) {
+        Ok(()) => OverlayApplyResult::Applied,
+        Err(err) => {
+            if click_through {
+                let _ = handle.set_click_through(false);
+            }
+            OverlayApplyResult::Failed(err)
+        }
     }
 }
 
@@ -320,16 +473,22 @@ fn apply_native_overlay(
     use rune::raw_window_handle::RawWindowHandle;
 
     match handle.with_raw_handle(|raw| match raw.as_raw() {
-        RawWindowHandle::Wayland(_) => OverlayApplyResult::Unsupported(
-            "Window opacity and click-through overlay are not supported on Wayland",
-        ),
+        RawWindowHandle::Wayland(_) => {
+            OVERLAY_SUPPORT.store(SUPPORT_UNSUPPORTED, Ordering::SeqCst);
+            OverlayApplyResult::Unsupported(
+                "Window opacity and click-through overlay are not supported on Wayland",
+            )
+        }
         RawWindowHandle::Xlib(xlib) => {
             apply_x11_overlay(xlib.window as u32, opacity, click_through)
         }
         RawWindowHandle::Xcb(xcb) => apply_x11_overlay(xcb.window.get(), opacity, click_through),
-        _ => OverlayApplyResult::Unsupported(
-            "Window opacity and click-through overlay are only supported on X11 on Linux",
-        ),
+        _ => {
+            OVERLAY_SUPPORT.store(SUPPORT_UNSUPPORTED, Ordering::SeqCst);
+            OverlayApplyResult::Unsupported(
+                "Window opacity and click-through overlay are only supported on X11 on Linux",
+            )
+        }
     }) {
         Ok(res) => res,
         Err(_) => OverlayApplyResult::PendingWindow,
@@ -338,14 +497,42 @@ fn apply_native_overlay(
 
 #[cfg(target_os = "linux")]
 fn apply_x11_overlay(window: u32, opacity: f32, click_through: bool) -> OverlayApplyResult {
-    use x11rb::connection::Connection;
+    use x11rb::rust_connection::RustConnection;
+
+    X11_CONN.with(|slot| {
+        if slot.borrow().is_none() {
+            match RustConnection::connect(None) {
+                Ok((conn, _screen_num)) => *slot.borrow_mut() = Some(conn),
+                Err(err) => {
+                    return OverlayApplyResult::Failed(format!(
+                        "could not connect to X11 display: {err}"
+                    ));
+                }
+            }
+        }
+        let result = {
+            let borrow = slot.borrow();
+            let conn = borrow.as_ref().expect("connection initialized above");
+            apply_x11_overlay_on_conn(conn, window, opacity, click_through)
+        };
+        if matches!(result, OverlayApplyResult::Failed(_)) {
+            // Drop a potentially broken X11 socket so the next attempt reconnects cleanly.
+            *slot.borrow_mut() = None;
+        }
+        result
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn apply_x11_overlay_on_conn(
+    conn: &impl x11rb::connection::Connection,
+    window: u32,
+    opacity: f32,
+    click_through: bool,
+) -> OverlayApplyResult {
     use x11rb::protocol::shape;
     use x11rb::protocol::xproto::{AtomEnum, ClipOrdering, ConnectionExt, PropMode};
     use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
-
-    let Ok((conn, _screen_num)) = x11rb::connect(None) else {
-        return OverlayApplyResult::Failed("could not connect to X11 display".to_string());
-    };
 
     let opacity_atom = match conn
         .intern_atom(false, b"_NET_WM_WINDOW_OPACITY")
@@ -372,23 +559,26 @@ fn apply_x11_overlay(window: u32, opacity: f32, click_through: bool) -> OverlayA
             &[cardinal],
         )
     };
-    if let Err(err) = prop_res {
+    if let Err(err) = prop_res
+        .map_err(x11rb::errors::ReplyError::from)
+        .and_then(|cookie| cookie.check())
+    {
         return OverlayApplyResult::Failed(format!("failed to update X11 window opacity: {err}"));
     }
 
-    let shape_available = shape::query_version(&conn)
+    let shape_available = shape::query_version(conn)
         .map_err(x11rb::errors::ReplyError::from)
         .and_then(|cookie| cookie.reply())
         .is_ok();
     if click_through {
         if !shape_available {
-            let _ = conn.flush();
+            let _ = conn.sync();
             return OverlayApplyResult::Unsupported(
                 "Click-through overlay requires the X11 SHAPE extension",
             );
         }
         if let Err(err) = shape::rectangles(
-            &conn,
+            conn,
             shape::SO::SET,
             shape::SK::INPUT,
             ClipOrdering::UNSORTED,
@@ -396,14 +586,17 @@ fn apply_x11_overlay(window: u32, opacity: f32, click_through: bool) -> OverlayA
             0,
             0,
             &[],
-        ) {
+        )
+        .map_err(x11rb::errors::ReplyError::from)
+        .and_then(|cookie| cookie.check())
+        {
             return OverlayApplyResult::Failed(format!(
                 "failed to set empty X11 input shape: {err}"
             ));
         }
     } else if shape_available
         && let Err(err) = shape::mask(
-            &conn,
+            conn,
             shape::SO::SET,
             shape::SK::INPUT,
             window,
@@ -411,12 +604,14 @@ fn apply_x11_overlay(window: u32, opacity: f32, click_through: bool) -> OverlayA
             0,
             x11rb::NONE,
         )
+        .map_err(x11rb::errors::ReplyError::from)
+        .and_then(|cookie| cookie.check())
     {
         return OverlayApplyResult::Failed(format!("failed to restore X11 input shape: {err}"));
     }
 
-    if let Err(err) = conn.flush() {
-        return OverlayApplyResult::Failed(format!("failed to flush X11 overlay update: {err}"));
+    if let Err(err) = conn.sync() {
+        return OverlayApplyResult::Failed(format!("failed to sync X11 overlay update: {err}"));
     }
     OverlayApplyResult::Applied
 }
@@ -513,8 +708,9 @@ mod tests {
     }
 
     #[test]
-    fn init_and_apply_track_opacity_and_reset_click_through_safely() {
+    fn pending_window_refuses_click_through_and_failed_disable_keeps_flag_armed() {
         set_apply_override_for_test(None);
+        set_overlay_supported_for_test(None);
         init(true, 0.05);
         assert!((desired_opacity() - MIN_OPACITY).abs() < f32::EPSILON);
         assert!(!is_click_through(), "init never restores click-through");
@@ -522,10 +718,30 @@ mod tests {
         assert_eq!(apply_opacity(0.75), OverlayApplyResult::PendingWindow);
         assert!((desired_opacity() - 0.75).abs() < f32::EPSILON);
 
+        // Without a live native window, PendingWindow must refuse enabling click-through (L1).
         assert_eq!(apply_click_through(true), OverlayApplyResult::PendingWindow);
+        assert!(
+            !is_click_through(),
+            "PendingWindow must not mark click-through active"
+        );
+
+        // With a live window (Applied), click-through turns on.
+        set_apply_override_for_test(Some(OverlayApplyResult::Applied));
+        assert_eq!(apply_click_through(true), OverlayApplyResult::Applied);
         assert!(is_click_through());
 
-        // Unsupported platform never leaves click-through enabled.
+        // If native disable fails, CLICK_THROUGH stays true so escape hatches stay armed (H1).
+        set_apply_override_for_test(Some(OverlayApplyResult::Failed("X11 sync error".into())));
+        assert!(matches!(
+            apply_click_through(false),
+            OverlayApplyResult::Failed(_)
+        ));
+        assert!(
+            is_click_through(),
+            "failed disable must leave CLICK_THROUGH armed for retry"
+        );
+
+        // Unsupported platform never enables click-through or mutates desired opacity.
         set_apply_override_for_test(Some(OverlayApplyResult::Unsupported("Wayland")));
         assert_eq!(
             apply_click_through(false),
@@ -548,10 +764,10 @@ mod tests {
             (desired_opacity() - 0.75).abs() < f32::EPSILON,
             "unsupported platform leaves desired opacity unchanged"
         );
-        set_apply_override_for_test(None);
 
         // Entering fullscreen clears click-through automatically.
-        assert_eq!(apply_click_through(true), OverlayApplyResult::PendingWindow);
+        set_apply_override_for_test(Some(OverlayApplyResult::Applied));
+        assert_eq!(apply_click_through(true), OverlayApplyResult::Applied);
         assert!(is_click_through());
         let mut rt = rune::Runtime::new(
             (),
@@ -563,6 +779,136 @@ mod tests {
         assert!(
             !is_click_through(),
             "entering fullscreen resets click-through"
+        );
+
+        set_overlay_supported_for_test(Some(false));
+        assert!(!overlay_supported());
+        assert!((effective_opacity(0.4) - DEFAULT_OPACITY).abs() < f32::EPSILON);
+        set_overlay_supported_for_test(None);
+        set_apply_override_for_test(None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_overlay_syncs_opacity_and_input_shape_and_reports_invalid_window_errors() {
+        use std::process::{Command, Stdio};
+        use x11rb::connection::Connection;
+        use x11rb::protocol::shape;
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, CreateWindowAux, WindowClass};
+        use x11rb::rust_connection::RustConnection;
+
+        if !std::path::Path::new("/usr/bin/Xvfb").exists() {
+            return;
+        }
+        // Pick a high display number derived from PID to avoid colliding with real displays.
+        let display_num = 100 + (std::process::id() % 400);
+        let display = format!(":{display_num}");
+        let Ok(xvfb) = Command::new("/usr/bin/Xvfb")
+            .args([&display, "-screen", "0", "320x240x24", "-nolisten", "tcp"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+
+        // Wait briefly for Xvfb socket to become connectable.
+        let mut connected = None;
+        for _ in 0..40 {
+            if let Ok(pair) = RustConnection::connect(Some(&display)) {
+                connected = Some(pair);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        struct KillGuard(std::process::Child);
+        impl Drop for KillGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _guard = KillGuard(xvfb);
+
+        let Some((conn, screen_num)) = connected else {
+            return;
+        };
+        let screen = &conn.setup().roots[screen_num];
+        let win = conn.generate_id().unwrap();
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            win,
+            screen.root,
+            0,
+            0,
+            200,
+            150,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+
+        // Enable opacity 50% + click-through and verify synced server state.
+        assert_eq!(
+            apply_x11_overlay_on_conn(&conn, win, 0.5, true),
+            OverlayApplyResult::Applied
+        );
+        let atom = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_OPACITY")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let prop = conn
+            .get_property(false, win, atom, AtomEnum::CARDINAL, 0, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let stored = prop.value32().and_then(|mut it| it.next());
+        assert_eq!(stored, Some(opacity_to_x11_cardinal(0.5)));
+
+        let input_rects = shape::get_rectangles(&conn, win, shape::SK::INPUT)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert!(
+            input_rects.rectangles.is_empty(),
+            "click-through sets empty input shape"
+        );
+
+        // Disable click-through + restore 100% opacity; verify synced reset.
+        assert_eq!(
+            apply_x11_overlay_on_conn(&conn, win, 1.0, false),
+            OverlayApplyResult::Applied
+        );
+        let prop_after = conn
+            .get_property(false, win, atom, AtomEnum::CARDINAL, 0, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert!(
+            prop_after.value.is_empty(),
+            "100% opacity removes _NET_WM_WINDOW_OPACITY property"
+        );
+        let restored_rects = shape::get_rectangles(&conn, win, shape::SK::INPUT)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert!(
+            !restored_rects.rectangles.is_empty(),
+            "disabling click-through restores full input region"
+        );
+
+        // An invalid X11 window id must report Failed (proving .check() catches X11 errors).
+        let bad = apply_x11_overlay_on_conn(&conn, 0x00FF_FFFF, 0.5, false);
+        assert!(
+            matches!(bad, OverlayApplyResult::Failed(_)),
+            "expected Failed for invalid X11 window, got {bad:?}"
         );
     }
 }

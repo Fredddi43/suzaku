@@ -19,6 +19,7 @@ pub mod raw;
 pub mod similarity;
 pub mod svg;
 pub mod thumb_store;
+pub mod tray_host;
 pub mod video;
 pub mod win_fullscreen;
 pub mod win_overlay;

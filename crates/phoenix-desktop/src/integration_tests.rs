@@ -114,6 +114,10 @@ fn always_on_top_is_a_checked_toggle_in_the_view_menu() {
 
 #[test]
 fn overlay_opacity_and_click_through_appear_in_the_view_menu() {
+    crate::window_pin::set_apply_override_for_test(Some(
+        crate::window_pin::OverlayApplyResult::Applied,
+    ));
+    crate::window_pin::set_overlay_supported_for_test(Some(true));
     crate::tray_app::set_tray_live_for_test(Some(true));
     let mut rt = runtime(demo());
     let (_, ct_hint, _, ct_checked) = entry(&rt.state, MenuSection::View, "Click-Through Overlay");
@@ -134,7 +138,15 @@ fn overlay_opacity_and_click_through_appear_in_the_view_menu() {
     assert!((rt.state.prefs.window_opacity - 1.0).abs() < 1e-4);
     run_entry(&mut rt, MenuSection::View, "Click-Through Overlay");
     assert!(!rt.state.click_through);
+
+    // Unsupported platform disables overlay View menu items cleanly (L2).
+    crate::window_pin::set_overlay_supported_for_test(Some(false));
+    assert!(!entry(&rt.state, MenuSection::View, "Click-Through Overlay").2);
+    assert!(!entry(&rt.state, MenuSection::View, "Increase Window Opacity").2);
+    assert!(!entry(&rt.state, MenuSection::View, "Decrease Window Opacity").2);
+    crate::window_pin::set_overlay_supported_for_test(None);
     crate::tray_app::set_tray_live_for_test(None);
+    crate::window_pin::set_apply_override_for_test(None);
 }
 
 #[test]
@@ -685,12 +697,16 @@ fn palette_runs_view_layout_zoom_pin_and_the_overlays() {
     assert!((state.prefs.window_opacity - 0.9).abs() < 1e-4);
     crate::command_palette::apply_palette_action(&mut state, PaletteAction::WindowOpacityUp);
     assert!((state.prefs.window_opacity - 1.0).abs() < 1e-4);
+    crate::window_pin::set_apply_override_for_test(Some(
+        crate::window_pin::OverlayApplyResult::Applied,
+    ));
     crate::tray_app::set_tray_live_for_test(Some(true));
     crate::command_palette::apply_palette_action(&mut state, PaletteAction::ToggleClickThrough);
     assert!(state.click_through);
     crate::command_palette::apply_palette_action(&mut state, PaletteAction::ToggleClickThrough);
     assert!(!state.click_through);
     crate::tray_app::set_tray_live_for_test(None);
+    crate::window_pin::set_apply_override_for_test(None);
     crate::command_palette::apply_palette_action(&mut state, PaletteAction::OpenActions);
     assert!(state.actions.open);
     crate::command_palette::apply_palette_action(&mut state, PaletteAction::OpenQuickSwitcher);

@@ -452,17 +452,23 @@ pub fn section_entries(state: &DesktopState, section: MenuSection) -> Vec<MenuEn
                     palette(PaletteAction::ToggleClickThrough),
                 )
                 .hint(shortcut_hint(state, ShortcutAction::ToggleClickThrough))
-                .checked(state.click_through),
+                .checked(state.click_through)
+                .enabled(
+                    state.click_through
+                        || (crate::window_pin::overlay_supported() && !state.viewer_fullscreen),
+                ),
                 E::item(
                     "Increase Window Opacity",
                     palette(PaletteAction::WindowOpacityUp),
                 )
-                .hint(shortcut_hint(state, ShortcutAction::WindowOpacityUp)),
+                .hint(shortcut_hint(state, ShortcutAction::WindowOpacityUp))
+                .enabled(crate::window_pin::overlay_supported()),
                 E::item(
                     "Decrease Window Opacity",
                     palette(PaletteAction::WindowOpacityDown),
                 )
-                .hint(shortcut_hint(state, ShortcutAction::WindowOpacityDown)),
+                .hint(shortcut_hint(state, ShortcutAction::WindowOpacityDown))
+                .enabled(crate::window_pin::overlay_supported()),
                 E::item(
                     "Toggle Full Screen",
                     palette(PaletteAction::ToggleFullscreen),

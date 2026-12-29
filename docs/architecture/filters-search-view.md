@@ -170,9 +170,45 @@ meaning.
   undo, redo, an action run, an Eagle sync) clears the cache and bumps its generation, so a fetch
   that started before the write cannot refill it with the old text.
 
-## Always on Top
+## Always on Top, Window Opacity & Click-Through Overlay
 
 `window_pin.rs` keeps the main window's `rune::WindowHandle` (from `App::on_window`, which also
-re-applies the saved choice every time the native window is created) and the title-bar pin
-(`prefs.always_on_top`) calls `set_always_on_top`. Windows, macOS and X11 honour it; Wayland
-compositors ignore window levels.
+re-applies Always on Top and persisted opacity every time the native window is created) and
+controls three layered overlay features:
+
+- **Always on Top** (`prefs.always_on_top`): toggled from the title bar, moodboard toolbar,
+  View menu, and command palette via `handle.set_always_on_top`.
+- **Window Opacity** (`prefs.window_opacity`, clamped to `0.2..=1.0`, default `1.0`): adjusted
+  via the moodboard toolbar slider (live preview on drag, persisted once on pointer release),
+  View menu, command palette, and rebindable shortcuts (`Alt+Shift+Up` / `Alt+Shift+Down`).
+- **Click-Through Overlay** (transient `state.click_through`, never persisted across restarts):
+  lets mouse clicks pass through the window while floating above drawing or 3D apps, toggled from
+  the moodboard toolbar, View menu, command palette, or `Alt+Shift+T`.
+
+**Platform backends:**
+
+- **Windows** (`phoenix_media::win_overlay` + `handle.set_click_through`): uses winit's
+  `IGNORE_CURSOR_EVENT` flag alongside `WS_EX_LAYERED`, `SetLayeredWindowAttributes(LWA_ALPHA)`,
+  and `WS_EX_TRANSPARENT` (rolling back `GWL_EXSTYLE` on error), plus an idempotent
+  `window_pin::reconcile()` pass from `on_poll` so winit style rewrites after Always on Top,
+  fullscreen, or maximize/restore never strip layered styles.
+- **macOS**: uses `NSWindow::setAlphaValue` and `NSWindow::setIgnoresMouseEvents` via
+  `objc2-app-kit`.
+- **Linux X11**: sets/clears `_NET_WM_WINDOW_OPACITY` (`CARDINAL`) and the X11 SHAPE input
+  region over a reusable `x11rb` connection, checking every request with `.check()` and calling
+  `conn.sync()` before reporting success.
+- **Linux Wayland**: compositors ignore client window levels and opacity; `on_window` marks
+  overlay controls unsupported so the UI disables them, displays `100%`, and never traps input.
+
+**Safety guards & system tray escape hatch (`tray_app.rs`):**
+
+- Click-through is refused without a live native window, while fullscreen, while password-locked,
+  without a live tray icon, or (on Linux) without a registered D-Bus `StatusNotifierWatcher`
+  host (`phoenix_media::tray_host`). If the Linux tray host disappears while active, polling
+  disables click-through automatically.
+- Turning Always on Top off, entering fullscreen, recreating the window, or engaging password
+  lock disables click-through. If a native disable call fails, `click_through` stays armed so
+  the escape hatch remains clickable.
+- The native system tray exposes a checked `Click-Through Overlay` item
+  (`TrayCommand::DisableClickThrough`, allowed even while password-locked) and activating the
+  tray icon (`TrayCommand::Open`) always retries native click-through disable unconditionally.

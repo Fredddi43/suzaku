@@ -216,15 +216,14 @@ fn dispatch(handle: &AppHandle<DesktopState>, command: TrayCommand) {
 /// lock. `true` when it ran.
 pub fn apply_state_command(state: &mut DesktopState, command: &TrayCommand) -> bool {
     if matches!(command, TrayCommand::DisableClickThrough) {
-        state.set_click_through(false);
-        return true;
+        return state.set_click_through(false);
     }
     if matches!(command, TrayCommand::Open(_)) {
+        // Always attempt the native disable unconditionally even if state thinks click-through is
+        // already off, so a prior failed disable or stale flag can never trap pointer input.
         let was = state.click_through || crate::window_pin::is_click_through();
-        if was {
-            state.set_click_through(false);
-        }
-        return was;
+        let cleared = state.set_click_through(false);
+        return was && cleared;
     }
     if state.is_locked() {
         return false;
@@ -373,6 +372,122 @@ pub fn tray_is_live() -> bool {
     TRAY.with(|t| t.borrow().is_some())
 }
 
+/// Whether the desktop environment reports an active system tray host capable of showing the
+/// tray icon (on Linux, a registered `StatusNotifierWatcher` host; always `true` on Windows/macOS).
+pub fn tray_host_available() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(host) = TEST_TRAY_HOST_LIVE.with(std::cell::Cell::get) {
+            return host;
+        }
+        TEST_TRAY_LIVE.with(std::cell::Cell::get) == Some(true)
+    }
+    #[cfg(not(test))]
+    {
+        phoenix_media::tray_host::status_notifier_host_registered()
+    }
+}
+
+/// Background monitor state for verifying the Linux StatusNotifier host stays alive while
+/// click-through overlay mode is active.
+#[cfg(all(not(test), target_os = "linux"))]
+struct TrayHostMonitor {
+    last_probe_s: f64,
+    in_flight: bool,
+    result: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+thread_local! {
+    static TRAY_HOST_MONITOR: RefCell<TrayHostMonitor> = RefCell::new(TrayHostMonitor {
+        last_probe_s: -10.0,
+        in_flight: false,
+        result: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+    });
+}
+
+/// Polls Linux system tray host liveness while click-through is active so disappearing panels
+/// automatically disable click-through instead of trapping input. Returns a wake duration while
+/// monitoring is active.
+pub fn poll_click_through_tray_host(
+    state: &mut DesktopState,
+    now_s: f64,
+) -> Option<std::time::Duration> {
+    if !state.click_through {
+        return None;
+    }
+    if !tray_is_live() {
+        if state.set_click_through(false) {
+            state.status_toast = Some(
+                "Click-Through Overlay turned off because the system tray icon is no longer running"
+                    .to_string(),
+            );
+        }
+        return None;
+    }
+    #[cfg(test)]
+    {
+        let _ = now_s;
+        if !tray_host_available() && state.set_click_through(false) {
+            state.status_toast = Some(
+                "Click-Through Overlay turned off because the system tray host disappeared"
+                    .to_string(),
+            );
+        }
+        None
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = now_s;
+            None
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::sync::atomic::Ordering;
+            const PROBE_INTERVAL_S: f64 = 2.0;
+            let mut host_lost = false;
+            TRAY_HOST_MONITOR.with(|cell| {
+                let mut m = cell.borrow_mut();
+                let observed = m.result.swap(0, Ordering::SeqCst);
+                if observed == 1 {
+                    m.in_flight = false;
+                    host_lost = true;
+                    return;
+                } else if observed == 2 {
+                    m.in_flight = false;
+                }
+                if !m.in_flight
+                    && (now_s - m.last_probe_s >= PROBE_INTERVAL_S || now_s < m.last_probe_s)
+                {
+                    m.last_probe_s = now_s;
+                    m.in_flight = true;
+                    let slot = std::sync::Arc::clone(&m.result);
+                    let waker = state.waker.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("suzaku-tray-host".into())
+                        .spawn(move || {
+                            let alive = phoenix_media::tray_host::status_notifier_host_registered();
+                            slot.store(if alive { 2 } else { 1 }, Ordering::SeqCst);
+                            if !alive && let Some(wake) = waker {
+                                wake();
+                            }
+                        });
+                }
+            });
+            if host_lost && state.set_click_through(false) {
+                state.status_toast = Some(
+                    "Click-Through Overlay turned off because the system tray host disappeared"
+                        .to_string(),
+                );
+                return None;
+            }
+            Some(std::time::Duration::from_secs(2))
+        }
+    }
+}
+
 /// Updates the live tray menu's checkmarks and items when they changed (cheap to call every
 /// poll); no-op without a tray.
 pub fn sync_tray_menu(
@@ -402,6 +517,7 @@ pub fn sync_tray_menu(
 #[cfg(test)]
 thread_local! {
     static TEST_TRAY_LIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_TRAY_HOST_LIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -419,6 +535,12 @@ pub fn window_shows_for_test() -> u32 {
 #[cfg(test)]
 pub fn set_tray_live_for_test(live: Option<bool>) {
     TEST_TRAY_LIVE.with(|c| c.set(live));
+}
+
+/// Pretends a native tray host (e.g. Linux StatusNotifierWatcher host) is or is not registered.
+#[cfg(test)]
+pub fn set_tray_host_live_for_test(live: Option<bool>) {
+    TEST_TRAY_HOST_LIVE.with(|c| c.set(live));
 }
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────────────────
@@ -1241,7 +1363,11 @@ mod tests {
 
     #[test]
     fn tray_escape_hatch_clears_click_through_even_when_locked_and_on_open() {
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
         set_tray_live_for_test(Some(true));
+        set_tray_host_live_for_test(Some(true));
         let mut s = DesktopState::default();
         assert!(s.set_click_through(true));
         assert!(s.click_through);
@@ -1251,6 +1377,15 @@ mod tests {
         assert!(apply_state_command(&mut s, &TrayCommand::Open(None)));
         assert!(!s.click_through);
         assert!(!crate::window_pin::is_click_through());
+
+        // Even when state thinks click-through is already off, TrayCommand::Open still attempts
+        // the native disable unconditionally as a failsafe (H1).
+        let _ = crate::window_pin::take_disable_attempts_for_test();
+        assert!(!apply_state_command(&mut s, &TrayCommand::Open(None)));
+        assert!(
+            crate::window_pin::take_disable_attempts_for_test() >= 1,
+            "Open must always attempt native click-through disable"
+        );
 
         // Even if the app is password-locked with click-through still flagged, DisableClickThrough
         // is allowed through the lock gate and clears both state and native click-through.
@@ -1263,6 +1398,47 @@ mod tests {
         assert!(!s.click_through);
         assert!(!crate::window_pin::is_click_through());
 
+        // If native disable fails, the escape hatch stays armed (state + tray item stay active)
+        // and a subsequent retry succeeds (H1).
+        s.lock.locked = false;
+        assert!(s.set_click_through(true));
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Failed("x11 error".into()),
+        ));
+        assert!(!apply_state_command(
+            &mut s,
+            &TrayCommand::DisableClickThrough
+        ));
+        assert!(
+            s.click_through,
+            "failed disable must keep state.click_through true so the tray item stays enabled"
+        );
+        assert!(crate::window_pin::is_click_through());
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
+        assert!(apply_state_command(
+            &mut s,
+            &TrayCommand::DisableClickThrough
+        ));
+        assert!(!s.click_through);
+        assert!(!crate::window_pin::is_click_through());
+
+        // If the Linux StatusNotifier tray host disappears while click-through is active,
+        // polling turns click-through off automatically (H2).
+        assert!(s.set_click_through(true));
+        set_tray_host_live_for_test(Some(false));
+        let _ = poll_click_through_tray_host(&mut s, 5.0);
+        assert!(
+            !s.click_through,
+            "losing the tray host must automatically disable click-through"
+        );
+        assert!(
+            s.status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("tray host"))
+        );
+
         // Menu item stays enabled when click-through is on, even while locked.
         let locked = ServerStatus {
             locked: true,
@@ -1274,7 +1450,9 @@ mod tests {
             "Click-Through Overlay",
             true
         )));
+        set_tray_host_live_for_test(None);
         set_tray_live_for_test(None);
+        crate::window_pin::set_apply_override_for_test(None);
     }
 
     #[test]
