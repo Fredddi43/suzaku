@@ -4824,6 +4824,19 @@ impl LiveLibrary {
         known_path_for: impl Fn(ItemId) -> Option<PathBuf>,
         should_abort: impl Fn() -> bool,
     ) -> HashMap<String, BoardItemLookup> {
+        self.try_lookup_board_items_batch_with_cache(item_refs, known_path_for, should_abort)
+            .unwrap_or_default()
+    }
+
+    /// Fallible variant of [`Self::lookup_board_items_batch_with_cache`] that returns `None` when
+    /// a transient SQLite error occurs or the lookup is aborted, so callers never cache transient
+    /// lookup failures as missing items.
+    pub fn try_lookup_board_items_batch_with_cache(
+        &self,
+        item_refs: &[String],
+        known_path_for: impl Fn(ItemId) -> Option<PathBuf>,
+        should_abort: impl Fn() -> bool,
+    ) -> Option<HashMap<String, BoardItemLookup>> {
         let mut unique: Vec<&str> = Vec::new();
         let mut seen = HashSet::new();
         for raw in item_refs {
@@ -4832,20 +4845,31 @@ impl LiveLibrary {
                 unique.push(trimmed);
             }
         }
-        if unique.is_empty() || should_abort() {
-            return HashMap::new();
+        if unique.is_empty() {
+            return Some(HashMap::new());
+        }
+        if should_abort() {
+            return None;
         }
 
-        let query_on = |conn: &rusqlite::Connection| {
-            let mut by_ref: HashMap<String, (u32, String, String, String, u32, u32)> =
-                HashMap::new();
-            if let Ok(refs_json) = serde_json::to_string(&unique)
-                && let Ok(mut stmt) = conn.prepare_cached(
+        type BoardRowTuple = (u32, String, String, String, u32, u32);
+        type BoardQueryBatch = (
+            HashMap<String, BoardRowTuple>,
+            Vec<u32>,
+            HashMap<u32, Vec<FolderId>>,
+        );
+        let query_on = |conn: &rusqlite::Connection| -> std::result::Result<BoardQueryBatch, ()> {
+            let mut by_ref: HashMap<String, BoardRowTuple> = HashMap::new();
+            let refs_json = serde_json::to_string(&unique).map_err(|_| ())?;
+            let mut stmt = conn
+                .prepare_cached(
                     "SELECT id, eagle_id, name, ext, width, height
                      FROM items
                      WHERE eagle_id IN (SELECT value FROM json_each(?1))",
                 )
-                && let Ok(rows) = stmt.query_map([refs_json], |r| {
+                .map_err(|_| ())?;
+            let rows = stmt
+                .query_map([refs_json], |r| {
                     Ok((
                         r.get::<_, u32>(0)?,
                         r.get::<_, String>(1)?,
@@ -4855,35 +4879,39 @@ impl LiveLibrary {
                         r.get::<_, i64>(5)?.max(0) as u32,
                     ))
                 })
-            {
-                for row in rows.flatten() {
-                    by_ref.insert(row.1.clone(), row);
-                }
+                .map_err(|_| ())?;
+            for row in rows {
+                let row = row.map_err(|_| ())?;
+                by_ref.insert(row.1.clone(), row);
             }
             let numeric: Vec<u32> = unique
                 .iter()
                 .filter(|raw| !by_ref.contains_key(**raw))
                 .filter_map(|raw| raw.parse::<u32>().ok())
                 .collect();
-            if !numeric.is_empty()
-                && let Ok(num_json) = serde_json::to_string(&numeric)
-                && let Ok(mut stmt) = conn.prepare_cached(
-                    "SELECT id, eagle_id, name, ext, width, height
-                     FROM items
-                     WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))",
-                )
-                && let Ok(rows) = stmt.query_map([num_json], |r| {
-                    Ok((
-                        r.get::<_, u32>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?.max(0) as u32,
-                        r.get::<_, i64>(5)?.max(0) as u32,
-                    ))
-                })
-            {
-                for row in rows.flatten() {
+            if !numeric.is_empty() {
+                let num_json = serde_json::to_string(&numeric).map_err(|_| ())?;
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, eagle_id, name, ext, width, height
+                         FROM items
+                         WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))",
+                    )
+                    .map_err(|_| ())?;
+                let rows = stmt
+                    .query_map([num_json], |r| {
+                        Ok((
+                            r.get::<_, u32>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?.max(0) as u32,
+                            r.get::<_, i64>(5)?.max(0) as u32,
+                        ))
+                    })
+                    .map_err(|_| ())?;
+                for row in rows {
+                    let row = row.map_err(|_| ())?;
                     by_ref.insert(row.0.to_string(), row);
                 }
             }
@@ -4892,35 +4920,42 @@ impl LiveLibrary {
             item_ids.sort_unstable();
             item_ids.dedup();
             let mut folders_by_item: HashMap<u32, Vec<FolderId>> = HashMap::new();
-            if !item_ids.is_empty()
-                && let Ok(ids_json) = serde_json::to_string(&item_ids)
-                && let Ok(mut stmt) = conn.prepare_cached(
-                    "SELECT item_id, folder_id
-                     FROM item_folders
-                     WHERE item_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))",
-                )
-                && let Ok(rows) = stmt.query_map([ids_json], |r| {
-                    Ok((r.get::<_, u32>(0)?, FolderId(r.get::<_, u32>(1)?)))
-                })
-            {
-                for (item_id, fid) in rows.flatten() {
+            if !item_ids.is_empty() {
+                let ids_json = serde_json::to_string(&item_ids).map_err(|_| ())?;
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT item_id, folder_id
+                         FROM item_folders
+                         WHERE item_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))",
+                    )
+                    .map_err(|_| ())?;
+                let rows = stmt
+                    .query_map([ids_json], |r| {
+                        Ok((r.get::<_, u32>(0)?, FolderId(r.get::<_, u32>(1)?)))
+                    })
+                    .map_err(|_| ())?;
+                for row in rows {
+                    let (item_id, fid) = row.map_err(|_| ())?;
                     folders_by_item.entry(item_id).or_default().push(fid);
                 }
             }
-            (by_ref, item_ids, folders_by_item)
+            Ok((by_ref, item_ids, folders_by_item))
         };
 
         // Prefer a dedicated read-only WAL connection so board hydration never waits behind
         // unrelated `aux_conn` callers. Fall back to `aux()` only if opening fails.
         let (by_ref, item_ids, mut folders_by_item) = match open_read_only(&self.db_path) {
-            Ok(conn) => query_on(&conn),
+            Ok(conn) => query_on(&conn).ok()?,
             Err(_) => {
                 let db = self.aux();
-                query_on(db.conn())
+                query_on(db.conn()).ok()?
             }
         };
-        if by_ref.is_empty() || should_abort() {
-            return HashMap::new();
+        if should_abort() {
+            return None;
+        }
+        if by_ref.is_empty() {
+            return Some(HashMap::new());
         }
 
         // Snapshot already-resolved thumbnail paths in a single leaf lock acquisition (never held
@@ -4942,7 +4977,7 @@ impl LiveLibrary {
         let mut out = HashMap::with_capacity(by_ref.len());
         for (raw, (id, eagle_id, name, ext, width, height)) in by_ref {
             if should_abort() {
-                return HashMap::new();
+                return None;
             }
             let item_id = ItemId(id);
             let folders = folders_by_item.remove(&id).unwrap_or_default();
@@ -4967,7 +5002,7 @@ impl LiveLibrary {
                 },
             );
         }
-        out
+        Some(out)
     }
 
     #[cfg(test)]

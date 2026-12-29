@@ -1536,6 +1536,18 @@ pub fn ocr_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                 .on_press(move |s: &mut DesktopState| s.toggle_ocr_language(&code_owned)),
             );
         }
+        for code in &lang_info.missing {
+            let code_owned = code.clone();
+            lang_chips = lang_chips.child(
+                chip(
+                    format!("set-ai-ocr-lang-missing-{code}"),
+                    format!("{code} (missing)"),
+                    true,
+                    theme,
+                )
+                .on_press(move |s: &mut DesktopState| s.toggle_ocr_language(&code_owned)),
+            );
+        }
 
         card_el = card_el
             .child(divider(theme))

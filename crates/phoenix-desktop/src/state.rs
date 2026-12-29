@@ -989,13 +989,19 @@ pub enum AuxDelivery {
         snapshot: crate::inspector::MultiMetaSnapshot,
     },
     /// Active moodboard item metadata hydrated off the UI thread on a dedicated read-only SQLite
-    /// connection for `(board_id, meta_generation, request_id)`.
+    /// connection for `(board_id, meta_generation, request_id)`. `lookups: None` indicates a
+    /// transient lookup error or worker unwind so `pending_hydration` is cleared without caching.
     BoardHydration {
         board_id: String,
         meta_generation: u64,
         request_id: u64,
         queried_refs: Vec<String>,
-        lookups: HashMap<String, crate::library::BoardItemLookup>,
+        lookups: Option<HashMap<String, crate::library::BoardItemLookup>>,
+    },
+    /// Background OCR re-index completed for `lib_db_path`.
+    OcrReindexDone {
+        lib_db_path: PathBuf,
+        result: std::result::Result<usize, String>,
     },
     /// Background pHash backfill wrote new hashes; refresh Similar mode if it is open.
     PhashBackfillDone,
@@ -4662,7 +4668,37 @@ impl DesktopState {
                         changed = true;
                     }
                 }
-                AuxDelivery::OcrQueued => self.start_ocr_worker(false),
+                AuxDelivery::OcrReindexDone {
+                    lib_db_path,
+                    result,
+                } => {
+                    if self
+                        .live_library
+                        .as_ref()
+                        .is_some_and(|l| l.db_path == lib_db_path)
+                    {
+                        match result {
+                            Ok(_) => {
+                                if let Some(extra) = self.inspector_extra.as_mut() {
+                                    extra.ocr_text = None;
+                                    extra.ocr_indexed = false;
+                                }
+                                if self.prefs.ai_models.ocr.enabled {
+                                    self.spawn_ocr_backfill_if_allowed();
+                                    self.status_toast =
+                                        Some("Cleared OCR cache — re-indexing library".to_string());
+                                } else {
+                                    self.status_toast = Some("Cleared OCR cache".to_string());
+                                }
+                            }
+                            Err(e) => {
+                                self.status_toast = Some(format!("Could not re-index OCR: {e}"));
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                AuxDelivery::OcrQueued => self.start_ocr_worker(true),
                 AuxDelivery::OcrUpdated {
                     manual,
                     refresh_search,
@@ -6604,6 +6640,7 @@ impl DesktopState {
         boot: crate::library::LoadedLibraryBootstrap,
     ) {
         self.flush_dirty_boards_save();
+        self.clear_ai_confirmations();
         self.board_meta_generation.fetch_add(1, Ordering::SeqCst);
         self.board_hydration_req.fetch_add(1, Ordering::SeqCst);
         self.cancel_originals();
@@ -8970,7 +9007,7 @@ impl DesktopState {
     pub fn close_settings(&mut self) {
         self.auto_import.editor = Default::default();
         self.auto_import.confirm_remove = None;
-        self.ai_ui.ocr_reindex_confirm = false;
+        self.clear_ai_confirmations();
         self.capturing_shortcut = None;
         self.paired_device_confirm_revoke = None;
         self.pairing_modal_open = false;
@@ -9008,8 +9045,14 @@ impl DesktopState {
         };
         self.settings_language_open = false;
         self.save_prefs();
+        let resolved = self.locale();
         if let Some(lib) = &self.live_library {
-            lib.set_ocr_languages(&self.prefs.ai_models.ocr.languages, self.locale());
+            lib.set_ocr_language_prefs_only(&self.prefs.ai_models.ocr.languages, resolved);
+            if self.waker.is_some() {
+                self.refresh_ai_disk();
+            } else {
+                let _ = lib.refresh_ocr_environment();
+            }
         }
     }
 
@@ -9038,13 +9081,16 @@ impl DesktopState {
         self.viewer_edit.background =
             crate::viewer::edit::StageBackground::from_viewer_bg(prefs.preview.background);
         self.prefs = prefs;
-        if let Some(lib) = &self.live_library {
+        if let Some(lib) = self.live_library.clone() {
             lib.set_read_only_mode(self.prefs.read_only_mode);
             lib.set_ocr_enabled(self.prefs.ai_models.ocr.enabled);
-            lib.set_ocr_languages(&self.prefs.ai_models.ocr.languages, self.locale());
+            lib.set_ocr_language_prefs_only(&self.prefs.ai_models.ocr.languages, self.locale());
+            if self.waker.is_some() {
+                self.refresh_ai_disk();
+            }
             #[cfg(not(test))]
             if !self.prefs.read_only_mode {
-                LiveLibrary::spawn_exif_backfill(lib);
+                LiveLibrary::spawn_exif_backfill(&lib);
             }
         }
         self.spawn_ocr_backfill_if_allowed();
@@ -9156,12 +9202,12 @@ impl DesktopState {
             self.status_toast = Some("No library is open".to_string());
             return;
         };
-        if !lib.ocr_availability().is_available() {
+        let status = lib.ocr_status();
+        if !status.available {
             self.status_toast = Some(
-                lib.ocr_availability()
-                    .setup_hint()
-                    .unwrap_or("Local OCR engine is not available")
-                    .to_string(),
+                status
+                    .setup_hint
+                    .unwrap_or_else(|| "Local OCR engine is not available".to_string()),
             );
             return;
         }
@@ -9187,6 +9233,7 @@ impl DesktopState {
         if self.is_locked() || self.reject_if_read_only("re-index OCR") {
             return;
         }
+        self.clear_ai_confirmations();
         self.ai_ui.ocr_reindex_confirm = true;
     }
 
@@ -9196,7 +9243,8 @@ impl DesktopState {
     }
 
     /// Clears persisted `item_ocr` rows, refreshes cached progress counts, and starts a fresh
-    /// background OCR scan (honouring Read-Only Mode and locked-library guards).
+    /// background OCR scan when automatic OCR is enabled (honouring Read-Only Mode and
+    /// locked-library guards). Runs off the UI thread when an interactive `waker` is present.
     pub fn confirm_reindex_ocr(&mut self) {
         self.ai_ui.ocr_reindex_confirm = false;
         if self.is_locked() || self.reject_if_read_only("re-index OCR") {
@@ -9206,13 +9254,31 @@ impl DesktopState {
             self.status_toast = Some("No library is open".to_string());
             return;
         };
-        if !lib.ocr_availability().is_available() {
+        let status = lib.ocr_status();
+        if !status.available {
             self.status_toast = Some(
-                lib.ocr_availability()
-                    .setup_hint()
-                    .unwrap_or("Local OCR engine is not available")
-                    .to_string(),
+                status
+                    .setup_hint
+                    .unwrap_or_else(|| "Local OCR engine is not available".to_string()),
             );
+            return;
+        }
+        if let Some(waker) = self.waker.clone() {
+            let inbox = Arc::clone(&self.aux_inbox);
+            let lib_db_path = lib.db_path.clone();
+            self.status_toast = Some("Clearing OCR cache…".to_string());
+            let _ = std::thread::Builder::new()
+                .name("suzaku-ocr-reindex".into())
+                .spawn(move || {
+                    let result = lib.reindex_ocr().map_err(|e| e.to_string());
+                    inbox.lock().unwrap_or_else(|e| e.into_inner()).push(
+                        AuxDelivery::OcrReindexDone {
+                            lib_db_path,
+                            result,
+                        },
+                    );
+                    waker();
+                });
             return;
         }
         match lib.reindex_ocr() {
@@ -9221,13 +9287,12 @@ impl DesktopState {
                     extra.ocr_text = None;
                     extra.ocr_indexed = false;
                 }
-                if !self.prefs.ai_models.ocr.enabled {
-                    self.prefs.ai_models.ocr.enabled = true;
-                    self.save_prefs();
-                    lib.set_ocr_enabled(true);
+                if self.prefs.ai_models.ocr.enabled {
+                    self.spawn_ocr_backfill_if_allowed();
+                    self.status_toast = Some("Cleared OCR cache — re-indexing library".to_string());
+                } else {
+                    self.status_toast = Some("Cleared OCR cache".to_string());
                 }
-                self.spawn_ocr_backfill_if_allowed();
-                self.status_toast = Some("Cleared OCR cache — re-indexing library".to_string());
             }
             Err(e) => {
                 self.status_toast = Some(format!("Could not re-index OCR: {e}"));
@@ -9249,7 +9314,14 @@ impl DesktopState {
         self.save_prefs();
         let locale = self.locale();
         if let Some(lib) = &self.live_library {
-            lib.set_ocr_languages(&self.prefs.ai_models.ocr.languages, locale);
+            lib.set_ocr_language_prefs_only(&self.prefs.ai_models.ocr.languages, locale);
+            if self.waker.is_some() {
+                self.refresh_ai_disk();
+            } else {
+                let _ = lib.refresh_ocr_environment();
+            }
+        } else if self.waker.is_some() {
+            self.refresh_ai_disk();
         } else {
             use phoenix_ai::ocr::{NativeOcrEngine, OcrEngine};
             let engine = NativeOcrEngine::new();
@@ -9289,12 +9361,12 @@ impl DesktopState {
             self.status_toast = Some("No library is open".to_string());
             return;
         };
-        if !lib.ocr_availability().is_available() {
+        let status = lib.ocr_status();
+        if !status.available {
             self.status_toast = Some(
-                lib.ocr_availability()
-                    .setup_hint()
-                    .unwrap_or("Local OCR engine is not available")
-                    .to_string(),
+                status
+                    .setup_hint
+                    .unwrap_or_else(|| "Local OCR engine is not available".to_string()),
             );
             return;
         }

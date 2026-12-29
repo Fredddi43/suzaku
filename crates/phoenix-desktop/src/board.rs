@@ -921,7 +921,7 @@ impl DesktopState {
     /// `ActiveView::Board` is open, reusing the bounded cross-board cache on warm switches and
     /// offloading cold hydration to `board_worker` when an interactive `waker` is present.
     pub fn ensure_active_board_cache(&mut self) {
-        if self.active_view != ActiveView::Board {
+        if self.is_locked() || self.active_view != ActiveView::Board {
             return;
         }
         let Some(active_id) = self.board.active_board_id.clone() else {
@@ -947,16 +947,11 @@ impl DesktopState {
         };
 
         let meta_gen = self.board.meta_generation;
-        if self.board.hydrated_generation != meta_gen {
-            self.board.item_meta_cache.clear();
-            self.board.cached_boards_lru.clear();
-            self.board.hydrated_board_id = None;
-            self.board.hydrated_generation = meta_gen;
-        }
+        let gen_stale = self.board.hydrated_generation != meta_gen;
 
         // Fast path: active board is already warm in the bounded cross-board cache at `meta_gen`.
-        if let Some(pos) =
-            self.board.cached_boards_lru.iter().position(|(id, refs)| {
+        if !gen_stale
+            && let Some(pos) = self.board.cached_boards_lru.iter().position(|(id, refs)| {
                 id == &active_id && board_refs.iter().all(|r| refs.contains(r))
             })
         {
@@ -970,22 +965,33 @@ impl DesktopState {
         }
 
         // Only query references that are not already present or queried at `meta_gen`.
-        let already_queried: HashSet<&str> = self
-            .board
-            .cached_boards_lru
-            .iter()
-            .flat_map(|(_, refs)| refs.iter().map(String::as_str))
-            .collect();
-        let missing_refs: Vec<String> = board_refs
-            .iter()
-            .filter(|r| {
-                !self.board.item_meta_cache.contains_key(r.as_str())
-                    && !already_queried.contains(r.as_str())
-            })
-            .cloned()
-            .collect();
+        // When `gen_stale`, re-query all active refs while keeping prior metadata visible until
+        // the new async delivery lands (preventing flicker and selection loss).
+        let missing_refs: Vec<String> = if gen_stale {
+            board_refs.clone()
+        } else {
+            let already_queried: HashSet<&str> = self
+                .board
+                .cached_boards_lru
+                .iter()
+                .flat_map(|(_, refs)| refs.iter().map(String::as_str))
+                .collect();
+            board_refs
+                .iter()
+                .filter(|r| {
+                    !self.board.item_meta_cache.contains_key(r.as_str())
+                        && !already_queried.contains(r.as_str())
+                })
+                .cloned()
+                .collect()
+        };
 
         if missing_refs.is_empty() {
+            if gen_stale {
+                self.board.item_meta_cache.clear();
+                self.board.cached_boards_lru.clear();
+                self.board.hydrated_generation = meta_gen;
+            }
             let ref_set: HashSet<String> = board_refs.into_iter().collect();
             self.record_cached_board(active_id.clone(), ref_set);
             self.board.hydrated_board_id = Some(active_id);
@@ -1025,6 +1031,38 @@ impl DesktopState {
                 .map(|(&id, (p, _))| (id, p.clone()))
                 .collect();
             self.board_worker.submit(move || {
+                struct HydrationCleanupGuard {
+                    delivered: bool,
+                    board_id: String,
+                    meta_generation: u64,
+                    request_id: u64,
+                    inbox: Arc<Mutex<Vec<AuxDelivery>>>,
+                    waker: Arc<dyn Fn() + Send + Sync>,
+                }
+                impl Drop for HydrationCleanupGuard {
+                    fn drop(&mut self) {
+                        if !self.delivered {
+                            self.inbox.lock().unwrap_or_else(|e| e.into_inner()).push(
+                                AuxDelivery::BoardHydration {
+                                    board_id: std::mem::take(&mut self.board_id),
+                                    meta_generation: self.meta_generation,
+                                    request_id: self.request_id,
+                                    queried_refs: Vec::new(),
+                                    lookups: None,
+                                },
+                            );
+                            (self.waker)();
+                        }
+                    }
+                }
+                let mut guard = HydrationCleanupGuard {
+                    delivered: false,
+                    board_id: active_id.clone(),
+                    meta_generation: meta_gen,
+                    request_id: req_id,
+                    inbox: Arc::clone(&inbox),
+                    waker: Arc::clone(&waker),
+                };
                 let is_stale = || {
                     current_meta_gen.load(Ordering::SeqCst) != meta_gen
                         || current_req.load(Ordering::SeqCst) != req_id
@@ -1032,7 +1070,7 @@ impl DesktopState {
                 if is_stale() {
                     return;
                 }
-                let lookups = lib.lookup_board_items_batch_with_cache(
+                let lookups = lib.try_lookup_board_items_batch_with_cache(
                     &missing_refs,
                     |id| known_paths.get(&id).cloned(),
                     is_stale,
@@ -1040,6 +1078,7 @@ impl DesktopState {
                 if is_stale() {
                     return;
                 }
+                guard.delivered = true;
                 inbox
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1057,6 +1096,11 @@ impl DesktopState {
 
         // Synchronous fallback for headless snapshots, demo mode, and deterministic unit tests
         // (`waker == None`).
+        if gen_stale {
+            self.board.item_meta_cache.clear();
+            self.board.cached_boards_lru.clear();
+            self.board.hydrated_generation = meta_gen;
+        }
         self.hydrate_board_item_refs(missing_refs);
         let ref_set: HashSet<String> = board_refs.into_iter().collect();
         self.record_cached_board(active_id.clone(), ref_set);
@@ -1072,8 +1116,19 @@ impl DesktopState {
         meta_generation: u64,
         request_id: u64,
         queried_refs: Vec<String>,
-        lookups: HashMap<String, BoardItemLookup>,
+        lookups: Option<HashMap<String, BoardItemLookup>>,
     ) -> bool {
+        if self
+            .board
+            .pending_hydration
+            .as_ref()
+            .is_some_and(|(_, _, rid, _)| *rid == request_id)
+        {
+            self.board.pending_hydration = None;
+        }
+        let Some(lookups) = lookups else {
+            return false;
+        };
         if self.is_locked()
             || meta_generation != self.board.meta_generation
             || request_id != self.board_hydration_req.load(Ordering::SeqCst)
@@ -1091,7 +1146,6 @@ impl DesktopState {
         let ref_set: HashSet<String> = queried_refs.into_iter().collect();
         self.record_cached_board(board_id.clone(), ref_set);
         self.board.hydrated_board_id = Some(board_id);
-        self.board.pending_hydration = None;
         true
     }
 
@@ -1663,18 +1717,25 @@ impl DesktopState {
                     self.board.hydrated_board_id = Some(active_id);
                 }
             }
-            if !self.locked_folder_ids_set().is_empty() {
-                self.refresh_board_visible_counts();
-            }
-            if self.active_view == ActiveView::Board {
-                self.ensure_active_board_cache();
+            if !self.is_locked() {
+                if !self.locked_folder_ids_set().is_empty() {
+                    self.refresh_board_visible_counts();
+                }
+                if self.active_view == ActiveView::Board {
+                    self.ensure_active_board_cache();
+                }
             }
         }
     }
 
     /// Drains a completed background moodboard autosave job on the UI thread, reconciling
     /// per-board dirty epochs and applying any off-thread delta hydration without blocking.
+    /// Defers draining while an interactive drag is in progress so live card positions are never
+    /// overwritten mid-drag.
     pub fn drain_board_autosave(&mut self) -> bool {
+        if self.board.drag.is_some() {
+            return false;
+        }
         let Some(outcome) = self
             .board
             .autosave_job
@@ -1809,14 +1870,21 @@ impl DesktopState {
         let active_board_id = self.board.active_board_id.clone();
         let known_active_refs: HashSet<String> =
             if active_view_is_board && let Some(active_id) = active_board_id.as_deref() {
-                self.board
+                let mut refs: HashSet<String> = self
+                    .board
                     .boards
                     .iter()
                     .find(|b| b.id == active_id)
                     .into_iter()
                     .flat_map(|b| b.items.iter().map(|i| i.item_id.clone()))
                     .filter(|r| self.board.item_meta_cache.contains_key(r))
-                    .collect()
+                    .collect();
+                if self.board.hydrated_generation == meta_generation {
+                    for (_, cached_refs) in &self.board.cached_boards_lru {
+                        refs.extend(cached_refs.iter().cloned());
+                    }
+                }
+                refs
             } else {
                 HashSet::new()
             };
@@ -2160,11 +2228,11 @@ impl DesktopState {
 
     /// A phone can change the board while the desktop dialog is open. Patch the latest
     /// name under the boards lock, or require the exact board shown before deleting it.
-    fn apply_board_edit(&mut self, idx: usize, edit: BoardEdit<'_>) -> bool {
+    fn apply_board_edit(&mut self, board_id: &str, edit: BoardEdit<'_>) -> bool {
         self.wait_for_in_flight_board_autosave();
-        if idx >= self.board.boards.len() {
+        let Some(idx) = self.board.boards.iter().position(|b| b.id == board_id) else {
             return false;
-        }
+        };
         let Some(dir) = self.boards_data_dir() else {
             match edit {
                 BoardEdit::Rename(name) => {
@@ -2250,7 +2318,7 @@ impl DesktopState {
             return true;
         }
         let old_name = self.board.boards[idx].name.clone();
-        if !self.apply_board_edit(idx, BoardEdit::Rename(&sanitized)) {
+        if !self.apply_board_edit(board_id, BoardEdit::Rename(&sanitized)) {
             return false;
         }
         self.invalidate_board_item_cache();
@@ -2290,7 +2358,7 @@ impl DesktopState {
             return false;
         };
         let removed_name = self.board.boards[idx].name.clone();
-        if !self.apply_board_edit(idx, BoardEdit::Delete) {
+        if !self.apply_board_edit(board_id, BoardEdit::Delete) {
             return false;
         }
 
@@ -4862,6 +4930,7 @@ mod tests {
             state.board.item_meta_cache.is_empty(),
             "app lock must immediately purge cached moodboard metadata"
         );
+        state.lock.locked = false;
 
         // 7. Folder relock while on Grid view purges immediately without querying SQLite; while
         // on Board view it re-hydrates the active board cleanly.
@@ -6523,5 +6592,160 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    fn probe_item(id: &str, item_id: &str) -> BoardItem {
+        let mut it = item(id, 0.0, 0.0, 200.0, 200.0, 1);
+        it.item_id = item_id.into();
+        it
+    }
+
+    fn probe_state(tag: &str) -> (DesktopState, Arc<std::sync::atomic::AtomicUsize>, PathBuf) {
+        let (lib, dir) = crate::library::tests::seeded_library(tag);
+        let lib = Arc::new(lib);
+        let boot = lib.bootstrap().unwrap();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cb = Arc::clone(&wakes);
+        let mut state = DesktopState::from_library(lib, boot);
+        state.waker = Some(Arc::new(move || {
+            cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        let data_dir = state.boards_data_dir().unwrap();
+        let mut a = Moodboard::new("b-a", "A", 1);
+        a.items.push(probe_item("bi-a", "1"));
+        upsert_board(&data_dir, a).unwrap();
+        state.load_boards_from_library();
+        (state, wakes, dir)
+    }
+
+    fn probe_settle(state: &mut DesktopState) {
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            state.drain_aux();
+        }
+    }
+
+    #[test]
+    fn nav_away_then_back_and_unlock_after_tree_change_rehydrate() {
+        // Navigating away before hydration finishes must clear pending_hydration so returning hydrates.
+        let (mut state, wakes, dir) = probe_state("probe-nav");
+        let before = wakes.load(Ordering::SeqCst);
+        state.open_board("b-a");
+        state.active_view = ActiveView::AllItems;
+        wait_for_atomic_gt(&wakes, before);
+        probe_settle(&mut state);
+        state.open_board("b-a");
+        probe_settle(&mut state);
+        assert!(
+            state.board.item_meta_cache.contains_key("1"),
+            "stuck on placeholders: pending={:?}",
+            state.board.pending_hydration
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Folder tree change while locked must not strand pending_hydration after unlock.
+        let (mut state, _w, dir2) = probe_state("probe-lock");
+        state.open_board("b-a");
+        probe_settle(&mut state);
+        assert!(state.board.item_meta_cache.contains_key("1"));
+        state.engage_lock_for_tests();
+        state.touch_folder_tree();
+        probe_settle(&mut state);
+        state.lock.locked = false;
+        state.refresh_board_visible_counts();
+        state.ensure_active_board_cache();
+        probe_settle(&mut state);
+        assert!(
+            state.board.item_meta_cache.contains_key("1"),
+            "stuck after unlock: pending={:?}",
+            state.board.pending_hydration
+        );
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn autosave_drain_defers_during_drag_and_delete_targets_correct_board_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = DesktopState::default();
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+        state.create_board(None, &[ItemId(1)]).unwrap();
+        let id = state.active_board().unwrap().items[0].id.clone();
+        state.mark_boards_dirty();
+        state.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - 1.0);
+        assert!(state.poll_board_autosave());
+        let before_snapshot = state.active_board().unwrap().items.clone();
+        let active_id = state.active_board().unwrap().id.clone();
+        state.board.drag = Some(BoardDrag::MoveItems {
+            items: vec![(id, before_snapshot[0].x, before_snapshot[0].y)],
+            before_snapshot: before_snapshot.clone(),
+        });
+        state.active_board_mut().unwrap().items[0].x = 777.0;
+        // Wait for worker to finish while drag is active; drain must defer without snapping card back.
+        for _ in 0..50 {
+            assert!(!state.drain_board_autosave());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(state.active_board().unwrap().items[0].x, 777.0);
+        // Once drag ends and records the move undo/dirty state, drain reconciles cleanly without losing 777.0.
+        state.board.drag = None;
+        let after_snapshot = state.active_board().unwrap().items.clone();
+        state.record_board_items_undo("Move", active_id, before_snapshot, after_snapshot);
+        state.mark_boards_dirty();
+        for _ in 0..200 {
+            if state.drain_board_autosave() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(state.board.autosave_job.is_none());
+        assert_eq!(state.active_board().unwrap().items[0].x, 777.0);
+
+        // Delete resolves board index by ID AFTER waiting for in-flight autosave.
+        let dir2 = tempfile::tempdir().unwrap();
+        for bid in ["x", "y", "z"] {
+            upsert_board(dir2.path(), Moodboard::new(bid, bid, 1)).unwrap();
+        }
+        let mut state2 = DesktopState::default();
+        state2.board.data_dir_override = Some(dir2.path().to_path_buf());
+        state2.load_boards_from_library();
+        state2.open_board("z");
+        phoenix_core::board::delete_board_by_id(dir2.path(), "x").unwrap();
+        state2.mark_boards_dirty();
+        state2.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - 1.0);
+        assert!(state2.poll_board_autosave());
+        let _ = state2.delete_board("y");
+        let left: Vec<String> = load_boards(dir2.path())
+            .unwrap()
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(left, vec!["z".to_string()]);
+    }
+
+    #[test]
+    fn viewport_autosave_does_not_requery_known_missing_items() {
+        let (mut state, _w, dir) = probe_state("probe-missing");
+        let data_dir = state.boards_data_dir().unwrap();
+        let mut a = load_boards(&data_dir).unwrap().remove(0);
+        a.items.push(probe_item("bi-gone", "99999"));
+        upsert_board(&data_dir, a).unwrap();
+        state.load_boards_from_library();
+        state.open_board("b-a");
+        probe_settle(&mut state);
+        let q = state.board.meta_query_count;
+        state.zoom_active_board_by(1.5, None);
+        state.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - 1.0);
+        assert!(state.poll_board_autosave());
+        for _ in 0..200 {
+            if state.drain_board_autosave() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            state.board.meta_query_count, q,
+            "viewport-only autosave re-queried already-checked missing item"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

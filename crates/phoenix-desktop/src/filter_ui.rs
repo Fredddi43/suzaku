@@ -214,13 +214,24 @@ pub enum TagMark {
 }
 
 /// Cache key for [`FilterUi::tag_index`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 struct TagIndexKey {
     catalog_len: usize,
     tags_rev: u64,
-    usage_ptr: usize,
+    usage: std::sync::Arc<std::collections::HashMap<TagId, u32>>,
     usage_len: usize,
 }
+
+impl PartialEq for TagIndexKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.catalog_len == other.catalog_len
+            && self.tags_rev == other.tags_rev
+            && self.usage_len == other.usage_len
+            && std::sync::Arc::ptr_eq(&self.usage, &other.usage)
+    }
+}
+
+impl Eq for TagIndexKey {}
 
 /// One pre-folded, usage-annotated tag entry kept sorted by usage count descending then original
 /// name ascending so per-keystroke ranking never re-folds or sorts.
@@ -682,7 +693,7 @@ impl DesktopState {
         TagIndexKey {
             catalog_len: self.tag_catalog.len(),
             tags_rev: self.tags_browser_rev,
-            usage_ptr: std::sync::Arc::as_ptr(&self.filter_ui.tag_usage) as usize,
+            usage: std::sync::Arc::clone(&self.filter_ui.tag_usage),
             usage_len: self.filter_ui.tag_usage.len(),
         }
     }

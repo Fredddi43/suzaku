@@ -480,7 +480,11 @@ impl DesktopState {
         let live_lib = self.live_library.clone();
         let ocr_langs = self.prefs.ai_models.ocr.languages.clone();
         let ui_locale = self.locale();
-        let (rt, waker) = (self.ai_rt.clone(), self.waker.clone());
+        let (rt, waker, inbox) = (
+            self.ai_rt.clone(),
+            self.waker.clone(),
+            Arc::clone(&self.aux_inbox),
+        );
         self.spawn_ai_job("disk", move || {
             let server = find_runtime_server(&own, runtimes.as_deref(), plan_dir.as_deref());
             let installed = models
@@ -493,8 +497,10 @@ impl DesktopState {
                         .collect()
                 })
                 .unwrap_or_default();
+            let mut wake_ocr_worker = false;
             let ocr_probe = if let Some(lib) = live_lib {
-                let avail = lib.refresh_ocr_environment();
+                let (avail, should_wake) = lib.refresh_ocr_environment_with_transition();
+                wake_ocr_worker = should_wake;
                 let langs = lib.ocr_status().languages;
                 Some((avail, langs))
             } else {
@@ -513,6 +519,12 @@ impl DesktopState {
             };
             shared.ocr_probe = ocr_probe;
             drop(shared);
+            if wake_ocr_worker {
+                inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(crate::state::AuxDelivery::OcrQueued);
+            }
             wake(&waker);
         });
     }
@@ -533,10 +545,16 @@ impl DesktopState {
         shared.pending_discard_download = None;
     }
 
+    /// Cancels any open inline delete or OCR re-index confirmation across the AI Models tab.
+    pub fn clear_ai_confirmations(&mut self) {
+        self.ai_ui.pending_delete = None;
+        self.ai_ui.ocr_reindex_confirm = false;
+        self.clear_local_pending_deletes();
+    }
+
     /// Cancels any open inline delete confirmation across the AI Models tab.
     pub fn clear_all_pending_ai_deletes(&mut self) {
-        self.ai_ui.pending_delete = None;
-        self.clear_local_pending_deletes();
+        self.clear_ai_confirmations();
     }
 
     /// Cancels the active inline confirmation for removing a provider, saved key, or custom model.
@@ -547,7 +565,7 @@ impl DesktopState {
     /// Opens an inline confirmation bar before removing provider `id`.
     pub fn request_remove_ai_provider(&mut self, id: &str) {
         if self.ai_provider(id).is_some() {
-            self.clear_local_pending_deletes();
+            self.clear_ai_confirmations();
             self.ai_ui.pending_delete = Some(AiPendingDelete::Provider(id.to_string()));
         }
     }
@@ -570,7 +588,7 @@ impl DesktopState {
             .ai_provider(provider_id)
             .is_some_and(|p| !p.key_hint.is_empty())
         {
-            self.clear_local_pending_deletes();
+            self.clear_ai_confirmations();
             self.ai_ui.pending_delete = Some(AiPendingDelete::ProviderKey(provider_id.to_string()));
         }
     }
@@ -590,7 +608,7 @@ impl DesktopState {
     /// Opens an inline confirmation bar before removing custom local model `index`.
     pub fn request_remove_custom_ai_model(&mut self, index: usize) {
         if index < self.prefs.ai_models.local.custom.len() {
-            self.clear_local_pending_deletes();
+            self.clear_ai_confirmations();
             self.ai_ui.pending_delete = Some(AiPendingDelete::CustomModel(index));
         }
     }
@@ -1477,10 +1495,9 @@ impl DesktopState {
     }
 
     pub fn request_discard_ai_download(&mut self, model_id: &str) {
-        self.ai_ui.pending_delete = None;
+        self.clear_ai_confirmations();
         let mut shared = self.ai_rt.lock();
         shared.pending_discard_download = Some(model_id.to_string());
-        shared.pending_delete_model = None;
     }
 
     pub fn cancel_discard_ai_download(&mut self) {
@@ -1516,10 +1533,9 @@ impl DesktopState {
     }
 
     pub fn request_delete_ai_model(&mut self, model_id: &str) {
-        self.ai_ui.pending_delete = None;
+        self.clear_ai_confirmations();
         let mut shared = self.ai_rt.lock();
         shared.pending_delete_model = Some(model_id.to_string());
-        shared.pending_discard_download = None;
     }
 
     pub fn cancel_delete_ai_model(&mut self) {

@@ -246,7 +246,7 @@ enum BinarySource {
     /// Uses an explicit path (or `None` to force unavailable), isolated from global cache.
     Fixed(Option<PathBuf>),
     /// Test-only positive-only probe with isolated cache.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Probe {
         cache: Arc<Mutex<Option<PathBuf>>>,
         probe: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
@@ -258,7 +258,7 @@ impl std::fmt::Debug for BinarySource {
         match self {
             Self::Auto => f.write_str("Auto"),
             Self::Fixed(p) => f.debug_tuple("Fixed").field(p).finish(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             Self::Probe { .. } => f.write_str("Probe"),
         }
     }
@@ -309,7 +309,7 @@ impl TesseractCliEngine {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_probe(probe: impl Fn() -> Option<PathBuf> + Send + Sync + 'static) -> Self {
         Self {
             source: BinarySource::Probe {
@@ -328,17 +328,13 @@ impl TesseractCliEngine {
                 cached_tesseract_binary_with(&DETECTED, detect_tesseract_binary)
             }
             BinarySource::Fixed(path) => path.as_ref().filter(|p| is_executable_file(p)).cloned(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             BinarySource::Probe { cache, probe } => cached_tesseract_binary_with(cache, || probe()),
         }
     }
 
     fn clear_binary_cache(&self) {
-        if let BinarySource::Auto = &self.source {
-            // Re-probing happens automatically on next resolve_binary if cached path is gone,
-            // and clearing cached_installed forces a fresh `--list-langs` probe as well.
-        }
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if let BinarySource::Probe { cache, .. } = &self.source {
             *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
@@ -414,6 +410,12 @@ impl OcrEngine for TesseractCliEngine {
             Err(OcrError::Unavailable(_)) => {
                 self.clear_binary_cache();
                 return Self::missing_binary_availability();
+            }
+            Err(OcrError::Transient(msg)) => {
+                return OcrAvailability::Unavailable {
+                    reason: format!("Tesseract language check failed: {msg}"),
+                    setup_hint: "Tesseract did not respond while listing language packs. Try again or verify your local tesseract installation.".to_string(),
+                };
             }
             Err(_) => Vec::new(),
         };
