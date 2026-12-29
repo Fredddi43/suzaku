@@ -328,8 +328,8 @@ impl BitmapStore {
 
     /// Rebuilds `by_tag_recursive` bottom-up: every tag's bitmap is the union of its direct
     /// confirmed items (`by_tag`) and the full recursive sets of all descendant tags. Parent
-    /// cycles in malformed input are collapsed via Tarjan's strongly-connected components, so the
-    /// fold is exact, cycle-safe, and O(V + E).
+    /// cycles in malformed input are collapsed iteratively after leaf-peeling, so the fold is
+    /// exact, cycle-safe, stack-safe, and O(V + E).
     pub fn rebuild_recursive_tags(&mut self, tags: &[Tag]) {
         let links: Vec<(TagId, Option<TagId>)> = tags.iter().map(|t| (t.id, t.parent_id)).collect();
         self.rebuild_recursive_tag_links(&links);

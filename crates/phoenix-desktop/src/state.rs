@@ -6989,9 +6989,6 @@ impl DesktopState {
             self.waker = Some(waker);
         }
         self.wire_catalog_recheck();
-        if self.waker.is_some() {
-            self.refresh_tag_recursive_counts();
-        }
         self.sidebar_width = old.sidebar_width;
         self.sidebar_collapsed = old.sidebar_collapsed;
         self.inspector_open = old.inspector_open;
@@ -7034,6 +7031,9 @@ impl DesktopState {
         self.tag_counts_rev = old.tag_counts_rev + 1;
         self.tag_counts_generation = old.tag_counts_generation.wrapping_add(1);
         self.tag_tree_rev = old.tag_tree_rev + 1;
+        if self.waker.is_some() {
+            self.refresh_tag_recursive_counts();
+        }
         self.last_decode_epoch = old.last_decode_epoch;
         self.last_grayscale_epoch = old.last_grayscale_epoch;
         self.last_detached_grayscale_epoch = old.last_detached_grayscale_epoch;
@@ -14727,5 +14727,84 @@ mod tests {
         assert!(s.drain_aux());
         assert_eq!(s.tag_recursive_counts.get(&TagId(1)), Some(&1));
         assert_eq!(s.tag_recursive_counts.get(&TagId(2)), None);
+    }
+
+    #[test]
+    fn library_switch_delivers_new_tag_recursive_counts_with_waker() {
+        let base = std::env::temp_dir().join(format!(
+            "phoenix-switch-tag-counts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let db_a = dir_a.join("library.db");
+        let db_b = dir_b.join("library.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_a).expect("open a");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO tags (id, name, parent_id) VALUES (1, 'a_parent', NULL);
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES (1, 'ea1', 'one', 'jpg', 'image', 100, 1, 1, NULL);
+                     INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms)
+                     VALUES (1, 1, 0, 'user', 1);",
+                )
+                .unwrap();
+        }
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_b).expect("open b");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO tags (id, name, parent_id) VALUES (10, 'b_parent', NULL), (11, 'b_child', 10);
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES
+                       (1, 'eb1', 'one', 'jpg', 'image', 100, 1, 1, NULL),
+                       (2, 'eb2', 'two', 'jpg', 'image', 100, 2, 2, NULL);
+                     INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms)
+                     VALUES (1, 10, 0, 'user', 1), (2, 11, 0, 'user', 2);",
+                )
+                .unwrap();
+        }
+
+        let lib_a = Arc::new(crate::library::LiveLibrary::open(&db_a).expect("live a"));
+        let boot_a = lib_a.bootstrap().expect("boot a");
+        let mut s = DesktopState::from_library(lib_a, boot_a);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_c = Arc::clone(&wakes);
+        s.waker = Some(Arc::new(move || {
+            wakes_c.fetch_add(1, Ordering::AcqRel);
+        }));
+        s.refresh_tag_recursive_counts();
+        let wait_for = |state: &mut DesktopState, pred: &dyn Fn(&DesktopState) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline && !pred(state) {
+                let _ = state.drain_aux();
+                if !pred(state) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            assert!(pred(state), "timed out waiting for tag_recursive_counts");
+        };
+        wait_for(&mut s, &|st| {
+            st.tag_recursive_counts.get(&TagId(1)) == Some(&1)
+        });
+
+        // Switch to library B with the waker already live: B's async counts must land (not be
+        // dropped by generation bump ordering).
+        let lib_b = Arc::new(crate::library::LiveLibrary::open(&db_b).expect("live b"));
+        let boot_b = lib_b.bootstrap().expect("boot b");
+        s.install_library(lib_b, boot_b);
+        wait_for(&mut s, &|st| {
+            st.tag_recursive_counts.get(&TagId(10)) == Some(&2)
+                && st.tag_recursive_counts.get(&TagId(11)) == Some(&1)
+        });
+        assert_eq!(s.tag_recursive_counts.get(&TagId(1)), None);
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }
