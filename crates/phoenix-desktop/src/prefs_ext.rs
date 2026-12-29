@@ -437,11 +437,18 @@ pub struct OcrPrefs {
     /// Run background native OS OCR on still images automatically.
     #[serde(default = "default_ocr_enabled")]
     pub enabled: bool,
+    /// Explicit Linux Tesseract language packs (e.g. `["eng", "jpn"]`).
+    /// Empty means automatic detection of installed language packs. Ignored on macOS and Windows.
+    #[serde(default)]
+    pub languages: Vec<String>,
 }
 
 impl Default for OcrPrefs {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            languages: Vec::new(),
+        }
     }
 }
 
@@ -548,5 +555,24 @@ mod tests {
             let decoded: ViewerBackground = serde_json::from_str(&encoded).expect("deserialize");
             assert_eq!(decoded, variant);
         }
+    }
+
+    #[test]
+    fn ocr_prefs_backward_compatible_defaults_and_languages_round_trip() {
+        // Legacy prefs without `languages` deserialize into automatic mode (empty list).
+        let legacy: OcrPrefs = serde_json::from_str(r#"{"enabled": true}"#).expect("legacy ocr");
+        assert!(legacy.enabled);
+        assert!(legacy.languages.is_empty());
+
+        let empty: OcrPrefs = serde_json::from_str(r#"{}"#).expect("empty ocr");
+        assert_eq!(empty, OcrPrefs::default());
+
+        let custom = OcrPrefs {
+            enabled: false,
+            languages: vec!["eng".to_string(), "jpn".to_string()],
+        };
+        let encoded = serde_json::to_string(&custom).expect("serialize ocr");
+        let decoded: OcrPrefs = serde_json::from_str(&encoded).expect("deserialize ocr");
+        assert_eq!(decoded, custom);
     }
 }

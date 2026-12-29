@@ -266,6 +266,11 @@ pub struct AiShared {
     /// Finished descriptions by item id (see `ai_vision`), and the items being described.
     pub captions: HashMap<u32, Result<crate::ai_vision::CaptionEntry, String>>,
     pub caption_busy: HashSet<u32>,
+    /// Cached fallback OCR environment probe for demo mode (when no live library is open).
+    pub ocr_probe: Option<(
+        phoenix_ai::ocr::OcrAvailability,
+        Option<phoenix_ai::ocr::OcrLanguageInfo>,
+    )>,
 }
 
 /// Facts about the disk the Local page needs, gathered off the UI thread.
@@ -362,6 +367,8 @@ pub struct AiUi {
     pub caption_confirm: Option<crate::ai_vision::CaptionConfirm>,
     /// Inline two-step confirmation for removing a provider, saved key, or custom local model.
     pub pending_delete: Option<AiPendingDelete>,
+    /// Inline confirmation state for "Re-index library" in the OCR Settings card.
+    pub ocr_reindex_confirm: bool,
 }
 
 impl Default for AiUi {
@@ -378,6 +385,7 @@ impl Default for AiUi {
             pending_mmproj: None,
             caption_confirm: None,
             pending_delete: None,
+            ocr_reindex_confirm: false,
         }
     }
 }
@@ -460,14 +468,18 @@ impl DesktopState {
         self.ai_rt.lock().disk.installed.contains(id)
     }
 
-    /// Re-reads the disk facts on a worker (the runtime's folder, the catalogue's files). Called
-    /// when the Local page opens and after anything that changes them: never from rendering,
-    /// because stat-ing and walking folders stalls on a slow or network disk.
+    /// Re-reads the disk facts on a worker (the runtime's folder, the catalogue's files, and
+    /// host OCR engine availability/languages). Called when the Local page opens and after
+    /// anything that changes them: never from rendering, because stat-ing and probing stalls on
+    /// slow disks or subprocess calls.
     pub fn refresh_ai_disk(&mut self) {
         let own = self.prefs.ai_models.local.server_path.trim().to_string();
         let runtimes = self.ai_runtimes_dir();
         let plan_dir = self.ai_runtime_plan().map(|p| p.dir_name());
         let models = self.ai_models_dir();
+        let live_lib = self.live_library.clone();
+        let ocr_langs = self.prefs.ai_models.ocr.languages.clone();
+        let ui_locale = self.locale();
         let (rt, waker) = (self.ai_rt.clone(), self.waker.clone());
         self.spawn_ai_job("disk", move || {
             let server = find_runtime_server(&own, runtimes.as_deref(), plan_dir.as_deref());
@@ -481,11 +493,26 @@ impl DesktopState {
                         .collect()
                 })
                 .unwrap_or_default();
-            rt.lock().disk = DiskState {
+            let ocr_probe = if let Some(lib) = live_lib {
+                let avail = lib.refresh_ocr_environment();
+                let langs = lib.ocr_status().languages;
+                Some((avail, langs))
+            } else {
+                use phoenix_ai::ocr::{NativeOcrEngine, OcrEngine};
+                let engine = NativeOcrEngine::new();
+                engine.set_language_preferences(&ocr_langs, ui_locale);
+                let avail = engine.availability();
+                let langs = engine.language_info();
+                Some((avail, langs))
+            };
+            let mut shared = rt.lock();
+            shared.disk = DiskState {
                 known: true,
                 server,
                 installed,
             };
+            shared.ocr_probe = ocr_probe;
+            drop(shared);
             wake(&waker);
         });
     }

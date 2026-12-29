@@ -142,9 +142,9 @@ Suzaku is built for daily media browsing and fast triage:
 
 ### Search for text in images
 
-In builds with **Settings → AI Models → Image Text (OCR)**, Suzaku indexes still images locally by default. It uses Apple Vision on macOS, Windows OCR on Windows, and Tesseract when available on Linux. For a native Ubuntu or Debian installation, run `sudo apt install tesseract-ocr` and restart Suzaku. A Flatpak may lack access to tools installed on the host.
+In builds with **Settings → AI Models → Local → Image Text (OCR)**, Suzaku indexes still images locally by default. It uses Apple Vision on macOS, Windows OCR on Windows, and Tesseract when available on Linux. For a native Ubuntu or Debian installation, run `sudo apt install tesseract-ocr tesseract-ocr-eng` along with any additional language packs you need (for example `tesseract-ocr-jpn`, `tesseract-ocr-chi-sim`, or `tesseract-ocr-deu`). Suzaku detects newly installed Tesseract binaries and language packs automatically without a restart, and lets Linux users choose between **Auto** detection and specific installed packs in **OCR languages (Tesseract)**. A Flatpak may lack access to tools installed on the host.
 
-Search for a phrase in a screenshot or open the inspector to copy the recognized text. Use **Re-run OCR** to scan one image again. Turning off **Automatic OCR indexing** stops background scans. Existing indexed text stays in the library. Uncheck **Image text (OCR)** in the search menu to leave it out of results.
+Search for a phrase in a screenshot or open the inspector to copy the recognized text. Use **Re-run OCR** to scan one image again, or use **Retry failed** and **Re-index library** in Settings to recover failed items or rescan after changing language packs. Turning off **Automatic OCR indexing** stops background scans. Existing indexed text stays in the library. Uncheck **Image text (OCR)** in the search menu to leave it out of results.
 
 ## Next Steps
 

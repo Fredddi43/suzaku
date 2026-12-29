@@ -1285,3 +1285,131 @@ fn ai_models_inline_delete_confirmations_require_two_clicks_and_clear_on_subtab_
     assert!(rt.state.prefs.ai_models.local.custom.is_empty());
     assert_eq!(rt.state.ai_rt.lock().server_phase, ServerPhase::Idle);
 }
+
+#[test]
+fn ai_settings_ocr_card_shows_progress_failures_up_to_date_and_reindex_confirm() {
+    let mut state = demo();
+    state.open_settings(SettingsTab::AiModels);
+    state.set_ai_section(crate::ai_settings::AiSection::Local);
+
+    // Active run with failures: progress bar, Pause button, failure count, Retry failed, Re-index.
+    state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
+        enabled: true,
+        paused: false,
+        running: true,
+        available: true,
+        engine_label: "Test OCR".to_string(),
+        setup_hint: None,
+        languages: None,
+        total_eligible: 10,
+        indexed: 6,
+        with_text: 4,
+        pending: 3,
+        in_flight: 1,
+        completed: 6,
+        failed: 2,
+    });
+    let mut rt = runtime(state);
+
+    assert!(live(&rt, "set-ai-ocr-progress"), "progress bar renders");
+    assert!(live(&rt, "set-ai-ocr-failed"), "failure count renders");
+    assert!(
+        live(&rt, "set-ai-ocr-pause-resume"),
+        "Pause button renders while running/incomplete"
+    );
+    assert!(
+        !live(&rt, "set-ai-ocr-up-to-date"),
+        "Up to date badge hidden while incomplete"
+    );
+    assert!(
+        live(&rt, "set-ai-ocr-retry-failed"),
+        "Retry failed button renders when failed > 0"
+    );
+    assert!(
+        live(&rt, "set-ai-ocr-reindex"),
+        "Re-index library button renders"
+    );
+
+    // Inline confirmation for Re-index library.
+    click(&mut rt, "set-ai-ocr-reindex");
+    assert!(rt.state.ai_ui.ocr_reindex_confirm);
+    assert!(live(&rt, "set-ai-ocr-reindex-confirm"));
+    assert!(live(&rt, "set-ai-ocr-reindex-cancel"));
+    click(&mut rt, "set-ai-ocr-reindex-cancel");
+    assert!(!rt.state.ai_ui.ocr_reindex_confirm);
+    assert!(live(&rt, "set-ai-ocr-reindex"));
+
+    // Complete & idle with zero failures: Pause hidden, Up to date badge shown, Retry failed hidden.
+    rt.state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
+        enabled: true,
+        paused: false,
+        running: false,
+        available: true,
+        engine_label: "Test OCR".to_string(),
+        setup_hint: None,
+        languages: None,
+        total_eligible: 10,
+        indexed: 10,
+        with_text: 7,
+        pending: 0,
+        in_flight: 0,
+        completed: 10,
+        failed: 0,
+    });
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(
+        live(&rt, "set-ai-ocr-up-to-date"),
+        "Up to date badge renders when complete and idle"
+    );
+    assert!(
+        !live(&rt, "set-ai-ocr-pause-resume"),
+        "stale Pause button must be hidden when Up to date"
+    );
+    assert!(!live(&rt, "set-ai-ocr-failed"));
+    assert!(!live(&rt, "set-ai-ocr-retry-failed"));
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+#[test]
+fn ai_settings_ocr_card_linux_language_picker_toggles_and_warns_missing() {
+    let mut state = demo();
+    state.open_settings(SettingsTab::AiModels);
+    state.set_ai_section(crate::ai_settings::AiSection::Local);
+    state.prefs.ai_models.ocr.languages = vec!["eng".into(), "deu".into()];
+    state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
+        enabled: true,
+        available: true,
+        engine_label: "Tesseract OCR (eng)".to_string(),
+        languages: Some(phoenix_ai::ocr::OcrLanguageInfo {
+            installed: vec!["eng".into(), "jpn".into()],
+            active: vec!["eng".into()],
+            missing: vec!["deu".into()],
+            auto_mode: false,
+        }),
+        ..Default::default()
+    });
+    let mut rt = runtime(state);
+
+    assert!(live(&rt, "set-ai-ocr-languages"));
+    assert!(live(&rt, "set-ai-ocr-lang-auto"));
+    assert!(live(&rt, "set-ai-ocr-lang-eng"));
+    assert!(live(&rt, "set-ai-ocr-lang-jpn"));
+    assert!(
+        live(&rt, "set-ai-ocr-lang-missing"),
+        "missing selected language pack must render caution notice"
+    );
+
+    click(&mut rt, "set-ai-ocr-lang-jpn");
+    assert!(
+        rt.state
+            .prefs
+            .ai_models
+            .ocr
+            .languages
+            .contains(&"jpn".to_string())
+    );
+
+    click(&mut rt, "set-ai-ocr-lang-auto");
+    assert!(rt.state.prefs.ai_models.ocr.languages.is_empty());
+}

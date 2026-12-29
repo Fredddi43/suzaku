@@ -207,6 +207,13 @@ pub fn delete_item_ocr(conn: &Connection, item_id: ItemId) -> Result<()> {
     Ok(())
 }
 
+/// Deletes all cached `item_ocr` rows (and clears `item_ocr_fts` via triggers) for a full
+/// library OCR re-index. Returns the number of rows removed.
+pub fn clear_all_item_ocr(conn: &Connection) -> Result<usize> {
+    conn.execute("DELETE FROM item_ocr", [])
+        .map_err(storage("clear all item_ocr"))
+}
+
 /// Counts eligible still images and how many have fresh OCR records.
 pub fn ocr_progress_counts(conn: &Connection) -> Result<OcrProgressCounts> {
     let sql = format!(
@@ -612,5 +619,42 @@ mod tests {
 
         assert_eq!(search_item_ids(&conn, "東京", 50).unwrap().len(), 20);
         assert_eq!(search_item_ids(&conn, "AI", 50).unwrap().len(), 20);
+    }
+
+    #[test]
+    fn clear_all_item_ocr_removes_rows_and_resets_fts_and_progress() {
+        let conn = setup_db();
+        upsert_item_ocr(
+            &conn,
+            &ItemOcrRow::from_extracted(ItemId(1), 100, 1024, "Invoice 9001", "mock", 10),
+        )
+        .expect("upsert 1");
+        upsert_item_ocr(
+            &conn,
+            &ItemOcrRow::empty_probe(ItemId(2), 200, 2048, "mock", 10),
+        )
+        .expect("upsert 2");
+
+        let removed = clear_all_item_ocr(&conn).expect("clear all");
+        assert_eq!(removed, 2);
+        assert_eq!(get_item_ocr(&conn, ItemId(1)).unwrap(), None);
+        assert_eq!(get_item_ocr(&conn, ItemId(2)).unwrap(), None);
+        assert!(search_item_ids(&conn, "Invoice", 10).unwrap().is_empty());
+
+        let docsize: i64 = conn
+            .query_row("SELECT COUNT(*) FROM item_ocr_fts_docsize", [], |r| {
+                r.get(0)
+            })
+            .expect("docsize");
+        assert_eq!(docsize, 0);
+
+        assert_eq!(
+            ocr_progress_counts(&conn).unwrap(),
+            OcrProgressCounts {
+                total_eligible: 2,
+                indexed: 0,
+                with_text: 0,
+            }
+        );
     }
 }

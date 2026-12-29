@@ -1529,16 +1529,22 @@ fn ocr_section(
     state: &DesktopState,
     theme: &PhoenixTheme,
 ) -> El {
+    const OCR_BOX_COLLAPSED_MAX_H: f32 = 160.0;
+    const OCR_BOX_EXPANDED_MAX_H: f32 = 420.0;
+    const OCR_LONG_TEXT_CHARS: usize = 220;
+    const OCR_LONG_TEXT_LINES: usize = 6;
+
     let item_id = item.id;
     let collapsed = state.inspector_ocr_collapsed;
     let running = state.ocr_running_item == Some(item_id);
+    let any_running = state.ocr_running_item.is_some();
     let ocr_text = extra
         .and_then(|e| e.ocr_text.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let indexed = extra.is_some_and(|e| e.ocr_indexed);
-    let status = (!running && !indexed && ocr_text.is_none()).then(|| state.ocr_backfill_status());
+    let status = state.ocr_backfill_status();
     let status_badge = if running {
         "Scanning…".to_string()
     } else if let Some(ref txt) = ocr_text {
@@ -1548,9 +1554,9 @@ fn ocr_section(
         "No text".to_string()
     } else if state.is_read_only() {
         "Read-only".to_string()
-    } else if status.as_ref().is_some_and(|s| !s.available) {
+    } else if !status.available {
         "Unavailable".to_string()
-    } else if status.as_ref().is_some_and(|s| !s.enabled || s.paused) {
+    } else if !status.enabled || status.paused {
         "Paused".to_string()
     } else {
         "Pending".to_string()
@@ -1593,8 +1599,13 @@ fn ocr_section(
         return section;
     }
 
+    let is_long_text = ocr_text.as_deref().is_some_and(|t| {
+        t.chars().count() > OCR_LONG_TEXT_CHARS || t.lines().count() > OCR_LONG_TEXT_LINES
+    });
+    let expanded_box = state.inspector_ocr_expanded_item == Some(item_id);
+
     let body = if let Some(ref txt) = ocr_text {
-        col()
+        let mut box_el = col()
             .key("inspector-ocr-box")
             .w_full()
             .px(8.0)
@@ -1610,30 +1621,93 @@ fn ocr_section(
                     .color(theme.text_primary)
                     .w_full()
                     .wrap(),
+            );
+        if is_long_text {
+            let approx_lines: usize = txt.lines().map(|l| (l.chars().count() / 32) + 1).sum();
+            let expanded_h = (approx_lines as f32 * 16.0 + 16.0)
+                .clamp(OCR_BOX_COLLAPSED_MAX_H + 40.0, OCR_BOX_EXPANDED_MAX_H);
+            let box_h = if expanded_box {
+                expanded_h
+            } else {
+                OCR_BOX_COLLAPSED_MAX_H
+            };
+            let scroll_bar = ScrollBarStyle::native(
+                theme.text_tertiary.alpha(0.45),
+                theme.text_secondary.alpha(0.80),
             )
+            .inside();
+            box_el = box_el
+                .h(box_h)
+                .max_h(box_h)
+                .scroll(ScrollSpec::default())
+                .scroll_bar_styled(scroll_bar);
+        } else {
+            box_el = box_el.max_h(OCR_BOX_COLLAPSED_MAX_H);
+        }
+        box_el
     } else {
+        let show_settings_link = !running
+            && !indexed
+            && !state.is_read_only()
+            && (!status.available || !status.enabled || status.paused);
         let empty_msg = if running {
             "Extracting text on this device…"
         } else if indexed {
             "No visible text detected in this image."
         } else if state.is_read_only() {
             "Text recognition requires a writable library."
-        } else if status.as_ref().is_some_and(|s| !s.available) {
+        } else if !status.available {
             "Local OCR engine unavailable on this system."
-        } else if status.as_ref().is_some_and(|s| !s.enabled || s.paused) {
+        } else if !status.enabled || status.paused {
             "Automatic text recognition is paused."
         } else {
             "Queued for background on-device OCR."
         };
-        text(empty_msg)
+        let msg = text(empty_msg)
             .key("inspector-ocr-empty")
             .font(TYPE_META)
             .color(theme.text_tertiary)
             .w_full()
-            .wrap()
+            .wrap();
+        if show_settings_link {
+            col().w_full().gap(6.0).child(msg).child(
+                row()
+                    .key("inspector-ocr-open-settings")
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(ui::RADIUS_SMALL)
+                    .continuous_corners()
+                    .role("button")
+                    .label("Open OCR Settings")
+                    .help("Open Settings → AI Models → Local to configure OCR")
+                    .focusable(true)
+                    .press_scale(0.97)
+                    .fill(theme.ctl)
+                    .hover_fill(theme.ctl_strong)
+                    .border(1.0, theme.border)
+                    .child(icon(&assets::SETTINGS_GEAR, 12.0).color(theme.text_secondary))
+                    .child(
+                        text("Open OCR Settings")
+                            .font(TYPE_MICRO_CONTROL)
+                            .color(theme.text_primary),
+                    )
+                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                        crate::viewer::leave_for_panel(s, tx);
+                        s.open_ocr_settings();
+                    }),
+            )
+        } else {
+            msg
+        }
     };
 
-    let mut actions = row().key("inspector-ocr-actions").w_full().gap(6.0);
+    let mut actions = row()
+        .key("inspector-ocr-actions")
+        .w_full()
+        .flex_wrap()
+        .gap(6.0);
     if let Some(copy_payload) = ocr_text {
         actions = actions.child(
             row()
@@ -1664,33 +1738,103 @@ fn ocr_section(
         );
     }
 
+    if is_long_text {
+        let expand_label = if expanded_box {
+            "Show less"
+        } else {
+            "Show more"
+        };
+        let expand_caret = if expanded_box {
+            &assets::CARET_UP
+        } else {
+            &assets::CARET_DOWN
+        };
+        actions = actions.child(
+            row()
+                .key("inspector-ocr-expand-toggle")
+                .h(26.0)
+                .px(8.0)
+                .gap(5.0)
+                .center_y()
+                .radius(ui::RADIUS_SMALL)
+                .continuous_corners()
+                .role("button")
+                .label(expand_label)
+                .focusable(true)
+                .press_scale(0.97)
+                .fill(theme.surface)
+                .hover_fill(theme.hover)
+                .border(1.0, theme.border)
+                .child(icon(expand_caret, 11.0).color(theme.text_secondary))
+                .child(
+                    text(expand_label)
+                        .font(TYPE_MICRO_CONTROL)
+                        .color(theme.text_primary),
+                )
+                .on_press(move |s: &mut DesktopState| {
+                    s.inspector_ocr_expanded_item =
+                        if s.inspector_ocr_expanded_item == Some(item_id) {
+                            None
+                        } else {
+                            Some(item_id)
+                        };
+                }),
+        );
+    }
+
+    let rerun_blocked_reason = if any_running {
+        Some("An OCR scan is already running.")
+    } else if state.is_locked() {
+        Some("Unlock the library to run OCR.")
+    } else if state.is_read_only() {
+        Some("Read-Only Mode is active. Disable Read-Only Mode in Settings to run OCR.")
+    } else if !status.available {
+        Some("Local OCR engine is unavailable. Open OCR Settings for setup details.")
+    } else {
+        None
+    };
+    let rerun_disabled = rerun_blocked_reason.is_some();
     let rerun_label = if running { "Scanning…" } else { "Re-run OCR" };
-    actions = actions.child(
-        row()
-            .key("inspector-ocr-rerun")
-            .h(26.0)
-            .px(8.0)
-            .gap(5.0)
-            .center_y()
-            .radius(ui::RADIUS_SMALL)
-            .continuous_corners()
-            .role("button")
-            .label("Re-run OCR")
-            .focusable(true)
+    let rerun_base = row()
+        .key("inspector-ocr-rerun")
+        .h(26.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(ui::RADIUS_SMALL)
+        .continuous_corners()
+        .role("button")
+        .label(rerun_label)
+        .help(rerun_blocked_reason.unwrap_or("Re-run on-device OCR for this image"))
+        .disabled(rerun_disabled)
+        .focusable(!rerun_disabled)
+        .border(1.0, theme.border)
+        .child(icon(&assets::REFRESH, 12.0).color(if rerun_disabled {
+            theme.text_tertiary
+        } else {
+            theme.text_secondary
+        }))
+        .child(
+            text(rerun_label)
+                .font(TYPE_MICRO_CONTROL)
+                .color(if rerun_disabled {
+                    theme.text_tertiary
+                } else {
+                    theme.text_primary
+                }),
+        );
+    let rerun_btn = if rerun_disabled {
+        rerun_base.fill(theme.ctl).opacity(0.55)
+    } else {
+        rerun_base
             .press_scale(0.97)
             .fill(theme.surface)
             .hover_fill(theme.hover)
-            .border(1.0, theme.border)
-            .child(icon(&assets::REFRESH, 12.0).color(theme.text_secondary))
-            .child(
-                text(rerun_label)
-                    .font(TYPE_MICRO_CONTROL)
-                    .color(theme.text_primary),
-            )
             .on_press(move |s: &mut DesktopState| {
                 s.rerun_item_ocr(item_id);
-            }),
-    );
+            })
+    };
+    actions = actions.child(rerun_btn);
 
     section = section.child(body).child(actions);
     section
@@ -7545,19 +7689,167 @@ mod tests {
         assert!(!rt.state.inspector_ocr_collapsed);
         assert!(rt.find("inspector-ocr-text").is_some());
 
-        // Re-run OCR in Read-Only Mode refuses writes and surfaces a toast.
+        // Re-run OCR in Read-Only Mode renders disabled with no active click handler,
+        // and the underlying guard refuses writes with a toast.
         rt.state.prefs.read_only_mode = true;
+        rt.state.status_toast = None;
         rt.invalidate();
         rt.frame(0.0);
+        let rerun = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("inspector-ocr-rerun"))
+            .expect("inspector-ocr-rerun must be rendered");
+        assert!(
+            !rerun.focusable && rerun.opacity < 0.9,
+            "Re-run OCR must be disabled in Read-Only Mode"
+        );
         click(&mut rt, "inspector-ocr-rerun");
+        assert!(
+            rt.state.status_toast.is_none(),
+            "disabled Re-run OCR button must not fire click handler"
+        );
+        rt.state.rerun_item_ocr(ItemId(1));
         assert!(
             rt.state
                 .status_toast
                 .as_deref()
                 .unwrap_or("")
                 .contains("Read-only"),
-            "expected read-only toast, got {:?}",
+            "expected read-only guard toast, got {:?}",
             rt.state.status_toast
+        );
+    }
+
+    #[test]
+    fn ocr_section_bounds_long_text_links_settings_and_disables_rerun_when_blocked() {
+        let long_text = (0..40)
+            .map(|i| format!("Line {i}: dense screenshot OCR line with many words"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut state = state_with_item();
+        let item_id = state.selected_item.expect("selected item");
+        state.inspector_ocr_collapsed = false;
+        state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
+            enabled: true,
+            available: true,
+            engine_label: "Test OCR".to_string(),
+            ..Default::default()
+        });
+        state.inspector_extra = Some(crate::state::InspectorExtraMeta {
+            ocr_text: Some(long_text),
+            ocr_indexed: true,
+            ..Default::default()
+        });
+
+        let mut rt = Runtime::new(state, view, (420.0, 1400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        let (box_rect, _) = rt
+            .presented("inspector-ocr-box")
+            .expect("inspector-ocr-box must exist");
+        assert!(
+            box_rect[3] <= 161.0,
+            "collapsed OCR text box must be height-capped, got {}",
+            box_rect[3]
+        );
+        assert!(
+            rt.find("inspector-ocr-expand-toggle").is_some(),
+            "long OCR text must expose Show more toggle"
+        );
+
+        // Expand increases height cap cleanly, and collapsing restores it.
+        click(&mut rt, "inspector-ocr-expand-toggle");
+        rt.frame(1.0);
+        assert_eq!(rt.state.inspector_ocr_expanded_item, Some(item_id));
+        let (expanded_rect, _) = rt
+            .presented("inspector-ocr-box")
+            .expect("expanded inspector-ocr-box");
+        assert!(
+            expanded_rect[3] > box_rect[3] && expanded_rect[3] <= 421.0,
+            "expanded OCR box should grow within bounded cap, got {} -> {}",
+            box_rect[3],
+            expanded_rect[3]
+        );
+
+        // Unavailable engine disables Re-run OCR even when text exists, and when unindexed
+        // exposes Open OCR Settings pointing directly to Settings → AI Models → Local.
+        rt.state.inspector_extra = Some(crate::state::InspectorExtraMeta {
+            ocr_text: None,
+            ocr_indexed: false,
+            ..Default::default()
+        });
+        rt.state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
+            enabled: true,
+            available: false,
+            engine_label: "No local OCR engine detected".to_string(),
+            setup_hint: Some("Install Tesseract".to_string()),
+            ..Default::default()
+        });
+        rt.invalidate();
+        rt.frame(1.0);
+        let rerun_unavail = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("inspector-ocr-rerun"))
+            .expect("rerun button");
+        assert!(
+            !rerun_unavail.focusable && rerun_unavail.opacity < 0.9,
+            "Re-run OCR must be disabled when engine is unavailable"
+        );
+        assert!(
+            rt.find("inspector-ocr-open-settings").is_some(),
+            "unavailable notice must offer Open OCR Settings"
+        );
+        click(&mut rt, "inspector-ocr-open-settings");
+        assert!(rt.state.settings_open);
+        assert_eq!(rt.state.settings_tab, SettingsTab::AiModels);
+        assert_eq!(rt.state.ai_ui.section, crate::ai_settings::AiSection::Local);
+
+        // Paused notice also offers Open OCR Settings.
+        rt.state.settings_open = false;
+        rt.state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
+            enabled: true,
+            paused: true,
+            available: true,
+            engine_label: "Test OCR".to_string(),
+            ..Default::default()
+        });
+        rt.invalidate();
+        rt.frame(1.0);
+        assert!(
+            rt.find("inspector-ocr-open-settings").is_some(),
+            "paused notice must offer Open OCR Settings"
+        );
+
+        // Running OCR disables Re-run OCR.
+        rt.state.ocr_running_item = Some(item_id);
+        rt.invalidate();
+        rt.frame(1.0);
+        let rerun_running = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("inspector-ocr-rerun"))
+            .expect("rerun button while running");
+        assert!(
+            !rerun_running.focusable && rerun_running.opacity < 0.9,
+            "Re-run OCR must be disabled while scanning"
+        );
+
+        // Locked library disables Re-run OCR.
+        rt.state.ocr_running_item = None;
+        rt.state.lock.locked = true;
+        rt.invalidate();
+        rt.frame(1.0);
+        let rerun_locked = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("inspector-ocr-rerun"))
+            .expect("rerun button while locked");
+        assert!(
+            !rerun_locked.focusable && rerun_locked.opacity < 0.9,
+            "Re-run OCR must be disabled when library is locked"
         );
     }
 }
