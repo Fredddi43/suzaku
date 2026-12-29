@@ -225,7 +225,7 @@ pub fn ocr_progress_counts(conn: &Connection) -> Result<OcrProgressCounts> {
          LEFT JOIN item_ocr io ON io.item_id = i.id
          WHERE i.trashed_at_ms IS NULL
            AND i.kind = 'image'
-           AND LOWER(i.ext) IN {OCR_CAPABLE_EXTS_SQL}"
+           AND i.ext IN {OCR_CAPABLE_EXTS_SQL}"
     );
     conn.query_row(&sql, [], |r| {
         Ok(OcrProgressCounts {
@@ -258,8 +258,11 @@ pub fn search_item_ids(conn: &Connection, query: &str, limit: usize) -> Result<V
     }
     let limit = limit as i64;
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    let ids = if tokens.iter().any(|t| t.chars().count() < 3) {
-        let patterns: Vec<String> = tokens
+    let (fts_tokens, short_tokens): (Vec<&str>, Vec<&str>) =
+        tokens.into_iter().partition(|t| t.chars().count() >= 3);
+
+    let ids = if fts_tokens.is_empty() {
+        let patterns: Vec<String> = short_tokens
             .iter()
             .map(|t| crate::search::like_pattern(t))
             .collect();
@@ -286,8 +289,8 @@ pub fn search_item_ids(conn: &Connection, query: &str, limit: usize) -> Result<V
         .map_err(storage("query ocr like search"))?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(storage("read ocr like search"))?
-    } else {
-        let expr = tokens
+    } else if short_tokens.is_empty() {
+        let expr = fts_tokens
             .iter()
             .map(|t| crate::search::fts_phrase(t))
             .collect::<Vec<_>>()
@@ -304,6 +307,50 @@ pub fn search_item_ids(conn: &Connection, query: &str, limit: usize) -> Result<V
             .map_err(storage("query ocr fts search"))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage("read ocr fts search"))?
+    } else {
+        let expr = fts_tokens
+            .iter()
+            .map(|t| crate::search::fts_phrase(t))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let patterns: Vec<String> = short_tokens
+            .iter()
+            .map(|t| crate::search::like_pattern(t))
+            .collect();
+        let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(patterns.len() + 2);
+        params_vec.push(&expr);
+        for p in &patterns {
+            params_vec.push(p);
+        }
+        params_vec.push(&limit);
+        let like_filters = (0..patterns.len())
+            .map(|idx| format!("o.ocr_text LIKE ?{} ESCAPE '\\'", idx + 2))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let limit_param = patterns.len() + 2;
+        let sql = format!(
+            "WITH fts_hits AS MATERIALIZED (
+                 SELECT f.rowid AS item_id, f.rank AS rank
+                 FROM item_ocr_fts f
+                 WHERE item_ocr_fts MATCH ?1
+             )
+             SELECT h.item_id
+             FROM fts_hits h
+             JOIN item_ocr o ON o.item_id = h.item_id
+             JOIN items i ON i.id = h.item_id
+             WHERE i.trashed_at_ms IS NULL AND o.has_text = 1 AND {like_filters}
+             ORDER BY h.rank, h.item_id
+             LIMIT ?{limit_param}"
+        );
+        let mut stmt = conn
+            .prepare_cached(&sql)
+            .map_err(storage("prepare ocr hybrid search"))?;
+        stmt.query_map(rusqlite::params_from_iter(params_vec), |r| {
+            r.get::<_, i64>(0)
+        })
+        .map_err(storage("query ocr hybrid search"))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(storage("read ocr hybrid search"))?
     };
     Ok(ids.into_iter().map(|v| ItemId(v as u32)).collect())
 }
@@ -655,6 +702,49 @@ mod tests {
                 indexed: 0,
                 with_text: 0,
             }
+        );
+    }
+
+    #[test]
+    fn search_item_ids_hybrid_combines_fts5_with_short_token_post_filter() {
+        let conn = setup_db();
+        upsert_item_ocr(
+            &conn,
+            &ItemOcrRow::from_extracted(
+                ItemId(1),
+                100,
+                1024,
+                "AI watercolor illustration 東京",
+                "tesseract",
+                10,
+            ),
+        )
+        .unwrap();
+        upsert_item_ocr(
+            &conn,
+            &ItemOcrRow::from_extracted(
+                ItemId(2),
+                200,
+                2048,
+                "traditional watercolor study",
+                "tesseract",
+                10,
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            search_item_ids(&conn, "AI watercolor", 10).unwrap(),
+            vec![ItemId(1)]
+        );
+        assert_eq!(
+            search_item_ids(&conn, "東京 watercolor", 10).unwrap(),
+            vec![ItemId(1)]
+        );
+        assert!(
+            search_item_ids(&conn, "2D watercolor", 10)
+                .unwrap()
+                .is_empty()
         );
     }
 }

@@ -62,11 +62,15 @@ fn linux_status_notifier_host_registered(timeout: Duration) -> bool {
             let bus = match BUS.get() {
                 Some(conn) => conn,
                 None => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
+                    if Instant::now() >= deadline {
                         return false;
                     }
-                    let Ok(conn) = Builder::session().method_timeout(remaining).build().await
+                    // Configure the process-wide bus with the full `TRAY_HOST_TIMEOUT` so a slow
+                    // initial probe never permanently freezes a tiny method timeout for later calls.
+                    let Ok(conn) = Builder::session()
+                        .method_timeout(TRAY_HOST_TIMEOUT)
+                        .build()
+                        .await
                     else {
                         return false;
                     };

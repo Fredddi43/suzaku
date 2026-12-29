@@ -66,10 +66,12 @@ pub(crate) fn needs_reconcile(
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod imp {
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{GetLastError, HWND, SetLastError};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongPtrW, IsWindow, LWA_ALPHA,
-        SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowThreadProcessId,
+        IsWindow, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED,
+        WS_EX_TRANSPARENT,
     };
 
     const _: () = {
@@ -77,21 +79,56 @@ mod imp {
         assert!(super::EX_TRANSPARENT == WS_EX_TRANSPARENT);
     };
 
+    fn validate_owned_hwnd(raw_hwnd: isize) -> Option<HWND> {
+        if raw_hwnd == 0 {
+            return None;
+        }
+        let hwnd = raw_hwnd as HWND;
+        // SAFETY: `IsWindow` and `GetWindowThreadProcessId` only inspect the handle value.
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+            if tid == 0 || pid != GetCurrentProcessId() {
+                return None;
+            }
+        }
+        Some(hwnd)
+    }
+
+    fn get_window_ex_style(hwnd: HWND) -> Result<u32, String> {
+        // SAFETY: `hwnd` was validated as a live window belonging to this process; clearing
+        // `SetLastError(0)` before `GetWindowLongPtrW` distinguishes a real `0` style from error.
+        unsafe {
+            SetLastError(0);
+            let raw = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if raw == 0 {
+                let err = GetLastError();
+                if err != 0 {
+                    return Err(format!(
+                        "GetWindowLongPtrW(GWL_EXSTYLE) failed with Win32 error {err}"
+                    ));
+                }
+            }
+            Ok(raw as u32)
+        }
+    }
+
     pub fn apply_window_overlay(
         raw_hwnd: isize,
         opacity: f32,
         click_through: bool,
     ) -> Result<(), String> {
-        let hwnd = raw_hwnd as HWND;
-        // SAFETY: `IsWindow` validates that `hwnd` refers to a live window handle.
-        if raw_hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        let Some(hwnd) = validate_owned_hwnd(raw_hwnd) else {
             return Err("window handle is no longer valid".to_string());
-        }
+        };
         let alpha = super::opacity_to_alpha_byte(opacity);
+        let current_ex = get_window_ex_style(hwnd)?;
 
         // SAFETY: `hwnd` is a validated live window belonging to this process, called on the UI thread.
         unsafe {
-            let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             let (next_ex, needs_layered) =
                 super::compute_target_ex_style(current_ex, alpha, click_through);
             if needs_layered {
@@ -120,16 +157,14 @@ mod imp {
         opacity: f32,
         click_through: bool,
     ) -> Result<bool, String> {
-        let hwnd = raw_hwnd as HWND;
-        // SAFETY: `IsWindow` validates that `hwnd` refers to a live window handle.
-        if raw_hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        let Some(hwnd) = validate_owned_hwnd(raw_hwnd) else {
             return Ok(false);
-        }
+        };
         let target_alpha = super::opacity_to_alpha_byte(opacity);
+        let current_ex = get_window_ex_style(hwnd)?;
         // SAFETY: `hwnd` is a validated live window belonging to this process.
-        let (current_ex, current_alpha) = unsafe {
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            let alpha = if (ex & WS_EX_LAYERED) != 0 {
+        let current_alpha = unsafe {
+            if (current_ex & WS_EX_LAYERED) != 0 {
                 let mut byte: u8 = 0;
                 let mut flags: u32 = 0;
                 if GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut byte, &mut flags)
@@ -142,8 +177,7 @@ mod imp {
                 }
             } else {
                 None
-            };
-            (ex, alpha)
+            }
         };
         if !super::needs_reconcile(current_ex, current_alpha, target_alpha, click_through) {
             return Ok(false);

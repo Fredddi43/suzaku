@@ -1,18 +1,27 @@
 //! Streaming parallel scanner over `images/<ID>.info/` directories for 1.5M+ Eagle items.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use phoenix_core::{PhoenixError, Result};
 use rayon::prelude::*;
 
-use crate::parser::{EagleItemMetadata, parse_item_metadata_bytes, parse_item_metadata_json};
+use crate::parser::{EagleItemMetadata, parse_item_metadata_bytes};
 
 /// Read buffer for NDJSON cache streaming: 1 MiB keeps syscalls rare while the resident
 /// set stays tiny next to a 1.5M-line cache file.
 const NDJSON_CACHE_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Maximum bytes read from a single item `metadata.json` file (16 MiB).
+const MAX_METADATA_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum bytes buffered for a single line of an Eagle NDJSON cache file (16 MiB).
+const MAX_NDJSON_LINE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Emit progress callbacks every N scanned directories during parallel scans (plus once at end).
+const PROGRESS_CALLBACK_STRIDE: u64 = 256;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdoptProgress {
@@ -64,8 +73,13 @@ impl EagleScanner {
                 Ok(e) => e,
                 Err(_) => continue,
             };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "info") && path.is_dir() {
+            if path.extension().is_some_and(|ext| ext == "info")
+                && (ft.is_dir() || (ft.is_symlink() && path.is_dir()))
+            {
                 dirs.push(path);
             }
         }
@@ -75,24 +89,51 @@ impl EagleScanner {
 
     /// Inspects one `.info` directory: parses its `metadata.json`, then resolves
     /// the original media asset and optional thumbnail using the metadata's
-    /// `name`/`ext` as exact-match hints. Corrupt or missing `metadata.json`
-    /// surfaces as an error here; `scan_parallel` demotes such failures into
-    /// `skipped_items`.
+    /// `name`/`ext` as exact-match hints. Corrupt, oversized, or missing
+    /// `metadata.json` surfaces as an error here; `scan_parallel` demotes such
+    /// failures into `skipped_items`.
     fn inspect_info_dir(info_dir: &Path) -> Result<ScannedEagleItem> {
         let metadata_path = info_dir.join("metadata.json");
-        if !metadata_path.is_file() {
-            return Err(PhoenixError::NotFound(format!(
-                "metadata.json missing in {}",
+        let file = match File::open(&metadata_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PhoenixError::NotFound(format!(
+                    "metadata.json missing in {}",
+                    info_dir.display()
+                )));
+            }
+            Err(err) => return Err(PhoenixError::Io(err)),
+        };
+        if let Ok(meta) = file.metadata() {
+            if !meta.is_file() {
+                return Err(PhoenixError::NotFound(format!(
+                    "metadata.json is not a regular file in {}",
+                    info_dir.display()
+                )));
+            }
+            if meta.len() > MAX_METADATA_JSON_BYTES {
+                return Err(PhoenixError::InvalidInput(format!(
+                    "metadata.json in {} exceeds {MAX_METADATA_JSON_BYTES} bytes",
+                    info_dir.display()
+                )));
+            }
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_METADATA_JSON_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_METADATA_JSON_BYTES {
+            return Err(PhoenixError::InvalidInput(format!(
+                "metadata.json in {} exceeds {MAX_METADATA_JSON_BYTES} bytes",
                 info_dir.display()
             )));
         }
-        let raw = std::fs::read_to_string(&metadata_path)?;
-        let parsed = parse_item_metadata_json(&raw)?;
+        let parsed = parse_item_metadata_bytes(&bytes)?;
         resolve_info_dir(info_dir, Some(&parsed.name), Some(&parsed.ext))
     }
 
-    /// Scans every `.info` directory in parallel, reporting progress for each
-    /// directory inspected. Directories whose `metadata.json` is missing or
+    /// Scans every `.info` directory in parallel, reporting throttled progress
+    /// snapshots (and a guaranteed final snapshot) without holding a mutex across
+    /// worker threads. Directories whose `metadata.json` is missing, oversized, or
     /// corrupt are counted in `skipped_items` and never abort the scan.
     pub fn scan_parallel<F>(&self, on_progress: F) -> Result<(Vec<ScannedEagleItem>, AdoptProgress)>
     where
@@ -102,35 +143,49 @@ impl EagleScanner {
         if dirs.is_empty() {
             return Ok((Vec::new(), AdoptProgress::default()));
         }
-        let progress = Mutex::new(AdoptProgress::default());
+        let scanned_dirs = AtomicU64::new(0);
+        let parsed_items = AtomicU64::new(0);
+        let skipped_items = AtomicU64::new(0);
+
         let items: Vec<ScannedEagleItem> = dirs
             .par_iter()
             .filter_map(|dir| {
-                // Inspect outside the lock so workers run in parallel; the
-                // critical section only accumulates counters and reports.
                 let inspected = Self::inspect_info_dir(dir);
-                let mut p = progress
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match inspected {
+                let result = match inspected {
                     Ok(item) => {
-                        p.scanned_dirs += 1;
-                        p.parsed_items += 1;
-                        on_progress(&p);
+                        parsed_items.fetch_add(1, Ordering::Relaxed);
                         Some(item)
                     }
                     Err(_) => {
-                        p.scanned_dirs += 1;
-                        p.skipped_items += 1;
-                        on_progress(&p);
+                        skipped_items.fetch_add(1, Ordering::Relaxed);
                         None
                     }
+                };
+                let scanned = scanned_dirs.fetch_add(1, Ordering::Relaxed) + 1;
+                if scanned.is_multiple_of(PROGRESS_CALLBACK_STRIDE) {
+                    let snapshot = AdoptProgress {
+                        scanned_dirs: scanned,
+                        parsed_items: parsed_items.load(Ordering::Relaxed),
+                        skipped_items: skipped_items.load(Ordering::Relaxed),
+                    };
+                    on_progress(&snapshot);
                 }
+                result
             })
             .collect();
-        let final_progress = progress
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let final_progress = AdoptProgress {
+            scanned_dirs: scanned_dirs.load(Ordering::Relaxed),
+            parsed_items: parsed_items.load(Ordering::Relaxed),
+            skipped_items: skipped_items.load(Ordering::Relaxed),
+        };
+        if final_progress.scanned_dirs > 0
+            && !final_progress
+                .scanned_dirs
+                .is_multiple_of(PROGRESS_CALLBACK_STRIDE)
+        {
+            on_progress(&final_progress);
+        }
         Ok((items, final_progress))
     }
 
@@ -143,9 +198,9 @@ impl EagleScanner {
     ///
     /// Strictly read-only: the file is opened with [`std::fs::File::open`] and nothing is ever
     /// written back to it or to the library. A 1 MiB [`BufReader`] and one reused line buffer
-    /// keep memory flat regardless of file size. Blank/whitespace-only lines are skipped, and a
-    /// malformed line is counted in `skipped_items` instead of aborting the whole stream, so one
-    /// bad record never costs the other 1.5M items.
+    /// (capped at 16 MiB per line) keep memory flat regardless of file size. Blank/whitespace-only
+    /// lines are skipped, and malformed or oversized lines are counted in `skipped_items` instead
+    /// of aborting the whole stream, so one bad record never costs the other 1.5M items.
     ///
     /// `scanned_dirs` counts the non-blank lines seen (one per candidate item), mirroring the
     /// per-directory counter of [`EagleScanner::scan_parallel`]; `parsed_items` counts the lines
@@ -159,18 +214,28 @@ impl EagleScanner {
         let file = File::open(cache_path)?;
         let mut reader = BufReader::with_capacity(NDJSON_CACHE_BUFFER_BYTES, file);
         let mut progress = AdoptProgress::default();
-        let mut line = String::new();
+        let mut line = Vec::new();
         loop {
             line.clear();
-            if reader.read_line(&mut line)? == 0 {
+            let read = (&mut reader)
+                .take(MAX_NDJSON_LINE_BYTES + 1)
+                .read_until(b'\n', &mut line)?;
+            if read == 0 {
                 break;
             }
-            let trimmed = line.trim();
+            if line.len() as u64 > MAX_NDJSON_LINE_BYTES && !line.ends_with(b"\n") {
+                // Discard the remainder of this oversized line without unbounded buffering.
+                discard_until_newline(&mut reader)?;
+                progress.scanned_dirs += 1;
+                progress.skipped_items += 1;
+                continue;
+            }
+            let trimmed = trim_ascii_whitespace(&line);
             if trimmed.is_empty() {
                 continue;
             }
             progress.scanned_dirs += 1;
-            match parse_item_metadata_bytes(trimmed.as_bytes()) {
+            match parse_item_metadata_bytes(trimmed) {
                 Ok(meta) => {
                     progress.parsed_items += 1;
                     on_item(meta)?;
@@ -290,6 +355,39 @@ pub fn resolve_info_dir(
     })
 }
 
+fn discard_until_newline<R: BufRead>(reader: &mut R) -> std::io::Result<()> {
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = buf.len();
+        reader.consume(len);
+    }
+}
+
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
 /// Lists the regular files of `dir`, sorted for deterministic resolution.
 /// Individual unreadable entries are skipped.
 fn list_files(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -299,8 +397,11 @@ fn list_files(dir: &Path) -> Result<Vec<PathBuf>> {
             Ok(e) => e,
             Err(_) => continue,
         };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_file() {
+        if ft.is_file() || (ft.is_symlink() && path.is_file()) {
             files.push(path);
         }
     }
@@ -511,7 +612,10 @@ mod tests {
         assert_eq!(progress.parsed_items, 2);
         assert_eq!(progress.skipped_items, 2);
         assert_eq!(items.len(), 2);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert!(
+            calls.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "throttled progress must emit at least the final snapshot"
+        );
 
         let ok1 = items
             .iter()

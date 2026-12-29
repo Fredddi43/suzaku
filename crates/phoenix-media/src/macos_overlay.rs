@@ -7,7 +7,8 @@
 /// click-through to the `NSWindow` owning the `NSView` at `ns_view_addr`.
 ///
 /// The caller must invoke this on the macOS main thread while `ns_view_addr` points to a live
-/// `NSView` (as guaranteed inside `rune::WindowHandle::with_raw_handle`).
+/// `NSView` (as guaranteed inside `rune::WindowHandle::with_raw_handle`). Calls off the main
+/// thread or with a null/misaligned handle return `Err` without touching AppKit.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub fn apply_ns_view_overlay(
@@ -17,7 +18,21 @@ pub fn apply_ns_view_overlay(
 ) -> Result<(), String> {
     use objc2_app_kit::NSView;
 
+    // AppKit requires main-thread execution; `pthread_main_np` is the same macOS check used by
+    // `objc2::MainThreadMarker::new()`.
+    unsafe extern "C" {
+        fn pthread_main_np() -> std::ffi::c_int;
+    }
+    // SAFETY: `pthread_main_np` is provided by libSystem and safe to call from any thread.
+    if unsafe { pthread_main_np() } != 1 {
+        return Err("apply_ns_view_overlay must be called on the macOS main thread".to_string());
+    }
+
     if ns_view_addr == 0 {
+        return Err("missing NSView handle".to_string());
+    }
+    let ns_view = ns_view_addr as *const NSView;
+    if ns_view.is_null() {
         return Err("missing NSView handle".to_string());
     }
     let clamped = if opacity.is_finite() {
@@ -25,9 +40,8 @@ pub fn apply_ns_view_overlay(
     } else {
         1.0
     };
-    let ns_view = ns_view_addr as *const NSView;
-    // SAFETY: Caller invokes this inside `WindowHandle::with_raw_handle` on the main thread
-    // while the underlying AppKit `NSView` is alive.
+    // SAFETY: Verified non-null on the macOS main thread; caller invokes this inside
+    // `WindowHandle::with_raw_handle` while the underlying AppKit `NSView` is alive.
     let Some(ns_window) = (unsafe { &*ns_view }).window() else {
         return Err("main window is not attached to an NSWindow".to_string());
     };

@@ -4,7 +4,7 @@
 //! Sparse and keyed by the video's item id; deleting the item removes its row. Scripts found by
 //! name need no row. Never touches the library's own files.
 
-use phoenix_core::{ItemId, PhoenixError, Result};
+use phoenix_core::{FolderId, ItemId, PhoenixError, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
 fn storage(context: &str, e: rusqlite::Error) -> PhoenixError {
@@ -200,6 +200,41 @@ pub struct LibraryScript {
 /// Funscript items sharing a library folder with `video`, newest first. Items in the trash are
 /// ignored. Uses the folder membership index, so it stays cheap in a very large library.
 pub fn funscripts_in_video_folders(conn: &Connection, video: ItemId) -> Result<Vec<LibraryScript>> {
+    funscripts_in_video_folders_excluding_folders(conn, video, &[])
+}
+
+/// Companion to [`funscripts_in_video_folders`] that omits any funscript residing in a locked
+/// folder listed in `excluded_folders`.
+pub fn funscripts_in_video_folders_excluding_folders(
+    conn: &Connection,
+    video: ItemId,
+    excluded_folders: &[FolderId],
+) -> Result<Vec<LibraryScript>> {
+    if excluded_folders.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT s.id, s.name
+                 FROM item_folders v
+                 JOIN item_folders f ON f.folder_id = v.folder_id
+                 JOIN items s ON s.id = f.item_id
+                 WHERE v.item_id = ?1 AND s.ext = 'funscript' AND s.trashed_at_ms IS NULL
+                 ORDER BY s.id DESC
+                 LIMIT 200",
+            )
+            .map_err(|e| storage("prepare folder funscripts", e))?;
+        let rows = stmt
+            .query_map([video.0], |r| {
+                Ok(LibraryScript {
+                    id: ItemId(r.get(0)?),
+                    name: r.get(1)?,
+                })
+            })
+            .map_err(|e| storage("query folder funscripts", e))?;
+        return rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| storage("read folder funscripts", e));
+    }
+    let locked_json = encode_folder_ids_json(excluded_folders)?;
     let mut stmt = conn
         .prepare_cached(
             "SELECT DISTINCT s.id, s.name
@@ -207,20 +242,25 @@ pub fn funscripts_in_video_folders(conn: &Connection, video: ItemId) -> Result<V
              JOIN item_folders f ON f.folder_id = v.folder_id
              JOIN items s ON s.id = f.item_id
              WHERE v.item_id = ?1 AND s.ext = 'funscript' AND s.trashed_at_ms IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM item_folders lf
+                   WHERE lf.item_id = s.id
+                     AND lf.folder_id IN (SELECT value FROM json_each(?2))
+               )
              ORDER BY s.id DESC
              LIMIT 200",
         )
-        .map_err(|e| storage("prepare folder funscripts", e))?;
+        .map_err(|e| storage("prepare lock-aware folder funscripts", e))?;
     let rows = stmt
-        .query_map([video.0], |r| {
+        .query_map(params![video.0, locked_json], |r| {
             Ok(LibraryScript {
                 id: ItemId(r.get(0)?),
                 name: r.get(1)?,
             })
         })
-        .map_err(|e| storage("query folder funscripts", e))?;
+        .map_err(|e| storage("query lock-aware folder funscripts", e))?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| storage("read folder funscripts", e))
+        .map_err(|e| storage("read lock-aware folder funscripts", e))
 }
 
 /// Funscript items whose name contains `needle` (empty: any), for the manual picker.
@@ -229,24 +269,70 @@ pub fn search_library_funscripts(
     needle: &str,
     limit: usize,
 ) -> Result<Vec<LibraryScript>> {
+    search_library_funscripts_excluding_folders(conn, needle, limit, &[])
+}
+
+/// Companion to [`search_library_funscripts`] that excludes funscript items belonging to any
+/// locked folder listed in `excluded_folders`.
+pub fn search_library_funscripts_excluding_folders(
+    conn: &Connection,
+    needle: &str,
+    limit: usize,
+    excluded_folders: &[FolderId],
+) -> Result<Vec<LibraryScript>> {
     let pattern = crate::search::like_pattern(needle);
+    let capped = limit.clamp(1, 500) as i64;
+    if excluded_folders.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, name FROM items
+                 WHERE ext = 'funscript' AND trashed_at_ms IS NULL AND name LIKE ?1 ESCAPE '\\'
+                 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(|e| storage("prepare funscript search", e))?;
+        let rows = stmt
+            .query_map(params![pattern, capped], |r| {
+                Ok(LibraryScript {
+                    id: ItemId(r.get(0)?),
+                    name: r.get(1)?,
+                })
+            })
+            .map_err(|e| storage("query funscript search", e))?;
+        return rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| storage("read funscript search", e));
+    }
+    let locked_json = encode_folder_ids_json(excluded_folders)?;
     let mut stmt = conn
         .prepare_cached(
-            "SELECT id, name FROM items
-             WHERE ext = 'funscript' AND trashed_at_ms IS NULL AND name LIKE ?1 ESCAPE '\\'
-             ORDER BY id DESC LIMIT ?2",
+            "SELECT i.id, i.name FROM items i
+             WHERE i.ext = 'funscript' AND i.trashed_at_ms IS NULL AND i.name LIKE ?1 ESCAPE '\\'
+               AND NOT EXISTS (
+                   SELECT 1 FROM item_folders lf
+                   WHERE lf.item_id = i.id
+                     AND lf.folder_id IN (SELECT value FROM json_each(?3))
+               )
+             ORDER BY i.id DESC LIMIT ?2",
         )
-        .map_err(|e| storage("prepare funscript search", e))?;
+        .map_err(|e| storage("prepare lock-aware funscript search", e))?;
     let rows = stmt
-        .query_map(params![pattern, limit.clamp(1, 500) as i64], |r| {
+        .query_map(params![pattern, capped, locked_json], |r| {
             Ok(LibraryScript {
                 id: ItemId(r.get(0)?),
                 name: r.get(1)?,
             })
         })
-        .map_err(|e| storage("query funscript search", e))?;
+        .map_err(|e| storage("query lock-aware funscript search", e))?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| storage("read funscript search", e))
+        .map_err(|e| storage("read lock-aware funscript search", e))
+}
+
+fn encode_folder_ids_json(folders: &[FolderId]) -> Result<String> {
+    let mut unique: Vec<u32> = folders.iter().map(|f| f.0).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    serde_json::to_string(&unique)
+        .map_err(|e| PhoenixError::Storage(format!("encode excluded folder ids: {e}")))
 }
 
 #[cfg(test)]
@@ -422,6 +508,28 @@ mod tests {
         );
         assert!(
             search_library_funscripts(db.conn(), "%", 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn lock_aware_funscript_queries_exclude_locked_folders() {
+        let db = db();
+        // Exclude folder 11: item 4 ("elsewhere") is hidden, items 2 & 3 in folder 10 remain.
+        let filtered =
+            search_library_funscripts_excluding_folders(db.conn(), "", 10, &[FolderId(11)])
+                .unwrap();
+        let ids: Vec<u32> = filtered.iter().map(|s| s.id.0).collect();
+        assert_eq!(ids, vec![3, 2]);
+
+        // Exclude folder 10: items 2 & 3 are hidden, only item 4 remains in search and none in folder 10.
+        let only_b =
+            search_library_funscripts_excluding_folders(db.conn(), "", 10, &[FolderId(10)])
+                .unwrap();
+        assert_eq!(only_b.iter().map(|s| s.id.0).collect::<Vec<_>>(), vec![4]);
+        assert!(
+            funscripts_in_video_folders_excluding_folders(db.conn(), ItemId(1), &[FolderId(10)])
                 .unwrap()
                 .is_empty()
         );

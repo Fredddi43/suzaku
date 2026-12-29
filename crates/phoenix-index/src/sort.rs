@@ -73,15 +73,29 @@ fn needs_reverse(sort_key: SortKey, sort_dir: SortDir) -> bool {
     }
 }
 
-fn filter_order(order: &[u32], matched: &RoaringBitmap) -> Vec<u32> {
+fn filter_order(order: &[u32], matched: &RoaringBitmap, reverse: bool) -> Vec<u32> {
     if order.is_empty() {
-        return matched.iter().collect();
+        let mut out = Vec::with_capacity(matched.len() as usize);
+        out.extend(matched.iter());
+        if reverse {
+            out.reverse();
+        }
+        return out;
     }
-    order
-        .iter()
-        .copied()
-        .filter(|id| matched.contains(*id))
-        .collect()
+    let cap = matched.len().min(order.len() as u64) as usize;
+    let mut out = Vec::with_capacity(cap);
+    if reverse {
+        out.extend(
+            order
+                .iter()
+                .rev()
+                .copied()
+                .filter(|id| matched.contains(*id)),
+        );
+    } else {
+        out.extend(order.iter().copied().filter(|id| matched.contains(*id)));
+    }
+    out
 }
 
 /// Collects the matched ids that exist in `columns` and sorts them in parallel with `cmp`.
@@ -89,7 +103,8 @@ fn subset_sorted<F>(matched: &RoaringBitmap, limit: u32, cmp: F) -> Vec<u32>
 where
     F: Fn(u32, u32) -> Ordering + Sync,
 {
-    let mut ids: Vec<u32> = matched.iter().filter(|&id| id < limit).collect();
+    let mut ids = Vec::with_capacity(matched.len() as usize);
+    ids.extend(matched.iter().filter(|&id| id < limit));
     ids.par_sort_unstable_by(|&a, &b| cmp(a, b));
     ids
 }
@@ -159,24 +174,21 @@ impl PresortedOrders {
         sort_dir: SortDir,
         active_folder: Option<FolderId>,
     ) -> Vec<u32> {
-        let mut out: Vec<u32> = match sort_key {
-            SortKey::CreatedAt => filter_order(&self.by_created_desc, matched),
-            SortKey::ModifiedAt => filter_order(&self.by_modified_desc, matched),
-            SortKey::SizeBytes => filter_order(&self.by_size_desc, matched),
-            SortKey::Rating => filter_order(&self.by_rating_desc, matched),
-            SortKey::Name => filter_order(&self.by_name_asc, matched),
+        let reverse = needs_reverse(sort_key, sort_dir);
+        match sort_key {
+            SortKey::CreatedAt => filter_order(&self.by_created_desc, matched, reverse),
+            SortKey::ModifiedAt => filter_order(&self.by_modified_desc, matched, reverse),
+            SortKey::SizeBytes => filter_order(&self.by_size_desc, matched, reverse),
+            SortKey::Rating => filter_order(&self.by_rating_desc, matched, reverse),
+            SortKey::Name => filter_order(&self.by_name_asc, matched, reverse),
             SortKey::Random(seed) => {
-                let mut ids: Vec<u32> = matched.iter().collect();
+                let mut ids = Vec::with_capacity(matched.len() as usize);
+                ids.extend(matched.iter());
                 ids.par_sort_unstable_by(|&a, &b| random_cmp(seed, a, b));
                 ids
             }
-            SortKey::ManualFolderOrder => self.manual_order(matched, active_folder),
-        };
-
-        if needs_reverse(sort_key, sort_dir) {
-            out.reverse();
+            SortKey::ManualFolderOrder => self.manual_order(matched, active_folder, reverse),
         }
-        out
     }
 
     /// Materializes `matched` by sorting only those ids from `columns` (`O(K log K)`).
@@ -211,11 +223,18 @@ impl PresortedOrders {
                 name_cmp(columns.name_lower.as_slice(), a, b)
             }),
             SortKey::Random(seed) => {
-                let mut ids: Vec<u32> = matched.iter().collect();
+                let mut ids = Vec::with_capacity(matched.len() as usize);
+                ids.extend(matched.iter());
                 ids.par_sort_unstable_by(|&a, &b| random_cmp(seed, a, b));
                 ids
             }
-            SortKey::ManualFolderOrder => self.manual_order(matched, active_folder),
+            SortKey::ManualFolderOrder => {
+                return self.manual_order(
+                    matched,
+                    active_folder,
+                    needs_reverse(sort_key, sort_dir),
+                );
+            }
         };
 
         if needs_reverse(sort_key, sort_dir) {
@@ -266,11 +285,23 @@ impl PresortedOrders {
         }
     }
 
-    fn manual_order(&self, matched: &RoaringBitmap, active_folder: Option<FolderId>) -> Vec<u32> {
+    fn manual_order(
+        &self,
+        matched: &RoaringBitmap,
+        active_folder: Option<FolderId>,
+        reverse: bool,
+    ) -> Vec<u32> {
         active_folder
             .and_then(|fid| self.by_folder_manual.get(&fid))
-            .map(|order| filter_order(order, matched))
-            .unwrap_or_else(|| matched.iter().collect())
+            .map(|order| filter_order(order, matched, reverse))
+            .unwrap_or_else(|| {
+                let mut out = Vec::with_capacity(matched.len() as usize);
+                out.extend(matched.iter());
+                if reverse {
+                    out.reverse();
+                }
+                out
+            })
     }
 }
 

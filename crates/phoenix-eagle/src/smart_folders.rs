@@ -205,53 +205,50 @@ pub fn translate_smart_folders(
     folder_ids: &HashMap<String, u32>,
 ) -> Vec<TranslatedSmartFolder> {
     let mut out = Vec::new();
-    for (index, entry) in raw.iter().enumerate() {
-        translate_entry(entry, None, index, folder_ids, &mut out);
+    let mut stack: Vec<(Value, Option<String>, usize)> = raw
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(index, entry)| (entry.clone(), None, index))
+        .collect();
+    while let Some((entry, parent, index)) = stack.pop() {
+        let fallback_name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("(unnamed)")
+            .to_owned();
+        let display = |name: &str| match parent.as_deref() {
+            Some(p) => format!("{p} / {name}"),
+            None => name.to_string(),
+        };
+        let folder = match serde_json::from_value::<EagleSmartFolder>(entry) {
+            Ok(f) if !f.id.is_empty() => f,
+            Ok(_) | Err(_) => {
+                // Without an id there is nothing to key the preset on: report it, import nothing.
+                out.push(TranslatedSmartFolder {
+                    eagle_id: String::new(),
+                    name: display(&fallback_name),
+                    preset: None,
+                    issues: vec![SmartFolderIssue {
+                        folder: display(&fallback_name),
+                        rule: String::new(),
+                        reason: format!("smart folder #{} is unreadable", index + 1),
+                    }],
+                });
+                continue;
+            }
+        };
+        let name = display(if folder.name.trim().is_empty() {
+            "(unnamed)"
+        } else {
+            folder.name.trim()
+        });
+        out.push(translate_folder(&folder, &name, folder_ids));
+        for (i, child) in folder.children.into_iter().enumerate().rev() {
+            stack.push((child, Some(name.clone()), i));
+        }
     }
     out
-}
-
-fn translate_entry(
-    entry: &Value,
-    parent: Option<&str>,
-    index: usize,
-    folder_ids: &HashMap<String, u32>,
-    out: &mut Vec<TranslatedSmartFolder>,
-) {
-    let fallback_name = entry
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("(unnamed)");
-    let display = |name: &str| match parent {
-        Some(p) => format!("{p} / {name}"),
-        None => name.to_string(),
-    };
-    let folder = match serde_json::from_value::<EagleSmartFolder>(entry.clone()) {
-        Ok(f) if !f.id.is_empty() => f,
-        Ok(_) | Err(_) => {
-            // Without an id there is nothing to key the preset on: report it, import nothing.
-            out.push(TranslatedSmartFolder {
-                eagle_id: String::new(),
-                name: display(fallback_name),
-                preset: None,
-                issues: vec![SmartFolderIssue {
-                    folder: display(fallback_name),
-                    rule: String::new(),
-                    reason: format!("smart folder #{} is unreadable", index + 1),
-                }],
-            });
-            return;
-        }
-    };
-    let name = display(if folder.name.trim().is_empty() {
-        "(unnamed)"
-    } else {
-        folder.name.trim()
-    });
-    out.push(translate_folder(&folder, &name, folder_ids));
-    for (i, child) in folder.children.iter().enumerate() {
-        translate_entry(child, Some(&name), i, folder_ids, out);
-    }
 }
 
 /// Translates one folder's own conditions (children are separate presets).
@@ -1267,16 +1264,16 @@ pub fn read_imported(conn: &rusqlite::Connection) -> BTreeMap<String, ImportedSm
 /// The ids of a `smartFolders` entry and all its descendants.
 fn all_ids(entry: &Value) -> Vec<&str> {
     let mut out = Vec::new();
-    if let Some(id) = entry.get("id").and_then(Value::as_str) {
-        out.push(id);
-    }
-    for child in entry
-        .get("children")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        out.extend(all_ids(child));
+    let mut stack = vec![entry];
+    while let Some(node) = stack.pop() {
+        if let Some(id) = node.get("id").and_then(Value::as_str) {
+            out.push(id);
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children.iter().rev() {
+                stack.push(child);
+            }
+        }
     }
     out
 }

@@ -22,6 +22,24 @@ const HLS_PLAYLIST_FILE: &str = "index.m3u8";
 /// How long [`FfmpegVideoPipeline::start_hls_stream`] waits for ffmpeg to publish the playlist.
 const HLS_PLAYLIST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Maximum wall-clock duration for `ffprobe` metadata inspection.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum stdout bytes accepted from `ffprobe` JSON output (4 MiB).
+const MAX_PROBE_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum wall-clock duration for single-frame WebP poster extraction.
+const POSTER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum stdout bytes accepted for an extracted WebP poster (16 MiB).
+const MAX_POSTER_WEBP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum wall-clock duration for lossless `+faststart` remuxing.
+const REMUX_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum stdout bytes retained from `ffmpeg` during faststart remuxing (64 KiB).
+const MAX_REMUX_STDOUT_BYTES: usize = 64 * 1024;
+
 /// Maximum byte size accepted for a compact scrub-preview JPEG frame (4 MiB).
 pub const MAX_SCRUB_JPEG_BYTES: usize = 4 * 1024 * 1024;
 
@@ -55,6 +73,53 @@ pub struct HlsSessionSpec {
     pub playlist_path: PathBuf,
     pub max_height: u32,
     pub hw_accel: Option<String>,
+}
+
+/// Droppable handle owning a running HLS `ffmpeg` transcode process started by
+/// [`FfmpegVideoPipeline::start_hls_stream_guarded`].
+///
+/// Calling [`Self::stop`] or dropping the handle kills and reaps the child process so
+/// switching videos or shutting down never leaves orphaned `ffmpeg` encoders running.
+#[derive(Debug)]
+pub struct HlsSessionHandle {
+    spec: HlsSessionSpec,
+    child: Option<std::process::Child>,
+}
+
+impl HlsSessionHandle {
+    /// Metadata for the HLS session.
+    pub fn spec(&self) -> &HlsSessionSpec {
+        &self.spec
+    }
+
+    /// Returns `true` if the underlying `ffmpeg` segmenter is still running.
+    pub fn is_running(&mut self) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                self.child = None;
+                false
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Kills and reaps the underlying `ffmpeg` process immediately (idempotent).
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for HlsSessionHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 pub trait VideoPipeline: Send + Sync {
@@ -873,116 +938,49 @@ fn hide_console_window(command: &mut Command) {
     }
 }
 
-impl VideoPipeline for FfmpegVideoPipeline {
-    fn probe(&self, path: &Path) -> Result<VideoProbe> {
-        let mut command = Command::new(&self.ffprobe_program);
-        hide_console_window(&mut command);
-        command
-            .stdin(Stdio::null())
-            .arg("-v")
-            .arg("quiet")
-            .arg("-print_format")
-            .arg("json")
-            .arg("-show_format")
-            .arg("-show_streams")
-            .arg(path);
-        let output = command
-            .output()
-            .map_err(|error| Self::spawn_error(&self.ffprobe_program, error))?;
-        if !output.status.success() {
-            return Err(PhoenixError::InvalidInput(format!(
-                "ffprobe could not read {} ({}): {}",
-                path.display(),
-                output.status,
-                stderr_snippet(&output.stderr)
-            )));
+impl FfmpegVideoPipeline {
+    fn run_bounded_tool(
+        program: &OsStr,
+        command: Command,
+        timeout: Duration,
+        max_stdout_bytes: usize,
+        max_stderr_bytes: usize,
+        label: &str,
+        target: &Path,
+    ) -> Result<std::process::Output> {
+        match run_cancellable_bounded(
+            command,
+            &|| false,
+            timeout,
+            max_stdout_bytes,
+            max_stderr_bytes,
+        ) {
+            Ok(RunOutcome::Done(output)) => Ok(output),
+            Ok(RunOutcome::TimedOut) => Err(PhoenixError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "{label} timed out after {timeout:?} on {}",
+                    target.display()
+                ),
+            ))),
+            Ok(RunOutcome::OutputTooLarge) => Err(PhoenixError::Protocol(format!(
+                "{label} output for {} exceeded {max_stdout_bytes} bytes",
+                target.display()
+            ))),
+            Ok(RunOutcome::Cancelled) => Err(PhoenixError::InvalidInput(format!(
+                "{label} canceled for {}",
+                target.display()
+            ))),
+            Err(error) => Err(Self::spawn_error(program, error)),
         }
-        let json = String::from_utf8(output.stdout).map_err(|error| {
-            PhoenixError::Protocol(format!("ffprobe output is not valid UTF-8: {error}"))
-        })?;
-        parse_ffprobe_json(&json)
     }
 
-    fn extract_poster_webp(&self, path: &Path, max_edge: u32) -> Result<Vec<u8>> {
-        let max_edge = max_edge.max(1);
-        let scale = format!(
-            "scale='min(iw,{max_edge})':'min(ih,{max_edge})':force_original_aspect_ratio=decrease"
-        );
-        let mut command = self.ffmpeg_command();
-        command
-            .arg("-hide_banner")
-            .arg("-loglevel")
-            .arg("error")
-            .arg("-i")
-            .arg(path)
-            .arg("-frames:v")
-            .arg("1")
-            .arg("-vf")
-            .arg(scale)
-            .arg("-c:v")
-            .arg("libwebp")
-            .arg("-q:v")
-            .arg("80")
-            .arg("-f")
-            .arg("webp")
-            .arg("pipe:1");
-        let output = command
-            .output()
-            .map_err(|error| Self::spawn_error(&self.ffmpeg_program, error))?;
-        if !output.status.success() {
-            return Err(PhoenixError::InvalidInput(format!(
-                "ffmpeg could not extract a poster from {} ({}): {}",
-                path.display(),
-                output.status,
-                stderr_snippet(&output.stderr)
-            )));
-        }
-        if output.stdout.is_empty() {
-            return Err(PhoenixError::Protocol(format!(
-                "ffmpeg produced an empty WebP poster for {}",
-                path.display()
-            )));
-        }
-        Ok(output.stdout)
-    }
-
-    fn remux_faststart(&self, input: &Path, output: &Path) -> Result<()> {
-        let mut command = self.ffmpeg_command();
-        command
-            .arg("-hide_banner")
-            .arg("-loglevel")
-            .arg("error")
-            .arg("-y")
-            .arg("-i")
-            .arg(input)
-            .arg("-map")
-            .arg("0")
-            .arg("-c")
-            .arg("copy")
-            .arg("-movflags")
-            .arg("+faststart")
-            .arg(output);
-        let result = command
-            .output()
-            .map_err(|error| Self::spawn_error(&self.ffmpeg_program, error))?;
-        if !result.status.success() {
-            return Err(PhoenixError::InvalidInput(format!(
-                "ffmpeg could not remux {} into {} ({}): {}",
-                input.display(),
-                output.display(),
-                result.status,
-                stderr_snippet(&result.stderr)
-            )));
-        }
-        Ok(())
-    }
-
-    fn start_hls_stream(
+    fn spawn_hls_stream(
         &self,
         input: &Path,
         output_dir: &Path,
         max_height: u32,
-    ) -> Result<HlsSessionSpec> {
+    ) -> Result<(HlsSessionSpec, Option<std::process::Child>)> {
         std::fs::create_dir_all(output_dir)?;
         let playlist_path = output_dir.join(HLS_PLAYLIST_FILE);
         let segment_pattern = output_dir.join("segment_%05d.ts");
@@ -1039,22 +1037,14 @@ impl VideoPipeline for FfmpegVideoPipeline {
             .map_err(|error| Self::spawn_error(&self.ffmpeg_program, error))?;
 
         let deadline = Instant::now() + HLS_PLAYLIST_TIMEOUT;
-        loop {
+        let running_child = loop {
             if playlist_ready(&playlist_path) {
-                // The segmenter keeps running while clients play the stream; hand it to a
-                // reaper thread so a finished process never lingers as a zombie.
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                break;
+                break Some(child);
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
                     if playlist_ready(&playlist_path) {
-                        std::thread::spawn(move || {
-                            let _ = child.wait();
-                        });
-                        break;
+                        break None;
                     }
                     return Err(PhoenixError::Protocol(format!(
                         "ffmpeg exited with {status} before writing the HLS playlist {}",
@@ -1080,13 +1070,166 @@ impl VideoPipeline for FfmpegVideoPipeline {
                 )));
             }
             std::thread::sleep(Duration::from_millis(50));
-        }
+        };
 
-        Ok(HlsSessionSpec {
+        let spec = HlsSessionSpec {
             playlist_path,
             max_height,
             hw_accel: None,
-        })
+        };
+        Ok((spec, running_child))
+    }
+
+    /// Starts an HLS transcoding session and returns a droppable [`HlsSessionHandle`] that kills
+    /// and reaps the `ffmpeg` segmenter when dropped or stopped.
+    pub fn start_hls_stream_guarded(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        max_height: u32,
+    ) -> Result<HlsSessionHandle> {
+        let (spec, child) = self.spawn_hls_stream(input, output_dir, max_height)?;
+        Ok(HlsSessionHandle { spec, child })
+    }
+}
+
+impl VideoPipeline for FfmpegVideoPipeline {
+    fn probe(&self, path: &Path) -> Result<VideoProbe> {
+        let mut command = Command::new(&self.ffprobe_program);
+        hide_console_window(&mut command);
+        command
+            .stdin(Stdio::null())
+            .arg("-v")
+            .arg("quiet")
+            .arg("-print_format")
+            .arg("json")
+            .arg("-show_format")
+            .arg("-show_streams")
+            .arg(path);
+        let output = Self::run_bounded_tool(
+            &self.ffprobe_program,
+            command,
+            PROBE_TIMEOUT,
+            MAX_PROBE_JSON_BYTES,
+            FRAME_STDERR_CAP_BYTES,
+            "ffprobe",
+            path,
+        )?;
+        if !output.status.success() {
+            return Err(PhoenixError::InvalidInput(format!(
+                "ffprobe could not read {} ({}): {}",
+                path.display(),
+                output.status,
+                stderr_snippet(&output.stderr)
+            )));
+        }
+        let json = String::from_utf8(output.stdout).map_err(|error| {
+            PhoenixError::Protocol(format!("ffprobe output is not valid UTF-8: {error}"))
+        })?;
+        parse_ffprobe_json(&json)
+    }
+
+    fn extract_poster_webp(&self, path: &Path, max_edge: u32) -> Result<Vec<u8>> {
+        let max_edge = max_edge.max(1);
+        let scale = format!(
+            "scale='min(iw,{max_edge})':'min(ih,{max_edge})':force_original_aspect_ratio=decrease"
+        );
+        let mut command = self.ffmpeg_command();
+        command
+            .arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-i")
+            .arg(path)
+            .arg("-frames:v")
+            .arg("1")
+            .arg("-vf")
+            .arg(scale)
+            .arg("-c:v")
+            .arg("libwebp")
+            .arg("-q:v")
+            .arg("80")
+            .arg("-f")
+            .arg("webp")
+            .arg("pipe:1");
+        let output = Self::run_bounded_tool(
+            &self.ffmpeg_program,
+            command,
+            POSTER_TIMEOUT,
+            MAX_POSTER_WEBP_BYTES,
+            FRAME_STDERR_CAP_BYTES,
+            "ffmpeg poster extraction",
+            path,
+        )?;
+        if !output.status.success() {
+            return Err(PhoenixError::InvalidInput(format!(
+                "ffmpeg could not extract a poster from {} ({}): {}",
+                path.display(),
+                output.status,
+                stderr_snippet(&output.stderr)
+            )));
+        }
+        if output.stdout.is_empty() {
+            return Err(PhoenixError::Protocol(format!(
+                "ffmpeg produced an empty WebP poster for {}",
+                path.display()
+            )));
+        }
+        Ok(output.stdout)
+    }
+
+    fn remux_faststart(&self, input: &Path, output: &Path) -> Result<()> {
+        let mut command = self.ffmpeg_command();
+        command
+            .arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-y")
+            .arg("-i")
+            .arg(input)
+            .arg("-map")
+            .arg("0")
+            .arg("-c")
+            .arg("copy")
+            .arg("-movflags")
+            .arg("+faststart")
+            .arg(output);
+        let result = Self::run_bounded_tool(
+            &self.ffmpeg_program,
+            command,
+            REMUX_TIMEOUT,
+            MAX_REMUX_STDOUT_BYTES,
+            FRAME_STDERR_CAP_BYTES,
+            "ffmpeg faststart remux",
+            input,
+        )?;
+        if !result.status.success() {
+            return Err(PhoenixError::InvalidInput(format!(
+                "ffmpeg could not remux {} into {} ({}): {}",
+                input.display(),
+                output.display(),
+                result.status,
+                stderr_snippet(&result.stderr)
+            )));
+        }
+        Ok(())
+    }
+
+    fn start_hls_stream(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        max_height: u32,
+    ) -> Result<HlsSessionSpec> {
+        let (spec, child) = self.spawn_hls_stream(input, output_dir, max_height)?;
+        if let Some(mut child) = child {
+            // The segmenter keeps running while clients play the stream; hand it to a
+            // reaper thread so a finished process never lingers as a zombie.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Ok(spec)
     }
 }
 
@@ -1555,6 +1698,52 @@ mod tests {
             .expect_err("a stale playlist must not mask a failed restart");
         assert!(matches!(error, PhoenixError::Protocol(_)));
         assert!(!first.playlist_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_hls_stream_guarded_kills_running_process_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_ffmpeg = dir.path().join("fake-ffmpeg.sh");
+        let pid_file = dir.path().join("child.pid");
+        std::fs::write(
+            &fake_ffmpeg,
+            format!(
+                "#!/bin/sh\n\
+                 for arg in \"$@\"; do last=\"$arg\"; done\n\
+                 echo $$ > '{}'\n\
+                 printf '#EXTM3U\\n' > \"$last\"\n\
+                 exec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .expect("write fake ffmpeg");
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let pipeline = FfmpegVideoPipeline::with_programs(missing_binary("ffprobe"), &fake_ffmpeg);
+        let out_dir = dir.path().join("hls-guarded");
+        let mut handle = pipeline
+            .start_hls_stream_guarded(&dir.path().join("in.mp4"), &out_dir, 720)
+            .expect("start guarded hls");
+        assert_eq!(handle.spec().playlist_path, out_dir.join("index.m3u8"));
+        assert!(handle.is_running());
+
+        let child_pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("read pid")
+            .trim()
+            .parse()
+            .expect("parse pid");
+
+        drop(handle);
+        // After dropping `HlsSessionHandle`, the child has been killed and reaped.
+        let status = Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .status()
+            .expect("kill -0");
+        assert!(!status.success(), "dropped HLS handle must terminate child");
     }
 
     #[test]

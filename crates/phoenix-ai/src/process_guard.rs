@@ -50,7 +50,7 @@ mod imp {
     use std::process::{Child, Command};
     use std::sync::OnceLock;
 
-    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -81,7 +81,9 @@ mod imp {
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 );
                 if ok == 0 {
-                    return Err(io::Error::last_os_error().raw_os_error().unwrap_or(-1));
+                    let err = io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+                    CloseHandle(handle);
+                    return Err(err);
                 }
                 Ok(Job(handle))
             }
@@ -291,6 +293,32 @@ mod imp {
         }))
     }
 
+    /// Determines a tight upper bound on open file descriptors to close in `forked()`,
+    /// reading `/dev/fd` before `fork()` so huge `RLIMIT_NOFILE` values never stall the child
+    /// on millions of `close()` syscalls.
+    fn close_fd_limit(ready: libc::c_int) -> libc::c_int {
+        const FALLBACK_MAX_FD: libc::c_int = 65_536;
+        const MARGIN: libc::c_int = 256;
+        let mut max_open = ready.max(2);
+        if let Ok(entries) = std::fs::read_dir("/dev/fd") {
+            for entry in entries.flatten() {
+                if let Some(fd) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.parse::<libc::c_int>().ok())
+                {
+                    max_open = max_open.max(fd);
+                }
+            }
+            return max_open.saturating_add(MARGIN);
+        }
+        // SAFETY: `getdtablesize` takes no pointers and cannot fail.
+        let table = unsafe { libc::getdtablesize() };
+        table
+            .clamp(256, FALLBACK_MAX_FD)
+            .max(ready.saturating_add(1))
+    }
+
     /// Starts the watchdog for `child` and waits until it is armed (see the module docs).
     fn watch(child: libc::pid_t) -> io::Result<()> {
         // SAFETY: plain libc calls on descriptors and process ids owned here. The forked branch
@@ -301,10 +329,19 @@ mod imp {
             if libc::pipe(fds.as_mut_ptr()) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let (ready_read, ready_write) = (fds[0], fds[1]);
+            let (ready_read, mut ready_write) = (fds[0], fds[1]);
             // Keep the pipe out of processes other threads spawn meanwhile.
             libc::fcntl(ready_read, libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(ready_write, libc::F_SETFD, libc::FD_CLOEXEC);
+            // If stdin/stdout/stderr were closed and `pipe()` assigned `ready_write` to fd 0..=2,
+            // relocate it to >= 3 so redirecting stdio to `/dev/null` in `forked()` cannot collide.
+            if ready_write < 3 {
+                let moved = libc::fcntl(ready_write, libc::F_DUPFD_CLOEXEC, 3);
+                if moved >= 0 {
+                    libc::close(ready_write);
+                    ready_write = moved;
+                }
+            }
             let plan = match exec_plan(parent, child, ready_write) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -313,6 +350,7 @@ mod imp {
                     return Err(error);
                 }
             };
+            let close_limit = close_fd_limit(ready_write);
             let first = libc::fork();
             if first < 0 {
                 let error = io::Error::last_os_error();
@@ -321,7 +359,7 @@ mod imp {
                 return Err(error);
             }
             if first == 0 {
-                forked(parent, child, ready_write, plan.as_ref());
+                forked(parent, child, ready_write, close_limit, plan.as_ref());
             }
             libc::close(ready_write);
             // The intermediate child exits as soon as it has forked the watchdog.
@@ -367,6 +405,7 @@ mod imp {
         parent: libc::pid_t,
         child: libc::pid_t,
         ready: libc::c_int,
+        close_limit: libc::c_int,
         plan: Option<&ExecPlan>,
     ) -> ! {
         unsafe {
@@ -377,9 +416,9 @@ mod imp {
             if pid != 0 {
                 libc::_exit(if pid < 0 { 1 } else { 0 });
             }
-            // Adopted by launchd now. Drop every inherited descriptor (sockets, file locks,
+            // Adopted by launchd now. Drop inherited descriptors (sockets, file locks,
             // pipes of other children) except the readiness pipe.
-            for fd in 0..libc::getdtablesize() {
+            for fd in 0..close_limit {
                 if fd != ready {
                     libc::close(fd);
                 }
@@ -540,40 +579,55 @@ mod imp {
 
 // ── Reaping a server a crash left behind ─────────────────────────────────────────────────
 
+fn pid_file_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    &LOCK
+}
+
+fn write_pid_file_atomic(pid_file: &std::path::Path, contents: &str) {
+    let _ = phoenix_core::atomic_fs::write(
+        pid_file,
+        contents.as_bytes(),
+        phoenix_core::atomic_fs::WriteOptions::FILE_SYNCED.create_parent(),
+    );
+}
+
 /// Remembers a started server in `pid_file` (one pid per line).
 pub fn record_pid(pid_file: &std::path::Path, pid: u32) {
-    use std::io::Write;
-    if let Some(dir) = pid_file.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let _guard = pid_file_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut lines: Vec<String> = std::fs::read_to_string(pid_file)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let pid_str = pid.to_string();
+    if !lines.iter().any(|l| l.trim() == pid_str) {
+        lines.push(pid_str);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(pid_file)
-    {
-        let _ = writeln!(f, "{pid}");
-    }
+    let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    write_pid_file_atomic(pid_file, &body);
 }
 
 /// Forgets a stopped server.
 pub fn forget_pid(pid_file: &std::path::Path, pid: u32) {
+    let _guard = pid_file_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Ok(text) = std::fs::read_to_string(pid_file) else {
         return;
     };
     let kept: Vec<&str> = text
         .lines()
-        .filter(|l| l.trim().parse::<u32>().ok() != Some(pid))
+        .filter(|l| !l.trim().is_empty() && l.trim().parse::<u32>().ok() != Some(pid))
         .collect();
-    let _ = std::fs::write(
-        pid_file,
-        kept.iter().map(|l| format!("{l}\n")).collect::<String>(),
-    );
+    let body: String = kept.iter().map(|l| format!("{l}\n")).collect();
+    write_pid_file_atomic(pid_file, &body);
 }
 
 /// Stops servers an earlier run left behind (it crashed or was killed) and empties `pid_file`.
 /// Unix only: Windows' job object makes this unnecessary. A pid is signalled only while it is
 /// still a `llama-server` whose parent is init/launchd, so a reused pid is never touched.
 pub fn reap_stale_servers(pid_file: &std::path::Path) -> usize {
+    let _guard = pid_file_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Ok(text) = std::fs::read_to_string(pid_file) else {
         return 0;
     };
@@ -584,7 +638,7 @@ pub fn reap_stale_servers(pid_file: &std::path::Path) -> usize {
         let _ = &text;
         0
     };
-    let _ = std::fs::write(pid_file, "");
+    write_pid_file_atomic(pid_file, "");
     reaped
 }
 

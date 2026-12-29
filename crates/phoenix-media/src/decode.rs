@@ -410,14 +410,97 @@ pub struct DecodedAnimation {
 /// Default memory budget (256 MiB) for decoded uncompressed RGBA8 animation frames.
 pub const DEFAULT_ANIMATION_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-fn resize_animation_frame(img: DecodedImage, max_edge: u32) -> DecodedImage {
-    let longest = img.width.max(img.height);
+/// Maximum canvas width or height accepted when decoding animated images.
+const MAX_ANIMATION_DIMENSION: u32 = 16_384;
+
+/// Maximum single-frame allocation permitted inside an animation decoder before downscaling.
+const MAX_ANIMATION_DECODER_ALLOC: u64 = 256 * 1024 * 1024;
+
+fn resized_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let longest = width.max(height);
     if max_edge == 0 || longest <= max_edge {
-        return img;
+        return (width, height);
     }
     let scale = f64::from(max_edge) / f64::from(longest);
-    let target_w = scaled_edge(img.width, scale);
-    let target_h = scaled_edge(img.height, scale);
+    (scaled_edge(width, scale), scaled_edge(height, scale))
+}
+
+fn prepare_animation_decoder<D: image::ImageDecoder>(
+    decoder: &mut D,
+    path: &Path,
+    max_edge: u32,
+    max_total_bytes: usize,
+) -> Result<()> {
+    if max_total_bytes == 0 {
+        return Err(PhoenixError::InvalidInput(format!(
+            "animation byte budget must be greater than zero for {}",
+            path.display()
+        )));
+    }
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err(PhoenixError::InvalidInput(format!(
+            "{} declares invalid animation dimensions: {width}x{height}",
+            path.display()
+        )));
+    }
+    if width > MAX_ANIMATION_DIMENSION || height > MAX_ANIMATION_DIMENSION {
+        return Err(PhoenixError::InvalidInput(format!(
+            "{} animation dimensions {width}x{height} exceed limit ({MAX_ANIMATION_DIMENSION}px)",
+            path.display()
+        )));
+    }
+    let raw_frame_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            PhoenixError::InvalidInput(format!(
+                "{} animation dimensions {width}x{height} overflow frame size",
+                path.display()
+            ))
+        })?;
+    if raw_frame_bytes > MAX_ANIMATION_DECODER_ALLOC
+        || decoder.total_bytes() > MAX_ANIMATION_DECODER_ALLOC
+    {
+        return Err(PhoenixError::InvalidInput(format!(
+            "{} animation canvas ({width}x{height}, {raw_frame_bytes} bytes) exceeds decode limit ({MAX_ANIMATION_DECODER_ALLOC} bytes)",
+            path.display()
+        )));
+    }
+    let (out_w, out_h) = resized_dimensions(width, height, max_edge);
+    let out_frame_bytes = u64::from(out_w)
+        .checked_mul(u64::from(out_h))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            PhoenixError::InvalidInput(format!(
+                "{} resized animation dimensions {out_w}x{out_h} overflow frame size",
+                path.display()
+            ))
+        })?;
+    if out_frame_bytes > max_total_bytes as u64 {
+        return Err(PhoenixError::InvalidInput(format!(
+            "{} animation frame ({out_w}x{out_h}, {out_frame_bytes} bytes) exceeds byte budget ({max_total_bytes} bytes)",
+            path.display()
+        )));
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ANIMATION_DIMENSION);
+    limits.max_image_height = Some(MAX_ANIMATION_DIMENSION);
+    limits.max_alloc = Some(MAX_ANIMATION_DECODER_ALLOC);
+    decoder.set_limits(limits).map_err(|err| {
+        PhoenixError::InvalidInput(format!(
+            "cannot apply animation decode limits to {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn resize_animation_frame(img: DecodedImage, max_edge: u32) -> DecodedImage {
+    let (target_w, target_h) = resized_dimensions(img.width, img.height, max_edge);
+    if target_w == img.width && target_h == img.height {
+        return img;
+    }
     let buffer =
         image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(img.width, img.height, img.rgba)
             .expect("decoded RGBA buffer length matches dimensions");
@@ -433,8 +516,13 @@ fn collect_frames_bounded<'a>(
     max_edge: u32,
     max_total_bytes: usize,
 ) -> Result<DecodedAnimation> {
+    if max_total_bytes == 0 {
+        return Err(PhoenixError::InvalidInput(
+            "animation byte budget must be greater than zero".into(),
+        ));
+    }
     let cap = max_frames.max(1);
-    let budget = max_total_bytes.max(1024 * 1024);
+    let budget = max_total_bytes;
     let mut out = Vec::new();
     let mut used_bytes = 0usize;
     let mut truncated = false;
@@ -452,7 +540,12 @@ fn collect_frames_bounded<'a>(
         let decoded = into_decoded(frame.into_buffer());
         let image = resize_animation_frame(decoded, max_edge);
         let frame_bytes = image.rgba.len();
-        if !out.is_empty() && used_bytes.saturating_add(frame_bytes) > budget {
+        if used_bytes.saturating_add(frame_bytes) > budget {
+            if out.is_empty() {
+                return Err(PhoenixError::InvalidInput(format!(
+                    "animation frame ({frame_bytes} bytes) exceeds byte budget ({budget} bytes)"
+                )));
+            }
             truncated = true;
             break;
         }
@@ -478,6 +571,12 @@ pub fn decode_animation_stream(
     max_total_bytes: usize,
 ) -> Result<DecodedAnimation> {
     use std::io::{Seek, SeekFrom};
+    if max_total_bytes == 0 {
+        return Err(PhoenixError::InvalidInput(format!(
+            "animation byte budget must be greater than zero for {}",
+            path.display()
+        )));
+    }
     let file = File::open(path).map_err(|err| {
         PhoenixError::InvalidInput(format!("cannot open {}: {err}", path.display()))
     })?;
@@ -494,9 +593,10 @@ pub fn decode_animation_stream(
 
     match format {
         Some(ImageFormat::Gif) => {
-            let decoder = GifDecoder::new(buf).map_err(|err| {
+            let mut decoder = GifDecoder::new(buf).map_err(|err| {
                 PhoenixError::InvalidInput(format!("cannot decode gif {}: {err}", path.display()))
             })?;
+            prepare_animation_decoder(&mut decoder, path, max_edge, max_total_bytes)?;
             let anim = collect_frames_bounded(
                 decoder.into_frames(),
                 max_frames,
@@ -508,10 +608,11 @@ pub fn decode_animation_stream(
             }
         }
         Some(ImageFormat::WebP) => {
-            let decoder = WebPDecoder::new(buf).map_err(|err| {
+            let mut decoder = WebPDecoder::new(buf).map_err(|err| {
                 PhoenixError::InvalidInput(format!("cannot decode webp {}: {err}", path.display()))
             })?;
             if decoder.has_animation() {
+                prepare_animation_decoder(&mut decoder, path, max_edge, max_total_bytes)?;
                 let anim = collect_frames_bounded(
                     decoder.into_frames(),
                     max_frames,
@@ -524,10 +625,11 @@ pub fn decode_animation_stream(
             }
         }
         Some(ImageFormat::Png) => {
-            let decoder = PngDecoder::new(buf).map_err(|err| {
+            let mut decoder = PngDecoder::new(buf).map_err(|err| {
                 PhoenixError::InvalidInput(format!("cannot decode png {}: {err}", path.display()))
             })?;
             if decoder.is_apng().unwrap_or(false) {
+                prepare_animation_decoder(&mut decoder, path, max_edge, max_total_bytes)?;
                 let apng = decoder.apng().map_err(|err| {
                     PhoenixError::InvalidInput(format!(
                         "cannot decode apng {}: {err}",
@@ -553,6 +655,13 @@ pub fn decode_animation_stream(
     } else {
         DefaultImageDecoder.decode_file(path)?
     };
+    if single.rgba.len() > max_total_bytes {
+        return Err(PhoenixError::InvalidInput(format!(
+            "{} frame ({} bytes) exceeds byte budget ({max_total_bytes} bytes)",
+            path.display(),
+            single.rgba.len()
+        )));
+    }
     Ok(DecodedAnimation {
         frames: vec![AnimatedFrame {
             image: single,
@@ -635,22 +744,19 @@ fn inspect_pdf_page_count_bytes(data: &[u8]) -> Option<usize> {
     (best_count > 0).then_some(best_count)
 }
 
-struct ScopedPdfWorkDir(std::path::PathBuf);
+struct ScopedPdfWorkDir(tempfile::TempDir);
 
 impl ScopedPdfWorkDir {
     fn create() -> Option<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("suzaku-pdf-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&dir).ok()?;
-        Some(Self(dir))
+        tempfile::Builder::new()
+            .prefix("suzaku-pdf-")
+            .tempdir()
+            .ok()
+            .map(Self)
     }
-}
 
-impl Drop for ScopedPdfWorkDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -703,9 +809,9 @@ pub fn render_pdf_page_image(
     }
     let edge = max_edge.max(256);
     let work = ScopedPdfWorkDir::create()?;
-    let png_path = work.0.join("page.png");
+    let png_path = work.path().join("page.png");
     let page_str = page.to_string();
-    let prefix = work.0.join("page");
+    let prefix = work.path().join("page");
 
     let mut pdftoppm = std::process::Command::new("pdftoppm");
     pdftoppm
@@ -808,7 +914,7 @@ $netStream.Seek(0, [System.IO.SeekOrigin]::Begin) | Out-Null
 $netStream.CopyTo($outFile)
 $outFile.Dispose(); $netStream.Dispose(); $stream.Dispose(); $page.Dispose()
 "#;
-            let script_path = work.0.join("render_pdf.ps1");
+            let script_path = work.path().join("render_pdf.ps1");
             if std::fs::write(&script_path, ps_script).is_ok() {
                 let mut ps = std::process::Command::new("powershell.exe");
                 ps.args([
@@ -1211,6 +1317,19 @@ mod tests {
         assert_eq!(full.frames.len(), 4);
         assert!(!full.truncated);
 
+        // Tight byte budget: 16x16 RGBA8 = 1024 bytes/frame; 2048 bytes fits 2 frames and truncates.
+        let mem_capped = decode_animation_stream(&gif_path, 10, 16, 2048).expect("mem capped");
+        assert_eq!(mem_capped.frames.len(), 2);
+        assert!(mem_capped.truncated);
+
+        // Byte budget smaller than frame 1 must be rejected before decoding/returning a frame.
+        let too_tight = decode_animation_stream(&gif_path, 10, 16, 512)
+            .expect_err("frame 1 exceeding byte budget must fail");
+        assert!(
+            too_tight.to_string().contains("byte budget"),
+            "unexpected error: {too_tight}"
+        );
+
         // Missing or zero-page PDF render requests return None cleanly without panicking.
         assert!(
             render_pdf_page_image(
@@ -1223,6 +1342,64 @@ mod tests {
         );
         assert!(
             render_pdf_page_image(&gif_path, 0, 800, std::time::Duration::from_secs(1),).is_none()
+        );
+    }
+
+    #[test]
+    fn decode_animation_stream_rejects_oversized_crafted_gif_and_apng_headers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Crafted GIF89a header claiming a 65535x65535 canvas (~16 GiB per frame).
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&65_535_u16.to_le_bytes());
+        gif.extend_from_slice(&65_535_u16.to_le_bytes());
+        // Packed byte (no global color table), bg color index, pixel aspect ratio, trailer.
+        gif.extend_from_slice(&[0x00, 0x00, 0x00, 0x3B]);
+        let gif_path = dir.path().join("bomb.gif");
+        std::fs::write(&gif_path, &gif).expect("write bomb gif");
+
+        let gif_err = decode_animation_stream(&gif_path, 4, 256, DEFAULT_ANIMATION_MAX_BYTES)
+            .expect_err("oversized GIF header must be rejected");
+        assert!(
+            gif_err.to_string().contains("exceed")
+                || gif_err.to_string().contains("limit")
+                || gif_err.to_string().contains("cannot decode gif"),
+            "unexpected GIF error: {gif_err}"
+        );
+
+        // Crafted APNG header claiming 30000x30000 canvas + acTL animation control chunk.
+        let mut apng = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut push_chunk = |tag: &[u8; 4], data: &[u8]| {
+            apng.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            apng.extend_from_slice(tag);
+            apng.extend_from_slice(data);
+            let mut crc_in = Vec::with_capacity(4 + data.len());
+            crc_in.extend_from_slice(tag);
+            crc_in.extend_from_slice(data);
+            apng.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&30_000_u32.to_be_bytes());
+        ihdr.extend_from_slice(&30_000_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_chunk(b"IHDR", &ihdr);
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&2_u32.to_be_bytes()); // num_frames
+        actl.extend_from_slice(&0_u32.to_be_bytes()); // num_plays
+        push_chunk(b"acTL", &actl);
+        push_chunk(b"IDAT", &[]);
+        push_chunk(b"IEND", &[]);
+        let apng_path = dir.path().join("bomb.png");
+        std::fs::write(&apng_path, &apng).expect("write bomb apng");
+
+        let apng_err = decode_animation_stream(&apng_path, 4, 256, DEFAULT_ANIMATION_MAX_BYTES)
+            .expect_err("oversized APNG header must be rejected");
+        assert!(
+            apng_err.to_string().contains("exceed")
+                || apng_err.to_string().contains("limit")
+                || apng_err.to_string().contains("cannot decode"),
+            "unexpected APNG error: {apng_err}"
         );
     }
 

@@ -3,10 +3,11 @@
 //! priority promotion by `(item_id, model_id)`, a retry cap with a dead
 //! letter, progress statistics, and resumable checkpoints.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use phoenix_core::{ItemId, PhoenixError, Result};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Priority tiers for backfill work, from most to least urgent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,26 +78,62 @@ pub struct BackfillStats {
     pub failed: u64,
 }
 
-/// A pending job with its FIFO sequence number: within one priority tier,
-/// lower sequence numbers are claimed first.
+/// A pending job with its FIFO sequence number, used for checkpoint serialization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct QueuedJob {
     job: BackfillJob,
     seq: u64,
 }
 
-type JobKey = String;
-/// Composite key for a job's retry budget: `item_id:model_id`.
-fn job_key(item_id: ItemId, model_id: &str) -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueuedEntry {
+    item_id: ItemId,
+    model_id: Arc<str>,
+    priority: BackfillPriority,
+    seq: u64,
+}
+
+type JobKey = (ItemId, Arc<str>);
+
+fn make_key(item_id: ItemId, model_id: &str) -> JobKey {
+    (item_id, Arc::from(model_id))
+}
+
+fn serialize_job_key(item_id: ItemId, model_id: &str) -> String {
     format!("{}:{model_id}", item_id.0)
 }
 
-/// Priority backfill queue with dedup, promotion, retry cap, and checkpoints.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BackfillQueue {
+fn parse_job_key(raw: &str) -> Option<JobKey> {
+    let (id_str, model) = raw.split_once(':')?;
+    let id = id_str.parse::<u32>().ok()?;
+    Some((ItemId(id), Arc::from(model)))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BackfillQueueSnapshot {
     config: SchedulerConfig,
     pending: Vec<QueuedJob>,
     in_flight: Vec<BackfillJob>,
+    attempts: HashMap<String, u32>,
+    dead_letter: Vec<BackfillJob>,
+    completed: u64,
+    failed: u64,
+    next_seq: u64,
+}
+
+/// Priority backfill queue with O(1) amortized dedup, promotion, retry cap, and checkpoints.
+#[derive(Debug, Clone)]
+pub struct BackfillQueue {
+    config: SchedulerConfig,
+    viewport: VecDeque<QueuedEntry>,
+    current_folder: VecDeque<QueuedEntry>,
+    background_idle: VecDeque<QueuedEntry>,
+    /// Live pending jobs mapped to their current `(priority, seq)`. Entries remaining in a lower
+    /// tier's deque after a priority promotion have a mismatched `(priority, seq)` and are lazily
+    /// skipped on pop.
+    pending_index: HashMap<JobKey, (BackfillPriority, u64)>,
+    /// Currently claimed jobs keyed by `(item_id, model_id)`.
+    in_flight: HashMap<JobKey, BackfillJob>,
     /// Failures so far for every job that is pending or in flight.
     attempts: HashMap<JobKey, u32>,
     /// Jobs that exhausted `max_retries` and will not be re-run.
@@ -104,6 +141,90 @@ pub struct BackfillQueue {
     completed: u64,
     failed: u64,
     next_seq: u64,
+}
+
+impl Serialize for BackfillQueue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut pending = Vec::with_capacity(self.pending_index.len());
+        for deque in [&self.viewport, &self.current_folder, &self.background_idle] {
+            for entry in deque {
+                let key = (entry.item_id, Arc::clone(&entry.model_id));
+                if self.pending_index.get(&key) == Some(&(entry.priority, entry.seq)) {
+                    pending.push(QueuedJob {
+                        job: BackfillJob {
+                            item_id: entry.item_id,
+                            priority: entry.priority,
+                            model_id: entry.model_id.to_string(),
+                        },
+                        seq: entry.seq,
+                    });
+                }
+            }
+        }
+        let mut in_flight: Vec<BackfillJob> = self.in_flight.values().cloned().collect();
+        in_flight.sort_by(|a, b| {
+            a.item_id
+                .cmp(&b.item_id)
+                .then_with(|| a.model_id.cmp(&b.model_id))
+        });
+        let attempts = self
+            .attempts
+            .iter()
+            .map(|((item_id, model_id), &count)| (serialize_job_key(*item_id, model_id), count))
+            .collect();
+        let snapshot = BackfillQueueSnapshot {
+            config: self.config,
+            pending,
+            in_flight,
+            attempts,
+            dead_letter: self.dead_letter.clone(),
+            completed: self.completed,
+            failed: self.failed,
+            next_seq: self.next_seq,
+        };
+        snapshot.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BackfillQueue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut snapshot = BackfillQueueSnapshot::deserialize(deserializer)?;
+        snapshot.pending.sort_by(|a, b| {
+            b.job
+                .priority
+                .rank()
+                .cmp(&a.job.priority.rank())
+                .then(a.seq.cmp(&b.seq))
+        });
+        let mut queue = Self::new(snapshot.config);
+        queue.completed = snapshot.completed;
+        queue.failed = snapshot.failed;
+        queue.next_seq = snapshot.next_seq;
+        queue.dead_letter = snapshot.dead_letter;
+        for (raw_key, count) in snapshot.attempts {
+            if let Some(key) = parse_job_key(&raw_key) {
+                queue.attempts.insert(key, count);
+            }
+        }
+        for job in snapshot.in_flight {
+            let key = make_key(job.item_id, &job.model_id);
+            queue.in_flight.insert(key, job);
+        }
+        for queued in snapshot.pending {
+            let key = make_key(queued.job.item_id, &queued.job.model_id);
+            if queue.in_flight.contains_key(&key) {
+                continue;
+            }
+            if let Some(&(existing_prio, _)) = queue.pending_index.get(&key)
+                && queued.job.priority.rank() <= existing_prio.rank()
+            {
+                continue;
+            }
+            queue.enqueue_pending_entry(key, queued.job.priority, queued.seq);
+            queue.next_seq = queue.next_seq.max(queued.seq.saturating_add(1));
+        }
+        Ok(queue)
+    }
 }
 
 impl Default for BackfillQueue {
@@ -116,14 +237,59 @@ impl BackfillQueue {
     pub fn new(config: SchedulerConfig) -> Self {
         Self {
             config,
-            pending: Vec::new(),
-            in_flight: Vec::new(),
+            viewport: VecDeque::new(),
+            current_folder: VecDeque::new(),
+            background_idle: VecDeque::new(),
+            pending_index: HashMap::new(),
+            in_flight: HashMap::new(),
             attempts: HashMap::new(),
             dead_letter: Vec::new(),
             completed: 0,
             failed: 0,
             next_seq: 0,
         }
+    }
+
+    fn enqueue_pending_entry(&mut self, key: JobKey, priority: BackfillPriority, seq: u64) {
+        let entry = QueuedEntry {
+            item_id: key.0,
+            model_id: Arc::clone(&key.1),
+            priority,
+            seq,
+        };
+        self.pending_index.insert(key, (priority, seq));
+        match priority {
+            BackfillPriority::ViewportNow => self.viewport.push_back(entry),
+            BackfillPriority::CurrentFolder => self.current_folder.push_back(entry),
+            BackfillPriority::BackgroundIdle => self.background_idle.push_back(entry),
+        }
+    }
+
+    fn pop_next_pending(&mut self) -> Option<(JobKey, BackfillJob)> {
+        for tier in [
+            BackfillPriority::ViewportNow,
+            BackfillPriority::CurrentFolder,
+            BackfillPriority::BackgroundIdle,
+        ] {
+            let deque = match tier {
+                BackfillPriority::ViewportNow => &mut self.viewport,
+                BackfillPriority::CurrentFolder => &mut self.current_folder,
+                BackfillPriority::BackgroundIdle => &mut self.background_idle,
+            };
+            while let Some(entry) = deque.pop_front() {
+                let key = (entry.item_id, Arc::clone(&entry.model_id));
+                if self.pending_index.get(&key) == Some(&(entry.priority, entry.seq)) {
+                    self.pending_index.remove(&key);
+                    let job = BackfillJob {
+                        item_id: entry.item_id,
+                        priority: entry.priority,
+                        model_id: entry.model_id.to_string(),
+                    };
+                    return Some((key, job));
+                }
+            }
+        }
+        None
     }
 
     pub fn config(&self) -> &SchedulerConfig {
@@ -144,37 +310,28 @@ impl BackfillQueue {
 
     /// Enqueue `job`.
     ///
-    /// Jobs are deduplicated by `(item_id, model_id)`:
+    /// Jobs are deduplicated in O(1) amortized time by `(item_id, model_id)`:
     /// * a job already in flight is ignored (its current run covers it);
     /// * a duplicate of a pending job is ignored unless its priority is
     ///   higher, in which case the pending job is promoted — e.g. a
     ///   `BackgroundIdle` job scrolled into view becomes `ViewportNow` —
-    ///   and moves to the back of its (new) tier, keeping a single entry.
+    ///   and moves to the back of its (new) tier, keeping a single live entry.
     pub fn push(&mut self, job: BackfillJob) {
-        if self
-            .in_flight
-            .iter()
-            .any(|j| j.item_id == job.item_id && j.model_id == job.model_id)
-        {
+        let key = make_key(job.item_id, &job.model_id);
+        if self.in_flight.contains_key(&key) {
             return;
         }
-        if let Some(existing) = self
-            .pending
-            .iter_mut()
-            .find(|q| q.job.item_id == job.item_id && q.job.model_id == job.model_id)
-        {
-            if job.priority.rank() > existing.job.priority.rank() {
-                existing.job.priority = job.priority;
-                existing.seq = self.next_seq;
+        if let Some(&(existing_prio, _)) = self.pending_index.get(&key) {
+            if job.priority.rank() > existing_prio.rank() {
+                let seq = self.next_seq;
                 self.next_seq += 1;
+                self.enqueue_pending_entry(key, job.priority, seq);
             }
             return;
         }
-        self.pending.push(QueuedJob {
-            job,
-            seq: self.next_seq,
-        });
+        let seq = self.next_seq;
         self.next_seq += 1;
+        self.enqueue_pending_entry(key, job.priority, seq);
     }
 
     /// Claim up to `limit` jobs, in priority order with FIFO inside a tier.
@@ -200,74 +357,62 @@ impl BackfillQueue {
                 .max_concurrency
                 .saturating_sub(self.in_flight.len()),
         );
-        if capacity == 0 {
+        if capacity == 0 || self.pending_index.is_empty() {
             return Vec::new();
         }
-        self.pending.sort_by(|a, b| {
-            b.job
-                .priority
-                .rank()
-                .cmp(&a.job.priority.rank())
-                .then(a.seq.cmp(&b.seq))
-        });
-        let take = capacity.min(self.pending.len());
-        let claimed: Vec<BackfillJob> = self
-            .pending
-            .drain(..take)
-            .map(|queued| queued.job)
-            .collect();
-        for job in &claimed {
-            self.in_flight.push(job.clone());
-            self.attempts
-                .entry(job_key(job.item_id, &job.model_id))
-                .or_insert(0);
+        let take = capacity.min(self.pending_index.len());
+        let mut claimed = Vec::with_capacity(take);
+        while claimed.len() < take {
+            let Some((key, job)) = self.pop_next_pending() else {
+                break;
+            };
+            self.in_flight.insert(key.clone(), job.clone());
+            self.attempts.entry(key).or_insert(0);
+            claimed.push(job);
         }
         claimed
     }
 
     /// Record `job` as completed successfully.
     pub fn mark_succeeded(&mut self, job: &BackfillJob) {
-        if !self.remove_in_flight(job) {
+        let Some(key) = self.remove_in_flight(job) else {
             return;
-        }
-        self.attempts.remove(&job_key(job.item_id, &job.model_id));
+        };
+        self.attempts.remove(&key);
         self.completed += 1;
     }
 
     /// Releases an in-flight `job` without changing `completed` or `failed` counters (used when
     /// a library re-index invalidates results that were extracted before the clear).
     pub fn discard_in_flight(&mut self, job: &BackfillJob) {
-        if !self.remove_in_flight(job) {
+        let Some(key) = self.remove_in_flight(job) else {
             return;
-        }
-        self.attempts.remove(&job_key(job.item_id, &job.model_id));
+        };
+        self.attempts.remove(&key);
     }
 
     /// Record `job` as failed: it is re-queued at the back of its tier until
     /// it has failed `max_retries` times, then moved to the dead letter.
     pub fn mark_failed(&mut self, job: &BackfillJob) {
-        if !self.remove_in_flight(job) {
+        let Some(key) = self.remove_in_flight(job) else {
             return;
-        }
-        let key = job_key(job.item_id, &job.model_id);
+        };
         let attempts = self.attempts.remove(&key).unwrap_or(0) + 1;
         if attempts > self.config.max_retries {
             self.dead_letter.push(job.clone());
             self.failed += 1;
         } else {
-            self.attempts.insert(key, attempts);
-            self.pending.push(QueuedJob {
-                job: job.clone(),
-                seq: self.next_seq,
-            });
+            self.attempts.insert(key.clone(), attempts);
+            let seq = self.next_seq;
             self.next_seq += 1;
+            self.enqueue_pending_entry(key, job.priority, seq);
         }
     }
 
     /// Current queue counters.
     pub fn progress_snapshot(&self) -> BackfillStats {
         BackfillStats {
-            pending: self.pending.len(),
+            pending: self.pending_index.len(),
             in_flight: self.in_flight.len(),
             completed: self.completed,
             failed: self.failed,
@@ -286,16 +431,12 @@ impl BackfillQueue {
         self.failed = 0;
         let mut requeued = 0usize;
         for job in jobs {
-            let key = job_key(job.item_id, &job.model_id);
-            let already_active = self
-                .in_flight
-                .iter()
-                .any(|j| j.item_id == job.item_id && j.model_id == job.model_id);
-            if !already_active {
+            let key = make_key(job.item_id, &job.model_id);
+            if !self.in_flight.contains_key(&key) {
                 self.attempts.remove(&key);
-                let before = self.pending.len();
+                let before = self.pending_index.len();
                 self.push(job);
-                if self.pending.len() > before {
+                if self.pending_index.len() > before {
                     requeued += 1;
                 }
             }
@@ -307,25 +448,23 @@ impl BackfillQueue {
     /// library re-index. Any currently in-flight jobs remain tracked so their workers release
     /// cleanly without leaking slots.
     pub fn reset_for_reindex(&mut self) {
-        self.pending.clear();
+        self.viewport.clear();
+        self.current_folder.clear();
+        self.background_idle.clear();
+        self.pending_index.clear();
         self.dead_letter.clear();
         self.completed = 0;
         self.failed = 0;
-        let active_keys: std::collections::HashSet<JobKey> = self
-            .in_flight
-            .iter()
-            .map(|j| job_key(j.item_id, &j.model_id))
-            .collect();
-        self.attempts.retain(|k, _| active_keys.contains(k));
+        self.attempts.retain(|k, _| self.in_flight.contains_key(k));
     }
 
     /// Jobs still waiting to be claimed.
     pub fn len(&self) -> usize {
-        self.pending.len()
+        self.pending_index.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.pending_index.is_empty()
     }
 
     /// Serialize the full queue state (including pending, in-flight,
@@ -347,31 +486,31 @@ impl BackfillQueue {
     pub fn restore(bytes: &[u8]) -> Result<Self> {
         let mut queue: Self = serde_json::from_slice(bytes)
             .map_err(|e| PhoenixError::Storage(format!("scheduler restore: {e}")))?;
-        let interrupted = std::mem::take(&mut queue.in_flight);
-        for job in interrupted {
-            let key = job_key(job.item_id, &job.model_id);
+        let mut interrupted: Vec<(JobKey, BackfillJob)> = queue.in_flight.drain().collect();
+        interrupted.sort_by(|(_, a), (_, b)| {
+            a.item_id
+                .cmp(&b.item_id)
+                .then_with(|| a.model_id.cmp(&b.model_id))
+        });
+        for (key, job) in interrupted {
             let attempts = queue.attempts.remove(&key).unwrap_or(0) + 1;
             if attempts > queue.config.max_retries {
                 queue.dead_letter.push(job);
                 queue.failed += 1;
                 continue;
             }
-            queue.attempts.insert(key, attempts);
-            queue.pending.push(QueuedJob {
-                job,
-                seq: queue.next_seq,
-            });
+            queue.attempts.insert(key.clone(), attempts);
+            let seq = queue.next_seq;
             queue.next_seq += 1;
+            queue.enqueue_pending_entry(key, job.priority, seq);
         }
         Ok(queue)
     }
 
-    /// Drop `job` from the in-flight set; returns whether it was present.
-    fn remove_in_flight(&mut self, job: &BackfillJob) -> bool {
-        let before = self.in_flight.len();
-        self.in_flight
-            .retain(|j| j.item_id != job.item_id || j.model_id != job.model_id);
-        self.in_flight.len() != before
+    /// Drop `job` from the in-flight set; returns its key if it was present.
+    fn remove_in_flight(&mut self, job: &BackfillJob) -> Option<JobKey> {
+        let key = make_key(job.item_id, &job.model_id);
+        self.in_flight.remove(&key).map(|_| key)
     }
 }
 
@@ -821,5 +960,53 @@ mod tests {
         // In-flight worker can still release cleanly.
         q.mark_succeeded(&claimed[1]);
         assert_eq!(q.progress_snapshot().in_flight, 0);
+    }
+
+    #[test]
+    fn large_queue_push_promote_and_claim_is_fast_and_ordered() {
+        const N: u32 = 25_000;
+        let mut q = BackfillQueue::new(SchedulerConfig {
+            max_concurrency: 16,
+            ..config()
+        });
+        for i in 0..N {
+            let prio = match i % 10 {
+                0 => ViewportNow,
+                1 | 2 => CurrentFolder,
+                _ => BackgroundIdle,
+            };
+            q.push(job(i, prio, "ocr"));
+        }
+        // Duplicates at same/lower priority must not grow the queue.
+        for i in 0..500 {
+            q.push(job(i, BackgroundIdle, "ocr"));
+        }
+        // Promote several BackgroundIdle items (3, 13, 23) to ViewportNow.
+        for promoted in [3, 13, 23] {
+            q.push(job(promoted, ViewportNow, "ocr"));
+        }
+        assert_eq!(q.len(), N as usize);
+
+        let mut seen = Vec::with_capacity(N as usize);
+        let mut prev_rank = u8::MAX;
+        while !q.is_empty() {
+            let batch = q.claim_batch(8, true);
+            assert!(!batch.is_empty());
+            for j in &batch {
+                let rank = j.priority.rank();
+                assert!(
+                    rank <= prev_rank,
+                    "priority order violated: {rank} after {prev_rank}"
+                );
+                prev_rank = rank;
+                seen.push(j.item_id.0);
+                q.mark_succeeded(j);
+            }
+        }
+        assert_eq!(seen.len(), N as usize);
+        assert_eq!(q.progress_snapshot().completed, u64::from(N));
+        // Promoted items appear right at the tail of the ViewportNow tier (after initial viewport items).
+        let viewport_count = (0..N).filter(|i| i % 10 == 0).count();
+        assert_eq!(&seen[viewport_count..viewport_count + 3], &[3, 13, 23]);
     }
 }

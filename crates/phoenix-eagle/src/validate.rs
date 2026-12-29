@@ -203,40 +203,43 @@ pub fn validate_item_metadata(value: &Value) -> Vec<String> {
     errors
 }
 
-fn validate_folder_node(node: &Value, path: &str, errors: &mut Vec<String>) {
-    let Some(obj) = node.as_object() else {
-        errors.push(format!("{path}: folder must be an object"));
-        return;
-    };
-    let mut local = Vec::new();
-    require(
-        obj,
-        "id",
-        &mut local,
-        |v| v.as_str().is_some_and(is_id),
-        "a 13-character id",
-    );
-    require(obj, "name", &mut local, Value::is_string, "a string");
-    require(obj, "description", &mut local, Value::is_string, "a string");
-    require(
-        obj,
-        "modificationTime",
-        &mut local,
-        is_int,
-        "an integer (ms)",
-    );
-    require(obj, "tags", &mut local, string_array, "an array of strings");
-    optional(obj, "password", &mut local, Value::is_string, "a string");
-    optional(obj, "icon", &mut local, Value::is_string, "a string");
-    optional(obj, "iconColor", &mut local, Value::is_string, "a string");
-    errors.extend(local.into_iter().map(|e| format!("{path}: {e}")));
-    match obj.get("children") {
-        Some(Value::Array(children)) => {
-            for (i, child) in children.iter().enumerate() {
-                validate_folder_node(child, &format!("{path}/{i}"), errors);
+fn validate_folder_node(root: &Value, root_path: String, errors: &mut Vec<String>) {
+    let mut stack: Vec<(&Value, String)> = vec![(root, root_path)];
+    while let Some((node, path)) = stack.pop() {
+        let Some(obj) = node.as_object() else {
+            errors.push(format!("{path}: folder must be an object"));
+            continue;
+        };
+        let mut local = Vec::new();
+        require(
+            obj,
+            "id",
+            &mut local,
+            |v| v.as_str().is_some_and(is_id),
+            "a 13-character id",
+        );
+        require(obj, "name", &mut local, Value::is_string, "a string");
+        require(obj, "description", &mut local, Value::is_string, "a string");
+        require(
+            obj,
+            "modificationTime",
+            &mut local,
+            is_int,
+            "an integer (ms)",
+        );
+        require(obj, "tags", &mut local, string_array, "an array of strings");
+        optional(obj, "password", &mut local, Value::is_string, "a string");
+        optional(obj, "icon", &mut local, Value::is_string, "a string");
+        optional(obj, "iconColor", &mut local, Value::is_string, "a string");
+        errors.extend(local.into_iter().map(|e| format!("{path}: {e}")));
+        match obj.get("children") {
+            Some(Value::Array(children)) => {
+                for (i, child) in children.iter().enumerate().rev() {
+                    stack.push((child, format!("{path}/{i}")));
+                }
             }
+            _ => errors.push(format!("{path}: `children` must be an array")),
         }
-        _ => errors.push(format!("{path}: `children` must be an array")),
     }
 }
 
@@ -249,7 +252,7 @@ pub fn validate_root_metadata(value: &Value) -> Vec<String> {
     match obj.get("folders") {
         Some(Value::Array(folders)) => {
             for (i, f) in folders.iter().enumerate() {
-                validate_folder_node(f, &format!("folders/{i}"), &mut errors);
+                validate_folder_node(f, format!("folders/{i}"), &mut errors);
             }
         }
         _ => errors.push("`folders` must be an array".to_string()),

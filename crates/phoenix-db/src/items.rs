@@ -1155,12 +1155,16 @@ impl ItemRepository for PhoenixDb {
         let limit = limit as i64;
 
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        // The trigram tokenizer refuses tokens under 3 codepoints, so short queries fall
-        // back to LIKE over every FTS-indexed column while fully escaping user input.
-        // Each token is its own AND-ed term so multi-word queries keep the FTS branch's
-        // semantics and terms may match different fields (or different parts of one field).
-        let ids = if tokens.iter().any(|t| t.chars().count() < 3) {
-            let patterns: Vec<String> = tokens
+        let (fts_tokens, short_tokens): (Vec<&str>, Vec<&str>) =
+            tokens.into_iter().partition(|t| t.chars().count() >= 3);
+
+        // The trigram tokenizer refuses tokens under 3 codepoints:
+        // - all tokens < 3 chars: LIKE fallback across every FTS-indexed column + item_ocr.
+        // - all tokens >= 3 chars: pure FTS5 over items_fts + item_ocr_fts.
+        // - mixed (e.g. "AI watercolor"): drive via FTS5 on the >= 3-char tokens first and
+        //   apply LIKE post-filters only to those candidate rowids so we never full-table-scan.
+        let ids = if fts_tokens.is_empty() {
+            let patterns: Vec<String> = short_tokens
                 .iter()
                 .map(|t| crate::search::like_pattern(t))
                 .collect();
@@ -1190,9 +1194,9 @@ impl ItemRepository for PhoenixDb {
             .map_err(storage("run fts fallback search"))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage("run fts fallback search"))?
-        } else {
+        } else if short_tokens.is_empty() {
             // Quote and escape each token so `"` `*` `-` `:` are literals, never FTS operators.
-            let match_expr = tokens
+            let match_expr = fts_tokens
                 .iter()
                 .map(|t| crate::search::fts_phrase(t))
                 .collect::<Vec<_>>()
@@ -1220,6 +1224,60 @@ impl ItemRepository for PhoenixDb {
             .map_err(storage("run fts search"))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage("run fts search"))?
+        } else {
+            let match_expr = fts_tokens
+                .iter()
+                .map(|t| crate::search::fts_phrase(t))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let patterns: Vec<String> = short_tokens
+                .iter()
+                .map(|t| crate::search::like_pattern(t))
+                .collect();
+            let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(patterns.len() + 2);
+            params.push(&match_expr);
+            for p in &patterns {
+                params.push(p);
+            }
+            params.push(&limit);
+            let like_filters = (0..patterns.len())
+                .map(|idx| {
+                    let p = idx + 2;
+                    format!(
+                        "(i.name LIKE ?{p} ESCAPE '\\' OR i.annotation LIKE ?{p} ESCAPE '\\' OR i.url LIKE ?{p} ESCAPE '\\' OR i.tags_text LIKE ?{p} ESCAPE '\\' OR EXISTS (SELECT 1 FROM item_ocr o WHERE o.item_id = i.id AND o.has_text = 1 AND o.ocr_text LIKE ?{p} ESCAPE '\\'))"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let limit_param = patterns.len() + 2;
+            let sql = format!(
+                "WITH fts_hits AS MATERIALIZED (
+                     SELECT id, MIN(rank) AS rank FROM (
+                         SELECT f.rowid AS id, f.rank AS rank FROM items_fts f
+                         WHERE items_fts MATCH ?1
+                         UNION ALL
+                         SELECT o.rowid AS id, o.rank AS rank FROM item_ocr_fts o
+                         WHERE item_ocr_fts MATCH ?1
+                     )
+                     GROUP BY id
+                 )
+                 SELECT i.id
+                 FROM fts_hits h
+                 JOIN items i ON i.id = h.id
+                 WHERE i.trashed_at_ms IS NULL AND {like_filters}
+                 ORDER BY h.rank, i.id
+                 LIMIT ?{limit_param}"
+            );
+            let mut stmt = self
+                .conn()
+                .prepare_cached(&sql)
+                .map_err(storage("prepare hybrid fts search"))?;
+            stmt.query_map(rusqlite::params_from_iter(params), |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(storage("run hybrid fts search"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage("run hybrid fts search"))?
         };
 
         Ok(ids.into_iter().map(|v| ItemId(v as u32)).collect())
@@ -3150,5 +3208,49 @@ mod tests {
         assert_eq!(db.search_fts("80", 10).unwrap(), vec![ItemId(1)]);
         assert_eq!(db.search_fts("東京", 10).unwrap(), vec![ItemId(1)]);
         assert!(db.search_fts("nonexistent", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_fts_hybrid_combines_fts5_with_short_token_post_filter() {
+        let mut db = PhoenixDb::open_in_memory().expect("db");
+        let mut match_both = base_item(1, "AI watercolor study");
+        match_both.annotation = Some("soft wash".into());
+        let only_long = base_item(2, "traditional watercolor study");
+        let only_short = base_item(3, "AI concept sketch");
+        let mut cross_field = base_item(4, "watercolor landscape");
+        cross_field.annotation = Some("generated with AI".into());
+        let mut ocr_cross = base_item(5, "2D figure");
+        ocr_cross.trashed_at_ms = None;
+        let mut trashed = base_item(6, "AI watercolor trashed");
+        trashed.trashed_at_ms = Some(999);
+
+        db.upsert_items_batch(&[
+            match_both,
+            only_long,
+            only_short,
+            cross_field,
+            ocr_cross,
+            trashed,
+        ])
+        .unwrap();
+
+        let ocr_row = crate::ocr::ItemOcrRow::from_extracted(
+            ItemId(5),
+            100,
+            1024,
+            "watercolor brush notes 東京",
+            "tesseract",
+            1000,
+        );
+        crate::ocr::upsert_item_ocr(db.conn(), &ocr_row).unwrap();
+
+        let mut hits = db.search_fts("AI watercolor", 10).unwrap();
+        hits.sort_by_key(|id| id.0);
+        assert_eq!(hits, vec![ItemId(1), ItemId(4)]);
+
+        // Short token in name ("2D") + long token in OCR ("watercolor").
+        assert_eq!(db.search_fts("2D watercolor", 10).unwrap(), vec![ItemId(5)]);
+        // Short CJK token in OCR ("東京") + long token in name ("figure").
+        assert_eq!(db.search_fts("東京 figure", 10).unwrap(), vec![ItemId(5)]);
     }
 }

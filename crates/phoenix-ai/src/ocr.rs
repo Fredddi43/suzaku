@@ -526,61 +526,120 @@ fn run_bounded_command(
     output_limit: u64,
     timeout_msg: &str,
 ) -> Result<Output, OcrError> {
-    use tokio::io::{AsyncRead, AsyncReadExt};
-    async fn read_output(pipe: impl AsyncRead + Unpin, limit: u64) -> std::io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        pipe.take(limit + 1).read_to_end(&mut bytes).await?;
-        if bytes.len() as u64 > limit {
-            return Err(std::io::Error::other("OCR output exceeded limit"));
-        }
-        Ok(bytes)
-    }
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| OcrError::Transient(e.to_string()))?;
-    runtime.block_on(async {
-        let mut child = tokio::process::Command::new(binary)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    OcrError::Unavailable(format!("tesseract executable not found: {e}"))
-                } else {
-                    OcrError::Transient(format!("failed to spawn tesseract: {e}"))
-                }
-            })?;
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
-        let result = tokio::time::timeout(timeout, async {
-            tokio::try_join!(
-                child.wait(),
-                read_output(stdout, output_limit),
-                read_output(stderr, output_limit),
-            )
-        })
-        .await;
-        match result {
-            Ok(Ok((status, stdout, stderr))) => Ok(Output {
-                status,
-                stdout,
-                stderr,
-            }),
-            failure => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                match failure {
-                    Ok(Err(e)) => Err(OcrError::Transient(e.to_string())),
-                    _ => Err(OcrError::Transient(timeout_msg.into())),
+    let mut command = std::process::Command::new(binary);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            OcrError::Unavailable(format!("tesseract executable not found: {e}"))
+        } else {
+            OcrError::Transient(format!("failed to spawn tesseract: {e}"))
+        }
+    })?;
+
+    let limit = usize::try_from(output_limit).unwrap_or(usize::MAX);
+    let overflow = Arc::new(AtomicBool::new(false));
+    fn drain_pipe<R: Read + Send + 'static>(
+        pipe: Option<R>,
+        limit: usize,
+        overflow: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let Some(mut pipe) = pipe else {
+                return Ok(out);
+            };
+            let mut chunk = [0u8; 16 * 1024];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let remaining = limit.saturating_sub(out.len());
+                        if remaining > 0 {
+                            out.extend_from_slice(&chunk[..read.min(remaining)]);
+                        }
+                        if read > remaining {
+                            overflow.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
                 }
             }
+            Ok(out)
+        })
+    }
+
+    let stdout_handle = drain_pipe(child.stdout.take(), limit, Arc::clone(&overflow));
+    let stderr_handle = drain_pipe(child.stderr.take(), limit, Arc::clone(&overflow));
+    let deadline = Instant::now() + timeout;
+
+    enum Stop {
+        Exited(std::process::ExitStatus),
+        TimedOut,
+        Overflow,
+        Failed(std::io::Error),
+    }
+
+    let stop = loop {
+        if overflow.load(Ordering::Acquire) {
+            break Stop::Overflow;
         }
-    })
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if overflow.load(Ordering::Acquire) {
+                    break Stop::Overflow;
+                }
+                break Stop::Exited(status);
+            }
+            Ok(None) => {}
+            Err(err) => break Stop::Failed(err),
+        }
+        if Instant::now() >= deadline {
+            break Stop::TimedOut;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    if !matches!(stop, Stop::Exited(_)) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let stdout = stdout_handle
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("OCR stdout reader thread panicked")));
+    let stderr = stderr_handle
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("OCR stderr reader thread panicked")));
+
+    if overflow.load(Ordering::Acquire) || matches!(stop, Stop::Overflow) {
+        return Err(OcrError::Transient("OCR output exceeded limit".into()));
+    }
+    match stop {
+        Stop::Exited(status) => Ok(Output {
+            status,
+            stdout: stdout.map_err(|e| OcrError::Transient(e.to_string()))?,
+            stderr: stderr.map_err(|e| OcrError::Transient(e.to_string()))?,
+        }),
+        Stop::TimedOut => Err(OcrError::Transient(timeout_msg.into())),
+        Stop::Overflow => Err(OcrError::Transient("OCR output exceeded limit".into())),
+        Stop::Failed(e) => Err(OcrError::Transient(e.to_string())),
+    }
 }
 
 // A corrupt image must not stall the library's only recognition worker or
@@ -1571,5 +1630,36 @@ snum
         }
         assert_eq!(queue.dead_letter().len(), 1);
         assert_eq!(queue.dead_letter()[0].item_id, ItemId(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_command_works_inside_current_thread_tokio_runtime() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+        rt.block_on(async {
+            let out = run_bounded_command(
+                Path::new("/bin/sh"),
+                &[OsStr::new("-c"), OsStr::new("printf hello")],
+                Duration::from_secs(5),
+                1024,
+                "timeout",
+            )
+            .expect("must not panic or fail inside Tokio runtime");
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"hello");
+
+            let err = run_bounded_command(
+                Path::new("/bin/sh"),
+                &[OsStr::new("-c"), OsStr::new("printf 1234567890")],
+                Duration::from_secs(5),
+                4,
+                "timeout",
+            )
+            .expect_err("must reject output exceeding limit");
+            assert!(matches!(err, OcrError::Transient(msg) if msg.contains("limit")));
+        });
     }
 }

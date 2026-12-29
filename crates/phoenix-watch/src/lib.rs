@@ -24,6 +24,16 @@ pub mod windows;
 /// Default quiet period used by [`DebouncedWatchQueue::default`] and [`create_watcher`].
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(250);
 
+/// Maximum raw backend notifications drained per `poll()` tick before collapsing a burst into
+/// [`WatchEvent::RescanRequired`].
+const MAX_EVENTS_PER_POLL: usize = 8_192;
+
+/// Maximum pending debounced paths retained before collapsing into [`WatchEvent::RescanRequired`].
+const MAX_PENDING_PATHS: usize = 16_384;
+
+/// Upper bound on discarded queued notifications when collapsing an overflow burst in one tick.
+const MAX_OVERFLOW_DISCARD_PER_POLL: usize = 65_536;
+
 pub trait LibraryWatcher: Send {
     fn poll_events(&mut self) -> Result<Vec<WatchEvent>>;
 }
@@ -130,8 +140,21 @@ impl DebouncedWatchQueue {
                 self.merge(from, PendingKind::Removed, at);
                 self.merge(to, PendingKind::Created, at);
             }
-            WatchEvent::RescanRequired { .. } => self.immediate.push(event),
+            WatchEvent::RescanRequired { .. } => {
+                self.pending.clear();
+                if !self
+                    .immediate
+                    .iter()
+                    .any(|e| matches!(e, WatchEvent::RescanRequired { .. }))
+                {
+                    self.immediate.push(event);
+                }
+            }
         }
+    }
+
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 
     /// Events whose quiet period ended at or before `now`, plus any immediate events.
@@ -259,18 +282,44 @@ mod native {
         /// Drain backend notifications into the debounce queue and return the events whose
         /// quiet period has elapsed.
         pub(crate) fn poll(&mut self) -> Result<Vec<WatchEvent>> {
+            let mut drained = 0usize;
             loop {
+                if drained >= crate::MAX_EVENTS_PER_POLL
+                    || self.queue.pending_len() >= crate::MAX_PENDING_PATHS
+                {
+                    // Drain excess burst events (bounded per tick) and collapse to a single rescan.
+                    for _ in 0..crate::MAX_OVERFLOW_DISCARD_PER_POLL {
+                        match self.events.try_recv() {
+                            Ok(_) => {}
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                return Err(PhoenixError::Protocol(
+                                    "filesystem watcher stopped unexpectedly".into(),
+                                ));
+                            }
+                        }
+                    }
+                    self.queue.push(WatchEvent::RescanRequired {
+                        reason:
+                            "filesystem watcher event burst exceeded poll limit; rescan required"
+                                .into(),
+                    });
+                    break;
+                }
                 match self.events.try_recv() {
                     Ok(Ok(event)) => {
+                        drained += 1;
                         for mapped in map_event(&event) {
                             // macOS FSEvents sets cumulative historical flags (e.g. ItemCreated +
                             // ItemRemoved on deletion), causing notify to emit Create then Remove
                             // in the same batch; without this guard DebouncedWatchQueue cancels
-                            // (Created, Removed) to None and drops real deletions.
+                            // (Created, Removed) to None and drops real deletions. Use
+                            // `symlink_metadata` so newly created dangling symlinks are not
+                            // misclassified as removed.
                             #[cfg(target_os = "macos")]
                             let mapped = match mapped {
                                 WatchEvent::Created(path) | WatchEvent::Modified(path)
-                                    if !path.exists() =>
+                                    if std::fs::symlink_metadata(&path).is_err() =>
                                 {
                                     WatchEvent::Removed(path)
                                 }
@@ -279,9 +328,12 @@ mod native {
                             self.queue.push(mapped);
                         }
                     }
-                    Ok(Err(error)) => self.queue.push(WatchEvent::RescanRequired {
-                        reason: format!("filesystem watcher error: {error}"),
-                    }),
+                    Ok(Err(error)) => {
+                        drained += 1;
+                        self.queue.push(WatchEvent::RescanRequired {
+                            reason: format!("filesystem watcher error: {error}"),
+                        });
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         return Err(PhoenixError::Protocol(
@@ -469,21 +521,28 @@ mod tests {
     }
 
     #[test]
-    fn rescan_notifications_bypass_the_window() {
+    fn rescan_notifications_bypass_the_window_and_clear_stale_pending() {
         let mut queue = DebouncedWatchQueue::default();
         let start = Instant::now();
+        queue.push_at(WatchEvent::Created(path("stale_a.jpg")), start);
+        queue.push_at(WatchEvent::Modified(path("stale_b.jpg")), start);
+        assert_eq!(queue.pending_len(), 2);
+
         queue.push_at(
             WatchEvent::RescanRequired {
                 reason: "journal overflow".into(),
             },
             start,
         );
+        assert_eq!(queue.pending_len(), 0);
         assert_eq!(
             queue.drain_ready(start),
             vec![WatchEvent::RescanRequired {
                 reason: "journal overflow".into()
             }]
         );
+        // Even after the debounce window expires, the stale entries must not reappear.
+        assert!(queue.drain_ready(start + Duration::from_secs(5)).is_empty());
     }
 
     #[test]
