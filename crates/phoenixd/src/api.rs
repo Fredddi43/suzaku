@@ -722,20 +722,6 @@ pub(crate) fn placeholders(first: usize, count: usize) -> String {
         .join(", ")
 }
 
-/// Escapes `%`, `_` and `\` so SQL `LIKE` treats user input literally (paired with `ESCAPE '\'`).
-fn like_pattern(query: &str) -> String {
-    let mut pattern = String::with_capacity(query.len() + 2);
-    pattern.push('%');
-    for ch in query.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            pattern.push('\\');
-        }
-        pattern.push(ch);
-    }
-    pattern.push('%');
-    pattern
-}
-
 // ---------------------------------------------------------------------------------------------
 // Item records and JSON
 // ---------------------------------------------------------------------------------------------
@@ -2492,7 +2478,7 @@ fn plan_item_filter_in(
             // Trigram FTS: each token is a quoted phrase (so `"*-:` are literals), AND-ed.
             let expr = fts_tokens
                 .iter()
-                .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+                .map(|token| phoenix_db::search::fts_phrase(token))
                 .collect::<Vec<_>>()
                 .join(" ");
             // The item's own fields, its comments, or its extracted OCR text (each with its own trigram index).
@@ -2531,7 +2517,7 @@ fn plan_item_filter_in(
                 phoenix_db::comments::search_subquery(index, true),
                 phoenix_db::ocr::search_subquery(index, true),
             ));
-            args.push(SqlValue::Text(like_pattern(token)));
+            args.push(SqlValue::Text(phoenix_db::search::like_pattern(token)));
         }
     }
 

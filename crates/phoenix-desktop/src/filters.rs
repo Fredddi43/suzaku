@@ -196,7 +196,7 @@ impl SearchScope {
     /// The FTS5 `MATCH` expression for `text` restricted to this scope's columns. With all four
     /// columns checked it is the plain phrase (every column), exactly as before scopes.
     pub fn fts_expr(&self, text: &str) -> String {
-        let phrase = format!("\"{}\"", text.replace('"', "\"\""));
+        let phrase = phoenix_db::search::fts_phrase(text);
         let cols = self.fts_columns();
         if cols.len() == 4 || cols.is_empty() {
             phrase

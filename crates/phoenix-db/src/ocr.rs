@@ -230,23 +230,9 @@ pub fn ocr_progress_counts(conn: &Connection) -> Result<OcrProgressCounts> {
     .map_err(storage("count item_ocr progress"))
 }
 
-/// The FTS5 phrase for `text` (quotes doubled).
-pub fn fts_phrase(text: &str) -> String {
-    format!("\"{}\"", text.replace('"', "\"\""))
-}
-
-/// A `LIKE … ESCAPE '\'` pattern matching `text` anywhere.
-pub fn like_pattern(text: &str) -> String {
-    let escaped = text
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("%{escaped}%")
-}
-
 /// SQL fragment (a subquery of item ids) matching items whose OCR text contains the FTS phrase or
 /// LIKE pattern bound at `?{param}`, for callers that build SQL search. `like` picks the short-text
-/// form ([`like_pattern`]) over the trigram form ([`fts_phrase`]).
+/// form ([`crate::search::like_pattern`]) over the trigram form ([`crate::search::fts_phrase`]).
 pub fn search_subquery(param: usize, like: bool) -> String {
     if like {
         format!(
@@ -266,7 +252,10 @@ pub fn search_item_ids(conn: &Connection, query: &str, limit: usize) -> Result<V
     let limit = limit as i64;
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     let ids = if tokens.iter().any(|t| t.chars().count() < 3) {
-        let patterns: Vec<String> = tokens.iter().map(|t| like_pattern(t)).collect();
+        let patterns: Vec<String> = tokens
+            .iter()
+            .map(|t| crate::search::like_pattern(t))
+            .collect();
         let mut params_vec: Vec<&dyn rusqlite::ToSql> =
             patterns.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
         params_vec.push(&limit);
@@ -293,7 +282,7 @@ pub fn search_item_ids(conn: &Connection, query: &str, limit: usize) -> Result<V
     } else {
         let expr = tokens
             .iter()
-            .map(|t| fts_phrase(t))
+            .map(|t| crate::search::fts_phrase(t))
             .collect::<Vec<_>>()
             .join(" ");
         let mut stmt = conn
@@ -439,5 +428,189 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn guarded_fts_triggers_skip_negative_markers_and_handle_all_transitions() {
+        let conn = setup_db();
+        let docsize_count = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM item_ocr_fts_docsize", [], |r| {
+                r.get(0)
+            })
+            .expect("docsize count")
+        };
+
+        // Negative marker inserts must add zero rows to item_ocr_fts_docsize.
+        upsert_item_ocr(
+            &conn,
+            &ItemOcrRow::empty_probe(ItemId(1), 100, 1024, "mock", 10),
+        )
+        .expect("insert negative 1");
+        upsert_item_ocr(
+            &conn,
+            &ItemOcrRow::empty_probe(ItemId(2), 200, 2048, "mock", 10),
+        )
+        .expect("insert negative 2");
+        assert_eq!(docsize_count(), 0);
+
+        // 0 -> 1 transition indexes the row.
+        upsert_item_ocr(
+            &conn,
+            &ItemOcrRow::from_extracted(ItemId(1), 101, 1024, "AlphaBetaGamma", "mock", 20),
+        )
+        .expect("0 -> 1");
+        assert_eq!(docsize_count(), 1);
+        assert_eq!(
+            search_item_ids(&conn, "AlphaBeta", 10).unwrap(),
+            vec![ItemId(1)]
+        );
+
+        // 1 -> 1 metadata-only update with unchanged text keeps FTS intact.
+        upsert_item_ocr(
+            &conn,
+            &ItemOcrRow::from_extracted(ItemId(1), 102, 1024, "AlphaBetaGamma", "mock", 30),
+        )
+        .expect("1 -> 1 same text");
+        assert_eq!(docsize_count(), 1);
+        assert_eq!(
+            search_item_ids(&conn, "AlphaBeta", 10).unwrap(),
+            vec![ItemId(1)]
+        );
+
+        // 1 -> 1 changed text replaces old tokens without leaking docsize rows.
+        upsert_item_ocr(
+            &conn,
+            &ItemOcrRow::from_extracted(ItemId(1), 103, 1024, "DeltaEpsilon", "mock", 40),
+        )
+        .expect("1 -> 1 new text");
+        assert_eq!(docsize_count(), 1);
+        assert!(search_item_ids(&conn, "AlphaBeta", 10).unwrap().is_empty());
+        assert_eq!(
+            search_item_ids(&conn, "DeltaEpsilon", 10).unwrap(),
+            vec![ItemId(1)]
+        );
+
+        // 1 -> 0 transition removes the row from item_ocr_fts_docsize.
+        upsert_item_ocr(
+            &conn,
+            &ItemOcrRow::empty_probe(ItemId(1), 104, 1024, "mock", 50),
+        )
+        .expect("1 -> 0");
+        assert_eq!(docsize_count(), 0);
+        assert!(
+            search_item_ids(&conn, "DeltaEpsilon", 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // DELETE of a negative marker leaves FTS empty without error.
+        delete_item_ocr(&conn, ItemId(2)).expect("delete negative");
+        assert_eq!(docsize_count(), 0);
+
+        // 0 -> 1 followed by DELETE removes from FTS cleanly.
+        upsert_item_ocr(
+            &conn,
+            &ItemOcrRow::from_extracted(ItemId(1), 105, 1024, "ZetaTheta", "mock", 60),
+        )
+        .expect("re-index 1");
+        assert_eq!(docsize_count(), 1);
+        delete_item_ocr(&conn, ItemId(1)).expect("delete positive");
+        assert_eq!(docsize_count(), 0);
+        assert!(search_item_ids(&conn, "ZetaTheta", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn upsert_item_ocr_batch_persists_positive_and_negative_rows_atomically() {
+        let mut conn = setup_db();
+        let tx = conn.transaction().expect("tx");
+        assert_eq!(upsert_item_ocr_batch(&tx, &[]).unwrap(), 0);
+
+        let rows = vec![
+            ItemOcrRow::from_extracted(ItemId(1), 100, 1024, "Invoice 4092 東京", "mock", 500),
+            ItemOcrRow::empty_probe(ItemId(2), 200, 2048, "mock", 500),
+            // Nonexistent item_id is ignored by SELECT ... FROM items WHERE id = ?1.
+            ItemOcrRow::from_extracted(ItemId(999), 300, 512, "Ghost", "mock", 500),
+        ];
+        let written = upsert_item_ocr_batch(&tx, &rows).expect("batch upsert");
+        assert_eq!(written, 2);
+        tx.commit().expect("commit");
+
+        let docsize: i64 = conn
+            .query_row("SELECT COUNT(*) FROM item_ocr_fts_docsize", [], |r| {
+                r.get(0)
+            })
+            .expect("docsize");
+        assert_eq!(docsize, 1);
+        assert_eq!(
+            search_item_ids(&conn, "Invoice", 10).unwrap(),
+            vec![ItemId(1)]
+        );
+        assert_eq!(search_item_ids(&conn, "東京", 10).unwrap(), vec![ItemId(1)]);
+        assert!(!get_item_ocr(&conn, ItemId(2)).unwrap().unwrap().has_text);
+        assert_eq!(get_item_ocr(&conn, ItemId(999)).unwrap(), None);
+    }
+
+    #[test]
+    fn short_ocr_queries_use_partial_covering_index_in_query_plan() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("fk on");
+        run_migrations(&mut conn).expect("migrate");
+
+        let tx = conn.transaction().expect("seed tx");
+        for i in 1..=200i64 {
+            tx.execute(
+                "INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms)
+                 VALUES (?1, ?2, ?3, 'png', 'image', 1024, ?1, ?1)",
+                params![i, format!("E{i:05}"), format!("img_{i}")],
+            )
+            .expect("insert item");
+            let row = if i <= 20 {
+                ItemOcrRow::from_extracted(
+                    ItemId(i as u32),
+                    100,
+                    1024,
+                    &format!("AI receipt 東京 {i}"),
+                    "mock",
+                    1000,
+                )
+            } else {
+                ItemOcrRow::empty_probe(ItemId(i as u32), 100, 1024, "mock", 1000)
+            };
+            upsert_item_ocr(&tx, &row).expect("upsert");
+        }
+        tx.commit().expect("commit seed");
+        conn.execute_batch("ANALYZE;").expect("analyze");
+
+        let explain = |sql: &str| -> String {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare explain");
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .expect("query explain")
+                .map(|r| r.expect("explain row"))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let sub_sql = search_subquery(1, true).replace("?1", "'%AI%'");
+        let sub_plan = explain(&sub_sql);
+        assert!(
+            sub_plan.contains("COVERING INDEX idx_item_ocr_has_text_cover"),
+            "expected covering partial index for search_subquery(1, true), got: {sub_plan}"
+        );
+
+        let search_sql = "SELECT o.item_id FROM item_ocr o
+             JOIN items i ON i.id = o.item_id
+             WHERE i.trashed_at_ms IS NULL AND o.has_text = 1 AND o.ocr_text LIKE '%東京%' ESCAPE '\\'
+             ORDER BY o.item_id LIMIT 50";
+        let search_plan = explain(search_sql);
+        assert!(
+            search_plan.contains("COVERING INDEX idx_item_ocr_has_text_cover"),
+            "expected covering partial index for short search_item_ids, got: {search_plan}"
+        );
+
+        assert_eq!(search_item_ids(&conn, "東京", 50).unwrap().len(), 20);
+        assert_eq!(search_item_ids(&conn, "AI", 50).unwrap().len(), 20);
     }
 }

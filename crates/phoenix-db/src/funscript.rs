@@ -229,13 +229,7 @@ pub fn search_library_funscripts(
     needle: &str,
     limit: usize,
 ) -> Result<Vec<LibraryScript>> {
-    let pattern = format!(
-        "%{}%",
-        needle
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-    );
+    let pattern = crate::search::like_pattern(needle);
     let mut stmt = conn
         .prepare_cached(
             "SELECT id, name FROM items

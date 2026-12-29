@@ -407,12 +407,12 @@ pub fn search_item_ids(conn: &Connection, text: &str) -> Result<Vec<u32>> {
             "SELECT DISTINCT c.item_id FROM item_comments_fts f
              JOIN item_comments c ON c.id = f.rowid
              WHERE item_comments_fts MATCH ?1",
-            fts_phrase(text),
+            crate::search::fts_phrase(text),
         )
     } else {
         (
             "SELECT DISTINCT item_id FROM item_comments WHERE body LIKE ?1 ESCAPE '\\'",
-            like_pattern(text),
+            crate::search::like_pattern(text),
         )
     };
     let mut stmt = conn
@@ -425,23 +425,9 @@ pub fn search_item_ids(conn: &Connection, text: &str) -> Result<Vec<u32>> {
         .map_err(storage("read comment search"))
 }
 
-/// The FTS5 phrase for `text` (quotes doubled).
-pub fn fts_phrase(text: &str) -> String {
-    format!("\"{}\"", text.replace('"', "\"\""))
-}
-
-/// A `LIKE … ESCAPE '\'` pattern matching `text` anywhere.
-pub fn like_pattern(text: &str) -> String {
-    let escaped = text
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("%{escaped}%")
-}
-
 /// SQL fragment (a subquery of item ids) matching items whose comments contain the FTS phrase or
 /// LIKE pattern bound at `?{param}`, for callers that build SQL search. `like` picks the short-text
-/// form ([`like_pattern`]) over the trigram form ([`fts_phrase`]).
+/// form ([`crate::search::like_pattern`]) over the trigram form ([`crate::search::fts_phrase`]).
 pub fn search_subquery(param: usize, like: bool) -> String {
     if like {
         format!("SELECT item_id FROM item_comments WHERE body LIKE ?{param} ESCAPE '\\'")

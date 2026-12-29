@@ -42,23 +42,6 @@ pub fn next_item_stamp(conn: &rusqlite::Connection, requested: i64) -> Result<i6
     Ok(requested.max(next))
 }
 
-/// Escapes `%`, `_` and `\` so LIKE treats user input literally (paired with `ESCAPE '\'`).
-fn like_pattern(query: &str) -> String {
-    let mut pattern = String::with_capacity(query.len() + 2);
-    pattern.push('%');
-    for ch in query.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                pattern.push('\\');
-                pattern.push(ch);
-            }
-            c => pattern.push(c),
-        }
-    }
-    pattern.push('%');
-    pattern
-}
-
 /// SQL condition (over `items`): the row came from the Eagle library — its stored Eagle JSON
 /// carries a `lastModified`. Suzaku uploads and imports have none.
 #[macro_export]
@@ -1177,7 +1160,10 @@ impl ItemRepository for PhoenixDb {
         // Each token is its own AND-ed term so multi-word queries keep the FTS branch's
         // semantics and terms may match different fields (or different parts of one field).
         let ids = if tokens.iter().any(|t| t.chars().count() < 3) {
-            let patterns: Vec<String> = tokens.iter().map(|t| like_pattern(t)).collect();
+            let patterns: Vec<String> = tokens
+                .iter()
+                .map(|t| crate::search::like_pattern(t))
+                .collect();
             let mut params: Vec<&dyn rusqlite::ToSql> =
                 patterns.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
             params.push(&limit);
@@ -1208,7 +1194,7 @@ impl ItemRepository for PhoenixDb {
             // Quote and escape each token so `"` `*` `-` `:` are literals, never FTS operators.
             let match_expr = tokens
                 .iter()
-                .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+                .map(|t| crate::search::fts_phrase(t))
                 .collect::<Vec<_>>()
                 .join(" ");
             let mut stmt = self

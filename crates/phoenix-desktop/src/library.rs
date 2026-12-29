@@ -2257,18 +2257,20 @@ impl LiveLibrary {
                         binds.len()
                     ));
                 }
-                if scope.notes {
-                    binds.push(phoenix_db::comments::fts_phrase(search));
-                    unions.push(phoenix_db::comments::search_subquery(binds.len(), false));
-                }
-                if scope.ocr_text {
-                    binds.push(phoenix_db::ocr::fts_phrase(search));
-                    unions.push(phoenix_db::ocr::search_subquery(binds.len(), false));
+                if scope.notes || scope.ocr_text {
+                    binds.push(phoenix_db::search::fts_phrase(search));
+                    let idx = binds.len();
+                    if scope.notes {
+                        unions.push(phoenix_db::comments::search_subquery(idx, false));
+                    }
+                    if scope.ocr_text {
+                        unions.push(phoenix_db::ocr::search_subquery(idx, false));
+                    }
                 }
             } else if scope.ocr_text {
                 // Short names and tags are matched in memory by FastCatalog. The trigram
                 // indexes for notes and URLs cannot match fewer than three characters.
-                binds.push(phoenix_db::ocr::like_pattern(search));
+                binds.push(phoenix_db::search::like_pattern(search));
                 unions.push(phoenix_db::ocr::search_subquery(1, true));
             }
 
@@ -2365,16 +2367,12 @@ impl LiveLibrary {
         let (sql, bind) = if text.chars().count() >= 3 {
             (
                 "SELECT rowid FROM items_fts WHERE items_fts MATCH ?1".to_string(),
-                format!("{{{column}}} : \"{}\"", text.replace('"', "\"\"")),
+                format!("{{{column}}} : {}", phoenix_db::search::fts_phrase(text)),
             )
         } else {
-            let escaped = text
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
             (
                 format!("SELECT id FROM items WHERE {column} LIKE ?1 ESCAPE '\\'"),
-                format!("%{escaped}%"),
+                phoenix_db::search::like_pattern(text),
             )
         };
         self.run_interruptible(|conn| {
@@ -3321,11 +3319,10 @@ impl LiveLibrary {
                 None => {}
             }
             if !text.is_empty() {
-                let escaped = text
-                    .replace('\\', "\\\\")
-                    .replace('%', "\\%")
-                    .replace('_', "\\_");
-                let i = bind(Value::Text(format!("%{escaped}%")), bind_vals);
+                let i = bind(
+                    Value::Text(phoenix_db::search::like_pattern(text)),
+                    bind_vals,
+                );
                 if col == "annotation" {
                     // The note keyword matches the item's note or any of its comments.
                     wheres.push(format!(
@@ -3382,17 +3379,13 @@ impl LiveLibrary {
         bind_vals: &mut Vec<rusqlite::types::Value>,
     ) {
         use rusqlite::types::Value;
-        let escaped = q
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
         let short = q.chars().count() < 3;
         let needs_like = (short && (scope.name || scope.tags || scope.ocr_text))
             || scope.folder_name
             || scope.folder_description;
         // Bound only when a `LIKE` part uses it (SQLite rejects unused parameters).
         let like_idx = if needs_like {
-            bind_vals.push(Value::Text(format!("%{escaped}%")));
+            bind_vals.push(Value::Text(phoenix_db::search::like_pattern(q)));
             bind_vals.len()
         } else {
             0
@@ -3406,20 +3399,22 @@ impl LiveLibrary {
                     bind_vals.len()
                 ));
             }
-            if scope.notes {
-                // Comments have their own trigram index; the Notes scope covers them.
-                bind_vals.push(Value::Text(phoenix_db::comments::fts_phrase(q)));
-                parts.push(format!(
-                    "i.id IN ({})",
-                    phoenix_db::comments::search_subquery(bind_vals.len(), false)
-                ));
-            }
-            if scope.ocr_text {
-                bind_vals.push(Value::Text(phoenix_db::ocr::fts_phrase(q)));
-                parts.push(format!(
-                    "i.id IN ({})",
-                    phoenix_db::ocr::search_subquery(bind_vals.len(), false)
-                ));
+            if scope.notes || scope.ocr_text {
+                bind_vals.push(Value::Text(phoenix_db::search::fts_phrase(q)));
+                let phrase_idx = bind_vals.len();
+                if scope.notes {
+                    // Comments have their own trigram index; the Notes scope covers them.
+                    parts.push(format!(
+                        "i.id IN ({})",
+                        phoenix_db::comments::search_subquery(phrase_idx, false)
+                    ));
+                }
+                if scope.ocr_text {
+                    parts.push(format!(
+                        "i.id IN ({})",
+                        phoenix_db::ocr::search_subquery(phrase_idx, false)
+                    ));
+                }
             }
         } else {
             if scope.name {
@@ -3451,11 +3446,7 @@ impl LiveLibrary {
         // extension and matches nothing.
         let ext_needle = q.trim_start_matches('.');
         if scope.extension && !ext_needle.is_empty() {
-            let escaped = ext_needle
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            bind_vals.push(Value::Text(format!("%{escaped}%")));
+            bind_vals.push(Value::Text(phoenix_db::search::like_pattern(ext_needle)));
             parts.push(format!("i.ext LIKE ?{} ESCAPE '\\'", bind_vals.len()));
         }
         if parts.is_empty() {

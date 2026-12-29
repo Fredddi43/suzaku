@@ -16,6 +16,7 @@ pub mod manage;
 pub mod ocr;
 pub mod op_log;
 pub mod schema;
+pub mod search;
 pub mod sync_tracking;
 pub mod tags;
 pub mod writer;
