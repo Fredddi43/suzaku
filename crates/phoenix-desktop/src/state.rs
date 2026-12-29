@@ -6626,6 +6626,7 @@ impl DesktopState {
         self.library_switcher_open = false;
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
+        self.cancel_board_export();
         self.auto_import.cancel_batch();
         self.library_preparing = Some(crate::library_launch::LibraryPreparing::switching_to(
             db_path,
@@ -6645,6 +6646,7 @@ impl DesktopState {
         self.board_hydration_req.fetch_add(1, Ordering::SeqCst);
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
+        self.cancel_board_export();
         self.auto_import.cancel_batch();
         // Process-wide: the generation plugin hooks compare against (see its doc).
         LIBRARY_GENERATION.fetch_add(1, Ordering::SeqCst);

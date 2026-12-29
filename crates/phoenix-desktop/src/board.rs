@@ -1639,7 +1639,8 @@ impl DesktopState {
     }
 
     /// Blocks until any in-flight background autosave worker finishes and reconciles its result.
-    /// Used at lifecycle boundaries (`flush_dirty_boards_save`, Undo/Redo, rename/delete, reload).
+    /// Used at lifecycle boundaries (`flush_dirty_boards_save`, quit, library switch, Undo/Redo,
+    /// rename/delete, reload), so it drains unconditionally even if a pointer drag was active.
     fn wait_for_in_flight_board_autosave(&mut self) {
         if let Some(job) = self.board.autosave_job.clone() {
             let (lock, cvar) = &*job.done;
@@ -1648,7 +1649,7 @@ impl DesktopState {
                 finished = cvar.wait(finished).unwrap_or_else(|e| e.into_inner());
             }
             drop(finished);
-            self.drain_board_autosave();
+            self.drain_board_autosave_inner(true);
         }
     }
 
@@ -1824,10 +1825,13 @@ impl DesktopState {
 
     /// Drains a completed background moodboard autosave job on the UI thread, reconciling
     /// per-board dirty epochs and applying any off-thread delta hydration without blocking.
-    /// Defers draining while an interactive drag is in progress so live card positions are never
-    /// overwritten mid-drag.
+    /// Defers during an active canvas drag on per-frame polls so drag geometry is never disturbed.
     pub fn drain_board_autosave(&mut self) -> bool {
-        if self.board.drag.is_some() {
+        self.drain_board_autosave_inner(false)
+    }
+
+    fn drain_board_autosave_inner(&mut self, allow_during_drag: bool) -> bool {
+        if !allow_during_drag && self.board.drag.is_some() {
             return false;
         }
         let Some(outcome) = self
@@ -9388,6 +9392,131 @@ mod tests {
                 .status_toast
                 .as_deref()
                 .is_some_and(|t| t.contains("removed"))
+        );
+    }
+
+    #[test]
+    fn library_switch_cancels_running_board_export() {
+        use std::sync::atomic::AtomicBool;
+
+        let (lib1, dir1) = crate::library::tests::seeded_library("moodboard-switch-cancel-1");
+        let (lib2, dir2) = crate::library::tests::seeded_library("moodboard-switch-cancel-2");
+        let lib2_db = lib2.db_path.clone();
+        let boot1 = lib1.bootstrap().expect("boot1");
+        let boot2 = lib2.bootstrap().expect("boot2");
+        let mut state = DesktopState::from_library(Arc::new(lib1), boot1);
+
+        // 1. `begin_library_switch` raises the running board export cancel flag immediately.
+        let cancel_begin = Arc::new(AtomicBool::new(false));
+        let slot_begin: JobSlot<BoardExportOutcome> = Arc::new(Mutex::new(None));
+        state.board.export_job = Some(BoardExportJob {
+            slot: slot_begin,
+            cancel: Arc::clone(&cancel_begin),
+            done: Arc::new((Mutex::new(false), Condvar::new())),
+        });
+        state.begin_library_switch(lib2_db);
+        assert!(
+            cancel_begin.load(Ordering::SeqCst),
+            "begin_library_switch must raise the board export cancel flag"
+        );
+        assert!(state.board.export_job.is_none());
+
+        // 2. `install_library` raises the running board export cancel flag before swapping in
+        // the new library state and suppresses any completion toast.
+        let cancel_install = Arc::new(AtomicBool::new(false));
+        let slot_install: JobSlot<BoardExportOutcome> =
+            Arc::new(Mutex::new(Some(BoardExportOutcome {
+                export_epoch: state.board.export_epoch,
+                result: Ok(BoardExportReport {
+                    format: BoardExportFormat::Png,
+                    path: dir1.join("stale.png"),
+                    size: (100, 100),
+                    item_count: 1,
+                }),
+            })));
+        state.board.export_job = Some(BoardExportJob {
+            slot: slot_install,
+            cancel: Arc::clone(&cancel_install),
+            done: Arc::new((Mutex::new(true), Condvar::new())),
+        });
+        state.status_toast = None;
+        state.install_library(Arc::new(lib2), boot2);
+        assert!(
+            cancel_install.load(Ordering::SeqCst),
+            "install_library must raise the board export cancel flag before replacing state"
+        );
+        assert!(state.board.export_job.is_none());
+        assert!(!state.drain_board_export());
+        assert!(
+            state
+                .status_toast
+                .as_deref()
+                .is_none_or(|t| !t.contains("Exported moodboard"))
+        );
+
+        let _ = std::fs::remove_dir_all(dir1);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn flush_dirty_boards_save_during_active_drag_drains_in_flight_autosave_and_persists_latest() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let mut state = DesktopState {
+            waker: Some(Arc::new(move || {
+                wakes_clone.fetch_add(1, Ordering::SeqCst);
+            })),
+            ..DesktopState::default()
+        };
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+        let board_id = state
+            .create_board(Some("Drag Flush".into()), &[ItemId(1)])
+            .expect("board");
+        let item_id = state.active_board().unwrap().items[0].id.clone();
+        state.board.select_single(item_id.clone());
+
+        // Edit #1: flip horizontally and dispatch debounced background autosave.
+        assert!(state.toggle_selected_board_item_flip_h());
+        let prev_wakes = wakes.load(Ordering::SeqCst);
+        state.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - 1.0);
+        assert!(state.poll_board_autosave());
+        wait_for_atomic_gt(&wakes, prev_wakes);
+
+        // Edit #2 while edit #1's autosave has finished on disk but hasn't drained yet.
+        assert!(state.toggle_selected_board_item_grayscale());
+        state.status_toast = None;
+
+        // Start an active pointer drag: per-frame `drain_board_autosave()` MUST defer.
+        let snap = state.active_board().unwrap().items.clone();
+        state.board.drag = Some(BoardDrag::MoveItems {
+            items: vec![(item_id, snap[0].x, snap[0].y)],
+            before_snapshot: snap,
+        });
+        assert!(
+            !state.drain_board_autosave(),
+            "per-frame drain_board_autosave must defer while a drag is active"
+        );
+
+        // Lifecycle flush (quit / library switch) during active drag MUST wait/drain the
+        // in-flight autosave unconditionally so edit #2 persists cleanly against the updated base.
+        assert!(
+            state.flush_dirty_boards_save(),
+            "flush_dirty_boards_save must succeed during active drag without stale-base conflict"
+        );
+        assert!(
+            state.status_toast.is_none(),
+            "unexpected error toast on flush: {:?}",
+            state.status_toast
+        );
+        let disk = load_boards(dir.path()).expect("load boards.json");
+        let saved = disk.iter().find(|b| b.id == board_id).expect("saved board");
+        assert!(saved.items[0].flip_h, "first edit must be persisted");
+        assert!(
+            saved.items[0].grayscale,
+            "second edit must be persisted without being lost to a stale base"
         );
     }
 }
