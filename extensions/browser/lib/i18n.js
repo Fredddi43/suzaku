@@ -25,6 +25,9 @@ const STRINGS = {
     "status.permissionNeededForOrigin": "Host permission required for {origin}.",
     "status.readOnly": "Suzaku library is in read-only mode.",
     "status.forbidden": "Action was rejected by Suzaku.",
+    "status.localAuthRejected": "Local Suzaku Desktop rejected this request. Reload Suzaku Clipper or restart Suzaku Desktop.",
+    "status.payloadTooLarge": "Media file exceeds the server size limit.",
+    "status.unsupportedMedia": "This media format is not supported by Suzaku.",
     "action.menuLabel": "Capture actions",
     "action.saveUrl": "Save URL",
     "action.batchSave": "Batch Save",
@@ -180,6 +183,7 @@ const STRINGS = {
     "batch.errSaveFailed": "Batch save failed.",
     "batch.folderCreated": "Created folder \"{name}\".",
     "batch.errCreateFolder": "Failed to create folder.",
+    "batch.errFolderNameRequired": "Enter a folder name.",
     "batch.videoLabel": "VIDEO",
   },
   ja: {
@@ -202,6 +206,9 @@ const STRINGS = {
     "status.permissionNeededForOrigin": "{origin} へのホスト権限が必要です。",
     "status.readOnly": "Suzaku ライブラリは読み取り専用モードです。",
     "status.forbidden": "Suzaku により操作が拒否されました。",
+    "status.localAuthRejected": "ローカルの Suzaku Desktop によりリクエストが拒否されました。Suzaku Clipper を再読み込みするか Suzaku Desktop を再起動してください。",
+    "status.payloadTooLarge": "メディアファイルがサーバーのサイズ上限を超えています。",
+    "status.unsupportedMedia": "このメディア形式は Suzaku でサポートされていません。",
     "action.menuLabel": "キャプチャ操作",
     "action.saveUrl": "URLを保存",
     "action.batchSave": "一括保存",
@@ -357,6 +364,7 @@ const STRINGS = {
     "batch.errSaveFailed": "一括保存に失敗しました。",
     "batch.folderCreated": "フォルダ「{name}」を作成しました。",
     "batch.errCreateFolder": "フォルダの作成に失敗しました。",
+    "batch.errFolderNameRequired": "フォルダ名を入力してください。",
     "batch.videoLabel": "動画",
   },
   zh: {
@@ -379,6 +387,9 @@ const STRINGS = {
     "status.permissionNeededForOrigin": "需要授予 {origin} 的站点权限。",
     "status.readOnly": "Suzaku 资源库处于只读模式。",
     "status.forbidden": "Suzaku 拒绝了此操作。",
+    "status.localAuthRejected": "本地 Suzaku Desktop 拒绝了此请求。请重新加载 Suzaku Clipper 或重启 Suzaku Desktop。",
+    "status.payloadTooLarge": "媒体文件超出服务器大小限制。",
+    "status.unsupportedMedia": "Suzaku 不支持此媒体格式。",
     "action.menuLabel": "采集操作",
     "action.saveUrl": "保存网址",
     "action.batchSave": "批量收藏",
@@ -529,6 +540,7 @@ const STRINGS = {
     "batch.errSaveFailed": "批量保存失败。",
     "batch.folderCreated": "已创建文件夹“{name}”。",
     "batch.errCreateFolder": "创建文件夹失败。",
+    "batch.errFolderNameRequired": "请输入文件夹名称。",
     "batch.videoLabel": "视频",
   },
   de: {
@@ -551,6 +563,9 @@ const STRINGS = {
     "status.permissionNeededForOrigin": "Host-Berechtigung für {origin} erforderlich.",
     "status.readOnly": "Die Suzaku-Bibliothek befindet sich im Schreibschutzmodus.",
     "status.forbidden": "Aktion wurde von Suzaku abgelehnt.",
+    "status.localAuthRejected": "Das lokale Suzaku Desktop hat diese Anfrage abgelehnt. Laden Sie Suzaku Clipper neu oder starten Sie Suzaku Desktop neu.",
+    "status.payloadTooLarge": "Die Mediendatei überschreitet das Server-Größenlimit.",
+    "status.unsupportedMedia": "Dieses Medienformat wird von Suzaku nicht unterstützt.",
     "action.menuLabel": "Erfassungsaktionen",
     "action.saveUrl": "URL speichern",
     "action.batchSave": "Stapel-Speichern",
@@ -709,6 +724,7 @@ const STRINGS = {
     "batch.errSaveFailed": "Stapel-Speichern fehlgeschlagen.",
     "batch.folderCreated": "Ordner „{name}“ erstellt.",
     "batch.errCreateFolder": "Ordner konnte nicht erstellt werden.",
+    "batch.errFolderNameRequired": "Bitte einen Ordnernamen eingeben.",
     "batch.videoLabel": "VIDEO",
   },
 };
@@ -791,6 +807,12 @@ export function localizeErrorResponse(lang, res, fallbackKey) {
       return t(lang, "status.readOnly");
     case "FORBIDDEN":
       return t(lang, "status.forbidden");
+    case "PAYLOAD_TOO_LARGE":
+      return t(lang, "status.payloadTooLarge");
+    case "UNSUPPORTED_MEDIA":
+      return t(lang, "status.unsupportedMedia");
+    case "FOLDER_NAME_REQUIRED":
+      return t(lang, "batch.errFolderNameRequired");
     case "NO_ACTIVE_TAB":
       return t(lang, "feedback.noActiveTab");
     case "HTTP_ONLY":
@@ -847,10 +869,10 @@ export function formatConnectionStatus(lang, connectionState) {
       };
     }
     if (code === "AUTH_REQUIRED") {
-      const detail = t(lang, "status.remoteAccessCodeInvalid");
+      const detail = t(lang, "status.localAuthRejected");
       return {
-        pillState: "warn",
-        pillText: t(lang, "status.remoteAccessCodeRequired"),
+        pillState: "error",
+        pillText: t(lang, "status.connectionError"),
         showBanner: true,
         bannerText: detail,
         localStatusText: detail,
@@ -893,11 +915,22 @@ export function formatConnectionStatus(lang, connectionState) {
     };
   }
 
+  if (code === "NETWORK_ERROR") {
+    return {
+      pillState: "error",
+      pillText: t(lang, "status.offline"),
+      showBanner: true,
+      bannerText: t(lang, "status.remoteOffline"),
+      localStatusText: "",
+    };
+  }
+
+  const detail = localizeErrorResponse(lang, { code, params }, "status.connectionError");
   return {
     pillState: "error",
-    pillText: t(lang, "status.offline"),
+    pillText: t(lang, "status.connectionError"),
     showBanner: true,
-    bannerText: t(lang, "status.remoteOffline"),
+    bannerText: detail,
     localStatusText: "",
   };
 }

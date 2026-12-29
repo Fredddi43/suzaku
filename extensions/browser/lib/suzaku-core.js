@@ -728,7 +728,9 @@ export function buildCreateFolderPayload({ folderName, parent } = {}) {
           .slice(0, MAX_NAME_LEN)
       : "";
   if (!cleanName) {
-    throw new Error("Folder name is required.");
+    const err = new Error("Folder name is required.");
+    err.code = "FOLDER_NAME_REQUIRED";
+    throw err;
   }
   const payload = { folderName: cleanName };
   if (typeof parent === "string" && parent.trim()) {

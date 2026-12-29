@@ -223,6 +223,7 @@ test("formatConnectionStatus localizes every connection state across all support
       totalItems: 42,
     },
     { kind: "error", mode: "local", code: "LOCAL_OFFLINE", params: null, hasToken: false },
+    { kind: "error", mode: "local", code: "AUTH_REQUIRED", params: null, hasToken: false },
     { kind: "error", mode: "local", code: "HTTP_ERROR", params: null, hasToken: false },
     {
       kind: "error",
@@ -246,6 +247,8 @@ test("formatConnectionStatus localizes every connection state across all support
       hasToken: true,
     },
     { kind: "error", mode: "remote", code: "NETWORK_ERROR", params: null, hasToken: true },
+    { kind: "error", mode: "remote", code: "FORBIDDEN", params: null, hasToken: true },
+    { kind: "error", mode: "remote", code: "HTTP_ERROR", params: null, hasToken: true },
   ];
 
   for (const st of states) {
@@ -299,6 +302,39 @@ test("formatConnectionStatus localizes every connection state across all support
   assert.equal(zhOffline.pillText, "离线");
   assert.equal(zhOffline.bannerText, "无法连接到远程服务器");
 
+  // Remote HTTP errors (403/500) must not misreport the server as unreachable.
+  const enRemoteForbidden = formatConnectionStatus("en", {
+    kind: "error",
+    mode: "remote",
+    code: "FORBIDDEN",
+    params: null,
+    hasToken: true,
+  });
+  assert.equal(enRemoteForbidden.pillText, "Connection error");
+  assert.equal(enRemoteForbidden.bannerText, "Action was rejected by Suzaku.");
+
+  const enRemote500 = formatConnectionStatus("en", {
+    kind: "error",
+    mode: "remote",
+    code: "HTTP_ERROR",
+    params: null,
+    hasToken: true,
+  });
+  assert.equal(enRemote500.pillText, "Connection error");
+  assert.equal(enRemote500.bannerText, "Connection error");
+
+  // Local 401 must not advise checking a remote access code.
+  const enLocalAuth = formatConnectionStatus("en", {
+    kind: "error",
+    mode: "local",
+    code: "AUTH_REQUIRED",
+    params: null,
+    hasToken: false,
+  });
+  assert.equal(enLocalAuth.pillState, "error");
+  assert.equal(enLocalAuth.pillText, "Connection error");
+  assert.equal(enLocalAuth.bannerText.toLowerCase().includes("access code"), false);
+
   assert.equal(formatAccessCodeToggleLabel("en", false), "Show");
   assert.equal(formatAccessCodeToggleLabel("en", true), "Hide");
   assert.equal(formatAccessCodeToggleLabel("ja", false), "表示");
@@ -318,6 +354,9 @@ test("localizeErrorResponse and localizeServerUrlError map structured errors in 
     { code: "NETWORK_ERROR" },
     { code: "READ_ONLY" },
     { code: "FORBIDDEN" },
+    { code: "PAYLOAD_TOO_LARGE" },
+    { code: "UNSUPPORTED_MEDIA" },
+    { code: "FOLDER_NAME_REQUIRED" },
     { code: "NO_ACTIVE_TAB" },
     { code: "HTTP_ONLY" },
     { code: "UNKNOWN", error: "Raw English error that must not override localization" },

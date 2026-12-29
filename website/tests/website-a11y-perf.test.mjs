@@ -1395,8 +1395,8 @@ test('mobile overhaul: responsive layout rules, comparison cards, demo mobile dr
       /\.mobile-nav-drawer-actions\s*\{[\s\S]*?flex-wrap:\s*wrap;/,
       `${label} .mobile-nav-drawer-actions must allow flex wrapping`,
     );
-    const media76 = css.match(/@media\s*\(max-width:\s*76\.25em\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
-    assert.match(media76, /\.site-nav\s*\{[\s\S]*?border-radius:\s*28px;/, `${label} <=76.25em must reduce .site-nav border-radius for wrapped rows`);
+    assert.match(css, /\.site-nav-wrap\s*\{[\s\S]*?display:\s*flex;[\s\S]*?flex-direction:\s*column;[\s\S]*?max-height:\s*calc\(100dvh\s*-\s*20px\);/, `${label} .site-nav-wrap must bound drawer height cleanly inside the viewport`);
+    assert.match(css, /\.site-nav\s*\{[\s\S]*?border-radius:\s*28px;/, `${label} .site-nav must use 28px border-radius so wrapped rows never distort into an oval`);
   }
 
   // 6. Prominent "Missing something? Open a PR or issue" section with exact href matching

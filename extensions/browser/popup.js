@@ -245,7 +245,6 @@ function renderAccessCodeVisibility() {
     state.lang,
     state.accessCodeVisible,
   );
-  els.toggleTokenBtn.setAttribute("aria-pressed", String(state.accessCodeVisible));
 }
 
 function renderConnectionStatus() {
@@ -721,7 +720,11 @@ async function handleBatchSubmit() {
 
 async function createInlineFolder(inputEl, rowEl, selectEl, feedbackEl, parentId = "") {
   const folderName = inputEl.value.trim();
-  if (!folderName) return;
+  if (!folderName) {
+    showLocalizedFeedback(feedbackEl, "warn", "batch.errFolderNameRequired");
+    inputEl.focus();
+    return;
+  }
   const res = await sendRuntimeMessage({
     type: "suzaku:create-folder",
     folderName,
@@ -789,11 +792,12 @@ async function handleSaveRemote(event) {
     if (state.connected) {
       showLocalizedFeedback(els.prefsConnFeedback, "ok", "prefs.remoteConnected");
     } else {
+      const failedConnectionState = { ...state.connectionState };
       showDynamicFeedback(
         els.prefsConnFeedback,
         "error",
         (lang) =>
-          formatConnectionStatus(lang, state.connectionState).bannerText ||
+          formatConnectionStatus(lang, failedConnectionState).bannerText ||
           t(lang, "status.remoteOffline"),
       );
     }

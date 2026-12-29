@@ -307,7 +307,12 @@ async function performCreateFolder({ folderName, parent }) {
     );
     return {
       ok: false,
-      code: error instanceof SuzakuApiError ? error.code : "ERROR",
+      code:
+        error instanceof SuzakuApiError
+          ? error.code
+          : typeof error?.code === "string"
+            ? error.code
+            : "ERROR",
       params: error instanceof SuzakuApiError && error.params ? error.params : undefined,
       error: message,
     };
