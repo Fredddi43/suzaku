@@ -214,6 +214,25 @@ test('WCAG AA contrast: primary Vermilion buttons, muted text, and interactive b
       `${themeName} --d-accent-btn vs #ffffff contrast is ${accentBtnRatio.toFixed(2)}:1 (expected >= 4.5:1)`,
     );
 
+    // Active accent text contrast >= 4.5:1 against demo surfaces and composited --d-accent-soft
+    const demoAccent = parseCssColor(vars['--d-accent']);
+    const demoAccentSoft = parseCssColor(vars['--d-accent-soft']);
+    for (const [surfName, bg] of surfaces) {
+      const ratio = contrastRatio(demoAccent, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `${themeName} --d-accent (${vars['--d-accent']}) on ${surfName} contrast is ${ratio.toFixed(2)}:1 (expected >= 4.5:1)`,
+      );
+      if (surfName !== '--d-chip') {
+        const softBg = compositeOver(demoAccentSoft, bg);
+        const softRatio = contrastRatio(demoAccent, softBg);
+        assert.ok(
+          softRatio >= 4.5,
+          `${themeName} --d-accent (${vars['--d-accent']}) on --d-accent-soft over ${surfName} contrast is ${softRatio.toFixed(2)}:1 (expected >= 4.5:1)`,
+        );
+      }
+    }
+
     // Interactive border contrast >= 3:1 across surfaces
     const rawBorder = parseCssColor(vars['--d-ctl-border']);
     for (const [surfName, bg] of surfaces) {
@@ -914,8 +933,113 @@ test('toggle buttons satisfy WCAG 2.5.3 Label-in-Name with non-inverted aria-pre
   // Demo titlebar & viewer shortcut toggles: no inverted Disable/Enable verb combined with aria-pressed
   assert.equal(demoUi.includes('Disable single-key keyboard shortcuts'), false);
   assert.equal(demoUi.includes('Enable single-key keyboard shortcuts'), false);
-  assert.ok(demoUi.includes('data-focus-key="titlebar-shortcuts" aria-pressed="${state.shortcutsEnabled}"'));
-  assert.ok(demoUi.includes('data-focus-key="viewer-shortcuts" aria-pressed="${state.shortcutsEnabled}" aria-label="Single-key shortcuts"'));
+  assert.ok(demoUi.includes('data-focus-key="titlebar-shortcuts" aria-pressed="${state.shortcutsEnabled}" title="Single-key shortcuts">Keys</button>'));
+  assert.ok(demoUi.includes('data-focus-key="viewer-shortcuts" aria-pressed="${state.shortcutsEnabled}" title="Single-key shortcuts">Keys</button>'));
+  assert.equal(
+    /data-focus-key="viewer-shortcuts"[^>]*\baria-label=/.test(demoUi),
+    false,
+    'viewer-shortcuts button must not override visible "Keys" text with aria-label',
+  );
+});
+
+test('Darkroom Viewer controls satisfy WCAG 2.2 SC 2.5.3 Label in Name', () => {
+  const fakeMount = {
+    dataset: {},
+    innerHTML: '',
+    classList: { toggle() {} },
+    addEventListener() {},
+    querySelector: () => null,
+    contains: () => false,
+  };
+  const demo = mountSuzakuDemo(fakeMount);
+  demo.engine.openViewer('sz-01');
+  demo.render();
+
+  const html = fakeMount.innerHTML;
+
+  // viewer-shortcuts preserves visible "Keys" as its accessible name (no overriding aria-label)
+  const viewerShortcutsMatch = html.match(
+    /<button\b([^>]*data-focus-key="viewer-shortcuts"[^>]*)>([\s\S]*?)<\/button>/,
+  );
+  assert.ok(viewerShortcutsMatch, 'rendered viewer overlay must contain viewer-shortcuts button');
+  assert.equal(
+    /\baria-label=/.test(viewerShortcutsMatch[1]),
+    false,
+    'viewer-shortcuts must not have aria-label overriding visible label "Keys"',
+  );
+  assert.match(
+    viewerShortcutsMatch[1],
+    /\btitle="Single-key shortcuts"/,
+    'viewer-shortcuts must expose title="Single-key shortcuts" tooltip',
+  );
+  assert.equal(viewerShortcutsMatch[2].trim(), 'Keys');
+
+  // Every .filmstrip-thumb accessible name starts with its visible numeric index without parentheses
+  const thumbMatches = [
+    ...html.matchAll(/<button\b([^>]*class="filmstrip-thumb[^"]*"[^>]*)>([\s\S]*?)<\/button>/g),
+  ];
+  assert.ok(thumbMatches.length >= 12, `expected at least 12 filmstrip thumbnails, found ${thumbMatches.length}`);
+  thumbMatches.forEach(([, attrs, inner], index) => {
+    const ariaLabel = attrs.match(/\baria-label="([^"]*)"/)?.[1] ?? '';
+    const visibleIdx = inner.match(/<span class="filmstrip-idx">([^<]+)<\/span>/)?.[1]?.trim() ?? '';
+    assert.equal(visibleIdx, String(index + 1), 'filmstrip thumbnail must render 1-based visible index');
+    assert.ok(
+      ariaLabel.startsWith(`${visibleIdx} of ${thumbMatches.length}, View `),
+      `filmstrip-thumb aria-label "${ariaLabel}" must begin with "${visibleIdx} of ${thumbMatches.length}, View "`,
+    );
+    assert.equal(
+      ariaLabel.includes('(') || ariaLabel.includes(')'),
+      false,
+      `filmstrip-thumb aria-label "${ariaLabel}" must not wrap visible index in parentheses`,
+    );
+  });
+});
+
+test('Demo color swatches and star rating buttons meet WCAG 2.2 SC 2.5.8 target size (>= 24x24px)', () => {
+  const stylesCss = fs.readFileSync(path.join(WEBSITE_DIR, 'styles.css'), 'utf8');
+  const demoUi = fs.readFileSync(path.join(WEBSITE_DIR, 'src/demo-ui.mjs'), 'utf8');
+
+  const extractPx = (block, prop) => {
+    const m = block.match(new RegExp(`(?:^|[;\\s])${prop}\\s*:\\s*(\\d+(?:\\.\\d+)?)px\\s*;`));
+    return m ? Number(m[1]) : null;
+  };
+
+  // .d-swatch-btn hit box >= 24x24px, transparent background, visual dot rendered via ::before using --swatch-color
+  const swatchBtnBlock = stylesCss.match(/\.d-swatch-btn\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+  assert.ok(swatchBtnBlock, 'styles.css must define .d-swatch-btn');
+  assert.ok((extractPx(swatchBtnBlock, 'min-width') ?? 0) >= 24, '.d-swatch-btn min-width must be >= 24px');
+  assert.ok((extractPx(swatchBtnBlock, 'min-height') ?? 0) >= 24, '.d-swatch-btn min-height must be >= 24px');
+  assert.ok((extractPx(swatchBtnBlock, 'width') ?? 0) >= 24, '.d-swatch-btn width must be >= 24px');
+  assert.ok((extractPx(swatchBtnBlock, 'height') ?? 0) >= 24, '.d-swatch-btn height must be >= 24px');
+  assert.match(swatchBtnBlock, /background:\s*transparent;/, '.d-swatch-btn must keep transparent outer hit box');
+
+  const swatchBeforeBlock = stylesCss.match(/\.d-swatch-btn::before\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+  assert.ok(swatchBeforeBlock, 'styles.css must define .d-swatch-btn::before');
+  assert.match(
+    swatchBeforeBlock,
+    /background:\s*var\(--swatch-color\);/,
+    '.d-swatch-btn::before must paint swatch dot via var(--swatch-color)',
+  );
+
+  const swatchActiveBeforeBlock = stylesCss.match(/\.d-swatch-btn\.is-active::before\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+  assert.ok(swatchActiveBeforeBlock, 'styles.css must move active swatch ring/scale onto .d-swatch-btn.is-active::before');
+
+  // Markup passes --swatch-color instead of inline background
+  assert.ok(
+    demoUi.includes('style="--swatch-color:${s.hex}"'),
+    'demo-ui.mjs must pass --swatch-color custom property to .d-swatch-btn',
+  );
+  assert.equal(
+    /class="d-swatch-btn[\s\S]{0,120}style="background:/.test(demoUi),
+    false,
+    'demo-ui.mjs must not set inline background directly on .d-swatch-btn',
+  );
+
+  // .d-star-btn hit box >= 24x24px
+  const starBtnBlock = stylesCss.match(/\.d-star-btn\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+  assert.ok(starBtnBlock, 'styles.css must define .d-star-btn');
+  assert.ok((extractPx(starBtnBlock, 'min-width') ?? 0) >= 24, '.d-star-btn min-width must be >= 24px');
+  assert.ok((extractPx(starBtnBlock, 'min-height') ?? 0) >= 24, '.d-star-btn min-height must be >= 24px');
 });
 
 test('nav.hero-platforms links satisfy WCAG 2.5.3 Label-in-Name', () => {

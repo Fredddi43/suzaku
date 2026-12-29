@@ -245,7 +245,7 @@ export function mountSuzakuDemo(mountEl, { onToast = () => {}, getViewportWidth 
                 <button
                   type="button"
                   class="d-swatch-btn ${state.colorFilter === s.hex ? 'is-active' : ''}"
-                  style="background:${s.hex}"
+                  style="--swatch-color:${s.hex}"
                   data-color="${s.hex}"
                   aria-label="Filter by ${s.label} color"
                   aria-pressed="${state.colorFilter === s.hex}"
@@ -555,7 +555,7 @@ export function mountSuzakuDemo(mountEl, { onToast = () => {}, getViewportWidth 
             <button type="button" class="d-icon-btn ${v.flipH ? 'is-active' : ''}" data-cmd="viewer-flip" aria-pressed="${v.flipH}">Flip</button>
             <button type="button" class="d-icon-btn ${item.favorite ? 'is-active' : ''}" data-cmd="toggle-fav" data-focus-key="viewer-fav" aria-pressed="${item.favorite}">${item.favorite ? '♥' : '♡'}</button>
             <button type="button" class="d-icon-btn" data-cmd="open-compare">2-Up</button>
-            <button type="button" class="d-icon-btn ${state.shortcutsEnabled ? 'is-active' : ''}" data-cmd="toggle-shortcuts" data-focus-key="viewer-shortcuts" aria-pressed="${state.shortcutsEnabled}" aria-label="Single-key shortcuts">Keys</button>
+            <button type="button" class="d-icon-btn ${state.shortcutsEnabled ? 'is-active' : ''}" data-cmd="toggle-shortcuts" data-focus-key="viewer-shortcuts" aria-pressed="${state.shortcutsEnabled}" title="Single-key shortcuts">Keys</button>
             <button type="button" class="d-icon-btn bordered" data-cmd="viewer-zoom-out" aria-label="Zoom out">−</button>
             <span style="font-variant-numeric:tabular-nums;min-width:44px;text-align:center;">${Math.round(v.zoom * 100)}%</span>
             <button type="button" class="d-icon-btn bordered" data-cmd="viewer-zoom-in" aria-label="Zoom in">+</button>
@@ -621,7 +621,7 @@ export function mountSuzakuDemo(mountEl, { onToast = () => {}, getViewportWidth 
                   type="button"
                   class="filmstrip-thumb ${it.id === item.id ? 'is-active' : ''}"
                   data-viewer-pick="${escapeHtml(it.id)}"
-                  aria-label="View ${escapeHtml(it.name)} (${i + 1} of ${items.length})"
+                  aria-label="${i + 1} of ${items.length}, View ${escapeHtml(it.name)}"
                 >
                   <img src="${escapeHtml(getItemMediaUrl(it))}" alt="">
                   <span class="filmstrip-idx">${i + 1}</span>
