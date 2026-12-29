@@ -322,8 +322,12 @@ impl DesktopState {
         self.search_focused = false;
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
+        self.cancel_board_export();
         self.auto_filing.preview = None;
         self.dialog = None;
+        self.dialog_text.clear();
+        self.dialog_edit = TextEdit::default();
+        self.board.dialog_note_target = None;
         self.viewer_open = false;
         self.viewer_pane_open = false;
         self.viewer_fullscreen = false;
@@ -1115,6 +1119,7 @@ impl DesktopState {
         self.detached_popup = None;
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
+        self.cancel_board_export();
         if self.viewer_detached {
             crate::viewer::close_detached_viewer(self);
         }
