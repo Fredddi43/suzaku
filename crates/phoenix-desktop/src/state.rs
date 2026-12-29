@@ -988,6 +988,15 @@ pub enum AuxDelivery {
         generation: u64,
         snapshot: crate::inspector::MultiMetaSnapshot,
     },
+    /// Active moodboard item metadata hydrated off the UI thread on a dedicated read-only SQLite
+    /// connection for `(board_id, meta_generation, request_id)`.
+    BoardHydration {
+        board_id: String,
+        meta_generation: u64,
+        request_id: u64,
+        queried_refs: Vec<String>,
+        lookups: HashMap<String, crate::library::BoardItemLookup>,
+    },
     /// Background pHash backfill wrote new hashes; refresh Similar mode if it is open.
     PhashBackfillDone,
     /// Background camera-EXIF backfill indexed new EXIF metadata; refresh active EXIF view.
@@ -1732,6 +1741,13 @@ pub struct DesktopState {
     /// when it arrives (it was read from older counts, and may not know a new folder yet).
     pub tree_pending_counts: HashMap<FolderId, u32>,
     pub duplicates_worker: Arc<CoalescingWorker>,
+    /// Dedicated coalescing worker for off-thread moodboard item hydration.
+    pub board_worker: Arc<CoalescingWorker>,
+    /// Shared atomic mirror of `board.meta_generation` so `board_worker` cancels promptly on
+    /// lock, folder-lock, item mutation, or library switch.
+    pub board_meta_generation: Arc<AtomicU64>,
+    /// Monotonic id of the newest active moodboard hydration request; older completions drop.
+    pub board_hydration_req: Arc<AtomicU64>,
     pub originals_worker: Arc<CoalescingWorker>,
     /// Raised on library switch so an in-flight batch file/image export stops promptly.
     pub export_cancel: Arc<AtomicBool>,
@@ -3709,6 +3725,9 @@ impl Default for DesktopState {
             tree_generation: 0,
             tree_pending_counts: HashMap::new(),
             duplicates_worker: CoalescingWorker::new("suzaku-dups"),
+            board_worker: CoalescingWorker::new("suzaku-board-hydrate"),
+            board_meta_generation: Arc::new(AtomicU64::new(0)),
+            board_hydration_req: Arc::new(AtomicU64::new(0)),
             originals_worker: CoalescingWorker::new("suzaku-originals"),
             export_cancel: Arc::new(AtomicBool::new(false)),
             tags_worker: CoalescingWorker::new("suzaku-tags"),
@@ -4597,6 +4616,23 @@ impl DesktopState {
                     {
                         self.multi_meta_pending.set(None);
                         *self.multi_meta_cache.borrow_mut() = Some((key, generation, snapshot));
+                        changed = true;
+                    }
+                }
+                AuxDelivery::BoardHydration {
+                    board_id,
+                    meta_generation,
+                    request_id,
+                    queried_refs,
+                    lookups,
+                } => {
+                    if self.apply_board_hydration_delivery(
+                        board_id,
+                        meta_generation,
+                        request_id,
+                        queried_refs,
+                        lookups,
+                    ) {
                         changed = true;
                     }
                 }
@@ -6514,7 +6550,7 @@ impl DesktopState {
         }
         state.load_smart_folders_from_library();
         state.load_item_edits_from_library();
-        state.load_boards_from_library();
+        state.apply_loaded_boards(boot.boards);
         state
     }
 
@@ -6559,6 +6595,8 @@ impl DesktopState {
         boot: crate::library::LoadedLibraryBootstrap,
     ) {
         self.flush_dirty_boards_save();
+        self.board_meta_generation.fetch_add(1, Ordering::SeqCst);
+        self.board_hydration_req.fetch_add(1, Ordering::SeqCst);
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
         self.auto_import.cancel_batch();

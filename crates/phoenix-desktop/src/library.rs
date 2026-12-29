@@ -399,6 +399,8 @@ pub struct LiveLibrary {
     thumb_dv_probe_count: AtomicU64,
     #[cfg(test)]
     foreign_commit_triggers: AtomicU64,
+    #[cfg(test)]
+    board_disk_probe_count: AtomicU64,
     /// `true` while Desktop Read-Only Mode is active: background EXIF backfill and lazy query
     /// EXIF persistence skip all SQLite writes while active.
     read_only_mode: AtomicBool,
@@ -797,6 +799,8 @@ pub struct LoadedLibraryBootstrap {
     pub initial_folder: Option<FolderId>,
     /// The library's saved Undo / Redo history (`desktop_undo_journal`).
     pub undo_journal: crate::undo_journal::LoadedJournal,
+    /// Moodboards parsed off the UI thread from `<data_dir>/boards.json` during bootstrap.
+    pub boards: Result<Vec<phoenix_core::board::Moodboard>, String>,
 }
 
 /// Reads every tag group in id order.
@@ -1154,6 +1158,8 @@ impl LiveLibrary {
             thumb_dv_probe_count: AtomicU64::new(0),
             #[cfg(test)]
             foreign_commit_triggers: AtomicU64::new(0),
+            #[cfg(test)]
+            board_disk_probe_count: AtomicU64::new(0),
             read_only_mode: AtomicBool::new(false),
             exif_backfill_running: AtomicBool::new(false),
             exif_backfill_again: AtomicBool::new(false),
@@ -2706,6 +2712,10 @@ impl LiveLibrary {
 
         // Never force a folder: the app starts on All Items.
         let initial_folder: Option<FolderId> = None;
+        let undo_journal = crate::undo_journal::load(self.aux().conn());
+        // Parse `<data_dir>/boards.json` off the UI thread so installing a library with a
+        // multi-megabyte moodboard store never stalls the UI frame.
+        let boards = phoenix_core::board::load_boards(self.data_dir()).map_err(|e| e.to_string());
 
         Ok(LoadedLibraryBootstrap {
             folders: tree.folders,
@@ -2720,7 +2730,8 @@ impl LiveLibrary {
             favourites_count: totals.favourites,
             trash_count: totals.trash,
             initial_folder,
-            undo_journal: crate::undo_journal::load(self.aux().conn()),
+            undo_journal,
+            boards,
         })
     }
 
@@ -4794,11 +4805,24 @@ impl LiveLibrary {
     }
 
     /// Batched version of [`Self::lookup_board_item`]: resolves every distinct board `item_id`
-    /// reference in two `json_each` SQLite queries so priming all boards on load or invalidation
-    /// stays O(1) queries instead of N+1.
+    /// reference in two `json_each` SQLite queries on a dedicated read-only WAL connection so
+    /// priming boards stays O(1) queries and never contends on `aux_conn`.
     pub fn lookup_board_items_batch(
         &self,
         item_refs: &[String],
+    ) -> HashMap<String, BoardItemLookup> {
+        self.lookup_board_items_batch_with_cache(item_refs, |_| None, || false)
+    }
+
+    /// Batched moodboard item lookup on a dedicated read-only WAL connection (`open_read_only`),
+    /// reusing cached media paths from `known_path_for` (e.g. `DesktopState::item_media_paths`)
+    /// and `self.resolved_thumbs` before probing disk, and aborting early when `should_abort`
+    /// becomes `true`.
+    pub fn lookup_board_items_batch_with_cache(
+        &self,
+        item_refs: &[String],
+        known_path_for: impl Fn(ItemId) -> Option<PathBuf>,
+        should_abort: impl Fn() -> bool,
     ) -> HashMap<String, BoardItemLookup> {
         let mut unique: Vec<&str> = Vec::new();
         let mut seen = HashSet::new();
@@ -4808,91 +4832,132 @@ impl LiveLibrary {
                 unique.push(trimmed);
             }
         }
-        if unique.is_empty() {
+        if unique.is_empty() || should_abort() {
             return HashMap::new();
         }
-        let db = self.aux();
-        let mut by_ref: HashMap<String, (u32, String, String, String, u32, u32)> = HashMap::new();
-        if let Ok(refs_json) = serde_json::to_string(&unique)
-            && let Ok(mut stmt) = db.conn().prepare_cached(
-                "SELECT id, eagle_id, name, ext, width, height
-                 FROM items
-                 WHERE eagle_id IN (SELECT value FROM json_each(?1))",
-            )
-            && let Ok(rows) = stmt.query_map([refs_json], |r| {
-                Ok((
-                    r.get::<_, u32>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?.max(0) as u32,
-                    r.get::<_, i64>(5)?.max(0) as u32,
-                ))
-            })
-        {
-            for row in rows.flatten() {
-                by_ref.insert(row.1.clone(), row);
+
+        let query_on = |conn: &rusqlite::Connection| {
+            let mut by_ref: HashMap<String, (u32, String, String, String, u32, u32)> =
+                HashMap::new();
+            if let Ok(refs_json) = serde_json::to_string(&unique)
+                && let Ok(mut stmt) = conn.prepare_cached(
+                    "SELECT id, eagle_id, name, ext, width, height
+                     FROM items
+                     WHERE eagle_id IN (SELECT value FROM json_each(?1))",
+                )
+                && let Ok(rows) = stmt.query_map([refs_json], |r| {
+                    Ok((
+                        r.get::<_, u32>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?.max(0) as u32,
+                        r.get::<_, i64>(5)?.max(0) as u32,
+                    ))
+                })
+            {
+                for row in rows.flatten() {
+                    by_ref.insert(row.1.clone(), row);
+                }
             }
-        }
-        let numeric: Vec<u32> = unique
-            .iter()
-            .filter(|raw| !by_ref.contains_key(**raw))
-            .filter_map(|raw| raw.parse::<u32>().ok())
-            .collect();
-        if !numeric.is_empty()
-            && let Ok(num_json) = serde_json::to_string(&numeric)
-            && let Ok(mut stmt) = db.conn().prepare_cached(
-                "SELECT id, eagle_id, name, ext, width, height
-                 FROM items
-                 WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))",
-            )
-            && let Ok(rows) = stmt.query_map([num_json], |r| {
-                Ok((
-                    r.get::<_, u32>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?.max(0) as u32,
-                    r.get::<_, i64>(5)?.max(0) as u32,
-                ))
-            })
-        {
-            for row in rows.flatten() {
-                by_ref.insert(row.0.to_string(), row);
+            let numeric: Vec<u32> = unique
+                .iter()
+                .filter(|raw| !by_ref.contains_key(**raw))
+                .filter_map(|raw| raw.parse::<u32>().ok())
+                .collect();
+            if !numeric.is_empty()
+                && let Ok(num_json) = serde_json::to_string(&numeric)
+                && let Ok(mut stmt) = conn.prepare_cached(
+                    "SELECT id, eagle_id, name, ext, width, height
+                     FROM items
+                     WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))",
+                )
+                && let Ok(rows) = stmt.query_map([num_json], |r| {
+                    Ok((
+                        r.get::<_, u32>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?.max(0) as u32,
+                        r.get::<_, i64>(5)?.max(0) as u32,
+                    ))
+                })
+            {
+                for row in rows.flatten() {
+                    by_ref.insert(row.0.to_string(), row);
+                }
             }
+
+            let mut item_ids: Vec<u32> = by_ref.values().map(|r| r.0).collect();
+            item_ids.sort_unstable();
+            item_ids.dedup();
+            let mut folders_by_item: HashMap<u32, Vec<FolderId>> = HashMap::new();
+            if !item_ids.is_empty()
+                && let Ok(ids_json) = serde_json::to_string(&item_ids)
+                && let Ok(mut stmt) = conn.prepare_cached(
+                    "SELECT item_id, folder_id
+                     FROM item_folders
+                     WHERE item_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))",
+                )
+                && let Ok(rows) = stmt.query_map([ids_json], |r| {
+                    Ok((r.get::<_, u32>(0)?, FolderId(r.get::<_, u32>(1)?)))
+                })
+            {
+                for (item_id, fid) in rows.flatten() {
+                    folders_by_item.entry(item_id).or_default().push(fid);
+                }
+            }
+            (by_ref, item_ids, folders_by_item)
+        };
+
+        // Prefer a dedicated read-only WAL connection so board hydration never waits behind
+        // unrelated `aux_conn` callers. Fall back to `aux()` only if opening fails.
+        let (by_ref, item_ids, mut folders_by_item) = match open_read_only(&self.db_path) {
+            Ok(conn) => query_on(&conn),
+            Err(_) => {
+                let db = self.aux();
+                query_on(db.conn())
+            }
+        };
+        if by_ref.is_empty() || should_abort() {
+            return HashMap::new();
         }
 
-        let mut item_ids: Vec<u32> = by_ref.values().map(|r| r.0).collect();
-        item_ids.sort_unstable();
-        item_ids.dedup();
-        let mut folders_by_item: HashMap<u32, Vec<FolderId>> = HashMap::new();
-        if !item_ids.is_empty()
-            && let Ok(ids_json) = serde_json::to_string(&item_ids)
-            && let Ok(mut stmt) = db.conn().prepare_cached(
-                "SELECT item_id, folder_id
-                 FROM item_folders
-                 WHERE item_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))",
-            )
-            && let Ok(rows) = stmt.query_map([ids_json], |r| {
-                Ok((r.get::<_, u32>(0)?, FolderId(r.get::<_, u32>(1)?)))
-            })
-        {
-            for (item_id, fid) in rows.flatten() {
-                folders_by_item.entry(item_id).or_default().push(fid);
-            }
-        }
-        drop(db);
+        // Snapshot already-resolved thumbnail paths in a single leaf lock acquisition (never held
+        // while querying SQLite or probing disk).
+        let mut cached_thumbs: HashMap<ItemId, PathBuf> = {
+            let thumbs = self
+                .resolved_thumbs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            item_ids
+                .iter()
+                .filter_map(|&id| {
+                    let item_id = ItemId(id);
+                    thumbs.get(&item_id).map(|p| (item_id, p.clone()))
+                })
+                .collect()
+        };
 
         let mut out = HashMap::with_capacity(by_ref.len());
         for (raw, (id, eagle_id, name, ext, width, height)) in by_ref {
+            if should_abort() {
+                return HashMap::new();
+            }
+            let item_id = ItemId(id);
             let folders = folders_by_item.remove(&id).unwrap_or_default();
-            let path = self
-                .resolve_original_on_disk(&eagle_id, &name, &ext)
-                .or_else(|| self.resolve_thumb_on_disk(&eagle_id, &name, &ext));
+            let path = known_path_for(item_id)
+                .or_else(|| cached_thumbs.remove(&item_id))
+                .or_else(|| {
+                    #[cfg(test)]
+                    self.board_disk_probe_count.fetch_add(1, Ordering::Relaxed);
+                    self.resolve_original_on_disk(&eagle_id, &name, &ext)
+                        .or_else(|| self.resolve_thumb_on_disk(&eagle_id, &name, &ext))
+                });
             out.insert(
                 raw,
                 BoardItemLookup {
-                    id: ItemId(id),
+                    id: item_id,
                     name,
                     ext,
                     width,
@@ -4903,6 +4968,24 @@ impl LiveLibrary {
             );
         }
         out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_aux_for_test(&self) -> std::sync::MutexGuard<'_, rusqlite::Connection> {
+        self.aux_conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_resolved_thumb_for_test(&self, id: ItemId, path: PathBuf) {
+        self.resolved_thumbs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, path);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn board_disk_probe_count_for_test(&self) -> u64 {
+        self.board_disk_probe_count.load(Ordering::Relaxed)
     }
 
     /// Lightweight visibility check for moodboard sidebar counts and closed-board placement:
@@ -4930,61 +5013,70 @@ impl LiveLibrary {
             return HashSet::new();
         };
 
-        let db = self.aux();
-        let mut visible = HashSet::new();
-        let mut matched_refs = HashSet::new();
+        let query_on = |conn: &rusqlite::Connection| {
+            let mut visible = HashSet::new();
+            let mut matched_refs = HashSet::new();
 
-        if let Ok(refs_json) = serde_json::to_string(&unique)
-            && let Ok(mut stmt) = db.conn().prepare_cached(
-                "SELECT i.eagle_id,
-                        EXISTS(
-                            SELECT 1 FROM item_folders f
-                            WHERE f.item_id = i.id
-                              AND f.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))
-                        )
-                 FROM items i
-                 WHERE i.eagle_id IN (SELECT value FROM json_each(?1))",
-            )
-            && let Ok(rows) = stmt.query_map([&refs_json, &locked_json], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
-            })
-        {
-            for (eagle_id, is_locked) in rows.flatten() {
-                matched_refs.insert(eagle_id.clone());
-                if !is_locked {
-                    visible.insert(eagle_id);
+            if let Ok(refs_json) = serde_json::to_string(&unique)
+                && let Ok(mut stmt) = conn.prepare_cached(
+                    "SELECT i.eagle_id,
+                            EXISTS(
+                                SELECT 1 FROM item_folders f
+                                WHERE f.item_id = i.id
+                                  AND f.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))
+                            )
+                     FROM items i
+                     WHERE i.eagle_id IN (SELECT value FROM json_each(?1))",
+                )
+                && let Ok(rows) = stmt.query_map([&refs_json, &locked_json], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+                })
+            {
+                for (eagle_id, is_locked) in rows.flatten() {
+                    matched_refs.insert(eagle_id.clone());
+                    if !is_locked {
+                        visible.insert(eagle_id);
+                    }
                 }
             }
-        }
 
-        let numeric: Vec<u32> = unique
-            .iter()
-            .filter(|raw| !matched_refs.contains(**raw))
-            .filter_map(|raw| raw.parse::<u32>().ok())
-            .collect();
-        if !numeric.is_empty()
-            && let Ok(num_json) = serde_json::to_string(&numeric)
-            && let Ok(mut stmt) = db.conn().prepare_cached(
-                "SELECT i.id,
-                        EXISTS(
-                            SELECT 1 FROM item_folders f
-                            WHERE f.item_id = i.id
-                              AND f.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))
-                        )
-                 FROM items i
-                 WHERE i.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))",
-            )
-            && let Ok(rows) = stmt.query_map([&num_json, &locked_json], |r| {
-                Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?))
-            })
-        {
-            for (id, is_locked) in rows.flatten() {
-                if !is_locked {
-                    visible.insert(id.to_string());
+            let numeric: Vec<u32> = unique
+                .iter()
+                .filter(|raw| !matched_refs.contains(**raw))
+                .filter_map(|raw| raw.parse::<u32>().ok())
+                .collect();
+            if !numeric.is_empty()
+                && let Ok(num_json) = serde_json::to_string(&numeric)
+                && let Ok(mut stmt) = conn.prepare_cached(
+                    "SELECT i.id,
+                            EXISTS(
+                                SELECT 1 FROM item_folders f
+                                WHERE f.item_id = i.id
+                                  AND f.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))
+                            )
+                     FROM items i
+                     WHERE i.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))",
+                )
+                && let Ok(rows) = stmt.query_map([&num_json, &locked_json], |r| {
+                    Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?))
+                })
+            {
+                for (id, is_locked) in rows.flatten() {
+                    if !is_locked {
+                        visible.insert(id.to_string());
+                    }
                 }
             }
+            visible
+        };
+
+        match open_read_only(&self.db_path) {
+            Ok(conn) => query_on(&conn),
+            Err(_) => {
+                let db = self.aux();
+                query_on(db.conn())
+            }
         }
-        visible
     }
 
     fn item_path_hint(&self, id: ItemId) -> Option<(String, String, String)> {

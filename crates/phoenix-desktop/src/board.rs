@@ -4,9 +4,10 @@
 //! to `<data_dir>/boards.json` via [`phoenix_core::board`]. Board mutations never modify or
 //! delete library items: removing an item from a board removes only the placement.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use phoenix_core::board::{
@@ -21,7 +22,8 @@ use rune::{
 
 use crate::assets;
 use crate::filter_ui::PIN_TOP;
-use crate::state::{ActiveView, DesktopState};
+use crate::library::BoardItemLookup;
+use crate::state::{ActiveView, AuxDelivery, DesktopState, JobSlot};
 use crate::theme as ui;
 use crate::theme::{
     PhoenixTheme, TYPE_BODY_MEDIUM, TYPE_CONTROL_MEDIUM, TYPE_META, TYPE_MICRO, TYPE_MICRO_TABULAR,
@@ -41,6 +43,10 @@ const FIT_PADDING_PT: f32 = 56.0;
 const VIEWPORT_CULL_MARGIN_PT: f32 = 160.0;
 /// Corner resize handle hit size in screen points.
 const HANDLE_SIZE: f32 = 12.0;
+/// Maximum number of recently viewed moodboards retained in the warm cross-board metadata cache.
+const MAX_CACHED_BOARDS: usize = 4;
+/// Maximum total item metadata entries retained across all cached moodboards.
+const MAX_CACHED_BOARD_ITEMS: usize = 2_000;
 
 static BOARD_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -157,6 +163,49 @@ struct ResolvedBoardItem {
     swatch: Option<(u8, u8, u8)>,
 }
 
+/// Snapshot of one dirty moodboard handed to the serialized background autosave worker.
+#[derive(Clone)]
+struct BoardSaveSnapshot {
+    id: String,
+    created_at_ms: i64,
+    items: Vec<BoardItem>,
+    viewport_x: f32,
+    viewport_y: f32,
+    viewport_zoom: f32,
+    updated_at_ms: i64,
+    pending_item_base: Option<Vec<BoardItem>>,
+    epoch: u64,
+}
+
+/// Successful payload returned by the serialized background autosave worker.
+struct BoardAutosavePayload {
+    merged: Vec<Moodboard>,
+    delta_queried_refs: Vec<String>,
+    delta_hydrated: HashMap<String, BoardItemLookup>,
+}
+
+/// Completed background moodboard autosave result drained on the UI thread.
+struct BoardAutosaveOutcome {
+    /// Store epoch when the autosave was dispatched; stale outcomes are discarded.
+    store_epoch: u64,
+    /// Metadata generation when delta hydration ran on the worker.
+    meta_generation: u64,
+    /// Active board ID when delta hydration ran on the worker.
+    active_board_id: Option<String>,
+    /// `(board_id, saved_epoch, committed_items_if_item_edit)` for each saved board.
+    saved_boards: Vec<(String, u64, Option<Vec<BoardItem>>)>,
+    /// Result of locked `mutate_boards` plus optional off-thread delta hydration for remote-added
+    /// unknown `item_id` references on the active board.
+    result: Result<BoardAutosavePayload, String>,
+}
+
+/// Handle to the single serialized in-flight background autosave job.
+#[derive(Clone)]
+struct BoardAutosaveJob {
+    slot: JobSlot<BoardAutosaveOutcome>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
 /// Desktop moodboard UI state owned by [`DesktopState`].
 #[derive(Clone, Default)]
 pub struct BoardUiState {
@@ -182,6 +231,15 @@ pub struct BoardUiState {
     dirty_since_s: Option<f64>,
     /// Board IDs edited locally since the last flush (merged per-board on disk).
     dirty_board_ids: HashSet<String>,
+    /// Monotonic counter incremented on every local moodboard edit (`mark_boards_dirty`).
+    edit_epoch: u64,
+    /// Per-board latest local edit epoch for currently dirty boards (`board_id -> epoch`).
+    dirty_board_epochs: HashMap<String, u64>,
+    /// Monotonic counter bumped whenever the board store is reloaded/replaced so stale
+    /// in-flight autosave outcomes are ignored.
+    autosave_store_epoch: u64,
+    /// Single serialized in-flight background autosave job, if any.
+    autosave_job: Option<BoardAutosaveJob>,
     /// Items on disk before the first outstanding card edit, for immediate Undo.
     pending_item_bases: HashMap<String, Vec<BoardItem>>,
     /// Set when `boards.json` failed to load (e.g. corrupt or unsupported future schema) so
@@ -189,9 +247,12 @@ pub struct BoardUiState {
     load_failed: bool,
     /// Test hook to override `<data_dir>` without attaching a live SQLite library.
     pub data_dir_override: Option<PathBuf>,
-    /// Cached library metadata keyed by `BoardItem::item_id` (populated lazily for the active
-    /// board when `ActiveView::Board` is open).
+    /// Bounded cross-board cache of library metadata keyed by `BoardItem::item_id` (populated
+    /// lazily for recently opened boards up to `MAX_CACHED_BOARDS` / `MAX_CACHED_BOARD_ITEMS`).
     item_meta_cache: HashMap<String, ResolvedBoardItem>,
+    /// Recently hydrated boards at `hydrated_generation`, ordered least-recent to most-recent:
+    /// `(board_id, queried_item_refs)`.
+    cached_boards_lru: VecDeque<(String, HashSet<String>)>,
     /// Lightweight per-board visible-item counts (`board.id -> count`) used by the sidebar when
     /// locked folders exist so closed boards display accurate public-item badges without hydrating
     /// `item_meta_cache` or probing disk.
@@ -199,16 +260,22 @@ pub struct BoardUiState {
     /// Monotonic generation bumped whenever library/item/folder/lock mutations make cached
     /// moodboard metadata stale.
     meta_generation: u64,
-    /// Generation at which `item_meta_cache` was last hydrated for `hydrated_board_id`.
+    /// Generation at which `item_meta_cache` / `cached_boards_lru` were last hydrated.
     hydrated_generation: u64,
-    /// Board ID whose items are currently hydrated in `item_meta_cache` (`None` = unhydrated).
+    /// Board ID currently confirmed hydrated in `item_meta_cache` (`None` = unhydrated or loading).
     hydrated_board_id: Option<String>,
+    /// In-flight async hydration request on `DesktopState::board_worker`:
+    /// `(board_id, meta_generation, request_id, missing_refs)`.
+    pending_hydration: Option<(String, u64, u64, HashSet<String>)>,
     /// Diagnostic count of batched SQLite hydration queries performed for moodboard metadata.
     #[cfg(test)]
     pub(crate) meta_query_count: u64,
     /// Diagnostic count of lightweight SQLite visible-count queries for sidebar board badges.
     #[cfg(test)]
     pub(crate) count_query_count: u64,
+    /// Diagnostic count of background autosave jobs dispatched by `poll_board_autosave`.
+    #[cfg(test)]
+    pub(crate) autosave_dispatch_count: u64,
 }
 
 impl BoardUiState {
@@ -709,22 +776,12 @@ impl DesktopState {
         })
     }
 
-    /// Loads moodboards from `<data_dir>/boards.json` (silently empty if not created yet) and
-    /// purges any stale item metadata from a previous library. Metadata is hydrated lazily when
-    /// `ActiveView::Board` is active or opened.
-    pub fn load_boards_from_library(&mut self) {
-        self.purge_board_item_cache();
-        self.board.dirty_since_s = None;
-        self.board.dirty_board_ids.clear();
-        self.board.pending_item_bases.clear();
-        self.board.drag = None;
-        self.board.clear_selection();
-        self.board.arrange_menu_open = false;
-        self.board.load_failed = false;
-        let Some(dir) = self.boards_data_dir() else {
-            return;
-        };
-        match load_boards(&dir) {
+    /// Installs moodboards already parsed off the UI thread (e.g. inside `LiveLibrary::bootstrap`)
+    /// and purges any stale item metadata from a previous library without reading `boards.json` on
+    /// the UI thread.
+    pub fn apply_loaded_boards(&mut self, loaded: Result<Vec<Moodboard>, String>) {
+        self.reset_board_store_state();
+        match loaded {
             Ok(boards) => {
                 self.board.boards = boards;
                 if let Some(active) = &self.board.active_board_id
@@ -744,15 +801,47 @@ impl DesktopState {
         }
     }
 
+    fn reset_board_store_state(&mut self) {
+        self.purge_board_item_cache();
+        self.board.autosave_store_epoch = self.board.autosave_store_epoch.wrapping_add(1);
+        self.board.autosave_job = None;
+        self.board.dirty_since_s = None;
+        self.board.dirty_board_ids.clear();
+        self.board.dirty_board_epochs.clear();
+        self.board.pending_item_bases.clear();
+        self.board.drag = None;
+        self.board.clear_selection();
+        self.board.arrange_menu_open = false;
+        self.board.load_failed = false;
+    }
+
+    /// Loads moodboards from `<data_dir>/boards.json` (silently empty if not created yet) and
+    /// purges any stale item metadata from a previous library. Metadata is hydrated lazily when
+    /// `ActiveView::Board` is active or opened.
+    pub fn load_boards_from_library(&mut self) {
+        self.wait_for_in_flight_board_autosave();
+        let Some(dir) = self.boards_data_dir() else {
+            self.reset_board_store_state();
+            return;
+        };
+        let loaded = load_boards(&dir).map_err(|e| e.to_string());
+        self.apply_loaded_boards(loaded);
+    }
+
     /// Immediately clears all cached moodboard item metadata and visible counts from memory and
     /// bumps the invalidation generation without running any SQLite queries. Used on app lock,
     /// library switch, and lazy mutation invalidation so locked item metadata never lingers in
     /// memory.
     pub fn purge_board_item_cache(&mut self) {
         self.board.item_meta_cache.clear();
+        self.board.cached_boards_lru.clear();
         self.board.visible_count_cache.clear();
         self.board.hydrated_board_id = None;
+        self.board.pending_hydration = None;
         self.board.meta_generation = self.board.meta_generation.wrapping_add(1);
+        self.board_meta_generation
+            .store(self.board.meta_generation, Ordering::SeqCst);
+        self.board_hydration_req.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Refreshes lightweight per-board visible-item counts (`visible_count_cache`) via a single
@@ -803,8 +892,13 @@ impl DesktopState {
     /// is currently open.
     pub fn invalidate_board_item_metadata_only(&mut self) {
         self.board.item_meta_cache.clear();
+        self.board.cached_boards_lru.clear();
         self.board.hydrated_board_id = None;
+        self.board.pending_hydration = None;
         self.board.meta_generation = self.board.meta_generation.wrapping_add(1);
+        self.board_meta_generation
+            .store(self.board.meta_generation, Ordering::SeqCst);
+        self.board_hydration_req.fetch_add(1, Ordering::SeqCst);
         if self.active_view == ActiveView::Board {
             self.ensure_active_board_cache();
         }
@@ -824,8 +918,8 @@ impl DesktopState {
     }
 
     /// Ensures `board.item_meta_cache` is hydrated for the currently active moodboard when
-    /// `ActiveView::Board` is open, skipping SQLite completely when the active board is already
-    /// fresh at the current `meta_generation`.
+    /// `ActiveView::Board` is open, reusing the bounded cross-board cache on warm switches and
+    /// offloading cold hydration to `board_worker` when an interactive `waker` is present.
     pub fn ensure_active_board_cache(&mut self) {
         if self.active_view != ActiveView::Board {
             return;
@@ -833,16 +927,218 @@ impl DesktopState {
         let Some(active_id) = self.board.active_board_id.clone() else {
             return;
         };
-        if self.board.hydrated_board_id.as_deref() == Some(active_id.as_str())
-            && self.board.hydrated_generation == self.board.meta_generation
+        let Some(board_refs) = self
+            .board
+            .boards
+            .iter()
+            .find(|b| b.id == active_id)
+            .map(|b| {
+                let mut seen = HashSet::new();
+                let mut refs = Vec::new();
+                for item in &b.items {
+                    if seen.insert(item.item_id.clone()) {
+                        refs.push(item.item_id.clone());
+                    }
+                }
+                refs
+            })
+        else {
+            return;
+        };
+
+        let meta_gen = self.board.meta_generation;
+        if self.board.hydrated_generation != meta_gen {
+            self.board.item_meta_cache.clear();
+            self.board.cached_boards_lru.clear();
+            self.board.hydrated_board_id = None;
+            self.board.hydrated_generation = meta_gen;
+        }
+
+        // Fast path: active board is already warm in the bounded cross-board cache at `meta_gen`.
+        if let Some(pos) =
+            self.board.cached_boards_lru.iter().position(|(id, refs)| {
+                id == &active_id && board_refs.iter().all(|r| refs.contains(r))
+            })
         {
+            let entry = self.board.cached_boards_lru.remove(pos).unwrap();
+            self.board.cached_boards_lru.push_back(entry);
+            self.board.hydrated_board_id = Some(active_id);
+            if self.board.pending_hydration.take().is_some() {
+                self.board_hydration_req.fetch_add(1, Ordering::SeqCst);
+            }
             return;
         }
-        // Evict any items belonging to previously viewed boards before hydrating the active one.
-        self.board.item_meta_cache.clear();
-        self.prime_board_cache(&active_id);
+
+        // Only query references that are not already present or queried at `meta_gen`.
+        let already_queried: HashSet<&str> = self
+            .board
+            .cached_boards_lru
+            .iter()
+            .flat_map(|(_, refs)| refs.iter().map(String::as_str))
+            .collect();
+        let missing_refs: Vec<String> = board_refs
+            .iter()
+            .filter(|r| {
+                !self.board.item_meta_cache.contains_key(r.as_str())
+                    && !already_queried.contains(r.as_str())
+            })
+            .cloned()
+            .collect();
+
+        if missing_refs.is_empty() {
+            let ref_set: HashSet<String> = board_refs.into_iter().collect();
+            self.record_cached_board(active_id.clone(), ref_set);
+            self.board.hydrated_board_id = Some(active_id);
+            if self.board.pending_hydration.take().is_some() {
+                self.board_hydration_req.fetch_add(1, Ordering::SeqCst);
+            }
+            return;
+        }
+
+        // Interactive window with live library: run hydration on `board_worker` using a dedicated
+        // read-only SQLite connection so switching boards never blocks the UI thread or waits on
+        // `aux_conn`.
+        if let (Some(lib), Some(waker)) = (self.live_library.clone(), self.waker.clone()) {
+            if self.board.pending_hydration.as_ref().is_some_and(
+                |(bid, pending_gen, _, req_refs)| {
+                    bid == &active_id
+                        && *pending_gen == meta_gen
+                        && missing_refs.iter().all(|r| req_refs.contains(r))
+                },
+            ) {
+                return;
+            }
+            let req_id = self.board_hydration_req.fetch_add(1, Ordering::SeqCst) + 1;
+            let missing_set: HashSet<String> = missing_refs.iter().cloned().collect();
+            self.board.hydrated_board_id = None;
+            self.board.pending_hydration = Some((active_id.clone(), meta_gen, req_id, missing_set));
+            #[cfg(test)]
+            {
+                self.board.meta_query_count += 1;
+            }
+            let current_meta_gen = Arc::clone(&self.board_meta_generation);
+            let current_req = Arc::clone(&self.board_hydration_req);
+            let inbox = Arc::clone(&self.aux_inbox);
+            let known_paths: HashMap<ItemId, PathBuf> = self
+                .item_media_paths
+                .iter()
+                .map(|(&id, (p, _))| (id, p.clone()))
+                .collect();
+            self.board_worker.submit(move || {
+                let is_stale = || {
+                    current_meta_gen.load(Ordering::SeqCst) != meta_gen
+                        || current_req.load(Ordering::SeqCst) != req_id
+                };
+                if is_stale() {
+                    return;
+                }
+                let lookups = lib.lookup_board_items_batch_with_cache(
+                    &missing_refs,
+                    |id| known_paths.get(&id).cloned(),
+                    is_stale,
+                );
+                if is_stale() {
+                    return;
+                }
+                inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(AuxDelivery::BoardHydration {
+                        board_id: active_id,
+                        meta_generation: meta_gen,
+                        request_id: req_id,
+                        queried_refs: board_refs,
+                        lookups,
+                    });
+                waker();
+            });
+            return;
+        }
+
+        // Synchronous fallback for headless snapshots, demo mode, and deterministic unit tests
+        // (`waker == None`).
+        self.hydrate_board_item_refs(missing_refs);
+        let ref_set: HashSet<String> = board_refs.into_iter().collect();
+        self.record_cached_board(active_id.clone(), ref_set);
         self.board.hydrated_board_id = Some(active_id);
-        self.board.hydrated_generation = self.board.meta_generation;
+        self.board.pending_hydration = None;
+    }
+
+    /// Applies an off-thread [`AuxDelivery::BoardHydration`] batch on the UI thread, dropping
+    /// stale deliveries if the user switched boards, edited library metadata, or locked the app.
+    pub(crate) fn apply_board_hydration_delivery(
+        &mut self,
+        board_id: String,
+        meta_generation: u64,
+        request_id: u64,
+        queried_refs: Vec<String>,
+        lookups: HashMap<String, BoardItemLookup>,
+    ) -> bool {
+        if self.is_locked()
+            || meta_generation != self.board.meta_generation
+            || request_id != self.board_hydration_req.load(Ordering::SeqCst)
+            || self.active_view != ActiveView::Board
+            || self.board.active_board_id.as_deref() != Some(board_id.as_str())
+        {
+            return false;
+        }
+        if self.board.hydrated_generation != meta_generation {
+            self.board.item_meta_cache.clear();
+            self.board.cached_boards_lru.clear();
+            self.board.hydrated_generation = meta_generation;
+        }
+        self.apply_board_lookups_to_cache(lookups, &queried_refs);
+        let ref_set: HashSet<String> = queried_refs.into_iter().collect();
+        self.record_cached_board(board_id.clone(), ref_set);
+        self.board.hydrated_board_id = Some(board_id);
+        self.board.pending_hydration = None;
+        true
+    }
+
+    fn record_cached_board(&mut self, board_id: String, queried_refs: HashSet<String>) {
+        if self.board.hydrated_generation != self.board.meta_generation {
+            self.board.item_meta_cache.clear();
+            self.board.cached_boards_lru.clear();
+            self.board.hydrated_generation = self.board.meta_generation;
+        }
+        if let Some(pos) = self
+            .board
+            .cached_boards_lru
+            .iter()
+            .position(|(id, _)| id == &board_id)
+        {
+            let (_, mut prev_refs) = self.board.cached_boards_lru.remove(pos).unwrap();
+            prev_refs.extend(queried_refs);
+            self.board
+                .cached_boards_lru
+                .push_back((board_id, prev_refs));
+        } else {
+            self.board
+                .cached_boards_lru
+                .push_back((board_id, queried_refs));
+        }
+        self.evict_board_meta_cache_if_needed();
+    }
+
+    fn evict_board_meta_cache_if_needed(&mut self) {
+        while self.board.cached_boards_lru.len() > MAX_CACHED_BOARDS
+            || (self.board.item_meta_cache.len() > MAX_CACHED_BOARD_ITEMS
+                && self.board.cached_boards_lru.len() > 1)
+        {
+            let Some((_, evicted_refs)) = self.board.cached_boards_lru.pop_front() else {
+                break;
+            };
+            for item_ref in evicted_refs {
+                let still_referenced = self
+                    .board
+                    .cached_boards_lru
+                    .iter()
+                    .any(|(_, refs)| refs.contains(&item_ref));
+                if !still_referenced {
+                    self.board.item_meta_cache.remove(&item_ref);
+                }
+            }
+        }
     }
 
     /// Returns `true` when `item` belongs to a folder currently locked in this desktop session.
@@ -1058,6 +1354,9 @@ impl DesktopState {
         if self.prefs.read_only_mode || self.board.load_failed || self.is_locked() {
             return false;
         }
+        // Wait for any in-flight debounced autosave so Undo/Redo reconciles against the latest
+        // committed `pending_item_bases` without racing the autosave worker.
+        self.wait_for_in_flight_board_autosave();
         let Some(index) = self.board.boards.iter().position(|b| b.id == board_id) else {
             return false;
         };
@@ -1131,6 +1430,7 @@ impl DesktopState {
         }
         self.board.pending_item_bases.remove(board_id);
         self.board.dirty_board_ids.remove(board_id);
+        self.board.dirty_board_epochs.remove(board_id);
         if self.board.dirty_board_ids.is_empty() {
             self.board.dirty_since_s = None;
         }
@@ -1151,9 +1451,7 @@ impl DesktopState {
         if self.active_view == ActiveView::Board
             && self.board.active_board_id.as_deref() == Some(board_id)
         {
-            self.prime_board_cache(board_id);
-            self.board.hydrated_board_id = Some(board_id.to_string());
-            self.board.hydrated_generation = self.board.meta_generation;
+            self.ensure_active_board_cache();
         }
         true
     }
@@ -1168,61 +1466,303 @@ impl DesktopState {
             None
         };
         if let Some(id) = active_id {
-            self.board.dirty_board_ids.insert(id);
+            self.board.edit_epoch = self.board.edit_epoch.wrapping_add(1);
+            let epoch = self.board.edit_epoch;
+            self.board.dirty_board_ids.insert(id.clone());
+            self.board.dirty_board_epochs.insert(id, epoch);
             self.board.dirty_since_s = Some(crate::tap_debounce::mono_s());
         }
     }
 
-    /// Flushes ONLY locally dirtied moodboards via cross-process locked per-board upsert so
-    /// unmodified sibling boards written by `phoenixd` are never clobbered. Does nothing when
-    /// no board has been edited locally or when `boards.json` failed to load.
-    pub fn flush_dirty_boards_save(&mut self) -> bool {
-        if self.board.dirty_since_s.is_none() && self.board.dirty_board_ids.is_empty() {
-            return true;
+    /// Returns the remaining wait before the next debounced moodboard autosave should dispatch,
+    /// so `on_poll` can schedule `tx.wake_after` without spinning.
+    pub fn poll_board_autosave_wait(&self) -> Option<std::time::Duration> {
+        if self.board.drag.is_some()
+            || self.board.autosave_job.is_some()
+            || self.prefs.read_only_mode
+            || self.board.load_failed
+        {
+            return None;
         }
-        self.board.dirty_since_s = None;
-        let dirty_ids: Vec<String> = self.board.dirty_board_ids.iter().cloned().collect();
-        if self.prefs.read_only_mode || self.board.load_failed {
-            return false;
+        let since = self.board.dirty_since_s?;
+        let elapsed = (crate::tap_debounce::mono_s() - since).max(0.0);
+        let remaining = (AUTOSAVE_DEBOUNCE_S - elapsed).max(0.01);
+        Some(std::time::Duration::from_secs_f64(remaining))
+    }
+
+    /// Blocks until any in-flight background autosave worker finishes and reconciles its result.
+    /// Used at lifecycle boundaries (`flush_dirty_boards_save`, Undo/Redo, rename/delete, reload).
+    fn wait_for_in_flight_board_autosave(&mut self) {
+        if let Some(job) = self.board.autosave_job.clone() {
+            let (lock, cvar) = &*job.done;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
+                finished = cvar.wait(finished).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(finished);
+            self.drain_board_autosave();
         }
-        let Some(dir) = self.boards_data_dir() else {
-            self.board.dirty_board_ids.clear();
-            return true;
-        };
-        // A failed or stale save must neither drop the dirty flag nor replace a newer
-        // layout. Apply the whole pending set atomically, preserving concurrent renames.
-        let result = mutate_boards(&dir, |boards| {
-            for id in &dirty_ids {
-                let Some(local) = self.board.boards.iter().find(|b| b.id == *id) else {
-                    continue;
-                };
+    }
+
+    /// Snapshots all currently dirty boards (with per-board dirty epochs and optimistic
+    /// `pending_item_bases`) for either background or synchronous persistence.
+    fn snapshot_dirty_boards(&self) -> Vec<BoardSaveSnapshot> {
+        self.board
+            .dirty_board_ids
+            .iter()
+            .filter_map(|id| {
+                let local = self.board.boards.iter().find(|b| b.id == *id)?;
+                let epoch = self.board.dirty_board_epochs.get(id).copied().unwrap_or(0);
+                Some(BoardSaveSnapshot {
+                    id: local.id.clone(),
+                    created_at_ms: local.created_at_ms,
+                    items: local.items.clone(),
+                    viewport_x: local.viewport_x,
+                    viewport_y: local.viewport_y,
+                    viewport_zoom: local.viewport_zoom,
+                    updated_at_ms: local.updated_at_ms,
+                    pending_item_base: self.board.pending_item_bases.get(id).cloned(),
+                    epoch,
+                })
+            })
+            .collect()
+    }
+
+    /// Executes the cross-process locked per-board merge against `<dir>/boards.json`.
+    fn run_boards_save_snapshots(
+        dir: &std::path::Path,
+        snapshots: &[BoardSaveSnapshot],
+    ) -> phoenix_core::Result<Vec<Moodboard>> {
+        mutate_boards(dir, |boards| {
+            for snap in snapshots {
                 let current = boards
                     .iter_mut()
-                    .find(|b| b.id == *id && b.created_at_ms == local.created_at_ms)
+                    .find(|b| b.id == snap.id && b.created_at_ms == snap.created_at_ms)
                     .ok_or_else(|| {
                         PhoenixError::InvalidInput("moodboard removed elsewhere".into())
                     })?;
-                if let Some(base) = self.board.pending_item_bases.get(id) {
+                if let Some(base) = &snap.pending_item_base {
                     if current.items != *base {
                         return Err(PhoenixError::InvalidInput(
                             "moodboard changed elsewhere".into(),
                         ));
                     }
-                    current.items.clone_from(&local.items);
+                    current.items.clone_from(&snap.items);
                 }
-                current.viewport_x = local.viewport_x;
-                current.viewport_y = local.viewport_y;
-                current.viewport_zoom = local.viewport_zoom;
-                current.updated_at_ms = local.updated_at_ms.max(current.updated_at_ms);
+                current.viewport_x = snap.viewport_x;
+                current.viewport_y = snap.viewport_y;
+                current.viewport_zoom = snap.viewport_zoom;
+                current.updated_at_ms = snap.updated_at_ms.max(current.updated_at_ms);
             }
             Ok(boards.clone())
-        });
-        match result {
+        })
+    }
+
+    /// Reconciles a completed `mutate_boards` save on the UI thread using per-board dirty epochs
+    /// and delta cache updates (never clearing `item_meta_cache` or querying SQLite when board
+    /// item memberships did not change).
+    fn reconcile_saved_boards(
+        &mut self,
+        merged: Vec<Moodboard>,
+        saved_boards: Vec<(String, u64, Option<Vec<BoardItem>>)>,
+        delta_queried_refs: Vec<String>,
+        delta_hydrated: HashMap<String, BoardItemLookup>,
+        delta_meta_generation: u64,
+        delta_active_board_id: Option<String>,
+    ) {
+        for (id, saved_epoch, saved_items) in saved_boards {
+            let current_epoch = self.board.dirty_board_epochs.get(&id).copied();
+            if current_epoch == Some(saved_epoch) {
+                self.board.dirty_board_ids.remove(&id);
+                self.board.dirty_board_epochs.remove(&id);
+                self.board.pending_item_bases.remove(&id);
+            } else if current_epoch.is_some()
+                && let Some(committed_items) = saved_items
+            {
+                let local_matches_committed = self
+                    .board
+                    .boards
+                    .iter()
+                    .find(|b| b.id == id)
+                    .is_some_and(|b| b.items == committed_items);
+                if local_matches_committed {
+                    self.board.pending_item_bases.remove(&id);
+                } else if self.board.pending_item_bases.contains_key(&id) {
+                    self.board.pending_item_bases.insert(id, committed_items);
+                }
+            }
+        }
+
+        let old_boards = std::mem::take(&mut self.board.boards);
+        let mut old_by_id: HashMap<String, Moodboard> = old_boards
+            .iter()
+            .cloned()
+            .map(|b| (b.id.clone(), b))
+            .collect();
+
+        let mut new_boards = Vec::with_capacity(merged.len());
+        let mut seen_ids = HashSet::with_capacity(merged.len());
+        for mut disk_board in merged {
+            seen_ids.insert(disk_board.id.clone());
+            if self.board.dirty_board_ids.contains(&disk_board.id)
+                && let Some(local) = old_by_id.remove(&disk_board.id)
+                && local.created_at_ms == disk_board.created_at_ms
+            {
+                // Keep `disk_board.name` (preserving concurrent remote renames), while keeping
+                // newer local viewport coordinates and any newer in-flight local card layout.
+                if self.board.pending_item_bases.contains_key(&disk_board.id) {
+                    disk_board.items = local.items;
+                }
+                disk_board.viewport_x = local.viewport_x;
+                disk_board.viewport_y = local.viewport_y;
+                disk_board.viewport_zoom = local.viewport_zoom;
+                disk_board.updated_at_ms = local.updated_at_ms.max(disk_board.updated_at_ms);
+            }
+            new_boards.push(disk_board);
+        }
+        for (id, local) in old_by_id {
+            if self.board.dirty_board_ids.contains(&id) && !seen_ids.contains(&id) {
+                new_boards.push(local);
+            }
+        }
+
+        let refs_changed = boards_item_refs_changed(&old_boards, &new_boards);
+        self.board.boards = new_boards;
+        if let Some(active) = &self.board.active_board_id
+            && !self.board.boards.iter().any(|b| b.id == *active)
+        {
+            self.board.active_board_id = None;
+        }
+        if !self.board.dirty_board_ids.is_empty() && self.board.dirty_since_s.is_none() {
+            self.board.dirty_since_s = Some(crate::tap_debounce::mono_s());
+        }
+
+        if refs_changed {
+            if !delta_queried_refs.is_empty()
+                && !self.is_locked()
+                && delta_meta_generation == self.board.meta_generation
+            {
+                if self.board.hydrated_generation != delta_meta_generation {
+                    self.board.item_meta_cache.clear();
+                    self.board.cached_boards_lru.clear();
+                    self.board.hydrated_generation = delta_meta_generation;
+                }
+                self.apply_board_lookups_to_cache(delta_hydrated, &delta_queried_refs);
+                if let Some(active_id) = delta_active_board_id
+                    && self.board.active_board_id.as_deref() == Some(active_id.as_str())
+                {
+                    let active_refs: HashSet<String> = self
+                        .board
+                        .boards
+                        .iter()
+                        .find(|b| b.id == active_id)
+                        .into_iter()
+                        .flat_map(|b| b.items.iter().map(|i| i.item_id.clone()))
+                        .collect();
+                    self.record_cached_board(active_id.clone(), active_refs);
+                    self.board.hydrated_board_id = Some(active_id);
+                }
+            }
+            if !self.locked_folder_ids_set().is_empty() {
+                self.refresh_board_visible_counts();
+            }
+            if self.active_view == ActiveView::Board {
+                self.ensure_active_board_cache();
+            }
+        }
+    }
+
+    /// Drains a completed background moodboard autosave job on the UI thread, reconciling
+    /// per-board dirty epochs and applying any off-thread delta hydration without blocking.
+    pub fn drain_board_autosave(&mut self) -> bool {
+        let Some(outcome) = self
+            .board
+            .autosave_job
+            .as_ref()
+            .and_then(|job| job.slot.lock().ok()?.take())
+        else {
+            return false;
+        };
+        self.board.autosave_job = None;
+        if outcome.store_epoch != self.board.autosave_store_epoch {
+            return false;
+        }
+        match outcome.result {
+            Ok(BoardAutosavePayload {
+                merged,
+                delta_queried_refs,
+                delta_hydrated,
+            }) => {
+                #[cfg(test)]
+                if !delta_queried_refs.is_empty() {
+                    self.board.meta_query_count += 1;
+                }
+                self.reconcile_saved_boards(
+                    merged,
+                    outcome.saved_boards,
+                    delta_queried_refs,
+                    delta_hydrated,
+                    outcome.meta_generation,
+                    outcome.active_board_id,
+                );
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("Could not save moodboards: {err}"));
+            }
+        }
+        true
+    }
+
+    /// Flushes ONLY locally dirtied moodboards via cross-process locked per-board upsert so
+    /// unmodified sibling boards written by `phoenixd` are never clobbered. Acts as a synchronous
+    /// barrier at lifecycle boundaries (exit, library switch, board switch, dialogs): waits for
+    /// any in-flight background autosave before flushing remaining dirty boards.
+    pub fn flush_dirty_boards_save(&mut self) -> bool {
+        self.wait_for_in_flight_board_autosave();
+        if self.board.dirty_since_s.is_none() && self.board.dirty_board_ids.is_empty() {
+            return true;
+        }
+        self.board.dirty_since_s = None;
+        if self.prefs.read_only_mode || self.board.load_failed {
+            return false;
+        }
+        let Some(dir) = self.boards_data_dir() else {
+            self.board.dirty_board_ids.clear();
+            self.board.dirty_board_epochs.clear();
+            self.board.pending_item_bases.clear();
+            return true;
+        };
+        let snapshots = self.snapshot_dirty_boards();
+        if snapshots.is_empty() {
+            self.board.dirty_board_ids.clear();
+            self.board.dirty_board_epochs.clear();
+            self.board.pending_item_bases.clear();
+            return true;
+        }
+        let saved_boards: Vec<(String, u64, Option<Vec<BoardItem>>)> = snapshots
+            .iter()
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    s.epoch,
+                    s.pending_item_base.as_ref().map(|_| s.items.clone()),
+                )
+            })
+            .collect();
+        // A failed or stale save must neither drop the dirty flag nor replace a newer
+        // layout. Apply the whole pending set atomically, preserving concurrent renames.
+        match Self::run_boards_save_snapshots(&dir, &snapshots) {
             Ok(merged) => {
-                self.board.boards = merged;
-                self.board.dirty_board_ids.clear();
-                self.board.pending_item_bases.clear();
-                self.invalidate_board_item_cache();
+                let meta_gen = self.board.meta_generation;
+                let active_id = self.board.active_board_id.clone();
+                self.reconcile_saved_boards(
+                    merged,
+                    saved_boards,
+                    Vec::new(),
+                    HashMap::new(),
+                    meta_gen,
+                    active_id,
+                );
             }
             Err(err) => {
                 self.status_toast = Some(format!("Could not save moodboards: {err}"));
@@ -1232,19 +1772,165 @@ impl DesktopState {
         true
     }
 
-    /// Flushes debounced moodboard edits from the frame poll hook.
+    /// Dispatches debounced moodboard edits to the serialized background autosave worker from the
+    /// frame poll hook without blocking the UI thread on `.boards.json.lock`, durable fsyncs, or
+    /// SQLite/disk hydration.
     pub fn poll_board_autosave(&mut self) -> bool {
-        if self.board.drag.is_some() {
+        if self.board.drag.is_some() || self.board.autosave_job.is_some() {
             return false;
         }
         let Some(since) = self.board.dirty_since_s else {
             return false;
         };
-        if crate::tap_debounce::mono_s() - since >= AUTOSAVE_DEBOUNCE_S {
-            self.flush_dirty_boards_save();
+        if crate::tap_debounce::mono_s() - since < AUTOSAVE_DEBOUNCE_S {
+            return false;
+        }
+        self.board.dirty_since_s = None;
+        if self.prefs.read_only_mode || self.board.load_failed {
+            return false;
+        }
+        let Some(dir) = self.boards_data_dir() else {
+            self.board.dirty_board_ids.clear();
+            self.board.dirty_board_epochs.clear();
+            self.board.pending_item_bases.clear();
+            return true;
+        };
+        let snapshots = self.snapshot_dirty_boards();
+        if snapshots.is_empty() {
+            self.board.dirty_board_ids.clear();
+            self.board.dirty_board_epochs.clear();
+            self.board.pending_item_bases.clear();
             return true;
         }
-        false
+
+        let store_epoch = self.board.autosave_store_epoch;
+        let meta_generation = self.board.meta_generation;
+        let active_view_is_board = self.active_view == ActiveView::Board;
+        let active_board_id = self.board.active_board_id.clone();
+        let known_active_refs: HashSet<String> =
+            if active_view_is_board && let Some(active_id) = active_board_id.as_deref() {
+                self.board
+                    .boards
+                    .iter()
+                    .find(|b| b.id == active_id)
+                    .into_iter()
+                    .flat_map(|b| b.items.iter().map(|i| i.item_id.clone()))
+                    .filter(|r| self.board.item_meta_cache.contains_key(r))
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+        let live_library = if active_view_is_board {
+            self.live_library.clone()
+        } else {
+            None
+        };
+        let known_paths: HashMap<ItemId, PathBuf> = if live_library.is_some() {
+            self.item_media_paths
+                .iter()
+                .map(|(&id, (p, _))| (id, p.clone()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let current_meta_gen = Arc::clone(&self.board_meta_generation);
+        let saved_boards: Vec<(String, u64, Option<Vec<BoardItem>>)> = snapshots
+            .iter()
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    s.epoch,
+                    s.pending_item_base.as_ref().map(|_| s.items.clone()),
+                )
+            })
+            .collect();
+
+        let slot: JobSlot<BoardAutosaveOutcome> = Arc::new(Mutex::new(None));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let job = BoardAutosaveJob {
+            slot: Arc::clone(&slot),
+            done: Arc::clone(&done),
+        };
+        self.board.autosave_job = Some(job);
+        #[cfg(test)]
+        {
+            self.board.autosave_dispatch_count += 1;
+        }
+        let waker = self.waker.clone();
+        let spawned = std::thread::Builder::new()
+            .name("suzaku-board-autosave".into())
+            .spawn(move || {
+                struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for DoneSignal {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *finished = true;
+                        cvar.notify_all();
+                    }
+                }
+                let _signal = DoneSignal(done);
+
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let merged = Self::run_boards_save_snapshots(&dir, &snapshots)
+                        .map_err(|e| e.to_string())?;
+                    // If a concurrent remote merge introduced unknown `item_id` references on the
+                    // active board, resolve ONLY those missing references here off the UI thread.
+                    let mut delta_queried_refs = Vec::new();
+                    let mut delta_hydrated = HashMap::new();
+                    if let (Some(lib), Some(active_id)) = (&live_library, &active_board_id)
+                        && current_meta_gen.load(Ordering::SeqCst) == meta_generation
+                        && let Some(active) = merged.iter().find(|b| b.id == *active_id)
+                    {
+                        let mut seen = HashSet::new();
+                        for it in &active.items {
+                            if !known_active_refs.contains(&it.item_id)
+                                && seen.insert(it.item_id.clone())
+                            {
+                                delta_queried_refs.push(it.item_id.clone());
+                            }
+                        }
+                        if !delta_queried_refs.is_empty() {
+                            delta_hydrated = lib.lookup_board_items_batch_with_cache(
+                                &delta_queried_refs,
+                                |id| known_paths.get(&id).cloned(),
+                                || current_meta_gen.load(Ordering::SeqCst) != meta_generation,
+                            );
+                        }
+                    }
+                    Ok(BoardAutosavePayload {
+                        merged,
+                        delta_queried_refs,
+                        delta_hydrated,
+                    })
+                }))
+                .unwrap_or_else(|_| {
+                    Err("Moodboard autosave worker stopped unexpectedly.".to_string())
+                });
+
+                let outcome = BoardAutosaveOutcome {
+                    store_epoch,
+                    meta_generation,
+                    active_board_id,
+                    saved_boards,
+                    result,
+                };
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(outcome);
+                }
+                drop(_signal);
+                if let Some(wake) = waker {
+                    wake();
+                }
+            });
+
+        if spawned.is_err() {
+            // OS refused thread creation: fall back to a synchronous flush so edits are never lost.
+            self.board.autosave_job = None;
+            self.board.dirty_since_s = Some(since);
+            return self.flush_dirty_boards_save();
+        }
+        true
     }
 
     /// Opens an existing moodboard in Canvas Mode (`ActiveView::Board`).
@@ -1451,9 +2137,7 @@ impl DesktopState {
         if self.active_view == ActiveView::Board
             && self.board.active_board_id.as_deref() == Some(board_id)
         {
-            self.prime_board_cache(board_id);
-            self.board.hydrated_board_id = Some(board_id.to_string());
-            self.board.hydrated_generation = self.board.meta_generation;
+            self.ensure_active_board_cache();
         }
         let after_items = self
             .board
@@ -1477,6 +2161,10 @@ impl DesktopState {
     /// A phone can change the board while the desktop dialog is open. Patch the latest
     /// name under the boards lock, or require the exact board shown before deleting it.
     fn apply_board_edit(&mut self, idx: usize, edit: BoardEdit<'_>) -> bool {
+        self.wait_for_in_flight_board_autosave();
+        if idx >= self.board.boards.len() {
+            return false;
+        }
         let Some(dir) = self.boards_data_dir() else {
             match edit {
                 BoardEdit::Rename(name) => {
@@ -2116,22 +2804,6 @@ impl DesktopState {
         out
     }
 
-    /// Primes metadata & folder memberships ONLY for items belonging to `board_id` in a single
-    /// batched SQLite lookup so opening or refreshing a moodboard never queries items on closed
-    /// boards.
-    fn prime_board_cache(&mut self, board_id: &str) {
-        let missing_refs: Vec<String> = self
-            .board
-            .boards
-            .iter()
-            .find(|b| b.id == board_id)
-            .into_iter()
-            .flat_map(|b| b.items.iter().map(|i| i.item_id.clone()))
-            .filter(|r| !self.board.item_meta_cache.contains_key(r))
-            .collect();
-        self.hydrate_board_item_refs(missing_refs);
-    }
-
     /// Primes metadata & folder memberships for every item across ALL loaded moodboards in a
     /// single batched SQLite lookup.
     #[cfg(test)]
@@ -2151,46 +2823,75 @@ impl DesktopState {
             return;
         }
 
-        if let Some(lib) = self.live_library.clone() {
+        let batch = if let Some(lib) = self.live_library.clone() {
             #[cfg(test)]
             {
                 self.board.meta_query_count += 1;
             }
-            let batch = lib.lookup_board_items_batch(&missing_refs);
-            for (item_ref, found) in batch {
-                let swatch = self
-                    .store
-                    .get_by_id(found.id)
-                    .and_then(|s| s.palettes.first().map(|p| (p.r, p.g, p.b)));
-                self.board.item_meta_cache.insert(
-                    item_ref,
-                    ResolvedBoardItem {
-                        local_id: Some(found.id),
-                        name: found.name,
-                        ext: found.ext,
-                        natural_w: found.width,
-                        natural_h: found.height,
-                        folders: found.folders,
-                        media_path: found.path,
-                        swatch,
-                    },
-                );
+            let item_media_paths = &self.item_media_paths;
+            lib.lookup_board_items_batch_with_cache(
+                &missing_refs,
+                |id| item_media_paths.get(&id).map(|(p, _)| p.clone()),
+                || false,
+            )
+        } else {
+            HashMap::new()
+        };
+
+        self.apply_board_lookups_to_cache(batch, &missing_refs);
+    }
+
+    /// Inserts resolved lookups into `board.item_meta_cache`, skipping any item belonging to a
+    /// currently locked folder so locked item metadata is never retained in memory.
+    fn apply_board_lookups_to_cache(
+        &mut self,
+        batch: HashMap<String, BoardItemLookup>,
+        queried_refs: &[String],
+    ) {
+        let locked = self.locked_folder_ids_set();
+        let mut skipped_locked: HashSet<String> = HashSet::new();
+        for (item_ref, found) in batch {
+            if !locked.is_empty() && found.folders.iter().any(|f| locked.contains(f)) {
+                skipped_locked.insert(item_ref);
+                continue;
             }
+            let swatch = self
+                .store
+                .get_by_id(found.id)
+                .and_then(|s| s.palettes.first().map(|p| (p.r, p.g, p.b)));
+            self.board.item_meta_cache.insert(
+                item_ref,
+                ResolvedBoardItem {
+                    local_id: Some(found.id),
+                    name: found.name,
+                    ext: found.ext,
+                    natural_w: found.width,
+                    natural_h: found.height,
+                    folders: found.folders,
+                    media_path: found.path,
+                    swatch,
+                },
+            );
         }
 
-        for item_ref in missing_refs {
-            if self.board.item_meta_cache.contains_key(&item_ref) {
+        for item_ref in queried_refs {
+            if self.board.item_meta_cache.contains_key(item_ref)
+                || skipped_locked.contains(item_ref)
+            {
                 continue;
             }
             if let Ok(num) = item_ref.parse::<u32>()
                 && let Some(summary) = self.store.get_by_id(ItemId(num))
             {
+                if !locked.is_empty() && summary.folders.iter().any(|f| locked.contains(f)) {
+                    continue;
+                }
                 let path = self
                     .item_media_paths
                     .get(&summary.id)
                     .map(|(p, _)| p.clone());
                 self.board.item_meta_cache.insert(
-                    item_ref,
+                    item_ref.clone(),
                     ResolvedBoardItem {
                         local_id: Some(summary.id),
                         name: summary.name.clone(),
@@ -2205,6 +2906,38 @@ impl DesktopState {
             }
         }
     }
+}
+
+/// Returns `true` when the board list or any board's multiset of `item_id` references changed.
+/// Fast-paths the common case (pan, zoom, card move/resize/flip/rotate/note) in O(N) with zero
+/// allocations.
+fn boards_item_refs_changed(old: &[Moodboard], new: &[Moodboard]) -> bool {
+    if old.len() != new.len() {
+        return true;
+    }
+    let fast_same = old.iter().zip(new.iter()).all(|(a, b)| {
+        a.id == b.id
+            && a.items.len() == b.items.len()
+            && a.items
+                .iter()
+                .zip(b.items.iter())
+                .all(|(ia, ib)| ia.item_id == ib.item_id)
+    });
+    if fast_same {
+        return false;
+    }
+    fn to_map(boards: &[Moodboard]) -> HashMap<&str, HashMap<&str, usize>> {
+        let mut map: HashMap<&str, HashMap<&str, usize>> = HashMap::with_capacity(boards.len());
+        for b in boards {
+            let mut counts: HashMap<&str, usize> = HashMap::with_capacity(b.items.len());
+            for it in &b.items {
+                *counts.entry(it.item_id.as_str()).or_insert(0) += 1;
+            }
+            map.insert(b.id.as_str(), counts);
+        }
+        map
+    }
+    to_map(old) != to_map(new)
 }
 
 // ── Keyboard Shortcuts for Canvas Mode ─────────────────────────────────────────────────────
@@ -5233,5 +5966,562 @@ mod tests {
         assert_eq!(rt.state.active_board().unwrap().items.len(), 4);
         assert!(rt.state.redo_last_edit());
         assert_eq!(rt.state.active_board().unwrap().items.len(), 2);
+    }
+
+    fn wait_for_atomic_gt(counter: &std::sync::atomic::AtomicUsize, prev: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while counter.load(Ordering::SeqCst) <= prev && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            counter.load(Ordering::SeqCst) > prev,
+            "timed out waiting for background worker wake"
+        );
+    }
+
+    #[test]
+    fn debounced_async_autosave_avoids_ui_rehydration_and_count_queries() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (lib, dir) = crate::library::tests::seeded_library("moodboard-async-autosave");
+        let lib = Arc::new(lib);
+        let boot = lib.bootstrap().expect("bootstrap");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let mut state = DesktopState::from_library(Arc::clone(&lib), boot);
+        state.waker = Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let data_dir = state.boards_data_dir().expect("data dir");
+        let mut board = Moodboard::new("b-async", "Async Board", 10);
+        board.items.push(BoardItem {
+            id: "bi-1".into(),
+            item_id: "1".into(),
+            x: 10.0,
+            y: 20.0,
+            width: 200.0,
+            height: 200.0,
+            z_index: 1,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: None,
+        });
+        upsert_board(&data_dir, board).expect("seed board");
+        state.load_boards_from_library();
+
+        // Open board and let initial async hydration finish.
+        let before_open = wakes.load(Ordering::SeqCst);
+        state.open_board("b-async");
+        wait_for_atomic_gt(&wakes, before_open);
+        assert!(state.drain_aux());
+        assert!(state.board.item_meta_cache.contains_key("1"));
+
+        let meta_before = state.board.meta_query_count;
+        let count_before = state.board.count_query_count;
+
+        // Pan, zoom, and flip a card, then dispatch debounced autosave.
+        state.zoom_active_board_by(1.5, Some((400.0, 300.0)));
+        state.board.select_single("bi-1".into());
+        assert!(state.toggle_selected_board_item_flip_h());
+        state.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - AUTOSAVE_DEBOUNCE_S - 0.1);
+
+        let before_save = wakes.load(Ordering::SeqCst);
+        assert!(state.poll_board_autosave());
+        assert_eq!(state.board.autosave_dispatch_count, 1);
+        assert!(state.board.autosave_job.is_some());
+
+        wait_for_atomic_gt(&wakes, before_save);
+        assert!(state.drain_board_autosave());
+        assert!(state.board.autosave_job.is_none());
+        assert!(state.board.dirty_board_ids.is_empty());
+
+        // Zero rehydration or visible-count SQLite queries after geometry/viewport autosave.
+        assert_eq!(state.board.meta_query_count, meta_before);
+        assert_eq!(state.board.count_query_count, count_before);
+
+        let on_disk = load_boards(&data_dir).expect("reload boards");
+        assert_eq!(on_disk.len(), 1);
+        assert!(on_disk[0].items[0].flip_h);
+        assert!((on_disk[0].viewport_zoom - 1.5).abs() < 1e-3);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn in_flight_autosave_epoch_reconciliation_preserves_newer_edits_and_triggers_followup() {
+        use phoenix_core::board::boards_lock_path;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let mut state = DesktopState {
+            waker: Some(Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+            ..DesktopState::default()
+        };
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+        let id = state
+            .create_board(Some("Epoch Board".into()), &[ItemId(1)])
+            .expect("create");
+        let item_id = state.active_board().unwrap().items[0].id.clone();
+        state.board.select_single(item_id);
+
+        // Hold the cross-process lock file so job 1 pauses deterministically in flight.
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(boards_lock_path(dir.path()))
+            .expect("open lock");
+        lock_file.lock().expect("lock boards");
+
+        // Edit 1: flip_h + viewport_x = 100.
+        assert!(state.toggle_selected_board_item_flip_h());
+        state.active_board_mut().unwrap().viewport_x = 100.0;
+        state.mark_boards_dirty();
+        state.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - AUTOSAVE_DEBOUNCE_S - 0.1);
+
+        let before_job1 = wakes.load(Ordering::SeqCst);
+        assert!(state.poll_board_autosave());
+        assert!(state.board.autosave_job.is_some());
+
+        // Edit 2 arrives WHILE job 1 is blocked on `.boards.json.lock`.
+        assert!(state.toggle_selected_board_item_grayscale());
+        state.active_board_mut().unwrap().viewport_x = 250.0;
+        state.mark_boards_dirty();
+        state.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - AUTOSAVE_DEBOUNCE_S - 0.1);
+        // At most one serialized autosave job runs at a time.
+        assert!(!state.poll_board_autosave());
+
+        // Release the lock so job 1 completes writing Edit 1 to disk.
+        drop(lock_file);
+        wait_for_atomic_gt(&wakes, before_job1);
+        assert!(state.drain_board_autosave());
+
+        // Edit 2 must NOT be overwritten, and a follow-up save must remain scheduled.
+        let board = state.active_board().unwrap();
+        assert!(board.items[0].flip_h);
+        assert!(board.items[0].grayscale);
+        assert!((board.viewport_x - 250.0).abs() < 1e-3);
+        assert!(state.board.dirty_board_ids.contains(&id));
+        assert!(state.board.dirty_since_s.is_some());
+
+        // Follow-up job 2 saves Edit 2 cleanly without a false optimistic-concurrency error.
+        state.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - AUTOSAVE_DEBOUNCE_S - 0.1);
+        let before_job2 = wakes.load(Ordering::SeqCst);
+        assert!(state.poll_board_autosave());
+        wait_for_atomic_gt(&wakes, before_job2);
+        assert!(state.drain_board_autosave());
+        assert!(
+            state.status_toast.is_none()
+                || !state
+                    .status_toast
+                    .as_ref()
+                    .unwrap()
+                    .contains("Could not save")
+        );
+        assert!(state.board.dirty_board_ids.is_empty());
+
+        let on_disk = load_boards(dir.path()).expect("reload");
+        assert!(on_disk[0].items[0].flip_h);
+        assert!(on_disk[0].items[0].grayscale);
+        assert!((on_disk[0].viewport_x - 250.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn flush_dirty_boards_save_waits_for_in_flight_autosave_and_persists_latest_state() {
+        use phoenix_core::board::boards_lock_path;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = DesktopState::default();
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+        let _id = state
+            .create_board(Some("Barrier Board".into()), &[ItemId(1)])
+            .expect("create");
+        let item_id = state.active_board().unwrap().items[0].id.clone();
+        state.board.select_single(item_id);
+
+        // Hold `.boards.json.lock` briefly on a helper thread so job 1 is guaranteed in flight
+        // when `flush_dirty_boards_save` runs.
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(boards_lock_path(dir.path()))
+            .expect("open lock");
+        lock_file.lock().expect("lock boards");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(lock_file);
+        });
+
+        // Edit 1 dispatched to background worker.
+        state.active_board_mut().unwrap().viewport_x = 120.0;
+        state.mark_boards_dirty();
+        state.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - AUTOSAVE_DEBOUNCE_S - 0.1);
+        assert!(state.poll_board_autosave());
+        assert!(state.board.autosave_job.is_some());
+
+        // Edit 2 made immediately before lifecycle barrier flush.
+        assert!(state.toggle_selected_board_item_flip_h());
+        state.active_board_mut().unwrap().viewport_x = 420.0;
+        state.mark_boards_dirty();
+
+        assert!(state.flush_dirty_boards_save());
+        releaser.join().expect("join releaser");
+        assert!(state.board.autosave_job.is_none());
+        assert!(state.board.dirty_board_ids.is_empty());
+
+        let on_disk = load_boards(dir.path()).expect("reload");
+        assert!(on_disk[0].items[0].flip_h);
+        assert!((on_disk[0].viewport_x - 420.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn autosave_remote_merge_hydrates_only_missing_active_items_and_preserves_conflicts() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (lib, dir) = crate::library::tests::seeded_library("moodboard-remote-merge");
+        let lib = Arc::new(lib);
+        let boot = lib.bootstrap().expect("bootstrap");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let mut state = DesktopState::from_library(Arc::clone(&lib), boot);
+        state.waker = Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let data_dir = state.boards_data_dir().expect("data dir");
+        let mut board = Moodboard::new("b-merge", "Original Name", 10);
+        board.items.push(BoardItem {
+            id: "bi-1".into(),
+            item_id: "1".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            z_index: 1,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: None,
+        });
+        upsert_board(&data_dir, board.clone()).expect("seed");
+        state.load_boards_from_library();
+
+        let before_open = wakes.load(Ordering::SeqCst);
+        state.open_board("b-merge");
+        wait_for_atomic_gt(&wakes, before_open);
+        assert!(state.drain_aux());
+        assert!(state.board.item_meta_cache.contains_key("1"));
+        assert!(!state.board.item_meta_cache.contains_key("2"));
+
+        // External `phoenixd` adds item 2 and renames the active board on disk.
+        let mut remote = board;
+        remote.name = "Renamed By Daemon".into();
+        remote.items.push(BoardItem {
+            id: "bi-2".into(),
+            item_id: "2".into(),
+            x: 240.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            z_index: 2,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: None,
+        });
+        upsert_board(&data_dir, remote.clone()).expect("daemon write");
+
+        // Desktop pans viewport only -> merges cleanly and delta-hydrates item 2 off-thread.
+        state.zoom_active_board_by(1.25, Some((300.0, 200.0)));
+        state.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - AUTOSAVE_DEBOUNCE_S - 0.1);
+        let before_save = wakes.load(Ordering::SeqCst);
+        assert!(state.poll_board_autosave());
+        wait_for_atomic_gt(&wakes, before_save);
+        assert!(state.drain_board_autosave());
+        assert_eq!(state.active_board().unwrap().name, "Renamed By Daemon");
+        assert_eq!(state.active_board().unwrap().items.len(), 2);
+        assert!(state.board.item_meta_cache.contains_key("1"));
+        assert!(state.board.item_meta_cache.contains_key("2"));
+
+        // Conflicting concurrent card edit from `phoenixd` surfaces error toast and keeps dirty state.
+        let mut conflict = state.active_board().unwrap().clone();
+        conflict.items[0].note = Some("remote note".into());
+        upsert_board(&data_dir, conflict).expect("daemon conflict write");
+
+        state.board.select_single("bi-1".into());
+        assert!(state.toggle_selected_board_item_flip_h());
+        state.board.dirty_since_s = Some(crate::tap_debounce::mono_s() - AUTOSAVE_DEBOUNCE_S - 0.1);
+        let before_conflict = wakes.load(Ordering::SeqCst);
+        assert!(state.poll_board_autosave());
+        wait_for_atomic_gt(&wakes, before_conflict);
+        assert!(state.drain_board_autosave());
+        assert!(
+            state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("moodboard changed elsewhere")),
+            "expected conflict toast, got {:?}",
+            state.status_toast
+        );
+        assert!(state.board.dirty_board_ids.contains("b-merge"));
+        assert!(state.board.pending_item_bases.contains_key("b-merge"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn async_board_hydration_ignores_aux_contention_and_drops_stale_generations() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (lib, dir) = crate::library::tests::seeded_library("moodboard-async-hydrate");
+        let lib = Arc::new(lib);
+        let boot = lib.bootstrap().expect("bootstrap");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let mut state = DesktopState::from_library(Arc::clone(&lib), boot);
+        state.waker = Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let data_dir = state.boards_data_dir().expect("data dir");
+        let mut board_a = Moodboard::new("b-a", "Board A", 1);
+        board_a.items.push(BoardItem {
+            id: "bi-a".into(),
+            item_id: "1".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            z_index: 1,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: None,
+        });
+        let mut board_b = Moodboard::new("b-b", "Board B", 2);
+        board_b.items.push(BoardItem {
+            id: "bi-b".into(),
+            item_id: "2".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            z_index: 1,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: None,
+        });
+        upsert_board(&data_dir, board_a).expect("save A");
+        upsert_board(&data_dir, board_b).expect("save B");
+        state.load_boards_from_library();
+
+        // Hold `aux_conn` on this thread while `board_worker` hydrates Board A: must complete
+        // promptly on its own dedicated read-only WAL connection without blocking or deadlocking.
+        let aux_guard = lib.lock_aux_for_test();
+        let before_a = wakes.load(Ordering::SeqCst);
+        state.open_board("b-a");
+        // Must return immediately without synchronous UI-thread population.
+        assert!(state.board.item_meta_cache.is_empty());
+        assert!(state.board.pending_hydration.is_some());
+        wait_for_atomic_gt(&wakes, before_a);
+        drop(aux_guard);
+        assert!(state.drain_aux());
+        assert!(state.board.item_meta_cache.contains_key("1"));
+        assert_eq!(state.board.hydrated_board_id.as_deref(), Some("b-a"));
+
+        // Stale delivery after rapid switch back to warm Board A must be dropped.
+        let before_b = wakes.load(Ordering::SeqCst);
+        state.open_board("b-b");
+        wait_for_atomic_gt(&wakes, before_b);
+        // Before draining Board B's queued delivery, switch back to already-warm Board A.
+        state.open_board("b-a");
+        assert!(
+            !state.drain_aux(),
+            "stale Board B hydration must be dropped"
+        );
+        assert_eq!(state.board.hydrated_board_id.as_deref(), Some("b-a"));
+        assert!(!state.board.item_meta_cache.contains_key("2"));
+
+        // Stale delivery after app lock must be dropped and never leak metadata.
+        let before_b2 = wakes.load(Ordering::SeqCst);
+        state.open_board("b-b");
+        wait_for_atomic_gt(&wakes, before_b2);
+        state.engage_lock_for_tests();
+        assert!(
+            !state.drain_aux(),
+            "hydration after app lock must be dropped"
+        );
+        assert!(state.board.item_meta_cache.is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bounded_cross_board_cache_reuses_recent_boards_evicts_lru_and_skips_disk_probes() {
+        let (lib, dir) = crate::library::tests::seeded_library("moodboard-lru-cache");
+        // Insert extra items 3..=5 so we can open 5 distinct boards (> MAX_CACHED_BOARDS = 4).
+        {
+            use phoenix_db::items::ItemRepository as _;
+            let mut db = phoenix_db::PhoenixDb::open(dir.join("phoenix.db")).expect("open db");
+            let extra: Vec<phoenix_core::Item> = (3..=5u32)
+                .map(|id| phoenix_core::Item {
+                    id: ItemId(id),
+                    eagle_id: phoenix_core::EagleId(format!("EAGLE0000000{id}")),
+                    name: format!("item{id}"),
+                    ext: "png".into(),
+                    kind: phoenix_core::MediaKind::Image,
+                    size_bytes: 100,
+                    width: 100,
+                    height: 100,
+                    duration_ms: None,
+                    created_at_ms: 1,
+                    modified_at_ms: 1,
+                    rating: 0,
+                    content_rating: phoenix_core::ContentRating::Unrated,
+                    favourite: false,
+                    seen: false,
+                    trashed_at_ms: None,
+                    url: None,
+                    annotation: None,
+                    blake3_hash: None,
+                    phash: None,
+                    thumbhash: None,
+                    folders: Vec::new(),
+                    tags: Vec::new(),
+                    palettes: Vec::new(),
+                    eagle_extra_json: None,
+                })
+                .collect();
+            db.upsert_items_batch(&extra).expect("insert extra items");
+        }
+        let lib = Arc::new(lib);
+        // Seed `resolved_thumbs` for item 1 and `item_media_paths` for item 2 to verify 0 disk probes.
+        let thumb1 = PathBuf::from("/cached/resolved_thumb_1.png");
+        let media2 = PathBuf::from("/cached/item_media_2.png");
+        lib.insert_resolved_thumb_for_test(ItemId(1), thumb1.clone());
+
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut state = DesktopState::from_library(Arc::clone(&lib), boot);
+        state
+            .item_media_paths
+            .insert(ItemId(2), (media2.clone(), 0));
+
+        let data_dir = state.boards_data_dir().expect("data dir");
+        for i in 1..=5u32 {
+            let mut b = Moodboard::new(format!("b-{i}"), format!("Board {i}"), i64::from(i));
+            b.items.push(BoardItem {
+                id: format!("bi-{i}"),
+                item_id: i.to_string(),
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 200.0,
+                z_index: 1,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                note: None,
+            });
+            upsert_board(&data_dir, b).expect("save board");
+        }
+        state.load_boards_from_library();
+
+        // Switch between Board 1 and Board 2 five times: hydrate only once per board, 0 disk probes!
+        for _ in 0..5 {
+            state.open_board("b-1");
+            state.open_board("b-2");
+        }
+        assert_eq!(state.board.meta_query_count, 2);
+        assert_eq!(lib.board_disk_probe_count_for_test(), 0);
+        assert_eq!(
+            state
+                .board
+                .item_meta_cache
+                .get("1")
+                .and_then(|m| m.media_path.as_ref()),
+            Some(&thumb1)
+        );
+        assert_eq!(
+            state
+                .board
+                .item_meta_cache
+                .get("2")
+                .and_then(|m| m.media_path.as_ref()),
+            Some(&media2)
+        );
+
+        // Opening Boards 3, 4, 5 exceeds MAX_CACHED_BOARDS (4) and evicts the LRU board (`b-1`).
+        state.open_board("b-3");
+        state.open_board("b-4");
+        state.open_board("b-5");
+        assert_eq!(state.board.cached_boards_lru.len(), MAX_CACHED_BOARDS);
+        assert!(
+            !state.board.item_meta_cache.contains_key("1"),
+            "LRU board b-1's exclusive item must be evicted once cache exceeds MAX_CACHED_BOARDS"
+        );
+        assert!(state.board.item_meta_cache.contains_key("2"));
+        assert!(state.board.item_meta_cache.contains_key("5"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bootstrap_parses_boards_json_off_thread_and_install_library_uses_preparsed_boards() {
+        use phoenix_core::board::boards_file_path;
+
+        let (lib, dir) = crate::library::tests::seeded_library("moodboard-bootstrap-parse");
+        let data_dir = lib.data_dir().to_path_buf();
+        upsert_board(&data_dir, Moodboard::new("boot-1", "Boot One", 1)).expect("seed 1");
+        upsert_board(&data_dir, Moodboard::new("boot-2", "Boot Two", 2)).expect("seed 2");
+
+        // `bootstrap()` parses `boards.json` off the UI thread.
+        let boot = lib.bootstrap().expect("bootstrap");
+        assert_eq!(boot.boards.as_ref().expect("parsed boards").len(), 2);
+
+        // Delete `boards.json` before `install_library`: proves UI thread never re-reads disk.
+        std::fs::remove_file(boards_file_path(&data_dir)).expect("remove boards.json");
+        let mut state = DesktopState::default();
+        state.install_library(Arc::new(lib), boot);
+        assert_eq!(state.board.boards.len(), 2);
+        assert!(!state.board.load_failed);
+
+        // Corrupt `boards.json` sets `load_failed = true` via bootstrap and blocks overwriting.
+        let (lib2, dir2) = crate::library::tests::seeded_library("moodboard-bootstrap-corrupt");
+        let corrupt_path = boards_file_path(lib2.data_dir());
+        std::fs::write(&corrupt_path, b"{not-valid-json").expect("write corrupt");
+        let boot2 = lib2
+            .bootstrap()
+            .expect("bootstrap with corrupt boards.json");
+        assert!(boot2.boards.is_err());
+        let mut state2 = DesktopState::from_library(Arc::new(lib2), boot2);
+        assert!(state2.board.load_failed);
+        assert!(
+            state2
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("Could not load moodboards"))
+        );
+        state2.board.dirty_board_ids.insert("ghost".into());
+        assert!(!state2.flush_dirty_boards_save());
+        assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"{not-valid-json");
+
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
     }
 }
