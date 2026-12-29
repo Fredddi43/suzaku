@@ -32,6 +32,7 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/suzaku-icon-64.png");
 /// Tray menu item ids, as they come back in [`TrayEvent::Menu`].
 pub mod ids {
     pub const OPEN: &str = "open";
+    pub const CLICK_THROUGH: &str = "click-through";
     pub const SYNC_EAGLE: &str = "sync-eagle";
     pub const START_AT_BOOT: &str = "start-at-boot";
     pub const START_MINIMIZED: &str = "start-minimized";
@@ -69,14 +70,20 @@ impl ServerStatus {
 }
 
 /// The tray menu for the current preferences and server status; `Sync from Another App…` only
-/// with an imported library open.
+/// with an imported library open. `Click-Through Overlay` stays enabled whenever click-through is
+/// active (even while password-locked) so users always have a native escape hatch.
 pub fn build_tray_menu(
     prefs: &DesktopPreferences,
     has_eagle: bool,
     server: ServerStatus,
     ready_update: Option<&str>,
+    click_through: bool,
 ) -> Vec<TrayItem> {
-    let mut menu = vec![TrayItem::action(ids::OPEN, "Open Suzaku")];
+    let mut menu = vec![
+        TrayItem::action(ids::OPEN, "Open Suzaku"),
+        TrayItem::check(ids::CLICK_THROUGH, "Click-Through Overlay", click_through)
+            .enabled(click_through),
+    ];
     if has_eagle {
         menu.push(TrayItem::action(ids::SYNC_EAGLE, "Sync from Another App…"));
     }
@@ -116,6 +123,8 @@ pub fn build_tray_menu(
 pub enum TrayCommand {
     /// Show, restore and focus the window (with a Wayland activation token when one came).
     Open(Option<String>),
+    /// Exit click-through overlay mode and restore normal pointer input (allowed even when locked).
+    DisableClickThrough,
     /// Open the window on the "Sync from another app" list.
     SyncFromApp,
     ToggleStartAtBoot,
@@ -136,6 +145,7 @@ pub fn tray_command(event: &TrayEvent) -> Option<TrayCommand> {
         TrayEvent::Activate { token } => Some(TrayCommand::Open(token.clone())),
         TrayEvent::Menu(id) => match id.as_str() {
             ids::OPEN => Some(TrayCommand::Open(None)),
+            ids::CLICK_THROUGH => Some(TrayCommand::DisableClickThrough),
             ids::SYNC_EAGLE => Some(TrayCommand::SyncFromApp),
             ids::START_AT_BOOT => Some(TrayCommand::ToggleStartAtBoot),
             ids::START_MINIMIZED => Some(TrayCommand::ToggleStartMinimized),
@@ -154,8 +164,20 @@ pub fn tray_command(event: &TrayEvent) -> Option<TrayCommand> {
 /// minimized window and brings it to the front; `activate` does the same with a token.
 fn dispatch(handle: &AppHandle<DesktopState>, command: TrayCommand) {
     match command {
-        TrayCommand::Open(Some(token)) => handle.activate(token),
-        TrayCommand::Open(None) => handle.open(),
+        TrayCommand::Open(token) => {
+            handle.update(|s, _| {
+                apply_state_command(s, &TrayCommand::Open(None));
+            });
+            match token {
+                Some(token) => handle.activate(token),
+                None => handle.open(),
+            }
+        }
+        TrayCommand::DisableClickThrough => {
+            handle.update(|s, _| {
+                apply_state_command(s, &TrayCommand::DisableClickThrough);
+            });
+        }
         TrayCommand::SyncFromApp | TrayCommand::PairMobile => {
             handle.open();
             handle.update(move |s, _| {
@@ -189,9 +211,21 @@ fn dispatch(handle: &AppHandle<DesktopState>, command: TrayCommand) {
 }
 
 /// Runs a tray command that changes data or settings. While the password lock is up the tray
-/// may still open the window (to the lock screen) or quit, but nothing else: a locked app must
-/// not sync from another app or flip its own settings behind the lock. `true` when it ran.
+/// may still open the window (to the lock screen), disable click-through overlay, or quit, but
+/// nothing else: a locked app must not sync from another app or flip its own settings behind the
+/// lock. `true` when it ran.
 pub fn apply_state_command(state: &mut DesktopState, command: &TrayCommand) -> bool {
+    if matches!(command, TrayCommand::DisableClickThrough) {
+        state.set_click_through(false);
+        return true;
+    }
+    if matches!(command, TrayCommand::Open(_)) {
+        let was = state.click_through || crate::window_pin::is_click_through();
+        if was {
+            state.set_click_through(false);
+        }
+        return was;
+    }
     if state.is_locked() {
         return false;
     }
@@ -208,8 +242,11 @@ pub fn apply_state_command(state: &mut DesktopState, command: &TrayCommand) -> b
         }
         TrayCommand::ToggleMobileLan => state.toggle_pairing_lan(!state.pairing_lan_enabled),
         TrayCommand::PairMobile => state.open_pairing_modal(),
-        // Copying needs the clipboard, see [`pairing_link_to_copy`].
-        TrayCommand::CopyPairingLink | TrayCommand::Open(_) | TrayCommand::Quit => return false,
+        // Handled above or outside state mutation.
+        TrayCommand::CopyPairingLink
+        | TrayCommand::DisableClickThrough
+        | TrayCommand::Open(_)
+        | TrayCommand::Quit => return false,
     }
     true
 }
@@ -223,15 +260,16 @@ pub fn pairing_link_to_copy(state: &DesktopState) -> Option<String> {
     state.effective_pairing_uri()
 }
 
-/// `(start_at_boot, start_minimized, keep_running, has_eagle, server, ready_update)`: what the
-/// shown menu reflects.
-type MenuKey = (bool, bool, bool, bool, ServerStatus, Option<String>);
+/// `(start_at_boot, start_minimized, keep_running, has_eagle, server, ready_update, click_through)`:
+/// what the shown menu reflects.
+type MenuKey = (bool, bool, bool, bool, ServerStatus, Option<String>, bool);
 
 fn menu_key(
     prefs: &DesktopPreferences,
     has_eagle: bool,
     server: ServerStatus,
     ready_update: Option<&str>,
+    click_through: bool,
 ) -> MenuKey {
     (
         prefs.start_at_boot,
@@ -243,6 +281,7 @@ fn menu_key(
             .then_some(ready_update)
             .flatten()
             .map(str::to_owned),
+        click_through,
     )
 }
 
@@ -274,13 +313,20 @@ pub fn install_tray(
     has_eagle: bool,
     server: ServerStatus,
     ready_update: Option<&str>,
+    click_through: bool,
 ) -> Result<(), String> {
     let Some(handle) = HANDLE.with(|h| h.borrow().clone()) else {
         return Err("no app handle".to_string());
     };
     let spec = TraySpec::new(TRAY_ID, "Suzaku", tray_icon()?)
         .tooltip("Suzaku")
-        .menu(build_tray_menu(prefs, has_eagle, server, ready_update));
+        .menu(build_tray_menu(
+            prefs,
+            has_eagle,
+            server,
+            ready_update,
+            click_through,
+        ));
     let tray = Tray::new(spec, move |event| {
         if let Some(command) = tray_command(&event) {
             dispatch(&handle, command);
@@ -290,7 +336,7 @@ pub fn install_tray(
     TRAY.with(|t| {
         *t.borrow_mut() = Some(LiveTray {
             tray,
-            shown: menu_key(prefs, has_eagle, server, ready_update),
+            shown: menu_key(prefs, has_eagle, server, ready_update, click_through),
         });
     });
     Ok(())
@@ -334,14 +380,20 @@ pub fn sync_tray_menu(
     has_eagle: bool,
     server: ServerStatus,
     ready_update: Option<&str>,
+    click_through: bool,
 ) {
-    let key = menu_key(prefs, has_eagle, server, ready_update);
+    let key = menu_key(prefs, has_eagle, server, ready_update, click_through);
     TRAY.with(|t| {
         if let Some(live) = t.borrow_mut().as_mut()
             && live.shown != key
         {
-            live.tray
-                .set_menu(build_tray_menu(prefs, has_eagle, server, ready_update));
+            live.tray.set_menu(build_tray_menu(
+                prefs,
+                has_eagle,
+                server,
+                ready_update,
+                click_through,
+            ));
             live.shown = key;
         }
     });
@@ -961,11 +1013,12 @@ mod tests {
     #[test]
     fn the_tray_menu_reflects_the_preferences() {
         let prefs = DesktopPreferences::default();
-        let menu = build_tray_menu(&prefs, false, ServerStatus::default(), None);
+        let menu = build_tray_menu(&prefs, false, ServerStatus::default(), None, false);
         assert_eq!(
             menu,
             vec![
                 TrayItem::action("open", "Open Suzaku"),
+                TrayItem::check("click-through", "Click-Through Overlay", false).enabled(false),
                 TrayItem::Separator,
                 TrayItem::action("server-status", "Suzaku Server: Not Running").enabled(false),
                 TrayItem::check("mobile-lan", "Mobile LAN Access", false).enabled(false),
@@ -992,15 +1045,24 @@ mod tests {
             has_pairing_link: true,
             locked: false,
         };
-        let menu = build_tray_menu(&prefs, true, running, None);
+        let menu = build_tray_menu(&prefs, true, running, None, true);
         assert!(
             menu.contains(&TrayItem::action("sync-eagle", "Sync from Another App…")),
             "the tray names no app"
+        );
+        assert!(
+            menu.contains(&TrayItem::check(
+                "click-through",
+                "Click-Through Overlay",
+                true
+            )),
+            "active click-through item is checked and enabled"
         );
         assert_eq!(
             ids_of(&menu),
             vec![
                 Some(("open".into(), None)),
+                Some(("click-through".into(), Some(true))),
                 Some(("sync-eagle".into(), None)),
                 None,
                 Some(("server-status".into(), None)),
@@ -1045,7 +1107,7 @@ mod tests {
             has_pairing_link: false,
             locked: false,
         };
-        let menu = build_tray_menu(&prefs, false, local_only, None);
+        let menu = build_tray_menu(&prefs, false, local_only, None, false);
         assert_eq!(
             find(&menu, "server-status"),
             TrayItem::action("server-status", "Suzaku Server: Running").enabled(false)
@@ -1067,7 +1129,7 @@ mod tests {
             has_pairing_link: true,
             locked: false,
         };
-        let menu = build_tray_menu(&prefs, false, gone, None);
+        let menu = build_tray_menu(&prefs, false, gone, None, false);
         assert!(matches!(
             find(&menu, "copy-pairing-link"),
             TrayItem::Action { enabled: false, .. }
@@ -1083,7 +1145,7 @@ mod tests {
             has_pairing_link: true,
             locked: true,
         };
-        let menu = build_tray_menu(&prefs, false, locked, None);
+        let menu = build_tray_menu(&prefs, false, locked, None, false);
         assert!(matches!(
             find(&menu, "copy-pairing-link"),
             TrayItem::Action { enabled: false, .. }
@@ -1113,6 +1175,7 @@ mod tests {
         );
         for (id, command) in [
             ("open", TrayCommand::Open(None)),
+            ("click-through", TrayCommand::DisableClickThrough),
             ("sync-eagle", TrayCommand::SyncFromApp),
             ("start-at-boot", TrayCommand::ToggleStartAtBoot),
             ("start-minimized", TrayCommand::ToggleStartMinimized),
@@ -1149,27 +1212,69 @@ mod tests {
             ..ServerStatus::default()
         };
 
-        let staged = build_tray_menu(&prefs, false, unlocked, Some("0.10.0"));
+        let staged = build_tray_menu(&prefs, false, unlocked, Some("0.10.0"), false);
         assert_eq!(
             staged.last(),
             Some(&TrayItem::action(ids::QUIT, "Quit & Install Suzaku 0.10.0"))
         );
         assert_ne!(
-            menu_key(&prefs, false, unlocked, Some("0.10.0")),
-            menu_key(&prefs, false, unlocked, None)
+            menu_key(&prefs, false, unlocked, Some("0.10.0"), false),
+            menu_key(&prefs, false, unlocked, None, false)
+        );
+        assert_ne!(
+            menu_key(&prefs, false, unlocked, None, true),
+            menu_key(&prefs, false, unlocked, None, false)
         );
 
-        let staged_locked = build_tray_menu(&prefs, false, locked, Some("0.10.0"));
+        let staged_locked = build_tray_menu(&prefs, false, locked, Some("0.10.0"), false);
         assert_eq!(
             staged_locked.last(),
             Some(&TrayItem::action(ids::QUIT, "Quit Suzaku"))
         );
 
-        let reverted = build_tray_menu(&prefs, false, unlocked, None);
+        let reverted = build_tray_menu(&prefs, false, unlocked, None, false);
         assert_eq!(
             reverted.last(),
             Some(&TrayItem::action(ids::QUIT, "Quit Suzaku"))
         );
+    }
+
+    #[test]
+    fn tray_escape_hatch_clears_click_through_even_when_locked_and_on_open() {
+        set_tray_live_for_test(Some(true));
+        let mut s = DesktopState::default();
+        assert!(s.set_click_through(true));
+        assert!(s.click_through);
+        assert!(crate::window_pin::is_click_through());
+
+        // Activating the tray icon (TrayCommand::Open) clears click-through.
+        assert!(apply_state_command(&mut s, &TrayCommand::Open(None)));
+        assert!(!s.click_through);
+        assert!(!crate::window_pin::is_click_through());
+
+        // Even if the app is password-locked with click-through still flagged, DisableClickThrough
+        // is allowed through the lock gate and clears both state and native click-through.
+        assert!(s.set_click_through(true));
+        s.lock.locked = true;
+        assert!(apply_state_command(
+            &mut s,
+            &TrayCommand::DisableClickThrough
+        ));
+        assert!(!s.click_through);
+        assert!(!crate::window_pin::is_click_through());
+
+        // Menu item stays enabled when click-through is on, even while locked.
+        let locked = ServerStatus {
+            locked: true,
+            ..ServerStatus::default()
+        };
+        let menu = build_tray_menu(&s.prefs, false, locked, None, true);
+        assert!(menu.contains(&TrayItem::check(
+            ids::CLICK_THROUGH,
+            "Click-Through Overlay",
+            true
+        )));
+        set_tray_live_for_test(None);
     }
 
     #[test]
@@ -1181,6 +1286,7 @@ mod tests {
                 false,
                 ServerStatus::default(),
                 None,
+                false,
             )
             .is_err()
         );
@@ -1190,6 +1296,7 @@ mod tests {
             true,
             ServerStatus::default(),
             None,
+            false,
         );
         assert!(!tray_is_live());
     }

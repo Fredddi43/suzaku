@@ -21,3 +21,4 @@ pub mod svg;
 pub mod thumb_store;
 pub mod video;
 pub mod win_fullscreen;
+pub mod win_overlay;

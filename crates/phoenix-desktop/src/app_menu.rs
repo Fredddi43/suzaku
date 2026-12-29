@@ -448,6 +448,22 @@ pub fn section_entries(state: &DesktopState, section: MenuSection) -> Vec<MenuEn
                 E::item("Always on Top", palette(PaletteAction::ToggleAlwaysOnTop))
                     .checked(state.prefs.always_on_top),
                 E::item(
+                    "Click-Through Overlay",
+                    palette(PaletteAction::ToggleClickThrough),
+                )
+                .hint(shortcut_hint(state, ShortcutAction::ToggleClickThrough))
+                .checked(state.click_through),
+                E::item(
+                    "Increase Window Opacity",
+                    palette(PaletteAction::WindowOpacityUp),
+                )
+                .hint(shortcut_hint(state, ShortcutAction::WindowOpacityUp)),
+                E::item(
+                    "Decrease Window Opacity",
+                    palette(PaletteAction::WindowOpacityDown),
+                )
+                .hint(shortcut_hint(state, ShortcutAction::WindowOpacityDown)),
+                E::item(
                     "Toggle Full Screen",
                     palette(PaletteAction::ToggleFullscreen),
                 )

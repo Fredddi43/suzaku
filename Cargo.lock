@@ -3837,6 +3837,7 @@ dependencies = [
  "image",
  "kamadak-exif",
  "keyring",
+ "objc2-app-kit 0.3.2",
  "ort",
  "phoenix-ai",
  "phoenix-core",
@@ -3866,6 +3867,7 @@ dependencies = [
  "tokio",
  "windows",
  "windows-registry",
+ "x11rb",
  "zip",
 ]
 

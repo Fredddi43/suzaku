@@ -113,6 +113,31 @@ fn always_on_top_is_a_checked_toggle_in_the_view_menu() {
 }
 
 #[test]
+fn overlay_opacity_and_click_through_appear_in_the_view_menu() {
+    crate::tray_app::set_tray_live_for_test(Some(true));
+    let mut rt = runtime(demo());
+    let (_, ct_hint, _, ct_checked) = entry(&rt.state, MenuSection::View, "Click-Through Overlay");
+    assert_eq!(ct_checked, Some(false));
+    assert_eq!(
+        ct_hint.as_deref(),
+        Some(hint(&rt.state.shortcut_for(ShortcutAction::ToggleClickThrough)).as_str())
+    );
+    run_entry(&mut rt, MenuSection::View, "Click-Through Overlay");
+    assert!(rt.state.click_through);
+    assert_eq!(
+        entry(&rt.state, MenuSection::View, "Click-Through Overlay").3,
+        Some(true)
+    );
+    run_entry(&mut rt, MenuSection::View, "Decrease Window Opacity");
+    assert!((rt.state.prefs.window_opacity - 0.9).abs() < 1e-4);
+    run_entry(&mut rt, MenuSection::View, "Increase Window Opacity");
+    assert!((rt.state.prefs.window_opacity - 1.0).abs() < 1e-4);
+    run_entry(&mut rt, MenuSection::View, "Click-Through Overlay");
+    assert!(!rt.state.click_through);
+    crate::tray_app::set_tray_live_for_test(None);
+}
+
+#[test]
 fn view_and_layout_opens_the_popover_from_the_menu() {
     let mut rt = runtime(demo());
     assert_eq!(rt.state.filter_ui.menu, None);
@@ -656,6 +681,16 @@ fn palette_runs_view_layout_zoom_pin_and_the_overlays() {
     assert_eq!(state.filter_ui.menu, Some(HeaderMenu::View));
     crate::command_palette::apply_palette_action(&mut state, PaletteAction::ToggleAlwaysOnTop);
     assert!(state.prefs.always_on_top);
+    crate::command_palette::apply_palette_action(&mut state, PaletteAction::WindowOpacityDown);
+    assert!((state.prefs.window_opacity - 0.9).abs() < 1e-4);
+    crate::command_palette::apply_palette_action(&mut state, PaletteAction::WindowOpacityUp);
+    assert!((state.prefs.window_opacity - 1.0).abs() < 1e-4);
+    crate::tray_app::set_tray_live_for_test(Some(true));
+    crate::command_palette::apply_palette_action(&mut state, PaletteAction::ToggleClickThrough);
+    assert!(state.click_through);
+    crate::command_palette::apply_palette_action(&mut state, PaletteAction::ToggleClickThrough);
+    assert!(!state.click_through);
+    crate::tray_app::set_tray_live_for_test(None);
     crate::command_palette::apply_palette_action(&mut state, PaletteAction::OpenActions);
     assert!(state.actions.open);
     crate::command_palette::apply_palette_action(&mut state, PaletteAction::OpenQuickSwitcher);

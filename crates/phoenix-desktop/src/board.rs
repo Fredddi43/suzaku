@@ -5068,7 +5068,9 @@ fn floating_board_toolbar(
                 let next = !s.prefs.always_on_top;
                 s.set_always_on_top(next);
             },
-        ));
+        ))
+        .child(crate::header_menus::window_opacity_slider(state, theme))
+        .child(crate::header_menus::click_through_button(state, theme));
 
     row()
         .key("board-toolbar-wrap")
@@ -6063,6 +6065,43 @@ mod tests {
         assert!(rt.state.prefs.always_on_top);
         click(&mut rt, "board-tool-always-on-top");
         assert!(!rt.state.prefs.always_on_top);
+
+        assert!(rt.presented("board-tool-window-opacity-rail").is_some());
+        assert!(rt.presented("board-tool-click-through").is_some());
+
+        // Dragging the opacity rail to its left edge clamps at 20%.
+        let rail = rt
+            .presented("board-tool-window-opacity-rail")
+            .expect("opacity rail")
+            .0;
+        let rail_y = rail[1] + rail[3] / 2.0;
+        rt.pointer_down(rail[0] + 1.0, rail_y);
+        rt.pointer_up(rail[0] + 1.0, rail_y);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.prefs.window_opacity < 0.35 && rt.state.prefs.window_opacity >= 0.2,
+            "opacity rail drag lowered opacity to {}",
+            rt.state.prefs.window_opacity
+        );
+
+        // Without a live tray, clicking click-through refuses safely; with a live tray it toggles on
+        // and explains how to exit via the system tray.
+        crate::tray_app::set_tray_live_for_test(Some(false));
+        click(&mut rt, "board-tool-click-through");
+        assert!(!rt.state.click_through);
+        crate::tray_app::set_tray_live_for_test(Some(true));
+        click(&mut rt, "board-tool-click-through");
+        assert!(rt.state.click_through);
+        assert!(
+            rt.state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("system tray"))
+        );
+        click(&mut rt, "board-tool-click-through");
+        assert!(!rt.state.click_through);
+        crate::tray_app::set_tray_live_for_test(None);
 
         click(&mut rt, "board-tool-arrange");
         assert!((rt.state.active_board().unwrap().items[0].rotation_deg - 0.0).abs() < 1e-3);

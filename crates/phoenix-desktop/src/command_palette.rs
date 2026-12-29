@@ -94,6 +94,12 @@ pub enum PaletteAction {
     SearchByImage,
     /// Keep the window above every other window.
     ToggleAlwaysOnTop,
+    /// Raise main-window opacity by one step (`+10%`).
+    WindowOpacityUp,
+    /// Lower main-window opacity by one step (`-10%`).
+    WindowOpacityDown,
+    /// Toggle transient mouse click-through overlay mode.
+    ToggleClickThrough,
     /// Open the Smart Folder editor for the active filters.
     SaveSmartFolder,
     /// Toggle native OS fullscreen.
@@ -270,6 +276,24 @@ const QUICK_ACTIONS: &[ActionSpec] = &[
         subtitle: "Window",
         keywords: "always on top pin float above keep window front",
         action: PaletteAction::ToggleAlwaysOnTop,
+    },
+    ActionSpec {
+        title: "Increase Window Opacity",
+        subtitle: "Window",
+        keywords: "window opacity alpha transparency overlay brighter opaque up",
+        action: PaletteAction::WindowOpacityUp,
+    },
+    ActionSpec {
+        title: "Decrease Window Opacity",
+        subtitle: "Window",
+        keywords: "window opacity alpha transparency overlay dimmer translucent down",
+        action: PaletteAction::WindowOpacityDown,
+    },
+    ActionSpec {
+        title: "Toggle Click-Through Overlay",
+        subtitle: "Window",
+        keywords: "click through passthrough mouse ghost overlay transparent input pureref",
+        action: PaletteAction::ToggleClickThrough,
     },
     ActionSpec {
         title: "Include Subfolder Items",
@@ -1614,6 +1638,16 @@ pub fn apply_palette_action(state: &mut DesktopState, action: PaletteAction) {
             let next = !state.prefs.always_on_top;
             state.set_always_on_top(next);
         }
+        PaletteAction::WindowOpacityUp => {
+            state.step_window_opacity(crate::window_pin::OPACITY_STEP);
+        }
+        PaletteAction::WindowOpacityDown => {
+            state.step_window_opacity(-crate::window_pin::OPACITY_STEP);
+        }
+        PaletteAction::ToggleClickThrough => {
+            let next = !state.click_through;
+            state.set_click_through(next);
+        }
         PaletteAction::ToggleFullscreen => {
             state.viewer_fullscreen = !state.viewer_fullscreen;
         }
@@ -2126,6 +2160,9 @@ fn entry_icon(action: PaletteAction) -> &'static rune::Icon {
         PaletteAction::ToggleSubfolders => &assets::SUBFOLDERS,
         PaletteAction::SearchByImage => &crate::filter_ui::IMAGE_SEARCH,
         PaletteAction::ToggleAlwaysOnTop => &crate::filter_ui::PIN_TOP,
+        PaletteAction::WindowOpacityUp => &assets::PLUS,
+        PaletteAction::WindowOpacityDown => &assets::MINUS,
+        PaletteAction::ToggleClickThrough => &assets::CURSOR_ARROW,
         PaletteAction::ToggleFullscreen => &assets::FULLSCREEN_ENTER,
         PaletteAction::CycleLayout => &assets::GRID_LAYOUT,
         PaletteAction::ImportFiles => &assets::IMPORT,

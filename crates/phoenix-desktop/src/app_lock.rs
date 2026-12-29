@@ -345,6 +345,11 @@ impl DesktopState {
         self.viewer_font_sample_edit = rune::TextEdit::default();
         self.reset_viewer_model3d_state();
         crate::inspector::stop_inspector_video_player();
+        if self.click_through || crate::window_pin::is_click_through() {
+            self.click_through = false;
+            let _ = crate::window_pin::apply_click_through(false);
+        }
+        self.sync_tray_menu();
     }
 
     fn spawn_lock_job(&mut self, work: impl FnOnce() -> LockJobResult + Send + 'static) {

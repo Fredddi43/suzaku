@@ -1855,6 +1855,19 @@ fn global_shortcut_with_focus(state: &mut DesktopState, event: &KeyEvent, typing
             state.toggle_theme();
             return true;
         }
+        if state.matches_shortcut(SA::WindowOpacityUp, event) {
+            state.step_window_opacity(crate::window_pin::OPACITY_STEP);
+            return true;
+        }
+        if state.matches_shortcut(SA::WindowOpacityDown, event) {
+            state.step_window_opacity(-crate::window_pin::OPACITY_STEP);
+            return true;
+        }
+        if state.matches_shortcut(SA::ToggleClickThrough, event) {
+            let next = !state.click_through;
+            state.set_click_through(next);
+            return true;
+        }
     }
     // Alt+Left / Alt+Right: history, as in a browser or file manager.
     if event.mods.alt && !event.mods.cmd && !event.mods.ctrl && !state.viewer_open {
@@ -3987,6 +4000,7 @@ fn on_setup(state: &mut DesktopState, waker: Waker) {
                 state.has_adopted_eagle_library(),
                 state.tray_server_status(),
                 state.tray_ready_update(),
+                state.click_through,
             ) {
                 eprintln!("suzaku: no system tray icon ({e})");
                 // Started hidden but nothing can bring the window back: show it now.
@@ -4303,6 +4317,9 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
         | runner_ui::drain(state, tx)
         | open_link::show_pending(state)
         | crate::grid::drain_copy_image(state, tx);
+    if state.click_through && !window_pin::is_click_through() {
+        state.click_through = false;
+    }
     state.sync_tray_menu();
     // Transient toasts and the zoom badge dismiss themselves; keep waking until they have.
     let toast_ticked = state.tick_status_toast(now_s);
@@ -4465,7 +4482,7 @@ fn main() {
     // `keep_running`: closing the window hides it to the tray (catalog, GPU and watchers stay
     // warm); `tray_app::on_close_request` quits instead when Keep Running in Background is off
     // or no tray icon is up.
-    window_pin::init(saved.always_on_top);
+    window_pin::init(saved.always_on_top, saved.window_opacity);
     let mut app = rune::App::new(spec)
         .on_key_capture(viewer::capture_player_space)
         .titlebar(rune::Titlebar::new(TOOLBAR_HEIGHT))

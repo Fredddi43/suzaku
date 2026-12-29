@@ -2041,6 +2041,8 @@ pub struct DesktopState {
     /// Viewer fullscreen, chrome-hide, transform, slideshow, inspector, and side-by-side compare.
     pub viewer_fullscreen: bool,
     pub viewer_chrome_hidden: bool,
+    /// Transient mouse click-through overlay mode (never persisted across restarts).
+    pub click_through: bool,
     /// Non-destructive per-item image edits (orientation + crop), keyed by item. Sparse: only
     /// edited items are present. Loaded from the library when it attaches, applied wherever
     /// the picture is shown (viewer, grid, inspector, filmstrip, exports).
@@ -2603,6 +2605,12 @@ pub enum ShortcutAction {
     /// Bigger thumbnails: one column fewer. Answers to the pre-release name `GridZoomIn`.
     #[serde(alias = "GridZoomIn")]
     GridFewerColumns,
+    /// Raise main-window opacity by one step (`+10%`, up to `100%`).
+    WindowOpacityUp,
+    /// Lower main-window opacity by one step (`-10%`, down to `20%`).
+    WindowOpacityDown,
+    /// Toggle transient click-through overlay mode (requires live system tray).
+    ToggleClickThrough,
 }
 
 impl ShortcutAction {
@@ -2666,6 +2674,9 @@ impl ShortcutAction {
         ShortcutAction::ToggleGrayscale,
         ShortcutAction::GridMoreColumns,
         ShortcutAction::GridFewerColumns,
+        ShortcutAction::WindowOpacityUp,
+        ShortcutAction::WindowOpacityDown,
+        ShortcutAction::ToggleClickThrough,
     ];
 
     pub fn label(self) -> &'static str {
@@ -2702,6 +2713,9 @@ impl ShortcutAction {
             Self::ToggleGrayscale => "Toggle Grayscale (Viewer)",
             Self::GridMoreColumns => "More Columns",
             Self::GridFewerColumns => "Fewer Columns",
+            Self::WindowOpacityUp => "Increase Window Opacity",
+            Self::WindowOpacityDown => "Decrease Window Opacity",
+            Self::ToggleClickThrough => "Toggle Click-Through Overlay",
         }
     }
 
@@ -2749,6 +2763,24 @@ impl ShortcutAction {
             Self::ToggleGrayscale => KeyChord::plain("G"),
             Self::GridMoreColumns => KeyChord::ctrl("="),
             Self::GridFewerColumns => KeyChord::ctrl("-"),
+            Self::WindowOpacityUp => KeyChord {
+                key: "Up".to_string(),
+                ctrl: true,
+                shift: false,
+                alt: true,
+            },
+            Self::WindowOpacityDown => KeyChord {
+                key: "Down".to_string(),
+                ctrl: true,
+                shift: false,
+                alt: true,
+            },
+            Self::ToggleClickThrough => KeyChord {
+                key: "T".to_string(),
+                ctrl: true,
+                shift: false,
+                alt: true,
+            },
         }
     }
 }
@@ -3021,6 +3053,9 @@ pub struct DesktopPreferences {
     pub search_scope: crate::filters::SearchScope,
     /// Keep the window above every other window (the pin in the title bar).
     pub always_on_top: bool,
+    /// Persisted main-window opacity (`0.2..=1.0`, default `1.0`).
+    #[serde(default = "default_window_opacity")]
+    pub window_opacity: f32,
     /// Caption lines, extension label, thumbnail arrangement (View & Layout popover).
     pub view: crate::view_options::ViewOptions,
     /// Preferred UI language BCP-47 tag (`None` or `"system"` = follow OS locale).
@@ -3034,6 +3069,10 @@ fn default_true() -> bool {
 
 fn default_false() -> bool {
     false
+}
+
+fn default_window_opacity() -> f32 {
+    crate::window_pin::DEFAULT_OPACITY
 }
 
 /// Narrowest and widest a resizable List View column may be dragged, in points.
@@ -3315,6 +3354,7 @@ impl Default for DesktopPreferences {
             tagger: Default::default(),
             search_scope: crate::filters::SearchScope::default(),
             always_on_top: false,
+            window_opacity: crate::window_pin::DEFAULT_OPACITY,
             view: crate::view_options::ViewOptions::default(),
             language: None,
         }
@@ -3909,6 +3949,7 @@ impl Default for DesktopState {
             inspector_editing_name: false,
             viewer_fullscreen: false,
             viewer_chrome_hidden: false,
+            click_through: false,
             item_edits: HashMap::new(),
             viewer_edit: crate::viewer::edit::ViewerEditState::default(),
             comments: crate::comments_ui::CommentsUi::default(),
@@ -6317,6 +6358,7 @@ impl DesktopState {
             self.has_adopted_eagle_library(),
             self.tray_server_status(),
             self.tray_ready_update(),
+            self.click_through,
         );
     }
 
@@ -9064,6 +9106,7 @@ impl DesktopState {
 
     pub fn apply_loaded_prefs(&mut self, mut prefs: DesktopPreferences) {
         prefs.repair_shortcut_conflicts();
+        prefs.window_opacity = crate::window_pin::clamp_opacity(prefs.window_opacity);
         self.dark = prefs.dark;
         self.include_subfolders = prefs.include_subfolders;
         self.show_captions = prefs.show_captions;
