@@ -554,8 +554,8 @@ export function SelectionBar({ batchScope, onBatch, ids, show, folderRequest, tr
                   if (!item.favourite) anyUnfavourited = true;
                 }
                 const target = anyUnfavourited;
-                store.batchToggleFavourite();
-                if (before.size > 0) {
+                const applied = store.batchToggleFavourite();
+                if (applied && before.size > 0) {
                   undo.show(t(target ? "batch.favorite" : "batch.remove_favorite"), () => {
                     store.editMany([...before.keys()], (item) => {
                       const prev = before.get(item.id);

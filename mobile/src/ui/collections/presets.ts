@@ -691,7 +691,12 @@ export function parseDesktopSmartFolder(raw: unknown, folders: readonly PhoenixF
   const parsed = smartFolder(raw);
   const id = rawId.startsWith("desktop:") ? rawId : `desktop:${rawId}`;
   const query = parsed ? queryFromDesktopSaved(parsed, folders) : null;
-  if (!parsed || !query) {
+  const isOcrOnlyQuery = Boolean(
+    query?.searchText?.trim() &&
+      query.searchFields?.length === 1 &&
+      query.searchFields[0] === "ocrText",
+  );
+  if (!parsed || !query || isOcrOnlyQuery) {
     return {
       id,
       name,

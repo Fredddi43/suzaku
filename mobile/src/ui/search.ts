@@ -1,6 +1,6 @@
 import { tr, type TranslationKey } from "../i18n/core.ts";
 import { mediaKindLabel, shapeFilterLabel } from "./filterLabels.ts";
-import { FONT_EXTENSIONS, MODEL_3D_EXTENSIONS, activeRefine, isValidBboxValue, resolveRefine, validRefine, type Refine } from "./refine.ts";
+import { FONT_EXTENSIONS, MODEL_3D_EXTENSIONS, activeRefine, isOcrOnlyScope, isValidBboxValue, resolveRefine, validRefine, type Refine } from "./refine.ts";
 // Interactive grammar in phoenix-core/src/query.rs. Keep malformed terms searchable as text.
 import { isFavourite, SORTS, type BrowseOptions, type Orientation, type SortId } from "./logic.ts";
 import type { MediaKind, PhoenixFolder, PhoenixItem } from "./protocol.ts";
@@ -148,6 +148,10 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
   }
   const scope = folder ? folderScope(folders, folder) : undefined;
   const terms = words.map(word => word.toLowerCase());
+  // Local SQLite does not index OCR text; an OCR-only custom scope requires the desktop server.
+  if (terms.length > 0 && isOcrOnlyScope(extra.scope)) {
+    serverOnly = true;
+  }
   const refine=activeRefine(extra)?resolveRefine(extra,folders,terms,now):undefined;
   function matches(item: PhoenixItem) {
     if(refine && !refine.matches(item))return false;

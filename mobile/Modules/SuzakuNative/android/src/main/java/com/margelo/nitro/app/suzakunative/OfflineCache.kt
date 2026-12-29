@@ -12,8 +12,78 @@ import java.io.IOException
  * backslashes or NUL) and the canonical result must stay inside the cache root.
  */
 internal object OfflineCache {
+  internal val legacyRoot: File
+    get() = File(SuzakuNativeModule.context.cacheDir, "SuzakuCache")
+
+  @Volatile
+  private var migratedRootPath: String? = null
+  private val migrationLock = Any()
+
+  internal fun resetMigrationForTests() {
+    synchronized(migrationLock) {
+      migratedRootPath = null
+    }
+  }
+
+  private fun migrateDirectory(sourceDir: File, destDir: File) {
+    if (!destDir.isDirectory) destDir.mkdirs()
+    val children = sourceDir.listFiles() ?: return
+    for (child in children) {
+      val dest = File(destDir, child.name)
+      if (child.isDirectory) {
+        migrateDirectory(child, dest)
+        if (child.listFiles()?.isEmpty() == true) child.delete()
+      } else if (child.isFile) {
+        if (dest.exists()) {
+          // Newer file already exists under filesDir; drop the stale legacy copy.
+          child.delete()
+        } else if (!child.renameTo(dest)) {
+          val staging = File(destDir, ".${child.name}.${System.nanoTime()}.mig")
+          try {
+            child.copyTo(staging, overwrite = true)
+            if (staging.renameTo(dest)) {
+              child.delete()
+            } else {
+              staging.delete()
+            }
+          } catch (_: Throwable) {
+            staging.delete()
+          }
+        }
+      }
+    }
+    if (sourceDir.listFiles()?.isEmpty() == true) {
+      sourceDir.delete()
+    }
+  }
+
+  internal fun ensureLegacyMigrated(target: File = File(SuzakuNativeModule.context.filesDir, "SuzakuCache")) {
+    val targetPath = target.path
+    if (migratedRootPath == targetPath) return
+    val legacy = legacyRoot
+    if (!legacy.exists()) {
+      migratedRootPath = targetPath
+      return
+    }
+    synchronized(migrationLock) {
+      if (migratedRootPath == targetPath) return
+      if (!legacy.exists()) {
+        migratedRootPath = targetPath
+        return
+      }
+      runCatching { migrateDirectory(legacy, target) }
+      if (!legacy.exists()) {
+        migratedRootPath = targetPath
+      }
+    }
+  }
+
   val root: File
-    get() = File(SuzakuNativeModule.context.filesDir, "SuzakuCache")
+    get() {
+      val target = File(SuzakuNativeModule.context.filesDir, "SuzakuCache")
+      ensureLegacyMigrated(target)
+      return target
+    }
 
   fun file(relPath: String): File {
     fun invalid(): Nothing = throw IllegalArgumentException("Invalid cache path \"$relPath\".")
@@ -117,13 +187,30 @@ internal object OfflineCache {
    */
   const val UPLOADS_DIRECTORY = "uploads"
 
-  fun sizeBytes(): Long = root.walkTopDown()
-    .onEnter { !(it.parentFile == root && it.name == UPLOADS_DIRECTORY) }
-    .filter { it.isFile }.sumOf { it.length() }
+  fun sizeBytes(): Long {
+    val current = root
+    val activeBytes = current.walkTopDown()
+      .onEnter { !(it.parentFile == current && it.name == UPLOADS_DIRECTORY) }
+      .filter { it.isFile }.sumOf { it.length() }
+    val legacy = legacyRoot
+    val legacyBytes = if (legacy.exists()) {
+      legacy.walkTopDown()
+        .onEnter { !(it.parentFile == legacy && it.name == UPLOADS_DIRECTORY) }
+        .filter { it.isFile }.sumOf { it.length() }
+    } else 0L
+    return activeBytes + legacyBytes
+  }
 
   fun clear(): Boolean {
     root.listFiles()?.filter { it.name != UPLOADS_DIRECTORY }?.forEach { entry ->
       if (!entry.deleteRecursively()) throw IOException("Could not delete ${entry.path}.")
+    }
+    val legacy = legacyRoot
+    if (legacy.exists()) {
+      legacy.listFiles()?.filter { it.name != UPLOADS_DIRECTORY }?.forEach { entry ->
+        if (!entry.deleteRecursively()) throw IOException("Could not delete ${entry.path}.")
+      }
+      if (legacy.listFiles()?.isEmpty() == true) legacy.delete()
     }
     return true
   }

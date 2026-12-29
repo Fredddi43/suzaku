@@ -6,10 +6,58 @@ internal import NitroModules
 /// relative; anything that could escape the root (absolute paths, `.`/`..` segments, empty
 /// segments, backslashes, NUL) is rejected before it touches the file system.
 enum OfflineCache {
+  private static let legacyRoot: URL = {
+    let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+    return caches.appendingPathComponent("SuzakuCache", isDirectory: true)
+  }()
+
+  private static func migrateDirectory(from sourceDir: URL, to destDir: URL) {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: sourceDir.path) else { return }
+    try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+    guard let children = try? fm.contentsOfDirectory(
+      at: sourceDir,
+      includingPropertiesForKeys: [.isDirectoryKey],
+      options: []
+    ) else { return }
+    for child in children {
+      let dest = destDir.appendingPathComponent(child.lastPathComponent)
+      let isDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+      if isDir {
+        migrateDirectory(from: child, to: dest)
+        if let remaining = try? fm.contentsOfDirectory(atPath: child.path), remaining.isEmpty {
+          try? fm.removeItem(at: child)
+        }
+      } else {
+        if fm.fileExists(atPath: dest.path) {
+          // Newer file already exists under Application Support; drop the stale legacy copy.
+          try? fm.removeItem(at: child)
+        } else {
+          do {
+            try fm.moveItem(at: child, to: dest)
+          } catch {
+            let staging = destDir.appendingPathComponent(".\(child.lastPathComponent).\(UUID().uuidString).mig")
+            do {
+              try fm.copyItem(at: child, to: staging)
+              try fm.moveItem(at: staging, to: dest)
+              try? fm.removeItem(at: child)
+            } catch {
+              try? fm.removeItem(at: staging)
+            }
+          }
+        }
+      }
+    }
+    if let remaining = try? fm.contentsOfDirectory(atPath: sourceDir.path), remaining.isEmpty {
+      try? fm.removeItem(at: sourceDir)
+    }
+  }
+
   static let root: URL = {
     let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     let dir = support.appendingPathComponent("SuzakuCache", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    migrateDirectory(from: legacyRoot, to: dir)
     var values = URLResourceValues()
     values.isExcludedFromBackup = true
     var mutableDir = dir
@@ -152,14 +200,14 @@ enum OfflineCache {
   /// `sizeBytes()` does not count them, so "Clear Disk Cache" always ends at 0 B.
   static let uploadsDirectory = "uploads"
 
-  /// Sum of file sizes outside `uploads/` (`fileSizeKey` only; no disk-space or timestamp APIs).
-  static func sizeBytes() -> Int64 {
+  private static func directorySizeBytes(at base: URL) -> Int64 {
     let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
-    guard let enumerator = FileManager.default.enumerator(
-      at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in true })
+    guard FileManager.default.fileExists(atPath: base.path),
+      let enumerator = FileManager.default.enumerator(
+        at: base, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in true })
     else { return 0 }
     var total: Int64 = 0
-    let uploads = root.appendingPathComponent(uploadsDirectory, isDirectory: true).standardizedFileURL.path
+    let uploads = base.appendingPathComponent(uploadsDirectory, isDirectory: true).standardizedFileURL.path
     for case let url as URL in enumerator {
       if url.standardizedFileURL.path == uploads {
         enumerator.skipDescendants()
@@ -173,12 +221,27 @@ enum OfflineCache {
     return total
   }
 
+  /// Sum of file sizes outside `uploads/` (`fileSizeKey` only; no disk-space or timestamp APIs).
+  static func sizeBytes() -> Int64 {
+    return directorySizeBytes(at: root) + directorySizeBytes(at: legacyRoot)
+  }
+
   static func clear() throws -> Bool {
     let fileManager = FileManager.default
-    guard fileManager.fileExists(atPath: root.path) else { return true }
-    for entry in try fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-    where entry.lastPathComponent != uploadsDirectory {
-      try fileManager.removeItem(at: entry)
+    if fileManager.fileExists(atPath: root.path) {
+      for entry in try fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+      where entry.lastPathComponent != uploadsDirectory {
+        try fileManager.removeItem(at: entry)
+      }
+    }
+    if fileManager.fileExists(atPath: legacyRoot.path) {
+      for entry in try fileManager.contentsOfDirectory(at: legacyRoot, includingPropertiesForKeys: nil)
+      where entry.lastPathComponent != uploadsDirectory {
+        try fileManager.removeItem(at: entry)
+      }
+      if let remaining = try? fileManager.contentsOfDirectory(atPath: legacyRoot.path), remaining.isEmpty {
+        try? fileManager.removeItem(at: legacyRoot)
+      }
     }
     return true
   }

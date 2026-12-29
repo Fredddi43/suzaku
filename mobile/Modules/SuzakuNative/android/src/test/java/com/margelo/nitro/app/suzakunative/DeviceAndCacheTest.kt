@@ -104,4 +104,38 @@ class DeviceAndCacheTest {
     }
     assertFalse(SharedInbox.receive(app, multiple))
   }
+
+  @Test fun migratesLegacyCacheDirIncludingUploadsAndClearsBoth() {
+    val server = "http%3A%2F%2F127%2E0%2E0%2E1%3A41595"
+    val legacyBase = File(app.cacheDir, "SuzakuCache")
+    val legacyPin = File(legacyBase, "libraries/$server/original/item-legacy-1")
+    val legacyUpload = File(legacyBase, "uploads/legacy-item.b64")
+    legacyPin.parentFile!!.mkdirs()
+    legacyUpload.parentFile!!.mkdirs()
+    legacyPin.writeBytes(byteArrayOf(10, 20, 30, 40))
+    legacyUpload.writeBytes(byteArrayOf(99, 98, 97))
+
+    // Reset migration guard to simulate first cold launch after upgrading from cacheDir -> filesDir.
+    OfflineCache.resetMigrationForTests()
+
+    assertTrue(OfflineCache.has("libraries/$server/original/item-legacy-1"))
+    assertArrayEquals(byteArrayOf(10, 20, 30, 40), OfflineCache.readBytes("libraries/$server/original/item-legacy-1"))
+    assertTrue(OfflineCache.has("uploads/legacy-item.b64"))
+    assertArrayEquals(byteArrayOf(99, 98, 97), OfflineCache.readBytes("uploads/legacy-item.b64"))
+    assertFalse("empty legacy cache dir should be removed after migration", legacyBase.exists())
+    assertEquals(4L, OfflineCache.sizeBytes())
+
+    // Simulate a leftover legacy file that was not migrated: clear() cleans both roots while preserving uploads/.
+    val strayLegacy = File(legacyBase, "libraries/$server/thumbnail/stray-thumb")
+    strayLegacy.parentFile!!.mkdirs()
+    strayLegacy.writeBytes(byteArrayOf(7, 8, 9))
+    assertEquals(7L, OfflineCache.sizeBytes())
+
+    assertTrue(OfflineCache.clear())
+    assertFalse(OfflineCache.has("libraries/$server/original/item-legacy-1"))
+    assertFalse(strayLegacy.exists())
+    assertFalse(legacyBase.exists())
+    assertTrue("clear() must preserve uploads/", OfflineCache.has("uploads/legacy-item.b64"))
+    assertEquals(0L, OfflineCache.sizeBytes())
+  }
 }

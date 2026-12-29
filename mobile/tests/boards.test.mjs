@@ -783,7 +783,7 @@ test("moodboard navigation, Viewer, ActionDrawer, store lifecycle, and canvas gu
   assert.doesNotMatch(removeBlockMatch[0], /palette\.danger/);
   assert.doesNotMatch(removeBlockMatch[0], /name="trash"/);
   assert.match(storeSrc, /isBoardItemProtectedForDisk/);
-  assert.match(storeSrc, /if \(removed\?\.serverUrl\) purgeCachedBoards\(removed\.serverUrl\)/);
+  assert.match(storeSrc, /onPurgeBoards:\s*purgeCachedBoards/);
   assert.match(storeSrc, /latchIfReadOnlyResult/);
 });
 

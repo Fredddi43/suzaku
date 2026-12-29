@@ -51,6 +51,7 @@ internal object CameraBackup {
   private const val KEY_CONFIG = "config_json"
   private const val KEY_BINDING = "binding"
   private const val KEY_PERMISSION_REQUESTED = "permission_requested"
+  private const val KEY_MEDIA_LOCATION_REQUESTED = "media_location_requested"
   internal const val TRIGGER_WORK_NAME = "suzaku-camera-backup-trigger"
   internal const val PERIODIC_WORK_NAME = "suzaku-camera-backup-periodic"
   internal const val PAGE_SIZE = 256
@@ -192,6 +193,17 @@ internal object CameraBackup {
       .apply()
   }
 
+  internal fun markMediaLocationRequested(context: Context = SuzakuNativeModule.context, requested: Boolean = true) {
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(KEY_MEDIA_LOCATION_REQUESTED, requested)
+      .apply()
+  }
+
+  internal fun wasMediaLocationRequested(context: Context = SuzakuNativeModule.context): Boolean =
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .getBoolean(KEY_MEDIA_LOCATION_REQUESTED, false)
+
   fun currentPermissionStatus(context: Context = SuzakuNativeModule.context): String {
     val wasRequested = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .getBoolean(KEY_PERMISSION_REQUESTED, false)
@@ -234,12 +246,11 @@ internal object CameraBackup {
 
   suspend fun permission(request: Boolean): String {
     val current = currentPermissionStatus()
-    val needsMediaLocation = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-      ContextCompat.checkSelfPermission(SuzakuNativeModule.context, Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED
     if (!request) return current
-    val wasRequested = SuzakuNativeModule.context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-      .getBoolean(KEY_PERMISSION_REQUESTED, false)
-    if (current == "authorized" && (!needsMediaLocation || wasRequested)) return current
+    val needsMediaLocation = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+      ContextCompat.checkSelfPermission(SuzakuNativeModule.context, Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED &&
+      !wasMediaLocationRequested()
+    if (current == "authorized" && !needsMediaLocation) return current
     val perms = buildList {
       if (current != "authorized") {
         if (Build.VERSION.SDK_INT >= 34) {
@@ -253,12 +264,13 @@ internal object CameraBackup {
           add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
       }
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      if (needsMediaLocation) {
         add(Manifest.permission.ACCESS_MEDIA_LOCATION)
       }
     }.toTypedArray()
     if (perms.isEmpty()) return current
-    markPermissionRequested()
+    if (current != "authorized") markPermissionRequested()
+    if (needsMediaLocation) markMediaLocationRequested()
     withContext(Dispatchers.Main) {
       if (permissionContinuation != null) return@withContext
       val activity = SuzakuNativeModule.activity()

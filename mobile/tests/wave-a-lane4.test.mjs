@@ -5,21 +5,39 @@ import {
   addLibraryItemsToBoard,
   createBoardSaveQueue,
   createEmptyBoard,
+  mergeMoodboardsThreeWay,
   moveBoardItem,
   nextBoardItemOpacity,
+  removeBoardItem,
+  renameBoard,
   setBoardItemOpacity,
   syncSaveBoard,
   toggleBoardItemGrayscale,
 } from "../src/ui/boards.ts";
-import { SuzakuApiError } from "../src/ui/api.ts";
+import { PhoenixClient, SuzakuApiError } from "../src/ui/api.ts";
 import { foldedMenuEntries } from "../src/ui/chrome/geometry.ts";
+import { compileCollectionQuery, createCollectionQuery } from "../src/ui/collections/query.ts";
 import { parseDesktopSmartFolder } from "../src/ui/collections/presets.ts";
+import { runStagedConnect } from "../src/ui/connectionHealth.ts";
 import { disambiguateFolderLabels } from "../src/ui/logic.ts";
 import { OfflineLibrary } from "../src/ui/offline.ts";
 import { normalizeItem } from "../src/ui/protocol.ts";
-import { fields, smartFolder, validRefine } from "../src/ui/refine.ts";
+import { fields, isOcrOnlyScope, smartFolder, validRefine } from "../src/ui/refine.ts";
 import { classifyFilterToken, compileSearch, humanQuery } from "../src/ui/search.ts";
 import { createSearchPager } from "../src/ui/searchPager.ts";
+import {
+  beginSessionConnect,
+  forgetDesktopProfile,
+  resetSessionConnectRefs,
+} from "../src/ui/sessionLifecycle.ts";
+import {
+  getActiveProfileId,
+  loadProfiles,
+  loadProfileToken,
+  removeProfile as removeStoredProfile,
+  saveProfile,
+  saveSettings,
+} from "../src/ui/storage.ts";
 
 const readMobile = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
 const makeItem = (id, extra = {}) => ({
@@ -268,8 +286,501 @@ test("search operators support jpg/jpeg twins, kind:animated, kind:3d, and refin
     },
     [],
   );
-  assert.equal(desktopCustomOcr.supported, true);
-  assert.deepEqual(desktopCustomOcr.query.searchFields, ["ocrText"]);
+  assert.equal(desktopCustomOcr.supported, false);
+  assert.equal(desktopCustomOcr.unsupportedReason, "Open on desktop");
+});
+
+test("C1: switching from an active session to another reachable desktop completes onDirectory and persists pairing", async () => {
+  const oldAbort = new AbortController();
+  const oldSession = { id: "desktop-a", baseUrl: "https://a.local" };
+  const newSession = { id: "desktop-b", baseUrl: "https://b.local" };
+  const oldRetry = () => {};
+  const newRetry = () => {};
+  const refs = {
+    seq: 1,
+    active: oldSession,
+    connecting: null,
+    connectAbort: oldAbort,
+    switchAbort: null,
+    retryDeferredDirectory: oldRetry,
+  };
+
+  let onFastOnlineRan = false;
+  let onDirectoryRan = false;
+  let persistedUrl = null;
+  let dirSignalAborted = false;
+
+  const handle = beginSessionConnect(refs, {
+    session: newSession,
+    switching: true,
+    reconnect: false,
+    registerDeferredRetry: newRetry,
+    onPrepareReconnect: () => {},
+    onReset: () => resetSessionConnectRefs(refs),
+  });
+
+  // Before commit, the old session stays untouched.
+  assert.equal(oldAbort.signal.aborted, false);
+  assert.equal(refs.active, oldSession);
+  assert.equal(refs.retryDeferredDirectory, oldRetry);
+
+  const outcome = await runStagedConnect({
+    loadHealth: async () => ({ ok: true, version: "2.0.0" }),
+    loadFirstPage: async () => [makeItem("b1")],
+    loadDirectory: async () => {
+      // Simulate directory resolving AFTER onFastOnline committed the switch.
+      await new Promise((r) => setTimeout(r, 10));
+      dirSignalAborted = handle.connectAbort.signal.aborted;
+      return {
+        stats: { name: "Desktop B", totalItems: 1, folderCount: 0, tagGroupCount: 0 },
+        folders: [],
+      };
+    },
+    isCurrent: handle.isCurrent,
+    signal: handle.connectAbort.signal,
+    onFastOnline: () => {
+      onFastOnlineRan = true;
+      handle.commitSwitch();
+      refs.active = newSession;
+    },
+    onDirectory: async ({ stats }) => {
+      assert.equal(refs.seq, handle.activeGeneration());
+      assert.equal(refs.active, newSession);
+      onDirectoryRan = true;
+      persistedUrl = `${newSession.baseUrl}:${stats.name}`;
+    },
+  });
+  handle.finish();
+
+  assert.equal(outcome.kind, "complete");
+  assert.equal(onFastOnlineRan, true);
+  assert.equal(dirSignalAborted, false, "committing the switch must NOT abort the new connection's signal");
+  assert.equal(onDirectoryRan, true, "onDirectory must run after commitSwitch");
+  assert.equal(persistedUrl, "https://b.local:Desktop B");
+  assert.equal(oldAbort.signal.aborted, true, "old session controller is aborted once switch commits");
+  assert.equal(refs.active, newSession);
+  assert.equal(refs.retryDeferredDirectory, newRetry);
+});
+
+test("H3: switching to an unreachable desktop leaves the active session untouched and surfaces the error", async () => {
+  const oldAbort = new AbortController();
+  const oldSession = { id: "desktop-a", baseUrl: "https://a.local" };
+  const unreachableSession = { id: "desktop-b", baseUrl: "https://unreachable.local" };
+  const oldRetry = () => {};
+  const newRetry = () => {};
+  const refs = {
+    seq: 3,
+    active: oldSession,
+    connecting: null,
+    connectAbort: oldAbort,
+    switchAbort: null,
+    retryDeferredDirectory: oldRetry,
+  };
+
+  let resetCalls = 0;
+  const handle = beginSessionConnect(refs, {
+    session: unreachableSession,
+    switching: true,
+    reconnect: false,
+    registerDeferredRetry: newRetry,
+    onPrepareReconnect: () => {},
+    onReset: () => {
+      resetCalls++;
+      resetSessionConnectRefs(refs);
+    },
+  });
+
+  await assert.rejects(
+    runStagedConnect({
+      loadHealth: async () => {
+        throw new Error("Could not connect to desktop");
+      },
+      loadFirstPage: async () => [],
+      loadDirectory: async () => ({
+        stats: { name: "B", totalItems: 0, folderCount: 0, tagGroupCount: 0 },
+        folders: [],
+      }),
+      isCurrent: handle.isCurrent,
+      signal: handle.connectAbort.signal,
+      onFastOnline: () => handle.commitSwitch(),
+      onDirectory: () => {},
+    }),
+    /Could not connect to desktop/,
+  );
+  handle.finish();
+
+  assert.equal(handle.isCommitted(), false);
+  assert.equal(resetCalls, 0, "unreachable switch must not reset the active session");
+  assert.equal(oldAbort.signal.aborted, false, "old session's in-flight connectAbort must stay alive");
+  assert.equal(refs.active, oldSession);
+  assert.equal(refs.seq, 3);
+  assert.equal(refs.retryDeferredDirectory, oldRetry, "old session's deferred-directory retry handler must remain intact");
+  assert.equal(refs.connecting, null);
+  assert.equal(refs.switchAbort, null);
+});
+
+test("H1: 409 conflict performs 3-way merge preserving remote additions and untouched edits alongside local moves", async () => {
+  const base = addLibraryItemsToBoard(
+    createEmptyBoard("Study", 1000, "board-merge"),
+    [makeItem("A"), makeItem("B"), makeItem("C")],
+    { x: 0, y: 0 },
+    1000,
+  );
+  const pidA = base.items[0].id;
+  const pidB = base.items[1].id;
+  const pidC = base.items[2].id;
+
+  // Local device moves A and removes C.
+  let local = moveBoardItem(base, pidA, 420, 180, 0, 1100);
+  local = removeBoardItem(local, pidC, 1105);
+
+  // Remote device concurrently adds D, toggles grayscale on untouched B, and renames the board.
+  let remote = toggleBoardItemGrayscale(base, pidB, 1200);
+  remote = addLibraryItemsToBoard(remote, [makeItem("D")], { x: 900, y: 50 }, 1250);
+  remote = renameBoard(remote, "Study — Desktop Renamed", 1300);
+  const remoteSnapshot = { ...remote, updated_at_ms: 2000 };
+
+  const mergedDirect = mergeMoodboardsThreeWay(base, local, remoteSnapshot);
+  assert.equal(mergedDirect.name, "Study — Desktop Renamed", "unchanged local title adopts remote title");
+  assert.deepEqual(
+    mergedDirect.items.map((it) => it.item_id).sort(),
+    ["A", "B", "D"],
+    "keeps A-moved, B, and remote D while honoring local deletion of C",
+  );
+  const mergedA = mergedDirect.items.find((it) => it.item_id === "A");
+  const mergedB = mergedDirect.items.find((it) => it.item_id === "B");
+  assert.equal(mergedA.x, 420);
+  assert.equal(mergedA.y, 180);
+  assert.equal(mergedB.grayscale, true, "remote edit to untouched item B is preserved");
+
+  // Exercise the full BoardSaveQueue 409 conflict path end-to-end.
+  const queue = createBoardSaveQueue();
+  queue.noteServerBoard(base);
+  const attempts = [];
+  const mergedEvents = [];
+  const result = await queue.enqueue(
+    local,
+    async (latest, expectedUpdatedAtMs) => {
+      attempts.push({ itemIds: latest.items.map((it) => it.item_id).sort(), expectedUpdatedAtMs });
+      if (attempts.length === 1) {
+        return { ok: false, synced: false, conflict: true, message: "409 conflict" };
+      }
+      return { ok: true, synced: true, board: { ...latest, updated_at_ms: 2500 } };
+    },
+    {
+      refreshServerBoard: async () => remoteSnapshot,
+      onConflictMerged: (merged) => mergedEvents.push(merged),
+    },
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0].expectedUpdatedAtMs, 1000);
+  assert.equal(attempts[1].expectedUpdatedAtMs, 2000);
+  assert.deepEqual(attempts[1].itemIds, ["A", "B", "D"]);
+  assert.equal(mergedEvents.length, 1);
+  assert.equal(mergedEvents[0].items.find((it) => it.item_id === "A")?.x, 420);
+  assert.ok(mergedEvents[0].items.some((it) => it.item_id === "D"));
+  assert.equal(queue.expectedUpdatedAtMs("board-merge"), 2500);
+});
+
+test("H4: forgetting the active desktop clears persisted serverUrl, mode, and token (or switches to fallback profile)", async () => {
+  const map = new Map();
+  const kv = {
+    getString: (k) => map.get(k),
+    set: (k, v) => map.set(k, v),
+    remove: (k) => map.delete(k),
+  };
+  const secretMap = new Map();
+  const secrets = {
+    getSecret: async (k) => secretMap.get(k) ?? "",
+    setSecret: async (k, v) => {
+      secretMap.set(k, v);
+      return true;
+    },
+    deleteSecret: async (k) => {
+      secretMap.delete(k);
+      return true;
+    },
+  };
+
+  // Case 1: Single active profile forgotten -> persisted serverUrl, mode, and bearer_token cleared.
+  const profA = await saveProfile(
+    {
+      serverUrl: "https://desktop-a.local",
+      label: "Desktop A",
+      libraryName: "Main",
+      libraryFingerprint: "fp-a",
+      bearerToken: "secret-a",
+      activate: true,
+    },
+    kv,
+    secrets,
+  );
+  assert.equal(kv.getString("serverUrl"), "https://desktop-a.local");
+  assert.equal(kv.getString("mode"), "paired");
+  assert.equal(await secrets.getSecret("bearer_token"), "secret-a");
+
+  let disconnected = null;
+  let appliedSettings = null;
+  let connectedFallback = null;
+  const res1 = await forgetDesktopProfile({
+    profileId: profA.id,
+    activeServerUrl: "https://desktop-a.local",
+    pairedServerUrl: "https://desktop-a.local",
+    currentSettingsServerUrl: "https://desktop-a.local",
+    loadProfiles: () => loadProfiles(kv),
+    removeStoredProfile: (id) => removeStoredProfile(id, kv, secrets),
+    loadProfileToken: (id) => loadProfileToken(id, kv, secrets),
+    onForgetBackup: () => {},
+    onClearActiveBackup: () => {},
+    onPurgeBoards: () => {},
+    onProfilesUpdated: () => {},
+    onDisconnectActive: (url, demo) => {
+      disconnected = { url, demo };
+    },
+    onApplySettings: (s) => {
+      appliedSettings = s;
+    },
+    saveSettings: (s) => saveSettings(s, kv, secrets),
+    connectFallback: async (s) => {
+      connectedFallback = s;
+    },
+  });
+
+  assert.equal(res1.wasActive, true);
+  assert.equal(res1.fallback, null);
+  assert.deepEqual(disconnected, { url: null, demo: true });
+  assert.deepEqual(appliedSettings, { serverUrl: "", bearerToken: "", demoMode: true });
+  assert.equal(connectedFallback, null);
+  assert.equal(kv.getString("serverUrl"), "");
+  assert.equal(kv.getString("mode"), "demo");
+  assert.equal(kv.getString("auth"), "none");
+  assert.equal(await secrets.getSecret("bearer_token"), "");
+  assert.equal(getActiveProfileId(kv), null);
+  assert.equal(loadProfiles(kv).length, 0);
+
+  // Case 2: Two profiles saved; forgetting active B switches cleanly to fallback C.
+  const profC = await saveProfile(
+    {
+      serverUrl: "https://desktop-c.local",
+      label: "Desktop C",
+      libraryName: "Archive",
+      libraryFingerprint: "fp-c",
+      bearerToken: "secret-c",
+      activate: true,
+    },
+    kv,
+    secrets,
+  );
+  const profB = await saveProfile(
+    {
+      serverUrl: "https://desktop-b.local",
+      label: "Desktop B",
+      libraryName: "Studio",
+      libraryFingerprint: "fp-b",
+      bearerToken: "secret-b",
+      activate: true,
+    },
+    kv,
+    secrets,
+  );
+  const res2 = await forgetDesktopProfile({
+    profileId: profB.id,
+    activeServerUrl: "https://desktop-b.local",
+    pairedServerUrl: "https://desktop-b.local",
+    currentSettingsServerUrl: "https://desktop-b.local",
+    loadProfiles: () => loadProfiles(kv),
+    removeStoredProfile: (id) => removeStoredProfile(id, kv, secrets),
+    loadProfileToken: (id) => loadProfileToken(id, kv, secrets),
+    onForgetBackup: () => {},
+    onClearActiveBackup: () => {},
+    onPurgeBoards: () => {},
+    onProfilesUpdated: () => {},
+    onDisconnectActive: (url, demo) => {
+      disconnected = { url, demo };
+    },
+    onApplySettings: (s) => {
+      appliedSettings = s;
+    },
+    saveSettings: (s) => saveSettings(s, kv, secrets),
+    connectFallback: async (s) => {
+      connectedFallback = s;
+    },
+  });
+
+  assert.equal(res2.wasActive, true);
+  assert.equal(res2.fallback?.id, profC.id);
+  assert.deepEqual(disconnected, { url: "https://desktop-c.local", demo: false });
+  assert.deepEqual(connectedFallback, {
+    serverUrl: "https://desktop-c.local",
+    bearerToken: "secret-c",
+    demoMode: false,
+  });
+  assert.equal(kv.getString("serverUrl"), "https://desktop-c.local");
+  assert.equal(kv.getString("mode"), "paired");
+  assert.equal(await secrets.getSecret("bearer_token"), "secret-c");
+});
+
+test("M3: OCR-only queries are marked serverOnly and unsupported offline without broadening", () => {
+  assert.equal(isOcrOnlyScope({ ocr_text: true }), true);
+  assert.equal(isOcrOnlyScope({ name: false, tags: false, ocr_text: true }), true);
+  assert.equal(isOcrOnlyScope({ name: true, ocr_text: true }), false);
+  assert.equal(isOcrOnlyScope(undefined), false);
+
+  const ocrSearch = compileSearch("tokyo", [], 1000, { scope: { ocr_text: true } });
+  assert.equal(ocrSearch.serverOnly, true, "OCR-only search requires desktop server");
+
+  const mixedSearch = compileSearch("tokyo", [], 1000, { scope: { name: true, ocr_text: true } });
+  assert.equal(mixedSearch.serverOnly, false);
+
+  const ocrQuery = {
+    ...createCollectionQuery({ kind: "all" }),
+    searchText: "tokyo",
+    searchFields: ["ocrText"],
+  };
+  const compiled = compileCollectionQuery(ocrQuery, [], []);
+  assert.equal(compiled.supported, false);
+  assert.equal(compiled.unsupportedReason, "Open on desktop");
+});
+
+test("M4: BoardSaveQueue.cancelAndDrain drops queued saves and awaits in-flight save before delete", async () => {
+  const queue = createBoardSaveQueue();
+  const base = addLibraryItemsToBoard(createEmptyBoard("Temp", 1000, "board-del"), [makeItem("i1")], { x: 0, y: 0 }, 1000);
+  const pid = base.items[0].id;
+  queue.noteServerBoard(base);
+
+  const events = [];
+  let releaseInFlight;
+  const inFlightGate = new Promise((resolve) => {
+    releaseInFlight = resolve;
+  });
+
+  const edit1 = moveBoardItem(base, pid, 50, 50, 0, 1001);
+  const edit2 = moveBoardItem(edit1, pid, 150, 150, 0, 1002);
+
+  const p1 = queue.enqueue(edit1, async (b) => {
+    events.push(`save-start:${b.items[0].x}`);
+    await inFlightGate;
+    events.push(`save-end:${b.items[0].x}`);
+    return { ok: true, synced: true, board: { ...b, updated_at_ms: 1100 } };
+  });
+  // edit2 is queued behind edit1 while edit1 is in flight.
+  const p2 = queue.enqueue(edit2, async (b) => {
+    events.push(`save-start:${b.items[0].x}`);
+    return { ok: true, synced: true, board: { ...b, updated_at_ms: 1200 } };
+  });
+
+  let deleteCompleted = false;
+  const deleteTask = queue.cancelAndDrain("board-del").then(() => {
+    events.push("delete-sent");
+    deleteCompleted = true;
+  });
+
+  // Queued edit2 resolves immediately as cancelled; delete waits for in-flight edit1 to finish.
+  const r2 = await p2;
+  assert.equal(r2.ok, false);
+  assert.equal(deleteCompleted, false, "delete must wait for in-flight save before proceeding");
+
+  releaseInFlight();
+  await Promise.all([p1, deleteTask]);
+
+  assert.deepEqual(events, ["save-start:50", "save-end:50", "delete-sent"]);
+  assert.equal(queue.hasPending("board-del"), false);
+  assert.equal(queue.lastConfirmedBoard("board-del"), undefined);
+});
+
+test("M5: PhoenixClient.assistantChat forwards AbortSignal and aborts the in-flight HTTP request", async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedSignal = null;
+  let abortedObserved = false;
+
+  globalThis.fetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      capturedSignal = init?.signal ?? null;
+      if (capturedSignal?.aborted) {
+        abortedObserved = true;
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      capturedSignal?.addEventListener(
+        "abort",
+        () => {
+          abortedObserved = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        },
+        { once: true },
+      );
+    });
+
+  try {
+    const client = new PhoenixClient("https://desktop.local", "tok");
+    const controller = new AbortController();
+    const pending = client.assistantChat("find landscapes", ["id-1"], controller.signal);
+    await new Promise((r) => setImmediate(r));
+    assert.ok(capturedSignal, "fetch must receive an AbortSignal");
+    assert.equal(capturedSignal.aborted, false);
+    controller.abort();
+    await assert.rejects(pending);
+    assert.equal(abortedObserved, true, "aborting controller must abort the underlying HTTP request");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("L1 & L3: rollback preserves last server-confirmed board across double failures and throwing runners never hang", async () => {
+  const queue = createBoardSaveQueue();
+  const s0 = addLibraryItemsToBoard(createEmptyBoard("Board", 1000, "board-rb"), [makeItem("i1")], { x: 10, y: 10 }, 1000);
+  const pid = s0.items[0].id;
+  queue.noteServerBoard(s0);
+
+  const editA = moveBoardItem(s0, pid, 100, 100, 0, 1001);
+  const editB = moveBoardItem(editA, pid, 200, 200, 0, 1002);
+
+  let releaseA;
+  const gateA = new Promise((resolve) => {
+    releaseA = resolve;
+  });
+
+  let rollbackObserved = null;
+  const pA = queue.enqueue(
+    editA,
+    async () => {
+      await gateA;
+      return { ok: false, synced: false, readOnly: true, message: "Read-only" };
+    },
+    {
+      onSettled: (res, sent, hasNewer) => {
+        if (!res.ok && !hasNewer) rollbackObserved = queue.lastConfirmedBoard(sent.id);
+      },
+    },
+  );
+  const pB = queue.enqueue(
+    editB,
+    async () => {
+      // L3: runner throws unexpectedly instead of returning a result object.
+      throw new Error("boom");
+    },
+    {
+      onSettled: (res, sent, hasNewer) => {
+        if (!res.ok && !hasNewer) rollbackObserved = queue.lastConfirmedBoard(sent.id);
+      },
+    },
+  );
+
+  releaseA();
+  const [resA, resB] = await Promise.all([pA, pB]);
+  assert.equal(resA.ok, false);
+  assert.equal(resB.ok, false);
+  assert.equal(resB.message, "boom", "throwing runner resolves waiter cleanly instead of hanging");
+  assert.equal(rollbackObserved, s0, "rollback target must be server-confirmed S0, not unsaved edit A");
+  assert.equal(queue.hasPending("board-rb"), false);
+
+  // Queue stays healthy and accepts subsequent saves after a thrown runner.
+  const editC = moveBoardItem(s0, pid, 300, 300, 0, 1003);
+  const resC = await queue.enqueue(editC, async (b) => ({ ok: true, synced: true, board: { ...b, updated_at_ms: 2000 } }));
+  assert.equal(resC.ok, true);
+  assert.equal(queue.lastConfirmedBoard("board-rb")?.items[0].x, 300);
 });
 
 test("OfflineLibrary persists readOnlyMode in summary and normalizes optional item ocrText", () => {

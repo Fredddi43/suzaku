@@ -881,8 +881,8 @@ export class PhoenixClient {
     }
   }
 
-  private async post(url: string, body: object, timeoutMs?: number): Promise<unknown> {
-    const data = await send(url, this.token, readJson, { method: "POST", body: JSON.stringify(body), timeoutMs });
+  private async post(url: string, body: object, timeoutMs?: number, signal?: AbortSignal): Promise<unknown> {
+    const data = await send(url, this.token, readJson, { method: "POST", body: JSON.stringify(body), timeoutMs, signal });
     return unwrapEnvelope(data);
   }
   /** Generic authenticated JSON request for optional plugin endpoints. */
@@ -1008,8 +1008,8 @@ export class PhoenixClient {
     this.commentEtags.delete(itemId);
     return normalizeCommentWrite(await this.post(buildApiUrl(this.baseUrl, "/api/item/comment/remove"), { itemId, commentId })).changeSetId;
   }
-  async assistantChat(message: string, itemIds: readonly string[] = []) {
-    return normalizeAssistant(await this.post(assistantChatUrl(this.baseUrl), { message, itemIds }));
+  async assistantChat(message: string, itemIds: readonly string[] = [], signal?: AbortSignal) {
+    return normalizeAssistant(await this.post(assistantChatUrl(this.baseUrl), { message, itemIds }, undefined, signal));
   }
   async applyChangeSet(proposalId: string): Promise<string> {
     const data = await this.post(changesetApplyUrl(this.baseUrl), { proposalId });

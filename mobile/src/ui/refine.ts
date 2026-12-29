@@ -139,6 +139,12 @@ export function boundsOf(x: Refine, now: number) {
   }
   return bounds;
 }
+export function isOcrOnlyScope(scope: Partial<Record<FieldName, boolean>> | undefined): boolean {
+  if (!scope) return false;
+  const enabled = (Object.keys(scope) as FieldName[]).filter((k) => scope[k] === true);
+  return enabled.length === 1 && enabled[0] === "ocr_text";
+}
+
 export function activeRefine(x: Refine) {
   return !!(
     x.digest ||
