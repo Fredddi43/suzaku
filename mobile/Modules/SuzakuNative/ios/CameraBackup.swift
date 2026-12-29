@@ -353,8 +353,13 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     }
     let ns = error as NSError
     if ns.domain == PHPhotosErrorDomain {
-      if ns.code == PHPhotosError.networkAccessRequired.rawValue {
+      if ns.code == PHPhotosError.networkAccessRequired.rawValue
+        || ns.code == PHPhotosError.networkError.rawValue
+      {
         return FailureReason.network
+      }
+      if ns.code == PHPhotosError.notEnoughSpace.rawValue {
+        return FailureReason.storageFull
       }
       if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
         let nested = classifyError(underlying)
