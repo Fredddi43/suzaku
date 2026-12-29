@@ -1000,6 +1000,22 @@ test('all 26 install and store badge links in index.html satisfy WCAG 2.5.3 Labe
   );
   assert.equal(badgeAnchors.length, 26, `expected 26 install badge links in index.html, found ${badgeAnchors.length}`);
 
+  const stripMarkupTags = (markup, separator = '') => {
+    let out = '';
+    let inTag = false;
+    for (const ch of markup) {
+      if (ch === '<') {
+        inTag = true;
+      } else if (ch === '>') {
+        inTag = false;
+        if (separator) out += separator;
+      } else if (!inTag) {
+        out += ch;
+      }
+    }
+    return out;
+  };
+
   for (const [, attrs, innerHtml] of badgeAnchors) {
     const imgMatch = innerHtml.match(/<img\b([^>]*)>/);
     assert.ok(imgMatch, `badge anchor missing <img>: ${innerHtml}`);
@@ -1012,7 +1028,7 @@ test('all 26 install and store badge links in index.html satisfy WCAG 2.5.3 Labe
     if (src.endsWith('.svg')) {
       const svgSource = fs.readFileSync(path.join(WEBSITE_DIR, 'assets/install', src), 'utf8');
       const textNodes = [...svgSource.matchAll(/<text\b[^>]*>([\s\S]*?)<\/text>/gi)]
-        .map((m) => m[1].replace(/<[^>]+>/g, '').trim())
+        .map((m) => stripMarkupTags(m[1]).trim())
         .filter(Boolean);
       if (textNodes.length > 0) {
         imgVisibleText = textNodes.join(' ');
@@ -1026,7 +1042,7 @@ test('all 26 install and store badge links in index.html satisfy WCAG 2.5.3 Labe
       imgVisibleText = GRAPHIC_BADGE_VISIBLE_TEXT[src];
     }
 
-    const siblingText = innerHtml.replace(/<img\b[^>]*>/g, '').replace(/<[^>]+>/g, ' ').trim();
+    const siblingText = stripMarkupTags(innerHtml, ' ').trim();
     const ariaLabel = attrs.match(/\baria-label="([^"]*)"/)?.[1];
     const visibleLabel = normalize([imgVisibleText, siblingText].filter(Boolean).join(' '));
     const accessibleName = normalize(
