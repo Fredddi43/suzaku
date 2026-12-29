@@ -790,6 +790,7 @@ pub struct LoadedLibraryBootstrap {
     pub tag_catalog: HashMap<TagId, TagDisplayInfo>,
     pub tag_groups: Vec<TagGroup>,
     pub tag_group_members: HashMap<TagGroupId, Vec<TagId>>,
+    pub tag_parents: HashMap<TagId, TagId>,
     pub total_items: u32,
     pub recent_count: u32,
     pub unsorted_count: u32,
@@ -822,15 +823,16 @@ pub(crate) fn read_tag_groups(conn: &rusqlite::Connection) -> Vec<TagGroup> {
     groups
 }
 
-/// Tag catalog, tag groups, and exact group-to-tag membership map.
+/// Tag catalog, tag groups, exact group-to-tag membership map, and `tag -> parent` hierarchy map.
 pub type TagCatalogBundle = (
     HashMap<TagId, TagDisplayInfo>,
     Vec<TagGroup>,
     HashMap<TagGroupId, Vec<TagId>>,
+    HashMap<TagId, TagId>,
 );
 
 /// Tag groups + tag catalog: id → (name, group name; `General` when ungrouped),
-/// plus the exact `TagGroupId -> Vec<TagId>` membership map.
+/// plus the exact `TagGroupId -> Vec<TagId>` membership map and `TagId -> TagId` parent links.
 fn read_tag_catalog_and_groups(conn: &rusqlite::Connection) -> TagCatalogBundle {
     let tag_groups = read_tag_groups(conn);
     let group_names: HashMap<u32, String> = tag_groups
@@ -839,16 +841,18 @@ fn read_tag_catalog_and_groups(conn: &rusqlite::Connection) -> TagCatalogBundle 
         .collect();
     let mut tag_catalog = HashMap::new();
     let mut tag_group_members: HashMap<TagGroupId, Vec<TagId>> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT id, name, group_id FROM tags")
+    let mut tag_parents: HashMap<TagId, TagId> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT id, name, group_id, parent_id FROM tags")
         && let Ok(rows) = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, u32>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<u32>>(2)?,
+                row.get::<_, Option<u32>>(3)?,
             ))
         })
     {
-        for (tid, name, gid) in rows.flatten() {
+        for (tid, name, gid, pid) in rows.flatten() {
             let tag_id = TagId(tid);
             if let Some(g) = gid {
                 tag_group_members
@@ -856,13 +860,16 @@ fn read_tag_catalog_and_groups(conn: &rusqlite::Connection) -> TagCatalogBundle 
                     .or_default()
                     .push(tag_id);
             }
+            if let Some(p) = pid {
+                tag_parents.insert(tag_id, TagId(p));
+            }
             let group = gid
                 .and_then(|g| group_names.get(&g).cloned())
                 .unwrap_or_else(|| "General".to_string());
             tag_catalog.insert(tag_id, TagDisplayInfo { name, group });
         }
     }
-    (tag_catalog, tag_groups, tag_group_members)
+    (tag_catalog, tag_groups, tag_group_members, tag_parents)
 }
 
 /// The folder tree and tag catalog, without item counters (see [`LiveLibrary::load_folder_tree`]).
@@ -872,6 +879,7 @@ pub struct FolderTree {
     pub tag_catalog: HashMap<TagId, TagDisplayInfo>,
     pub tag_groups: Vec<TagGroup>,
     pub tag_group_members: HashMap<TagGroupId, Vec<TagId>>,
+    pub tag_parents: HashMap<TagId, TagId>,
 }
 
 /// Everything that defines which items the grid shows and in what order. Two equal queries
@@ -2726,6 +2734,7 @@ impl LiveLibrary {
             tag_catalog: tree.tag_catalog,
             tag_groups: tree.tag_groups,
             tag_group_members: tree.tag_group_members,
+            tag_parents: tree.tag_parents,
             total_items: totals.total_items,
             recent_count,
             unsorted_count: totals.unsorted,
@@ -2853,13 +2862,15 @@ impl LiveLibrary {
         }
         drop(fnames);
 
-        let (tag_catalog, tag_groups, tag_group_members) = read_tag_catalog_and_groups(conn);
+        let (tag_catalog, tag_groups, tag_group_members, tag_parents) =
+            read_tag_catalog_and_groups(conn);
         Ok(FolderTree {
             folders,
             folder_meta,
             tag_catalog,
             tag_groups,
             tag_group_members,
+            tag_parents,
         })
     }
 
@@ -3015,14 +3026,23 @@ impl LiveLibrary {
                 TagPredicate::Has(tag_id) => {
                     let idx = bind_vals.len() + 1;
                     wheres.push(format!(
-                        "i.id IN (SELECT it.item_id FROM item_tags it WHERE it.tag_id = ?{idx})"
+                        "i.id IN (WITH RECURSIVE tag_sub(id) AS ( \
+                             SELECT ?{idx} \
+                             UNION SELECT t.id FROM tags t JOIN tag_sub s ON t.parent_id = s.id) \
+                         SELECT it.item_id FROM item_tags it \
+                         WHERE it.suggested = 0 AND it.tag_id IN (SELECT id FROM tag_sub))"
                     ));
                     bind_vals.push(rusqlite::types::Value::Integer(i64::from(tag_id.0)));
                 }
                 TagPredicate::Not(tag_id) => {
                     let idx = bind_vals.len() + 1;
                     wheres.push(format!(
-                        "NOT EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.tag_id = ?{idx})"
+                        "NOT EXISTS (WITH RECURSIVE tag_sub(id) AS ( \
+                             SELECT ?{idx} \
+                             UNION SELECT t.id FROM tags t JOIN tag_sub s ON t.parent_id = s.id) \
+                         SELECT 1 FROM item_tags it \
+                         WHERE it.item_id = i.id AND it.suggested = 0 \
+                           AND it.tag_id IN (SELECT id FROM tag_sub))"
                     ));
                     bind_vals.push(rusqlite::types::Value::Integer(i64::from(tag_id.0)));
                 }
@@ -3033,7 +3053,11 @@ impl LiveLibrary {
                         bind_vals.push(rusqlite::types::Value::Integer(i64::from(tid.0)));
                     }
                     wheres.push(format!(
-                        "i.id IN (SELECT it.item_id FROM item_tags it WHERE it.tag_id IN ({}))",
+                        "i.id IN (WITH RECURSIVE tag_sub(id) AS ( \
+                             SELECT id FROM tags WHERE id IN ({}) \
+                             UNION SELECT t.id FROM tags t JOIN tag_sub s ON t.parent_id = s.id) \
+                         SELECT it.item_id FROM item_tags it \
+                         WHERE it.suggested = 0 AND it.tag_id IN (SELECT id FROM tag_sub))",
                         ph.join(", ")
                     ));
                 }
@@ -3041,10 +3065,30 @@ impl LiveLibrary {
                     for &tid in tag_ids {
                         let idx = bind_vals.len() + 1;
                         wheres.push(format!(
-                            "i.id IN (SELECT it.item_id FROM item_tags it WHERE it.tag_id = ?{idx})"
+                            "i.id IN (WITH RECURSIVE tag_sub(id) AS ( \
+                                 SELECT ?{idx} \
+                                 UNION SELECT t.id FROM tags t JOIN tag_sub s ON t.parent_id = s.id) \
+                             SELECT it.item_id FROM item_tags it \
+                             WHERE it.suggested = 0 AND it.tag_id IN (SELECT id FROM tag_sub))"
                         ));
                         bind_vals.push(rusqlite::types::Value::Integer(i64::from(tid.0)));
                     }
+                }
+                TagPredicate::HasExact(tag_id) => {
+                    let idx = bind_vals.len() + 1;
+                    wheres.push(format!(
+                        "i.id IN (SELECT it.item_id FROM item_tags it \
+                         WHERE it.suggested = 0 AND it.tag_id = ?{idx})"
+                    ));
+                    bind_vals.push(rusqlite::types::Value::Integer(i64::from(tag_id.0)));
+                }
+                TagPredicate::NotExact(tag_id) => {
+                    let idx = bind_vals.len() + 1;
+                    wheres.push(format!(
+                        "NOT EXISTS (SELECT 1 FROM item_tags it \
+                         WHERE it.item_id = i.id AND it.suggested = 0 AND it.tag_id = ?{idx})"
+                    ));
+                    bind_vals.push(rusqlite::types::Value::Integer(i64::from(tag_id.0)));
                 }
                 TagPredicate::Untagged => {
                     wheres.push("i.tags_text = ''".to_string());
@@ -3542,6 +3586,27 @@ impl LiveLibrary {
         }
         for name in &dsl.include_tags {
             let idx = bind(Value::Text(name.clone()), bind_vals);
+            wheres.push(format!(
+                "i.id IN (WITH RECURSIVE dslt(id) AS ( \
+                     SELECT id FROM tags WHERE name = ?{idx} COLLATE NOCASE \
+                     UNION SELECT t.id FROM tags t JOIN dslt d ON t.parent_id = d.id) \
+                 SELECT it.item_id FROM item_tags it \
+                 WHERE it.suggested = 0 AND it.tag_id IN (SELECT id FROM dslt))"
+            ));
+        }
+        for name in &dsl.exclude_tags {
+            let idx = bind(Value::Text(name.clone()), bind_vals);
+            wheres.push(format!(
+                "NOT EXISTS (WITH RECURSIVE dslt(id) AS ( \
+                     SELECT id FROM tags WHERE name = ?{idx} COLLATE NOCASE \
+                     UNION SELECT t.id FROM tags t JOIN dslt d ON t.parent_id = d.id) \
+                 SELECT 1 FROM item_tags it \
+                 WHERE it.item_id = i.id AND it.suggested = 0 \
+                   AND it.tag_id IN (SELECT id FROM dslt))"
+            ));
+        }
+        for name in &dsl.exact_include_tags {
+            let idx = bind(Value::Text(name.clone()), bind_vals);
             // `CROSS JOIN` anchors the subquery on `idx_tags_name_nocase` -> `idx_item_tags_tag`
             // so SQLite never scans `item_tags` or `tags` regardless of `sqlite_stat1`.
             wheres.push(format!(
@@ -3549,7 +3614,7 @@ impl LiveLibrary {
                  WHERE it.suggested = 0 AND t.name = ?{idx} COLLATE NOCASE)"
             ));
         }
-        for name in &dsl.exclude_tags {
+        for name in &dsl.exact_exclude_tags {
             let idx = bind(Value::Text(name.clone()), bind_vals);
             // Correlated `NOT EXISTS` anchored on `idx_tags_name_nocase` -> exact `(tag_id,
             // suggested, item_id)` / PK point seek avoids materializing large exclusion lists and
@@ -6127,6 +6192,84 @@ impl LiveLibrary {
         counts
     }
 
+    /// Recursive active item counts per tag (including descendant tags), respecting locked
+    /// `excluded_folders`. Uses the warm `FastCatalog` bitmaps when ready, falling back to a
+    /// cycle-safe SQLite recursive CTE otherwise.
+    pub fn tag_recursive_counts(&self, excluded_folders: &[FolderId]) -> HashMap<TagId, u32> {
+        if let Some(counts) =
+            self.with_fresh_catalog(|cat| cat.recursive_tag_counts(excluded_folders))
+        {
+            return counts;
+        }
+        let mut counts = HashMap::new();
+        let Ok(conn) = open_read_only(&self.db_path) else {
+            return counts;
+        };
+        let excluded_json = if excluded_folders.is_empty() {
+            None
+        } else {
+            let ids: Vec<u32> = excluded_folders.iter().map(|f| f.0).collect();
+            serde_json::to_string(&ids).ok()
+        };
+        let sql = if excluded_json.is_some() {
+            "WITH RECURSIVE
+                 locked(id) AS (
+                     SELECT id FROM folders WHERE id IN (SELECT value FROM json_each(?1))
+                     UNION
+                     SELECT f.id FROM folders f JOIN locked l ON f.parent_id = l.id
+                 ),
+                 anc(tag_id, ancestor_id) AS (
+                     SELECT id, id FROM tags
+                     UNION
+                     SELECT a.tag_id, t.parent_id FROM anc a
+                     JOIN tags t ON t.id = a.ancestor_id
+                     WHERE t.parent_id IS NOT NULL
+                 )
+             SELECT a.ancestor_id, COUNT(DISTINCT it.item_id)
+             FROM anc a
+             JOIN item_tags it ON it.tag_id = a.tag_id AND it.suggested = 0
+             JOIN items i ON i.id = it.item_id AND i.trashed_at_ms IS NULL
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM item_folders ifo
+                 WHERE ifo.item_id = i.id AND ifo.folder_id IN (SELECT id FROM locked)
+             )
+             GROUP BY a.ancestor_id"
+        } else {
+            "WITH RECURSIVE
+                 anc(tag_id, ancestor_id) AS (
+                     SELECT id, id FROM tags
+                     UNION
+                     SELECT a.tag_id, t.parent_id FROM anc a
+                     JOIN tags t ON t.id = a.ancestor_id
+                     WHERE t.parent_id IS NOT NULL
+                 )
+             SELECT a.ancestor_id, COUNT(DISTINCT it.item_id)
+             FROM anc a
+             JOIN item_tags it ON it.tag_id = a.tag_id AND it.suggested = 0
+             JOIN items i ON i.id = it.item_id AND i.trashed_at_ms IS NULL
+             GROUP BY a.ancestor_id"
+        };
+        let ok = if let Some(ref json) = excluded_json {
+            conn.prepare(sql).and_then(|mut stmt| {
+                let rows = stmt.query_map([json], |r| {
+                    Ok((TagId(r.get::<_, u32>(0)?), r.get::<_, u32>(1)?))
+                })?;
+                counts.extend(rows.flatten());
+                Ok(())
+            })
+        } else {
+            conn.prepare(sql).and_then(|mut stmt| {
+                let rows = stmt.query_map([], |r| {
+                    Ok((TagId(r.get::<_, u32>(0)?), r.get::<_, u32>(1)?))
+                })?;
+                counts.extend(rows.flatten());
+                Ok(())
+            })
+        };
+        let _ = ok;
+        counts
+    }
+
     /// Returns a random folder that has items (for the `Random set` action).
     pub fn random_folder_with_items(&self, exclude: Option<FolderId>) -> Option<FolderId> {
         let db = self.aux();
@@ -8573,6 +8716,7 @@ pub(crate) mod tests {
                 id: TagId(0),
                 name: "warm".to_string(),
                 group_id: Some(gid),
+                parent_id: None,
             })
             .expect("tag");
             db.upsert_items_batch(&[Item {

@@ -830,6 +830,7 @@ fn adopt_by_scan(
             id: TagId(0),
             name: name.clone(),
             group_id: flat.tag_to_group.get(name).copied(),
+            parent_id: None,
         })?;
         tag_lookup.insert(name.clone(), tag_id);
     }
@@ -919,6 +920,7 @@ fn pre_upsert_root_tags(
             id: TagId(0),
             name: name.clone(),
             group_id: Some(*group_id),
+            parent_id: None,
         })?;
         tag_lookup.insert(name.clone(), tag_id);
     }
@@ -1177,14 +1179,11 @@ fn run_status_local(db_path: &Path) -> Result<Value> {
 fn run_query(db_path: &Path, expr: &str, limit: usize) -> Result<Value> {
     let db = PhoenixDb::open(db_path)?;
     let folders = db.list_folders()?;
+    let tags = db.list_tags()?;
     let items = load_all_items(&db)?;
-    let index = LibraryIndex::build_from_items(&items, &folders);
+    let index = LibraryIndex::build_from_items_with_tags(&items, &folders, &tags);
 
-    let tag_lookup: HashMap<String, TagId> = db
-        .list_tags()?
-        .into_iter()
-        .map(|t| (t.name.clone(), t.id))
-        .collect();
+    let tag_lookup: HashMap<String, TagId> = tags.iter().map(|t| (t.name.clone(), t.id)).collect();
     let folder_lookup: HashMap<String, FolderId> =
         folders.iter().map(|f| (f.name.clone(), f.id)).collect();
 
@@ -2999,5 +2998,75 @@ mod tests {
 
         let help = Cli::try_parse_from(["suzaku", "query", "--help"]).unwrap_err();
         assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+    }
+
+    #[test]
+    fn cli_query_expands_hierarchical_tags_and_supports_exact_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        {
+            let mut db = PhoenixDb::open(&db_path).unwrap();
+            let lighting =
+                phoenix_db::manage::create_tag(db.conn(), "lighting", None, None).unwrap();
+            let studio =
+                phoenix_db::manage::create_tag(db.conn(), "studio", None, Some(lighting.id))
+                    .unwrap();
+            let rim =
+                phoenix_db::manage::create_tag(db.conn(), "rim", None, Some(studio.id)).unwrap();
+            let other = phoenix_db::manage::create_tag(db.conn(), "other", None, None).unwrap();
+
+            for (id, name, tid) in [
+                (1u32, "direct_light", lighting.id),
+                (2u32, "deep_rim", rim.id),
+                (3u32, "unrelated", other.id),
+            ] {
+                db.conn()
+                    .execute(
+                        "INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+                         VALUES (?1, ?2, ?3, 'png', 'image', ?1, ?1)",
+                        rusqlite::params![id, format!("CLITAG{id:06}"), name],
+                    )
+                    .unwrap();
+                db.assign_tag(
+                    ItemId(id),
+                    &phoenix_core::TagAssignment {
+                        tag_id: tid,
+                        suggested: false,
+                        provenance: phoenix_core::Provenance {
+                            source: "user".into(),
+                            updated_at_ms: 1,
+                            confidence_bps: None,
+                        },
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        let ids_of = |v: &Value| -> Vec<u64> {
+            let mut ids: Vec<u64> = v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["id"].as_u64().unwrap())
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        let parent = run_query(&db_path, "tag:lighting", 50).unwrap();
+        assert_eq!(ids_of(&parent), vec![1, 2]);
+
+        let mid = run_query(&db_path, "#studio", 50).unwrap();
+        assert_eq!(ids_of(&mid), vec![2]);
+
+        let exact = run_query(&db_path, "exact_tag:lighting", 50).unwrap();
+        assert_eq!(ids_of(&exact), vec![1]);
+
+        let neg = run_query(&db_path, "-tag:lighting", 50).unwrap();
+        assert_eq!(ids_of(&neg), vec![3]);
+
+        let neg_exact = run_query(&db_path, "-exact_tag:lighting", 50).unwrap();
+        assert_eq!(ids_of(&neg_exact), vec![2, 3]);
     }
 }

@@ -71,6 +71,10 @@ pub enum Dialog {
     /// Confirm bulk-trashing every non-first duplicate across all current groups.
     KeepFirstDuplicates,
     RenameTag(TagId),
+    /// Create a new tag at root level (`None`) or as a child of the given parent tag.
+    CreateTag(Option<TagId>),
+    /// Pick the new parent tag of this tag (`TopLevel` promotes it to root).
+    ReparentTag(TagId),
     /// Pick the tag this one is merged into.
     MergeTag(TagId),
     TagGroup(TagId),
@@ -209,7 +213,10 @@ impl DesktopState {
         self.dialog_text = initial;
         self.dialog_pick = 0;
         self.dialog_color = color;
-        if matches!(dialog, Dialog::AddTag | Dialog::MergeTag(_)) {
+        if matches!(
+            dialog,
+            Dialog::AddTag | Dialog::MergeTag(_) | Dialog::ReparentTag(_)
+        ) {
             // Usage counts for ranking the tag rows (a no-op once loaded).
             self.ensure_tag_stats();
         }
@@ -265,6 +272,7 @@ impl DesktopState {
                 | Dialog::QuickMove
                 | Dialog::MoveItems(_)
                 | Dialog::MergeTag(_)
+                | Dialog::ReparentTag(_)
                 | Dialog::AddTag
         ) {
             return Rc::new(Vec::new());
@@ -311,6 +319,35 @@ impl DesktopState {
             }
             Dialog::QuickMove => self.folder_matches(query, &HashSet::new(), PICK_ROWS),
             Dialog::MergeTag(from) => self.tag_matches(query, from, PICK_ROWS),
+            Dialog::ReparentTag(id) => {
+                let mut excluded = self.tag_descendants(id);
+                excluded.insert(id);
+                let mut rows = Vec::new();
+                let needle = fold_unicode(query.trim());
+                if needle.is_empty() || "top level".contains(&needle) || "root".contains(&needle) {
+                    rows.push(PickRow {
+                        target: PickTarget::TopLevel,
+                        title: "Top level".to_string(),
+                        subtitle: "Root tag (no parent)".to_string(),
+                    });
+                }
+                let suggestions = self.suggest_tags_excluding(query, PICK_ROWS, &excluded);
+                rows.extend(suggestions.into_iter().map(|tag| {
+                    let path = self.tag_ancestor_path(tag.id);
+                    let base = tag_pick_subtitle(&tag.group, tag.count);
+                    PickRow {
+                        target: PickTarget::Tag(tag.id),
+                        title: tag.name,
+                        subtitle: if path.is_empty() {
+                            base
+                        } else {
+                            format!("{path} · {base}")
+                        },
+                    }
+                }));
+                rows.truncate(PICK_ROWS);
+                rows
+            }
             Dialog::AddTag => {
                 let mut rows = self.tag_matches(query, TagId(u32::MAX), PICK_ROWS - 1);
                 let typed = query.trim();
@@ -594,6 +631,12 @@ impl DesktopState {
                 true
             }
             Dialog::RenameTag(id) => self.rename_tag_now(id, &text),
+            Dialog::CreateTag(parent) => self.create_tag_now(&text, parent),
+            Dialog::ReparentTag(id) => match picked.map(|r| r.target) {
+                Some(PickTarget::Tag(parent)) => self.reparent_tag_now(id, Some(parent)),
+                Some(PickTarget::TopLevel) => self.reparent_tag_now(id, None),
+                _ => false,
+            },
             Dialog::MergeTag(from) => match picked.map(|r| r.target) {
                 Some(PickTarget::Tag(into)) => self.merge_tag_now(from, into),
                 _ => false,
@@ -893,6 +936,9 @@ fn dialog_title(dialog: Dialog) -> (&'static rune::Icon, &'static str) {
         Dialog::EmptyTrash => (&assets::TRASH, "Empty Trash"),
         Dialog::KeepFirstDuplicates => (&assets::TRASH, "Keep First in All Groups"),
         Dialog::RenameTag(_) => (&assets::TAG_ICON, "Rename Tag"),
+        Dialog::CreateTag(None) => (&assets::TAG_ICON, "New Tag"),
+        Dialog::CreateTag(Some(_)) => (&assets::TAG_ICON, "New Child Tag"),
+        Dialog::ReparentTag(_) => (&assets::TAG_ICON, "Move Tag Under…"),
         Dialog::MergeTag(_) => (&assets::TAG_ICON, "Merge Tag"),
         Dialog::TagGroup(_) => (&assets::COLOR_WHEEL, "Tag Group"),
         Dialog::CreateTagGroup => (&assets::TAG_ICON, "New Tag Group"),
@@ -956,6 +1002,29 @@ fn dialog_body(state: &DesktopState, theme: &PhoenixTheme, dialog: Dialog) -> El
             "Rename",
             "dialog-primary",
         ),
+        Dialog::CreateTag(parent) => {
+            let prompt = if parent.is_some() {
+                "Child tag name"
+            } else {
+                "Tag name"
+            };
+            text_dialog(state, theme, prompt, "Tag name", "Create", "dialog-primary")
+        }
+        Dialog::ReparentTag(id) => {
+            let name = state
+                .tag_catalog
+                .get(&id)
+                .map(|t| t.name.clone())
+                .unwrap_or_default();
+            picker_dialog(
+                state,
+                theme,
+                &format!("Move “{name}” under…"),
+                "Search parent tags",
+                "Move",
+                "Enter moves the tag · Pick Top level to promote to root · Esc cancels",
+            )
+        }
         Dialog::ImportPaths => text_dialog(
             state,
             theme,
@@ -3097,5 +3166,64 @@ mod tests {
             "Right-click a folder",
             "free-text rows are untouched"
         );
+    }
+
+    #[test]
+    fn create_and_reparent_tag_dialogs_enforce_cycles_promote_to_root_and_undo() {
+        let (mut s, dir) = live("tag-hierarchy");
+        // Create root `lighting` via Dialog::CreateTag(None).
+        s.open_create_tag(None);
+        assert_eq!(s.dialog, Some(Dialog::CreateTag(None)));
+        type_text(&mut s, "lighting");
+        assert!(s.dialog_confirm());
+        let lighting = s.tag_id_by_name("lighting").expect("lighting id");
+
+        // Create child `studio` under `lighting`, and grandchild `rim` under `studio`.
+        s.open_create_tag(Some(lighting));
+        type_text(&mut s, "studio");
+        assert!(s.dialog_confirm());
+        let studio = s.tag_id_by_name("studio").expect("studio id");
+        assert_eq!(s.tag_parents.get(&studio).copied(), Some(lighting));
+
+        s.open_create_tag(Some(studio));
+        type_text(&mut s, "rim");
+        assert!(s.dialog_confirm());
+        let rim = s.tag_id_by_name("rim").expect("rim id");
+        assert_eq!(s.tag_parents.get(&rim).copied(), Some(studio));
+
+        // Reparent dialog for `lighting` excludes `lighting`, `studio`, and `rim` (cycle guard)
+        // and offers Top level.
+        s.open_reparent_tag(lighting);
+        let rows = s.dialog_rows();
+        assert!(rows.iter().any(|r| r.target == PickTarget::TopLevel));
+        assert!(
+            !rows.iter().any(
+                |r| matches!(r.target, PickTarget::Tag(t) if t == lighting || t == studio || t == rim)
+            ),
+            "self and descendants must be excluded from reparent picker"
+        );
+        s.close_dialog();
+
+        // Reparent `rim` to root via Dialog::ReparentTag(rim) picking TopLevel.
+        s.open_reparent_tag(rim);
+        assert_eq!(s.dialog_rows()[0].target, PickTarget::TopLevel);
+        s.dialog_pick = 0;
+        assert!(s.dialog_confirm());
+        assert_eq!(s.tag_parents.get(&rim), None);
+
+        // Undo restores `rim` back under `studio`, Redo promotes it back to root.
+        assert!(s.undo_last_edit());
+        assert_eq!(s.tag_parents.get(&rim).copied(), Some(studio));
+        assert!(s.redo_last_edit());
+        assert_eq!(s.tag_parents.get(&rim), None);
+
+        // Read-Only Mode blocks opening both dialogs and direct reparenting.
+        s.prefs.read_only_mode = true;
+        s.open_create_tag(None);
+        assert!(s.dialog.is_none());
+        assert!(!s.reparent_tag_now(rim, Some(lighting)));
+        assert_eq!(s.tag_parents.get(&rim), None);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -413,13 +413,24 @@ impl LibraryIndexBuilder {
         self.item_count
     }
 
-    /// Computes recursive folder unions and the five presorted permutations, returning the
-    /// finished index at [`INITIAL_EPOCH`].
-    pub fn finish(mut self, folder_links: &[(FolderId, Option<FolderId>)]) -> LibraryIndex {
+    /// Computes recursive folder and tag unions and the five presorted permutations, returning
+    /// the finished index at [`INITIAL_EPOCH`].
+    pub fn finish(self, folder_links: &[(FolderId, Option<FolderId>)]) -> LibraryIndex {
+        self.finish_with_tags(folder_links, &[])
+    }
+
+    /// Computes recursive folder and tag unions from explicit parent links and builds the five
+    /// presorted permutations, returning the finished index at [`INITIAL_EPOCH`].
+    pub fn finish_with_tags(
+        mut self,
+        folder_links: &[(FolderId, Option<FolderId>)],
+        tag_links: &[(TagId, Option<TagId>)],
+    ) -> LibraryIndex {
         if self.tagged_dirty {
             self.bitmaps.rebuild_tagged();
         }
         self.bitmaps.rebuild_recursive_folder_links(folder_links);
+        self.bitmaps.rebuild_recursive_tag_links(tag_links);
         let mut orders = PresortedOrders::default();
         orders.rebuild_from_columns(&self.columns, &orderable_ids(&self.bitmaps));
         LibraryIndex {
@@ -436,6 +447,16 @@ impl LibraryIndex {
     /// (including recursive folder unions derived once from `folders`), and the five presorted
     /// permutations. The result starts at [`INITIAL_EPOCH`].
     pub fn build_from_items(items: &[Item], folders: &[Folder]) -> Self {
+        Self::build_from_items_with_tags(items, folders, &[])
+    }
+
+    /// Like [`Self::build_from_items`], also folding parent-child tag links into
+    /// `bitmaps.by_tag_recursive`.
+    pub fn build_from_items_with_tags(
+        items: &[Item],
+        folders: &[Folder],
+        tags: &[phoenix_core::Tag],
+    ) -> Self {
         let mut columns = ColumnStore::with_capacity(items.len());
         let mut bitmaps = BitmapStore::default();
         for item in items {
@@ -444,9 +465,10 @@ impl LibraryIndex {
         for item in items {
             bitmaps.insert_item(item);
         }
-        // Recursive membership is derived from the hierarchy in one pass instead of walking
-        // every item's ancestor chain.
+        // Recursive membership is derived from the hierarchies in one pass instead of walking
+        // every item's ancestor chains.
         bitmaps.rebuild_recursive_folders(folders);
+        bitmaps.rebuild_recursive_tags(tags);
 
         let mut orders = PresortedOrders::default();
         orders.rebuild_from_columns(&columns, &orderable_ids(&bitmaps));
@@ -457,6 +479,18 @@ impl LibraryIndex {
             bitmaps,
             orders,
         }
+    }
+
+    /// Recomputes `bitmaps.by_tag_recursive` after a tag hierarchy change and bumps `epoch`.
+    pub fn rebuild_recursive_tags(&mut self, tags: &[phoenix_core::Tag]) {
+        self.bitmaps.rebuild_recursive_tags(tags);
+        self.epoch += 1;
+    }
+
+    /// Link-only variant of [`Self::rebuild_recursive_tags`].
+    pub fn rebuild_recursive_tag_links(&mut self, tag_links: &[(TagId, Option<TagId>)]) {
+        self.bitmaps.rebuild_recursive_tag_links(tag_links);
+        self.epoch += 1;
     }
 
     /// Inserts or updates one item across the columns, every inverted bitmap, and the presorted
@@ -1093,20 +1127,26 @@ impl LibraryIndex {
         }
 
         for pred in &filter.tags {
+            let recursive_tag = |tag_id: &TagId| {
+                self.bitmaps
+                    .by_tag_recursive
+                    .get(tag_id)
+                    .or_else(|| self.bitmaps.by_tag.get(tag_id))
+            };
             match pred {
-                TagPredicate::Has(tag_id) => match self.bitmaps.by_tag.get(tag_id) {
+                TagPredicate::Has(tag_id) => match recursive_tag(tag_id) {
                     Some(bm) => set &= bm,
                     None => return Ok(RoaringBitmap::new()),
                 },
                 TagPredicate::Not(tag_id) => {
-                    if let Some(bm) = self.bitmaps.by_tag.get(tag_id) {
+                    if let Some(bm) = recursive_tag(tag_id) {
                         set -= bm;
                     }
                 }
                 TagPredicate::AnyOf(tag_ids) => {
                     let mut union = RoaringBitmap::new();
                     for id in tag_ids {
-                        if let Some(bm) = self.bitmaps.by_tag.get(id) {
+                        if let Some(bm) = recursive_tag(id) {
                             union |= bm;
                         }
                     }
@@ -1114,10 +1154,19 @@ impl LibraryIndex {
                 }
                 TagPredicate::AllOf(tag_ids) => {
                     for id in tag_ids {
-                        match self.bitmaps.by_tag.get(id) {
+                        match recursive_tag(id) {
                             Some(bm) => set &= bm,
                             None => return Ok(RoaringBitmap::new()),
                         }
+                    }
+                }
+                TagPredicate::HasExact(tag_id) => match self.bitmaps.by_tag.get(tag_id) {
+                    Some(bm) => set &= bm,
+                    None => return Ok(RoaringBitmap::new()),
+                },
+                TagPredicate::NotExact(tag_id) => {
+                    if let Some(bm) = self.bitmaps.by_tag.get(tag_id) {
+                        set -= bm;
                     }
                 }
                 TagPredicate::Untagged => {
@@ -3317,5 +3366,134 @@ mod tests {
         expected.set_folder_manual_order(FolderId(4), vec![2]);
         expected.epoch = patched.epoch;
         assert_same_index(&patched, &expected);
+    }
+
+    #[test]
+    fn hierarchical_tag_predicates_and_incremental_updates_match_rebuild() {
+        let mk_tag = |id: u32, name: &str, parent: Option<u32>| phoenix_core::Tag {
+            id: TagId(id),
+            name: name.into(),
+            group_id: None,
+            parent_id: parent.map(TagId),
+        };
+        let confirmed = |tag_id: u32| tag(tag_id, false);
+        let suggested = |tag_id: u32| tag(tag_id, true);
+        // lighting(1) -> studio(2) -> rim(3), lighting(1) -> natural(4), unrelated(5)
+        let tags = vec![
+            mk_tag(1, "lighting", None),
+            mk_tag(2, "studio", Some(1)),
+            mk_tag(3, "rim", Some(2)),
+            mk_tag(4, "natural", Some(1)),
+            mk_tag(5, "unrelated", None),
+        ];
+
+        let mut i1 = item(1);
+        i1.tags = vec![confirmed(1)]; // direct lighting
+        let mut i2 = item(2);
+        i2.tags = vec![confirmed(3)]; // deep descendant rim
+        let mut i3 = item(3);
+        i3.tags = vec![confirmed(4)]; // child natural
+        let mut i4 = item(4);
+        i4.tags = vec![confirmed(5)]; // unrelated
+        let mut i5 = item(5);
+        i5.tags = vec![suggested(3)]; // suggested only — must not match confirmed recursive
+
+        let mut index = LibraryIndex::build_from_items_with_tags(
+            &[i1.clone(), i2.clone(), i3.clone(), i4.clone(), i5.clone()],
+            &[],
+            &tags,
+        );
+
+        let eval = |idx: &LibraryIndex, preds: Vec<TagPredicate>| -> Vec<u32> {
+            idx.evaluate_filter(
+                &Filter {
+                    tags: preds,
+                    ..Filter::default()
+                },
+                None,
+            )
+            .unwrap()
+            .iter()
+            .collect()
+        };
+
+        // Recursive Has / Not / AnyOf / AllOf vs Exact
+        assert_eq!(
+            eval(&index, vec![TagPredicate::Has(TagId(1))]),
+            vec![1, 2, 3]
+        );
+        assert_eq!(eval(&index, vec![TagPredicate::Has(TagId(2))]), vec![2]);
+        assert_eq!(
+            eval(&index, vec![TagPredicate::HasExact(TagId(1))]),
+            vec![1]
+        );
+        assert_eq!(
+            eval(&index, vec![TagPredicate::HasExact(TagId(2))]),
+            Vec::<u32>::new()
+        );
+        assert_eq!(eval(&index, vec![TagPredicate::Not(TagId(1))]), vec![4, 5]);
+        assert_eq!(
+            eval(&index, vec![TagPredicate::NotExact(TagId(1))]),
+            vec![2, 3, 4, 5]
+        );
+        assert_eq!(
+            eval(&index, vec![TagPredicate::AnyOf(vec![TagId(2), TagId(5)])]),
+            vec![2, 4]
+        );
+        assert_eq!(
+            eval(&index, vec![TagPredicate::AllOf(vec![TagId(1), TagId(2)])]),
+            vec![2]
+        );
+
+        // Incremental confirmed add propagates up to all ancestors.
+        index.bitmaps.add_tag(ItemId(4), TagId(3), false);
+        assert_eq!(
+            eval(&index, vec![TagPredicate::Has(TagId(1))]),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(eval(&index, vec![TagPredicate::Has(TagId(2))]), vec![2, 4]);
+
+        // Adding a sibling child tag and removing one keeps ancestor membership intact.
+        index.bitmaps.add_tag(ItemId(4), TagId(4), false);
+        index.bitmaps.remove_tag(ItemId(4), TagId(3));
+        assert_eq!(eval(&index, vec![TagPredicate::Has(TagId(2))]), vec![2]);
+        assert_eq!(
+            eval(&index, vec![TagPredicate::Has(TagId(1))]),
+            vec![1, 2, 3, 4]
+        );
+
+        // Removing the second child tag clears ancestor membership.
+        index.bitmaps.remove_tag(ItemId(4), TagId(4));
+        assert_eq!(
+            eval(&index, vec![TagPredicate::Has(TagId(1))]),
+            vec![1, 2, 3]
+        );
+
+        // Dropping an intermediate tag (`studio(2)`) promotes `rim(3)` under `lighting(1)`.
+        index.bitmaps.drop_tag(TagId(2));
+        assert_eq!(
+            eval(&index, vec![TagPredicate::Has(TagId(1))]),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            eval(&index, vec![TagPredicate::Has(TagId(2))]),
+            Vec::<u32>::new()
+        );
+
+        // Cycle safety in rebuild_recursive_tags: 10 <-> 11 collapses cleanly.
+        let cyclic_tags = vec![mk_tag(10, "a", Some(11)), mk_tag(11, "b", Some(10))];
+        let mut a = item(10);
+        a.tags = vec![confirmed(10)];
+        let mut b = item(11);
+        b.tags = vec![confirmed(11)];
+        let cyclic = LibraryIndex::build_from_items_with_tags(&[a, b], &[], &cyclic_tags);
+        assert_eq!(
+            eval(&cyclic, vec![TagPredicate::Has(TagId(10))]),
+            vec![10, 11]
+        );
+        assert_eq!(
+            eval(&cyclic, vec![TagPredicate::Has(TagId(11))]),
+            vec![10, 11]
+        );
     }
 }

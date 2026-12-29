@@ -354,7 +354,7 @@ impl DesktopState {
         let mut all_tags = 0usize;
         for pred in &self.filter.tags {
             match pred {
-                TagPredicate::Has(id) => {
+                TagPredicate::Has(id) | TagPredicate::HasExact(id) => {
                     includes.push(*id);
                     all_tags += 1;
                 }
@@ -366,7 +366,7 @@ impl DesktopState {
                     includes.extend(ids.iter().copied());
                     any_groups += 1;
                 }
-                TagPredicate::Not(id) => excludes.push(*id),
+                TagPredicate::Not(id) | TagPredicate::NotExact(id) => excludes.push(*id),
                 TagPredicate::Untagged => {}
             }
         }
@@ -391,11 +391,12 @@ impl DesktopState {
             .iter()
             .filter(|p| matches!(p, TagPredicate::AnyOf(_)))
             .count();
-        let required = self
-            .filter
-            .tags
-            .iter()
-            .any(|p| matches!(p, TagPredicate::Has(_) | TagPredicate::AllOf(_)));
+        let required = self.filter.tags.iter().any(|p| {
+            matches!(
+                p,
+                TagPredicate::Has(_) | TagPredicate::HasExact(_) | TagPredicate::AllOf(_)
+            )
+        });
         any_groups >= 2 || (any_groups == 1 && required)
     }
 
@@ -404,7 +405,7 @@ impl DesktopState {
         let mut kept = Vec::with_capacity(self.filter.tags.len());
         for pred in std::mem::take(&mut self.filter.tags) {
             match pred {
-                TagPredicate::Has(t) if t == id => {}
+                TagPredicate::Has(t) | TagPredicate::HasExact(t) if t == id => {}
                 TagPredicate::AllOf(mut ids) => {
                     ids.retain(|t| *t != id);
                     match ids.len() {

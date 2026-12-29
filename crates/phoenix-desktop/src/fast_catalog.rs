@@ -311,6 +311,11 @@ pub struct FastCatalog {
     /// Lowercased folder names (`(FolderId, name_lower)`) for the search DSL's `folder:` operator.
     pub folder_names: Vec<(FolderId, String)>,
     pub by_tag: HashMap<TagId, RoaringBitmap>,
+    /// Union of each tag's direct confirmed items (`by_tag`) and the recursive sets of all
+    /// descendant tags, mirroring `by_folder_recursive`.
+    pub by_tag_recursive: HashMap<TagId, RoaringBitmap>,
+    pub tag_parents: HashMap<TagId, TagId>,
+    pub tag_children: HashMap<TagId, Vec<TagId>>,
     pub by_suggested_tag: HashMap<TagId, RoaringBitmap>,
     /// Lowercased tag names (`(TagId, name_lower)`) for instant in-RAM short-query & operator
     /// search without falling back to SQLite `LIKE`.
@@ -521,15 +526,25 @@ impl FastCatalog {
         cat.unsorted = all_slots;
         cat.rebuild_recursive_folders(&all_folders);
 
-        // 3. Sequential scan of `item_tags` + tag vocabulary names.
+        // 3. Sequential scan of `item_tags` + tag vocabulary names & hierarchy.
+        let mut all_tags: Vec<(TagId, Option<TagId>)> = Vec::new();
         {
-            if let Ok(mut stmt) = conn.prepare("SELECT id, name FROM tags")
+            if let Ok(mut stmt) = conn.prepare("SELECT id, name, parent_id FROM tags")
                 && let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((TagId(r.get::<_, u32>(0)?), r.get::<_, String>(1)?))
+                    Ok((
+                        TagId(r.get::<_, u32>(0)?),
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<u32>>(2)?.map(TagId),
+                    ))
                 })
             {
-                for (tid, name) in rows.flatten() {
+                for (tid, name, pid) in rows.flatten() {
                     cat.tag_names.push((tid, name.to_lowercase()));
+                    if let Some(p) = pid {
+                        cat.tag_parents.insert(tid, p);
+                        cat.tag_children.entry(p).or_default().push(tid);
+                    }
+                    all_tags.push((tid, pid));
                 }
             }
         }
@@ -553,6 +568,7 @@ impl FastCatalog {
                 }
             }
         }
+        cat.rebuild_recursive_tags(&all_tags);
 
         // 4. Sequential scan of `item_palettes` — classify RGB directly into accurate perceptual
         //    color buckets + record exact OKLab bins!
@@ -649,6 +665,84 @@ impl FastCatalog {
         for (i, bm) in bitmaps.into_iter().enumerate() {
             if !bm.is_empty() {
                 self.by_folder_recursive.insert(folders[i].0, bm);
+            }
+        }
+    }
+
+    /// Iterative bottom-up cycle-safe fold of recursive tag bitmaps (mirroring
+    /// [`Self::rebuild_recursive_folders`]). Any corrupt cycle in `tags` is collapsed cleanly.
+    fn rebuild_recursive_tags(&mut self, tags: &[(TagId, Option<TagId>)]) {
+        self.by_tag_recursive.clear();
+        let n = tags.len();
+        let index: HashMap<TagId, usize> = tags
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, _))| (id, i))
+            .collect();
+        let parent_idx: Vec<Option<usize>> = tags
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, p))| {
+                p.and_then(|pid| index.get(&pid).copied())
+                    .filter(|&pi| pi != i)
+            })
+            .collect();
+        let mut child_count = vec![0u32; n];
+        for p in parent_idx.iter().flatten() {
+            child_count[*p] += 1;
+        }
+        let mut bitmaps: Vec<RoaringBitmap> = tags
+            .iter()
+            .map(|&(id, _)| self.by_tag.get(&id).cloned().unwrap_or_default())
+            .collect();
+        let mut pending = child_count;
+        let mut ready: Vec<usize> = (0..n).filter(|&i| pending[i] == 0).collect();
+        while let Some(i) = ready.pop() {
+            if let Some(p) = parent_idx[i] {
+                if !bitmaps[i].is_empty() {
+                    let child_bm = bitmaps[i].clone();
+                    bitmaps[p] |= &child_bm;
+                }
+                pending[p] -= 1;
+                if pending[p] == 0 {
+                    ready.push(p);
+                }
+            }
+        }
+        // Any nodes with `pending[i] > 0` belong to a malformed cycle: collapse each cycle's union.
+        let mut cycle_done = vec![false; n];
+        for start in 0..n {
+            if pending[start] == 0 || cycle_done[start] {
+                continue;
+            }
+            let mut members = Vec::new();
+            let mut cur = Some(start);
+            let mut seen = HashSet::new();
+            while let Some(node) = cur {
+                if !seen.insert(node) {
+                    break;
+                }
+                members.push(node);
+                cur = parent_idx[node];
+            }
+            let mut union = RoaringBitmap::new();
+            for &m in &members {
+                union |= &bitmaps[m];
+            }
+            for &m in &members {
+                bitmaps[m] = union.clone();
+                cycle_done[m] = true;
+            }
+        }
+        for (i, bm) in bitmaps.into_iter().enumerate() {
+            if !bm.is_empty() {
+                self.by_tag_recursive.insert(tags[i].0, bm);
+            }
+        }
+        // Keep any `by_tag` keys absent from `tags` (e.g. synthetic test catalogs).
+        for (&tid, bm) in &self.by_tag {
+            if !index.contains_key(&tid) && !bm.is_empty() {
+                self.by_tag_recursive.insert(tid, bm.clone());
             }
         }
     }
@@ -843,13 +937,18 @@ impl FastCatalog {
 
         // Tags
         for pred in &query.filter.tags {
+            let recursive_tag = |tid: &TagId| {
+                self.by_tag_recursive
+                    .get(tid)
+                    .or_else(|| self.by_tag.get(tid))
+            };
             match pred {
-                TagPredicate::Has(tid) => match self.by_tag.get(tid) {
+                TagPredicate::Has(tid) => match recursive_tag(tid) {
                     Some(bm) => matched &= bm,
                     None => return RoaringBitmap::new(),
                 },
                 TagPredicate::Not(tid) => {
-                    if let Some(bm) = self.by_tag.get(tid) {
+                    if let Some(bm) = recursive_tag(tid) {
                         matched -= bm;
                     }
                 }
@@ -857,7 +956,7 @@ impl FastCatalog {
                     if !tids.is_empty() {
                         let mut t_bm = RoaringBitmap::new();
                         for tid in tids {
-                            if let Some(bm) = self.by_tag.get(tid) {
+                            if let Some(bm) = recursive_tag(tid) {
                                 t_bm |= bm;
                             }
                         }
@@ -866,10 +965,19 @@ impl FastCatalog {
                 }
                 TagPredicate::AllOf(tids) => {
                     for tid in tids {
-                        match self.by_tag.get(tid) {
+                        match recursive_tag(tid) {
                             Some(bm) => matched &= bm,
                             None => return RoaringBitmap::new(),
                         }
+                    }
+                }
+                TagPredicate::HasExact(tid) => match self.by_tag.get(tid) {
+                    Some(bm) => matched &= bm,
+                    None => return RoaringBitmap::new(),
+                },
+                TagPredicate::NotExact(tid) => {
+                    if let Some(bm) = self.by_tag.get(tid) {
+                        matched -= bm;
                     }
                 }
                 TagPredicate::Untagged => {
@@ -1011,16 +1119,23 @@ impl FastCatalog {
         e_bm
     }
 
-    /// Items carrying any tag named `name` (case-insensitive exact match). `None` when no tag
-    /// has that name.
-    fn tag_bitmap_named(&self, name: &str) -> Option<RoaringBitmap> {
+    /// Items carrying any tag named `name` (case-insensitive exact match), optionally expanding
+    /// to descendant tags. `None` when no tag has that name.
+    fn tag_bitmap_named(&self, name: &str, recursive: bool) -> Option<RoaringBitmap> {
         let needle = name.to_lowercase();
         let mut found = false;
         let mut bm = RoaringBitmap::new();
         for (tid, tname) in &self.tag_names {
             if *tname == needle {
                 found = true;
-                if let Some(tbm) = self.by_tag.get(tid) {
+                let source = if recursive {
+                    self.by_tag_recursive
+                        .get(tid)
+                        .or_else(|| self.by_tag.get(tid))
+                } else {
+                    self.by_tag.get(tid)
+                };
+                if let Some(tbm) = source {
                     bm |= tbm;
                 }
             }
@@ -1049,13 +1164,24 @@ impl FastCatalog {
             .unwrap_or_default();
         }
         for name in &dsl.include_tags {
-            match self.tag_bitmap_named(name) {
+            match self.tag_bitmap_named(name, true) {
                 Some(bm) => *matched &= &bm,
                 None => matched.clear(),
             }
         }
         for name in &dsl.exclude_tags {
-            if let Some(bm) = self.tag_bitmap_named(name) {
+            if let Some(bm) = self.tag_bitmap_named(name, true) {
+                *matched -= &bm;
+            }
+        }
+        for name in &dsl.exact_include_tags {
+            match self.tag_bitmap_named(name, false) {
+                Some(bm) => *matched &= &bm,
+                None => matched.clear(),
+            }
+        }
+        for name in &dsl.exact_exclude_tags {
+            if let Some(bm) = self.tag_bitmap_named(name, false) {
                 *matched -= &bm;
             }
         }
@@ -1966,6 +2092,7 @@ impl FastCatalog {
     pub(crate) fn merge_tag(&mut self, from: TagId, into: TagId) {
         self.invalidate_views(&[SmartViewKind::Untagged]);
         self.tag_names.retain(|(id, _)| *id != from);
+        let former_parent = self.promote_children_of(from);
         // SQL keeps a confirmed assignment over a suggestion in either direction.
         if let Some(confirmed) = self.by_tag.remove(&from) {
             *self.by_tag.entry(into).or_default() |= confirmed;
@@ -1983,14 +2110,140 @@ impl FastCatalog {
                 self.by_suggested_tag.remove(&into);
             }
         }
+        self.by_tag_recursive.remove(&from);
+        self.refresh_tag_ancestors(into);
+        if let Some(parent) = former_parent {
+            self.refresh_tag_ancestors(parent);
+        }
     }
 
     pub(crate) fn delete_tag(&mut self, tag: TagId, holders: &[ItemId]) {
         self.remove_tag(holders, tag);
+        let former_parent = self.promote_children_of(tag);
         self.by_tag.remove(&tag);
+        self.by_tag_recursive.remove(&tag);
         self.by_suggested_tag.remove(&tag);
         self.tag_names.retain(|(id, _)| *id != tag);
+        if let Some(parent) = former_parent {
+            self.refresh_tag_ancestors(parent);
+        }
         self.invalidate_recent_queries();
+    }
+
+    pub(crate) fn create_tag(&mut self, tag_id: TagId, name: &str, parent: Option<TagId>) {
+        self.upsert_tag_name(tag_id, name);
+        if let Some(parent) = parent {
+            self.tag_parents.insert(tag_id, parent);
+            let kids = self.tag_children.entry(parent).or_default();
+            if !kids.contains(&tag_id) {
+                kids.push(tag_id);
+            }
+        }
+    }
+
+    pub(crate) fn reparent_tag(&mut self, id: TagId, new_parent: Option<TagId>) {
+        self.invalidate_recent_queries();
+        if let Some(old) = self.tag_parents.remove(&id) {
+            if let Some(children) = self.tag_children.get_mut(&old) {
+                children.retain(|child| *child != id);
+                if children.is_empty() {
+                    self.tag_children.remove(&old);
+                }
+            }
+            self.refresh_tag_ancestors(old);
+        }
+        if let Some(parent) = new_parent {
+            self.tag_parents.insert(id, parent);
+            let kids = self.tag_children.entry(parent).or_default();
+            if !kids.contains(&id) {
+                kids.push(id);
+            }
+            self.refresh_tag_ancestors(parent);
+        }
+    }
+
+    /// Promotes direct children of `removed` to `removed`'s former parent and detaches `removed`
+    /// from `tag_parents` / `tag_children`. Returns `removed`'s former parent.
+    fn promote_children_of(&mut self, removed: TagId) -> Option<TagId> {
+        let former_parent = self.tag_parents.remove(&removed);
+        let children = self.tag_children.remove(&removed).unwrap_or_default();
+        if let Some(parent) = former_parent {
+            if let Some(siblings) = self.tag_children.get_mut(&parent) {
+                siblings.retain(|&c| c != removed);
+                for &child in &children {
+                    if !siblings.contains(&child) {
+                        siblings.push(child);
+                    }
+                }
+                if siblings.is_empty() {
+                    self.tag_children.remove(&parent);
+                }
+            } else if !children.is_empty() {
+                self.tag_children.insert(parent, children.clone());
+            }
+        }
+        for child in children {
+            match former_parent {
+                Some(parent) => {
+                    self.tag_parents.insert(child, parent);
+                }
+                None => {
+                    self.tag_parents.remove(&child);
+                }
+            }
+        }
+        former_parent
+    }
+
+    fn tag_ancestor_chain(&self, tag_id: TagId) -> Vec<TagId> {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = Some(tag_id);
+        while let Some(t) = cur {
+            if !seen.insert(t) {
+                break;
+            }
+            chain.push(t);
+            cur = self.tag_parents.get(&t).copied();
+        }
+        chain
+    }
+
+    fn refresh_tag_ancestors(&mut self, start: TagId) {
+        for id in self.tag_ancestor_chain(start) {
+            let mut members = self.by_tag.get(&id).cloned().unwrap_or_default();
+            if let Some(children) = self.tag_children.get(&id) {
+                for child in children {
+                    if let Some(subtree) = self.by_tag_recursive.get(child) {
+                        members |= subtree;
+                    }
+                }
+            }
+            if members.is_empty() {
+                self.by_tag_recursive.remove(&id);
+            } else {
+                self.by_tag_recursive.insert(id, members);
+            }
+        }
+    }
+
+    /// Active, non-locked recursive item count per tag (including descendant tags), respecting
+    /// locked `excluded_folders`.
+    pub fn recursive_tag_counts(&self, excluded_folders: &[FolderId]) -> HashMap<TagId, u32> {
+        let mut visible = self.active.clone();
+        for fid in excluded_folders {
+            if let Some(bm) = self.by_folder_recursive.get(fid) {
+                visible -= bm;
+            }
+        }
+        let mut out = HashMap::with_capacity(self.by_tag_recursive.len());
+        for (&tid, bm) in &self.by_tag_recursive {
+            let count = bm.intersection_len(&visible) as u32;
+            if count > 0 {
+                out.insert(tid, count);
+            }
+        }
+        out
     }
 
     pub fn upsert_tag_name(&mut self, tag_id: TagId, name: &str) {
@@ -2012,12 +2265,21 @@ impl FastCatalog {
             self.invalidate_views(&[SmartViewKind::Untagged]);
         }
         let slots: Vec<u32> = ids.iter().filter_map(|id| self.slot_of(id.0)).collect();
+        let ancestors = self.tag_ancestor_chain(tag_id);
         let bm = self.by_tag.entry(tag_id).or_default();
         for &slot in &slots {
             bm.insert(slot);
             self.untagged.remove(slot);
             if let Some(s_bm) = self.by_suggested_tag.get_mut(&tag_id) {
                 s_bm.remove(slot);
+            }
+        }
+        if !slots.is_empty() {
+            for anc in ancestors {
+                let rec = self.by_tag_recursive.entry(anc).or_default();
+                for &slot in &slots {
+                    rec.insert(slot);
+                }
             }
         }
     }
@@ -2060,17 +2322,23 @@ impl FastCatalog {
 
     pub fn remove_assignments(&mut self, assignments: impl IntoIterator<Item = (ItemId, TagId)>) {
         let mut slots = RoaringBitmap::new();
+        let mut touched_tags = HashSet::new();
         for (item, tag) in assignments {
             let Some(slot) = self.slot_of(item.0) else {
                 continue;
             };
             slots.insert(slot);
-            if let Some(bm) = self.by_tag.get_mut(&tag) {
-                bm.remove(slot);
+            if let Some(bm) = self.by_tag.get_mut(&tag)
+                && bm.remove(slot)
+            {
+                touched_tags.insert(tag);
             }
             if let Some(bm) = self.by_suggested_tag.get_mut(&tag) {
                 bm.remove(slot);
             }
+        }
+        for tag in touched_tags {
+            self.refresh_tag_ancestors(tag);
         }
         if slots.is_empty() {
             return;
@@ -3462,5 +3730,198 @@ mod tests {
         assert_eq!(cat.untagged, before);
         cat.remove_assignments(std::iter::empty());
         assert_eq!(cat.untagged, before);
+    }
+
+    #[test]
+    fn hierarchical_tags_match_between_fast_catalog_and_sql_fallback_across_edits_and_locks() {
+        use phoenix_core::{
+            EagleId, Folder, FolderId, Item, MediaKind, Provenance, TagAssignment, TagPredicate,
+        };
+        use phoenix_db::PhoenixDb;
+        use phoenix_db::folders::FolderRepository;
+        use phoenix_db::items::ItemRepository;
+        use phoenix_db::tags::TagRepository;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("library.db");
+        let (lighting, studio, rim, natural, other);
+        {
+            let mut db = PhoenixDb::open(&db_path).expect("open");
+            db.upsert_folders_batch(&[
+                Folder {
+                    id: FolderId(1),
+                    eagle_id: Some(EagleId("PUB001".into())),
+                    parent_id: None,
+                    name: "Public".into(),
+                    description: None,
+                    tags: vec![],
+                    modified_at_ms: 1,
+                    sort_order: 0,
+                    cover_item_id: None,
+                    pinned: false,
+                    unseen_count: 0,
+                    item_count: 0,
+                    eagle_extra_json: None,
+                },
+                Folder {
+                    id: FolderId(2),
+                    eagle_id: Some(EagleId("LOCK02".into())),
+                    parent_id: None,
+                    name: "Locked".into(),
+                    description: None,
+                    tags: vec![],
+                    modified_at_ms: 1,
+                    sort_order: 1,
+                    cover_item_id: None,
+                    pinned: false,
+                    unseen_count: 0,
+                    item_count: 0,
+                    eagle_extra_json: Some(r#"{"password":"secret"}"#.into()),
+                },
+            ])
+            .expect("folders");
+            lighting = phoenix_db::manage::create_tag(db.conn(), "lighting", None, None).unwrap();
+            studio = phoenix_db::manage::create_tag(db.conn(), "studio", None, Some(lighting.id))
+                .unwrap();
+            rim = phoenix_db::manage::create_tag(db.conn(), "rim", None, Some(studio.id)).unwrap();
+            natural = phoenix_db::manage::create_tag(db.conn(), "natural", None, Some(lighting.id))
+                .unwrap();
+            other = phoenix_db::manage::create_tag(db.conn(), "other", None, None).unwrap();
+
+            let mk_item = |id: u32, name: &str, folder: FolderId| Item {
+                id: ItemId(id),
+                eagle_id: EagleId(format!("HTAG{id:06}")),
+                name: name.into(),
+                ext: "png".into(),
+                kind: MediaKind::Image,
+                size_bytes: 100,
+                width: 100,
+                height: 100,
+                duration_ms: None,
+                created_at_ms: i64::from(id) * 1000,
+                modified_at_ms: i64::from(id) * 1000,
+                rating: 0,
+                content_rating: phoenix_core::ContentRating::Unrated,
+                favourite: false,
+                seen: true,
+                trashed_at_ms: None,
+                url: None,
+                annotation: None,
+                blake3_hash: None,
+                phash: None,
+                thumbhash: None,
+                folders: vec![folder],
+                tags: vec![],
+                palettes: vec![],
+                eagle_extra_json: None,
+            };
+            db.upsert_items_batch(&[
+                mk_item(1, "direct_light", FolderId(1)),
+                mk_item(2, "rim_public", FolderId(1)),
+                mk_item(3, "natural_locked", FolderId(2)),
+                mk_item(4, "other_public", FolderId(1)),
+            ])
+            .expect("items");
+            let assign = |tag_id: TagId| TagAssignment {
+                tag_id,
+                suggested: false,
+                provenance: Provenance {
+                    source: "user".into(),
+                    updated_at_ms: 1,
+                    confidence_bps: None,
+                },
+            };
+            db.assign_tag(ItemId(1), &assign(lighting.id)).unwrap();
+            db.assign_tag(ItemId(2), &assign(rim.id)).unwrap();
+            db.assign_tag(ItemId(3), &assign(natural.id)).unwrap();
+            db.assign_tag(ItemId(4), &assign(other.id)).unwrap();
+        }
+
+        let lib = crate::library::LiveLibrary::open(&db_path).expect("live");
+        let warm_catalog = |lib: &crate::library::LiveLibrary| {
+            lib.spawn_catalog_build();
+            let started = std::time::Instant::now();
+            while !lib.is_catalog_ready() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(15));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let assert_parity = |query: &LiveQuery, expected: &[u32]| {
+            // Cold SQLite fallback
+            lib.drop_catalog();
+            let mut sql_ids: Vec<u32> = lib
+                .query_first_page(query, 50, None)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|i| i.id.0)
+                .collect();
+            sql_ids.sort_unstable();
+            assert_eq!(sql_ids, expected, "SQL fallback mismatch for {query:?}");
+
+            // Warm FastCatalog
+            warm_catalog(&lib);
+            let mut cat_ids: Vec<u32> = lib
+                .query_first_page(query, 50, None)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|i| i.id.0)
+                .collect();
+            cat_ids.sort_unstable();
+            assert_eq!(cat_ids, expected, "FastCatalog mismatch for {query:?}");
+        };
+
+        let q_pred = |pred: TagPredicate| LiveQuery {
+            filter: phoenix_core::Filter {
+                tags: vec![pred],
+                ..phoenix_core::Filter::default()
+            },
+            ..LiveQuery::default()
+        };
+        let q_search = |s: &str| LiveQuery {
+            search: s.to_string(),
+            ..LiveQuery::default()
+        };
+
+        assert_parity(&q_pred(TagPredicate::Has(lighting.id)), &[1, 2, 3]);
+        assert_parity(&q_pred(TagPredicate::Has(studio.id)), &[2]);
+        assert_parity(&q_pred(TagPredicate::HasExact(lighting.id)), &[1]);
+        assert_parity(&q_pred(TagPredicate::Not(lighting.id)), &[4]);
+        assert_parity(&q_pred(TagPredicate::NotExact(lighting.id)), &[2, 3, 4]);
+        assert_parity(
+            &q_pred(TagPredicate::AnyOf(vec![studio.id, other.id])),
+            &[2, 4],
+        );
+        assert_parity(&q_search("tag:lighting"), &[1, 2, 3]);
+        assert_parity(&q_search("#studio"), &[2]);
+        assert_parity(&q_search("exact_tag:lighting"), &[1]);
+        assert_parity(&q_search("-tag:lighting"), &[4]);
+        assert_parity(&q_search("-exact_tag:lighting"), &[2, 3, 4]);
+
+        // Recursive counts respect locked folder exclusions in both cold SQL and warm catalog.
+        lib.drop_catalog();
+        let cold_unlocked = lib.tag_recursive_counts(&[]);
+        let cold_locked = lib.tag_recursive_counts(&[FolderId(2)]);
+        assert_eq!(cold_unlocked.get(&lighting.id).copied(), Some(3));
+        assert_eq!(cold_locked.get(&lighting.id).copied(), Some(2));
+        assert_eq!(cold_locked.get(&natural.id).copied(), None);
+
+        warm_catalog(&lib);
+        let warm_unlocked = lib.tag_recursive_counts(&[]);
+        let warm_locked = lib.tag_recursive_counts(&[FolderId(2)]);
+        assert_eq!(warm_unlocked, cold_unlocked);
+        assert_eq!(warm_locked, cold_locked);
+
+        // Incremental reparent on warm catalog: move `rim` out to root, then delete `studio`.
+        lib.reparent_tag(rim.id, None).expect("reparent rim");
+        let warm_after_move = lib.tag_recursive_counts(&[]);
+        assert_eq!(warm_after_move.get(&lighting.id).copied(), Some(2));
+        assert_eq!(warm_after_move.get(&studio.id).copied(), None);
+        assert_eq!(warm_after_move.get(&rim.id).copied(), Some(1));
+
+        // Verify parity after warm mutation vs fresh SQL rebuild.
+        assert_parity(&q_pred(TagPredicate::Has(lighting.id)), &[1, 3]);
+        assert_parity(&q_search("tag:lighting"), &[1, 3]);
     }
 }

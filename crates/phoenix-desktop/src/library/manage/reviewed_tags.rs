@@ -235,11 +235,8 @@ impl LiveLibrary {
                         .filter_map(|a| Some((a.item, a.tag?))),
                 );
                 if !changed.vocabulary.is_empty() {
-                    cat.tag_names
-                        .retain(|(id, _)| !changed.vocabulary.contains_key(id));
-                    for tag in changed.vocabulary.keys() {
-                        cat.by_tag.remove(tag);
-                        cat.by_suggested_tag.remove(tag);
+                    for &tag in changed.vocabulary.keys() {
+                        cat.delete_tag(tag, &[]);
                     }
                 }
             }

@@ -105,15 +105,17 @@ impl TagRepository for PhoenixDb {
     fn list_tags(&self) -> Result<Vec<Tag>> {
         let mut stmt = self
             .conn()
-            .prepare("SELECT id, name, group_id FROM tags ORDER BY name ASC")
+            .prepare("SELECT id, name, group_id, parent_id FROM tags ORDER BY name ASC")
             .map_err(|e| PhoenixError::Storage(format!("prepare list tags: {e}")))?;
         let tags = stmt
             .query_map([], |row| {
                 let group_id: Option<i64> = row.get(2)?;
+                let parent_id: Option<i64> = row.get(3)?;
                 Ok(Tag {
                     id: TagId(row.get::<_, i64>(0)? as u32),
                     name: row.get(1)?,
                     group_id: group_id.map(|g| TagGroupId(g as u32)),
+                    parent_id: parent_id.map(|p| TagId(p as u32)),
                 })
             })
             .map_err(|e| PhoenixError::Storage(format!("query list tags: {e}")))?
@@ -166,14 +168,23 @@ impl TagRepository for PhoenixDb {
     }
 
     fn upsert_tag(&mut self, tag: &Tag) -> Result<TagId> {
+        // Preserve any existing `parent_id` when a flat upsert (e.g. Eagle group re-adoption)
+        // passes `parent_id: None`; explicit reparenting / promotion to root goes through
+        // `manage::reparent_tag`.
         let id: i64 = self
             .conn_mut()
             .query_row(
-                "INSERT INTO tags (name, group_id)
-                 VALUES (?1, ?2)
-                 ON CONFLICT(name) DO UPDATE SET group_id = excluded.group_id
+                "INSERT INTO tags (name, group_id, parent_id)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(name) DO UPDATE SET
+                     group_id = excluded.group_id,
+                     parent_id = COALESCE(excluded.parent_id, tags.parent_id)
                  RETURNING id",
-                params![tag.name, tag.group_id.map(|g| g.0)],
+                params![
+                    tag.name,
+                    tag.group_id.map(|g| g.0),
+                    tag.parent_id.map(|p| p.0)
+                ],
                 |row| row.get(0),
             )
             .map_err(|e| PhoenixError::Storage(format!("upsert tag `{}`: {e}", tag.name)))?;
@@ -484,6 +495,67 @@ impl TagRepository for PhoenixDb {
     }
 }
 
+/// Returns the tag subtree rooted at `root`: the root tag itself and every tag transitively below
+/// it, ordered by id.
+///
+/// Cycle-safe: the recursive CTE uses `UNION` (set semantics), so a row already visited is never
+/// added again and a cyclic `parent_id` graph terminates.
+pub fn list_descendant_tag_ids(db: &PhoenixDb, root: TagId) -> Result<Vec<TagId>> {
+    list_descendant_tag_ids_in_conn(db.conn(), root)
+}
+
+/// Connection-level variant of [`list_descendant_tag_ids`] for callers inside a transaction.
+pub fn list_descendant_tag_ids_in_conn(conn: &Connection, root: TagId) -> Result<Vec<TagId>> {
+    const SQL: &str = "
+        WITH RECURSIVE subtree(id) AS (
+            SELECT id FROM tags WHERE id = ?1
+            UNION
+            SELECT t.id FROM tags t JOIN subtree s ON t.parent_id = s.id
+        )
+        SELECT id FROM subtree ORDER BY id";
+
+    let mut stmt = conn
+        .prepare_cached(SQL)
+        .map_err(|e| PhoenixError::Storage(format!("prepare tag descendant CTE: {e}")))?;
+    let rows = stmt
+        .query_map(params![i64::from(root.0)], |row| row.get::<_, i64>(0))
+        .map_err(|e| PhoenixError::Storage(format!("query tag descendant CTE: {e}")))?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let id =
+            row.map_err(|e| PhoenixError::Storage(format!("read tag descendant CTE row: {e}")))?;
+        let raw = u32::try_from(id)
+            .map_err(|_| PhoenixError::Storage(format!("tag id out of range: {id}")))?;
+        ids.push(TagId(raw));
+    }
+    Ok(ids)
+}
+
+/// Returns all distinct tag ids in the subtrees rooted at `roots` (including `roots` themselves),
+/// sorted ascending. Cycle-safe via `UNION`.
+pub fn list_descendant_tag_ids_for_roots(conn: &Connection, roots: &[i64]) -> Result<Vec<i64>> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let encoded = serde_json::to_string(roots)
+        .map_err(|e| PhoenixError::Storage(format!("encode root tag ids: {e}")))?;
+    const SQL: &str = "
+        WITH RECURSIVE subtree(id) AS (
+            SELECT t.id FROM tags t WHERE t.id IN (SELECT value FROM json_each(?1))
+            UNION
+            SELECT t.id FROM tags t JOIN subtree s ON t.parent_id = s.id
+        )
+        SELECT id FROM subtree ORDER BY id";
+    let mut stmt = conn.prepare_cached(SQL).map_err(|e| {
+        PhoenixError::Storage(format!("prepare multi-root tag descendant CTE: {e}"))
+    })?;
+    let rows = stmt
+        .query_map([encoded], |row| row.get::<_, i64>(0))
+        .map_err(|e| PhoenixError::Storage(format!("query multi-root tag descendant CTE: {e}")))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| PhoenixError::Storage(format!("read multi-root tag descendant CTE: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,6 +639,7 @@ mod tests {
                 id: TagId(0),
                 name: "zeta".into(),
                 group_id: Some(group_id),
+                parent_id: None,
             })
             .expect("upsert zeta");
         let alpha = db
@@ -574,6 +647,7 @@ mod tests {
                 id: TagId(0),
                 name: "alpha".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("upsert alpha");
         let mid = db
@@ -581,6 +655,7 @@ mod tests {
                 id: TagId(0),
                 name: "mid".into(),
                 group_id: Some(group_id),
+                parent_id: None,
             })
             .expect("upsert mid");
 
@@ -641,6 +716,7 @@ mod tests {
                 id: TagId(0),
                 name: "cat".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("upsert cat");
         let user_at = 1_000;
@@ -680,6 +756,7 @@ mod tests {
                 id: TagId(0),
                 name: "flower".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("upsert flower");
 
@@ -723,6 +800,7 @@ mod tests {
                 id: TagId(0),
                 name: "neon".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("upsert neon");
         let at = 500;
@@ -749,6 +827,7 @@ mod tests {
                 id: TagId(0),
                 name: "maid".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("upsert maid");
         let at = 500;
@@ -793,6 +872,7 @@ mod tests {
                 id: TagId(0),
                 name: "sunset".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("upsert sunset");
         let ocean = db
@@ -800,6 +880,7 @@ mod tests {
                 id: TagId(0),
                 name: "ocean".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("upsert ocean");
         db.assign_tag(ItemId(1), &ai(sunset, 10, 9_000))
@@ -835,6 +916,7 @@ mod tests {
                 id: TagId(0),
                 name: "ghost".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("upsert ghost");
         assert!(matches!(
@@ -858,6 +940,7 @@ mod tests {
                 id: TagId(0),
                 name: "rose".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("upsert rose");
         let tree = db
@@ -865,6 +948,7 @@ mod tests {
                 id: TagId(0),
                 name: "tree".into(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("upsert tree");
         let mut confirmed = user(1_000);

@@ -508,8 +508,183 @@ pub fn rename_tag(conn: &Connection, id: TagId, new_name: &str) -> Result<TagRen
     })
 }
 
+/// Returns the parent id of `tag`, or `NotFound` if the tag does not exist.
+fn tag_parent_id(conn: &Connection, id: TagId) -> Result<Option<TagId>> {
+    use rusqlite::OptionalExtension;
+    let raw: Option<Option<u32>> = conn
+        .prepare_cached("SELECT parent_id FROM tags WHERE id = ?1")
+        .and_then(|mut stmt| stmt.query_row([id.0], |r| r.get(0)).optional())
+        .map_err(storage("look up tag parent"))?;
+    match raw {
+        Some(parent) => Ok(parent.map(TagId)),
+        None => Err(PhoenixError::NotFound("tag does not exist".into())),
+    }
+}
+
+/// Direct child tags of `parent`, ordered by name (case-insensitive) then id.
+pub fn direct_child_tag_ids(conn: &Connection, parent: TagId) -> Result<Vec<TagId>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id FROM tags WHERE parent_id = ?1 ORDER BY name COLLATE NOCASE ASC, id ASC",
+        )
+        .map_err(storage("read child tags"))?;
+    stmt.query_map([parent.0], |r| Ok(TagId(r.get(0)?)))
+        .and_then(|rows| rows.collect())
+        .map_err(storage("read child tags"))
+}
+
+/// Creates a new tag with optional `group_id` and optional `parent_id`.
+/// Rejects empty names, case-insensitive duplicates, and missing parent tags.
+pub fn create_tag(
+    conn: &Connection,
+    name: &str,
+    group_id: Option<TagGroupId>,
+    parent_id: Option<TagId>,
+) -> Result<phoenix_core::Tag> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(PhoenixError::InvalidInput(
+            "tag name must not be empty".into(),
+        ));
+    }
+    if tag_name_taken(conn, name, TagId(0))?.is_some() {
+        return Err(PhoenixError::InvalidInput(format!(
+            "a tag named “{name}” already exists"
+        )));
+    }
+    if let Some(parent) = parent_id {
+        tag_name(conn, parent)?;
+    }
+    conn.execute(
+        "INSERT INTO tags (name, group_id, parent_id) VALUES (?1, ?2, ?3)",
+        params![name, group_id.map(|g| g.0), parent_id.map(|p| p.0)],
+    )
+    .map_err(storage("create tag"))?;
+    let id = u32::try_from(conn.last_insert_rowid())
+        .map_err(|e| PhoenixError::Storage(format!("tag id: {e}")))?;
+    Ok(phoenix_core::Tag {
+        id: TagId(id),
+        name: name.to_string(),
+        group_id,
+        parent_id,
+    })
+}
+
+/// Moves tag `id` under `new_parent` (`None` = root level) and returns its previous `parent_id`.
+/// Refuses self-parenting and any target that is already a descendant of `id`.
+pub fn reparent_tag(
+    conn: &Connection,
+    id: TagId,
+    new_parent: Option<TagId>,
+) -> Result<Option<TagId>> {
+    let old_parent = tag_parent_id(conn, id)?;
+    if let Some(parent) = new_parent {
+        // Walk up from the target: meeting `id` means the target is `id` itself or a descendant.
+        let mut cursor = Some(parent.0);
+        let mut hops = 0usize;
+        while let Some(current) = cursor {
+            if current == id.0 {
+                return Err(PhoenixError::InvalidInput(
+                    "a tag cannot be moved under itself or its child tags".into(),
+                ));
+            }
+            let up: Option<Option<u32>> = conn
+                .prepare_cached("SELECT parent_id FROM tags WHERE id = ?1")
+                .and_then(|mut stmt| stmt.query_row([current], |r| r.get(0)))
+                .ok();
+            let Some(up) = up else {
+                return Err(PhoenixError::NotFound(
+                    "target parent tag does not exist".into(),
+                ));
+            };
+            cursor = up;
+            hops += 1;
+            if hops > 1_000_000 {
+                return Err(PhoenixError::Storage("tag hierarchy is cyclic".into()));
+            }
+        }
+    }
+    conn.execute(
+        "UPDATE tags SET parent_id = ?1 WHERE id = ?2",
+        params![new_parent.map(|p| p.0), id.0],
+    )
+    .map_err(storage("reparent tag"))?;
+    Ok(old_parent)
+}
+
+/// Alias for [`reparent_tag`] matching spec naming (`set_tag_parent`).
+pub fn set_tag_parent(
+    conn: &Connection,
+    id: TagId,
+    new_parent: Option<TagId>,
+) -> Result<Option<TagId>> {
+    reparent_tag(conn, id, new_parent)
+}
+
+/// Promotes all direct children of `tag` to `tag`'s former parent (or `None` if a corrupt cycle
+/// makes `former_parent` a descendant of `tag`), returning `(former_parent, promoted_children)`.
+fn promote_tag_children_to_former_parent(
+    conn: &Connection,
+    tag: TagId,
+) -> Result<(Option<TagId>, Vec<TagId>)> {
+    let former_parent = tag_parent_id(conn, tag)?;
+    let children = direct_child_tag_ids(conn, tag)?;
+    if children.is_empty() {
+        return Ok((former_parent, children));
+    }
+    // Defensive guard against pre-existing corrupt cycles: never point promoted children at a
+    // descendant of `tag` (or at `tag` itself).
+    let safe_parent = match former_parent {
+        Some(p) if p == tag => None,
+        Some(p) => {
+            let descendants = crate::tags::list_descendant_tag_ids_in_conn(conn, tag)?;
+            if descendants.contains(&p) {
+                None
+            } else {
+                Some(p)
+            }
+        }
+        None => None,
+    };
+    conn.execute(
+        "UPDATE tags SET parent_id = ?1 WHERE parent_id = ?2",
+        params![safe_parent.map(|p| p.0), tag.0],
+    )
+    .map_err(storage("promote child tags"))?;
+    Ok((former_parent, children))
+}
+
+/// What [`delete_tag`] changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagDeleted {
+    /// Items that carried the deleted tag (their `tags_text` and `modified_at_ms` need refresh).
+    pub holders: Vec<ItemId>,
+    /// Direct child tags promoted to [`Self::former_parent`].
+    pub promoted_children: Vec<TagId>,
+    /// The deleted tag's former parent (`None` if it was a root tag).
+    pub former_parent: Option<TagId>,
+}
+
+/// Deletes tag `id` and its `item_tags` assignments, promoting its direct children to `id`'s
+/// former `parent_id` so no subtree is orphaned. Run inside the caller's transaction.
+pub fn delete_tag(conn: &Connection, id: TagId) -> Result<TagDeleted> {
+    let (former_parent, promoted_children) = promote_tag_children_to_former_parent(conn, id)?;
+    let holders = item_ids_with_tag(conn, id)?;
+    conn.execute("DELETE FROM item_tags WHERE tag_id = ?1", [id.0])
+        .map_err(storage("drop deleted tag assignments"))?;
+    conn.execute("DELETE FROM tags WHERE id = ?1", [id.0])
+        .map_err(storage("delete tag"))?;
+    Ok(TagDeleted {
+        holders,
+        promoted_children,
+        former_parent,
+    })
+}
+
 /// Folds tag `from` into `into`: every item that carried `from` carries `into` afterwards
-/// (deduplicated; a confirmed assignment wins over a suggested one), then `from` is deleted.
+/// (deduplicated; a confirmed assignment wins over a suggested one), promotes `from`'s direct
+/// children to `from`'s former `parent_id` (cleanly handling merging a tag into its own
+/// descendant without creating a cycle or orphaning any subtree), then deletes `from`.
 /// Returns the items that carried `from`; the caller refreshes their `tags_text` and
 /// modification time. Run it inside the caller's transaction.
 pub fn merge_tag_into(conn: &Connection, from: TagId, into: TagId) -> Result<Vec<ItemId>> {
@@ -520,6 +695,7 @@ pub fn merge_tag_into(conn: &Connection, from: TagId, into: TagId) -> Result<Vec
     }
     tag_name(conn, from)?;
     tag_name(conn, into)?;
+    promote_tag_children_to_former_parent(conn, from)?;
     let holders = item_ids_with_tag(conn, from)?;
     conn.execute(
         "INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms, confidence_bps)
@@ -702,6 +878,7 @@ mod tests {
                 id: TagId(0),
                 name: "watercolor".into(),
                 group_id: Some(created.id),
+                parent_id: None,
             })
             .expect("tag");
 
@@ -771,5 +948,175 @@ mod tests {
         // Missing folder and invalid icon identifier both error cleanly.
         assert!(set_folder_icon(db.conn(), FolderId(9999), Some("star")).is_err());
         assert!(set_folder_icon(db.conn(), folder.id, Some("bad\nicon")).is_err());
+    }
+
+    #[test]
+    fn tag_hierarchy_descendants_reparent_cycle_checks_delete_and_merge() {
+        use crate::tags::{list_descendant_tag_ids, list_descendant_tag_ids_for_roots};
+        use phoenix_core::Provenance;
+
+        let mut db = PhoenixDb::open_in_memory().expect("open db");
+        // Build a 4-level tree: lighting -> studio -> rim -> hair_rim, plus lighting -> natural
+        let lighting = create_tag(db.conn(), "lighting", None, None).expect("lighting");
+        let studio = create_tag(db.conn(), "studio", None, Some(lighting.id)).expect("studio");
+        let rim = create_tag(db.conn(), "rim", None, Some(studio.id)).expect("rim");
+        let hair_rim = create_tag(db.conn(), "hair_rim", None, Some(rim.id)).expect("hair_rim");
+        let natural = create_tag(db.conn(), "natural", None, Some(lighting.id)).expect("natural");
+
+        // Duplicate name (case-insensitive) is rejected even under another parent.
+        assert!(matches!(
+            create_tag(db.conn(), "RIM", None, Some(natural.id)),
+            Err(PhoenixError::InvalidInput(_))
+        ));
+
+        // Recursive descendant lookup covers deep trees.
+        assert_eq!(
+            list_descendant_tag_ids(&db, lighting.id).expect("descendants"),
+            vec![lighting.id, studio.id, rim.id, hair_rim.id, natural.id]
+        );
+        assert_eq!(
+            list_descendant_tag_ids(&db, studio.id).expect("studio descendants"),
+            vec![studio.id, rim.id, hair_rim.id]
+        );
+        assert_eq!(
+            list_descendant_tag_ids_for_roots(
+                db.conn(),
+                &[i64::from(rim.id.0), i64::from(natural.id.0)]
+            )
+            .expect("multi-root"),
+            vec![
+                i64::from(rim.id.0),
+                i64::from(hair_rim.id.0),
+                i64::from(natural.id.0),
+            ]
+        );
+
+        // Self-parenting and descendant-parenting are rejected.
+        assert!(matches!(
+            reparent_tag(db.conn(), lighting.id, Some(lighting.id)),
+            Err(PhoenixError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            reparent_tag(db.conn(), lighting.id, Some(hair_rim.id)),
+            Err(PhoenixError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            reparent_tag(db.conn(), studio.id, Some(rim.id)),
+            Err(PhoenixError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            reparent_tag(db.conn(), studio.id, Some(TagId(9999))),
+            Err(PhoenixError::NotFound(_))
+        ));
+
+        // Valid reparenting: move `rim` (with `hair_rim`) under `natural`, then back to root.
+        let prev = reparent_tag(db.conn(), rim.id, Some(natural.id)).expect("move rim");
+        assert_eq!(prev, Some(studio.id));
+        assert_eq!(
+            list_descendant_tag_ids(&db, natural.id).expect("natural desc"),
+            vec![rim.id, hair_rim.id, natural.id]
+        );
+        assert_eq!(
+            list_descendant_tag_ids(&db, studio.id).expect("studio desc"),
+            vec![studio.id]
+        );
+
+        // Flat upsert_tag (e.g. Eagle re-adoption updating group_id) preserves parent_id.
+        let group = create_tag_group(db.conn(), "Lighting", Some("#14b8a6")).expect("group");
+        db.upsert_tag(&Tag {
+            id: rim.id,
+            name: "rim".into(),
+            group_id: Some(group.id),
+            parent_id: None,
+        })
+        .expect("upsert group");
+        let listed = db.list_tags().expect("list tags");
+        let rim_row = listed.iter().find(|t| t.id == rim.id).expect("rim row");
+        assert_eq!(rim_row.group_id, Some(group.id));
+        assert_eq!(rim_row.parent_id, Some(natural.id));
+
+        // Deleting a parent (`natural`, child of `lighting`) promotes its direct child (`rim`)
+        // to `lighting` so the `rim -> hair_rim` subtree is never orphaned.
+        let deleted = delete_tag(db.conn(), natural.id).expect("delete natural");
+        assert_eq!(deleted.former_parent, Some(lighting.id));
+        assert_eq!(deleted.promoted_children, vec![rim.id]);
+        let listed = db.list_tags().expect("list after delete");
+        let rim_after = listed.iter().find(|t| t.id == rim.id).expect("rim kept");
+        assert_eq!(rim_after.parent_id, Some(lighting.id));
+        let hair_after = listed
+            .iter()
+            .find(|t| t.id == hair_rim.id)
+            .expect("hair_rim kept");
+        assert_eq!(hair_after.parent_id, Some(rim.id));
+
+        // Merging a parent (`lighting`) into its own descendant (`hair_rim`) promotes `lighting`'s
+        // direct children (`studio`, `rim`) to root (`None`), moves item assignments to `hair_rim`,
+        // and leaves an acyclic forest with zero orphans!
+        db.conn()
+            .execute(
+                "INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+                 VALUES (1, 'E1', 'shot', 'png', 'image', 1, 1)",
+                [],
+            )
+            .expect("insert item");
+        db.assign_tag(
+            ItemId(1),
+            &phoenix_core::TagAssignment {
+                tag_id: lighting.id,
+                suggested: false,
+                provenance: Provenance {
+                    source: "user".into(),
+                    updated_at_ms: 1,
+                    confidence_bps: None,
+                },
+            },
+        )
+        .expect("assign lighting");
+        let holders = merge_tag_into(db.conn(), lighting.id, hair_rim.id)
+            .expect("merge parent into descendant");
+        assert_eq!(holders, vec![ItemId(1)]);
+        let after_merge = db.list_tags().expect("tags after merge");
+        assert!(after_merge.iter().all(|t| t.id != lighting.id));
+        assert_eq!(
+            after_merge
+                .iter()
+                .find(|t| t.id == rim.id)
+                .unwrap()
+                .parent_id,
+            None
+        );
+        assert_eq!(
+            after_merge
+                .iter()
+                .find(|t| t.id == studio.id)
+                .unwrap()
+                .parent_id,
+            None
+        );
+        assert_eq!(
+            after_merge
+                .iter()
+                .find(|t| t.id == hair_rim.id)
+                .unwrap()
+                .parent_id,
+            Some(rim.id)
+        );
+        // Descendant lookup on `rim` still terminates cleanly and finds `[rim, hair_rim]`.
+        assert_eq!(
+            list_descendant_tag_ids(&db, rim.id).expect("rim desc"),
+            vec![rim.id, hair_rim.id]
+        );
+
+        // Even a manually corrupted DB cycle terminates cleanly in `list_descendant_tag_ids`.
+        db.conn()
+            .execute(
+                "UPDATE tags SET parent_id = ?1 WHERE id = ?2",
+                params![hair_rim.id.0, rim.id.0],
+            )
+            .expect("inject cycle");
+        assert_eq!(
+            list_descendant_tag_ids(&db, rim.id).expect("cyclic desc terminates"),
+            vec![rim.id, hair_rim.id]
+        );
     }
 }

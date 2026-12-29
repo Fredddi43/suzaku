@@ -967,6 +967,7 @@ impl DesktopState {
             self.reset_folder_unlock_prompt();
         }
         self.touch_folder_tree();
+        self.refresh_tag_recursive_counts();
         self.refresh_live_query();
         self.status_toast = Some(format!("Unlocked “{name}”"));
         true
@@ -1167,6 +1168,7 @@ impl DesktopState {
             .unwrap_or_else(|| format!("Folder {}", label_target.0));
         self.clear_locked_folder_ui_state();
         self.touch_folder_tree();
+        self.refresh_tag_recursive_counts();
         self.refresh_live_query();
         self.status_toast_filter = None;
         self.status_toast = Some(format!("Locked “{name}”"));

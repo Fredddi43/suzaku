@@ -1,7 +1,7 @@
 use phoenix_core::{PhoenixError, Result};
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: u32 = 25;
+pub const SCHEMA_VERSION: u32 = 26;
 pub const MIGRATION_0001_INIT: &str = include_str!("../migrations/0001_init.sql");
 pub const MIGRATION_0002_SORT_INDEXES: &str = include_str!("../migrations/0002_sort_indexes.sql");
 pub const MIGRATION_0003_DELETED_ITEMS: &str = include_str!("../migrations/0003_deleted_items.sql");
@@ -38,6 +38,7 @@ const MIGRATION_0022_ITEM_EXIF: &str = include_str!("../migrations/0022_item_exi
 const MIGRATION_0023_ITEM_OCR: &str = include_str!("../migrations/0023_item_ocr.sql");
 const MIGRATION_0024_ITEM_OCR_PERF: &str = include_str!("../migrations/0024_item_ocr_perf.sql");
 const MIGRATION_0025_ITEM_GPS_EXIF: &str = include_str!("../migrations/0025_item_gps_exif.sql");
+const MIGRATION_0026_TAG_HIERARCHY: &str = include_str!("../migrations/0026_tag_hierarchy.sql");
 pub const ITEMS_FTS_TRIGGERS: &str = include_str!("items_fts_triggers.sql");
 
 /// A failed or interrupted cache import can leave a partial catalog with
@@ -515,6 +516,10 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
         apply_0025_item_gps_exif(&tx)?;
     }
 
+    if current < 26 {
+        apply_0026_tag_hierarchy(&tx)?;
+    }
+
     tx.execute(
         "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -669,6 +674,23 @@ pub(crate) fn apply_0025_item_gps_exif(conn: &Connection) -> Result<()> {
         }
     }
     conn.execute_batch(MIGRATION_0025_ITEM_GPS_EXIF)
+        .map_err(fail)
+}
+
+/// Migration 0026: nullable `parent_id` foreign key and index on `tags` for parent-child tag
+/// trees. The column is added only when missing so replaying migrations over a newer database is
+/// always harmless.
+pub(crate) fn apply_0026_tag_hierarchy(conn: &Connection) -> Result<()> {
+    let fail = |e: rusqlite::Error| {
+        PhoenixError::Storage(format!("apply migration 0026_tag_hierarchy: {e}"))
+    };
+    if !column_exists(conn, "tags", "parent_id")? {
+        conn.execute_batch(
+            "ALTER TABLE tags ADD COLUMN parent_id INTEGER REFERENCES tags(id) ON DELETE SET NULL;",
+        )
+        .map_err(fail)?;
+    }
+    conn.execute_batch(MIGRATION_0026_TAG_HIERARCHY)
         .map_err(fail)
 }
 
@@ -2700,6 +2722,99 @@ mod tests {
         assert!(
             bbox_plan.contains("idx_item_exif_gps"),
             "bbox query must use partial GPS index, got: {bbox_plan}"
+        );
+    }
+
+    #[test]
+    fn migration_v26_tag_hierarchy_upgrades_v25_is_idempotent_and_uses_parent_index() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        configure_connection(&conn).expect("configure");
+        run_migrations(&mut conn).expect("migrate");
+
+        let version: u32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("version");
+        assert_eq!(version, SCHEMA_VERSION);
+        const { assert!(SCHEMA_VERSION >= 26) };
+
+        // Simulate a genuine v25 database where `tags` has only `(id, name, group_id)`.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP INDEX IF EXISTS idx_tags_parent;
+             CREATE TABLE tags_v25 (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL UNIQUE,
+                 group_id INTEGER REFERENCES tag_groups(id) ON DELETE SET NULL
+             );
+             INSERT INTO tag_groups (id, name, color_hex, collapsed_by_default)
+             VALUES (1, 'Style', '#14b8a6', 0);
+             INSERT INTO tags_v25 (id, name, group_id) VALUES (1, 'lighting', 1);
+             INSERT INTO tags_v25 (id, name, group_id) VALUES (2, 'rim_light', 1);
+             DROP TABLE tags;
+             ALTER TABLE tags_v25 RENAME TO tags;
+             CREATE UNIQUE INDEX idx_tags_name_nocase ON tags(name COLLATE NOCASE);
+             UPDATE schema_meta SET value = '25' WHERE key = 'schema_version';
+             PRAGMA user_version = 25;
+             PRAGMA foreign_keys = ON;",
+        )
+        .expect("simulate v25 tags table");
+
+        // Upgrade v25 -> v26.
+        run_migrations(&mut conn).expect("upgrade v25 -> v26");
+        let upgraded: u32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("upgraded version");
+        assert_eq!(upgraded, SCHEMA_VERSION);
+        assert!(column_exists(&conn, "tags", "parent_id").expect("parent_id exists"));
+
+        // Existing rows and group_id links are preserved with NULL parent_id.
+        let (group_id, parent_id): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT group_id, parent_id FROM tags WHERE id = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("read preserved tag");
+        assert_eq!(group_id, Some(1));
+        assert_eq!(parent_id, None);
+
+        // Parent link works and replaying migration 0026 over an upgraded DB is a clean no-op.
+        conn.execute("UPDATE tags SET parent_id = 1 WHERE id = 2", [])
+            .expect("set parent");
+        apply_0026_tag_hierarchy(&conn).expect("replay v26 idempotent");
+        let parent_after_replay: Option<i64> = conn
+            .query_row("SELECT parent_id FROM tags WHERE id = 2", [], |r| r.get(0))
+            .expect("parent after replay");
+        assert_eq!(parent_after_replay, Some(1));
+
+        // Replaying via user_version rewind is also harmless.
+        conn.execute_batch("PRAGMA user_version = 25;")
+            .expect("rewind version");
+        run_migrations(&mut conn).expect("replay via run_migrations");
+        let parent_after_full_replay: Option<i64> = conn
+            .query_row("SELECT parent_id FROM tags WHERE id = 2", [], |r| r.get(0))
+            .expect("parent after full replay");
+        assert_eq!(parent_after_full_replay, Some(1));
+
+        // ON DELETE SET NULL clears parent_id when a parent row is deleted directly in SQL.
+        conn.execute("DELETE FROM tags WHERE id = 1", [])
+            .expect("delete parent");
+        let orphaned_parent: Option<i64> = conn
+            .query_row("SELECT parent_id FROM tags WHERE id = 2", [], |r| r.get(0))
+            .expect("parent cleared by FK");
+        assert_eq!(orphaned_parent, None);
+
+        // Index exists and is used for parent_id lookups.
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM tags WHERE parent_id = 1",
+                [],
+                |r| r.get(3),
+            )
+            .expect("explain parent lookup");
+        assert!(
+            plan.contains("idx_tags_parent"),
+            "expected idx_tags_parent in query plan, got: {plan}"
         );
     }
 }

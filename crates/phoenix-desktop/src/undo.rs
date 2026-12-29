@@ -176,6 +176,11 @@ pub enum Edit {
     Thumbnail(ItemId, Box<ThumbnailSnapshot>),
     /// Renames a tag everywhere.
     RenameTag(TagId, String),
+    /// Moves a tag under `parent` (`None` = root level).
+    ReparentTag {
+        id: TagId,
+        parent: Option<TagId>,
+    },
     /// Deletes a tag and its assignments (the items stay).
     DeleteTag(TagId),
     /// Puts a deleted tag back: the same id, name, group and assignments.

@@ -7,10 +7,18 @@ use crate::model::{ContentRating, FolderId, MAX_RATING, MediaKind, TagId, normal
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TagPredicate {
+    /// Item carries this tag or any descendant tag in the tag hierarchy.
     Has(TagId),
+    /// Item carries neither this tag nor any descendant tag in the tag hierarchy.
     Not(TagId),
+    /// Item carries at least one of these tags or any of their descendants.
     AnyOf(Vec<TagId>),
+    /// Item carries every one of these tags (each satisfied by itself or any descendant).
     AllOf(Vec<TagId>),
+    /// Item carries this exact tag directly (without descendant expansion).
+    HasExact(TagId),
+    /// Item does not carry this exact tag directly (descendants may still be present).
+    NotExact(TagId),
     Untagged,
 }
 
@@ -65,8 +73,10 @@ pub struct Query {
 ///
 /// | Token | Meaning |
 /// |---|---|
-/// | `tag:<name>`, `#<name>` | item has the tag |
-/// | `-tag:<name>`, `-#<name>` | item does not have the tag |
+/// | `tag:<name>`, `#<name>` | item has the tag (or any descendant tag) |
+/// | `-tag:<name>`, `-#<name>` | item does not have the tag (or any descendant tag) |
+/// | `exact_tag:<name>` | item directly has the exact tag (no descendant expansion) |
+/// | `-exact_tag:<name>` | item does not directly have the exact tag |
 /// | `ext:<fmt>` | file extension (any, case-insensitive; repeat for OR) |
 /// | `kind:video\|image\|gif\|animated\|animated_image\|other\|font\|3d\|model` | media kind or format category (repeat for OR) |
 /// | `rating:>=N`, `rating:>N`, `rating:<=N`, `rating:<N`, `rating:=N` | star bounds, `0..=5` |
@@ -84,10 +94,14 @@ pub struct Query {
 /// Everything else is free text for full-text / substring search.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedQuery {
-    /// Tag names every match must carry.
+    /// Tag names every match must carry (recursively including descendant tags).
     pub include_tags: Vec<String>,
-    /// Tag names no match may carry.
+    /// Tag names no match may carry (recursively excluding descendant tags).
     pub exclude_tags: Vec<String>,
+    /// Tag names every match must carry directly (without descendant expansion).
+    pub exact_include_tags: Vec<String>,
+    /// Tag names no match may carry directly (without descendant expansion).
+    pub exact_exclude_tags: Vec<String>,
     /// Normalized extensions (lowercase, no dot); a match has any of them.
     pub extensions: Vec<String>,
     /// Media kinds; a match has any of them.
@@ -201,6 +215,8 @@ impl Shape {
 enum Term {
     IncludeTag(String),
     ExcludeTag(String),
+    ExactIncludeTag(String),
+    ExactExcludeTag(String),
     Ext(String),
     Exts(&'static [&'static str]),
     Kind(MediaKind),
@@ -268,6 +284,8 @@ impl ParsedQuery {
         match term {
             Term::IncludeTag(name) => push_unique(&mut self.include_tags, name),
             Term::ExcludeTag(name) => push_unique(&mut self.exclude_tags, name),
+            Term::ExactIncludeTag(name) => push_unique(&mut self.exact_include_tags, name),
+            Term::ExactExcludeTag(name) => push_unique(&mut self.exact_exclude_tags, name),
             Term::Ext(ext) => push_unique(&mut self.extensions, ext),
             Term::Exts(exts) => {
                 for ext in exts {
@@ -413,6 +431,12 @@ impl ParsedQuery {
         for name in &self.exclude_tags {
             query.filter.tags.push(TagPredicate::Not(tag(name)?));
         }
+        for name in &self.exact_include_tags {
+            query.filter.tags.push(TagPredicate::HasExact(tag(name)?));
+        }
+        for name in &self.exact_exclude_tags {
+            query.filter.tags.push(TagPredicate::NotExact(tag(name)?));
+        }
         if self.untagged_only {
             query.filter.tags.push(TagPredicate::Untagged);
         }
@@ -434,6 +458,70 @@ impl ParsedQuery {
         query.filter.text_query = self.text.clone();
         Ok(query)
     }
+
+    /// Maps the parse onto a [`Query`], expanding hierarchical `include_tags` / `exclude_tags`
+    /// into explicit descendant predicates using `tag_parents` (`tag_id -> Option<parent_id>`).
+    ///
+    /// Callers with recursive tag bitmaps (such as `phoenix-index` or `FastCatalog`) can use
+    /// [`Self::to_query`] directly; callers without a hierarchy index can use this method to get
+    /// identical descendant expansion via `AnyOf` / `NotExact` predicates.
+    pub fn to_query_with_descendants(
+        &self,
+        tag_lookup: &HashMap<String, TagId>,
+        tag_parents: &HashMap<TagId, Option<TagId>>,
+        folder_lookup: &HashMap<String, FolderId>,
+    ) -> Result<Query> {
+        let mut query = self.to_query(tag_lookup, folder_lookup)?;
+        let mut expanded = Vec::with_capacity(query.filter.tags.len());
+        for pred in query.filter.tags {
+            match pred {
+                TagPredicate::Has(root) => {
+                    let ids = expand_tag_descendants(root, tag_parents);
+                    if ids.len() <= 1 {
+                        expanded.push(TagPredicate::HasExact(root));
+                    } else {
+                        expanded.push(TagPredicate::AnyOf(ids));
+                    }
+                }
+                TagPredicate::Not(root) => {
+                    for id in expand_tag_descendants(root, tag_parents) {
+                        expanded.push(TagPredicate::NotExact(id));
+                    }
+                }
+                other => expanded.push(other),
+            }
+        }
+        query.filter.tags = expanded;
+        Ok(query)
+    }
+}
+
+/// Returns `root` and every descendant tag id under it from a `child -> parent` map, sorted and
+/// deduplicated. Cycle-safe: malformed parent cycles terminate without infinite loops.
+pub fn expand_tag_descendants(
+    root: TagId,
+    tag_parents: &HashMap<TagId, Option<TagId>>,
+) -> Vec<TagId> {
+    let mut children: HashMap<TagId, Vec<TagId>> = HashMap::new();
+    for (&id, &parent) in tag_parents {
+        if let Some(p) = parent {
+            children.entry(p).or_default().push(id);
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    let mut out = Vec::new();
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        out.push(cur);
+        if let Some(kids) = children.get(&cur) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    out.sort_unstable_by_key(|t| t.0);
+    out
 }
 
 fn push_unique(list: &mut Vec<String>, value: String) {
@@ -485,6 +573,8 @@ fn parse_term(token: &str, whole_input: &str) -> Result<Option<Term>> {
         key.as_str(),
         "tag"
             | "-tag"
+            | "exact_tag"
+            | "-exact_tag"
             | "ext"
             | "kind"
             | "rating"
@@ -509,6 +599,8 @@ fn parse_term(token: &str, whole_input: &str) -> Result<Option<Term>> {
     let term = match key.as_str() {
         "tag" => Term::IncludeTag(value.to_string()),
         "-tag" => Term::ExcludeTag(value.to_string()),
+        "exact_tag" => Term::ExactIncludeTag(value.to_string()),
+        "-exact_tag" => Term::ExactExcludeTag(value.to_string()),
         "ext" => {
             let ext = normalize_ext(value);
             if ext.is_empty() {
@@ -1000,5 +1092,64 @@ mod tests {
         assert!(ParsedQuery::parse("has:gps -has:gps").is_err());
         // Disjoint bboxes fail strictly.
         assert!(ParsedQuery::parse("bbox:0,0,10,10 bbox:20,20,30,30").is_err());
+    }
+
+    #[test]
+    fn exact_tag_operators_and_cycle_safe_descendant_expansion() {
+        let p =
+            ParsedQuery::parse("tag:lighting exact_tag:studio -tag:nsfw -exact_tag:draft").unwrap();
+        assert_eq!(p.include_tags, vec!["lighting"]);
+        assert_eq!(p.exclude_tags, vec!["nsfw"]);
+        assert_eq!(p.exact_include_tags, vec!["studio"]);
+        assert_eq!(p.exact_exclude_tags, vec!["draft"]);
+        assert!(p.has_operators());
+
+        let tags = HashMap::from([
+            ("lighting".to_string(), TagId(1)),
+            ("rim".to_string(), TagId(2)),
+            ("studio".to_string(), TagId(3)),
+            ("nsfw".to_string(), TagId(4)),
+            ("nsfw_sub".to_string(), TagId(5)),
+            ("draft".to_string(), TagId(6)),
+        ]);
+        let parents = HashMap::from([
+            (TagId(1), None),
+            (TagId(2), Some(TagId(1))),
+            (TagId(3), Some(TagId(2))),
+            (TagId(4), None),
+            (TagId(5), Some(TagId(4))),
+            (TagId(6), None),
+        ]);
+        let folders = HashMap::new();
+        let q = p.to_query(&tags, &folders).unwrap();
+        assert_eq!(
+            q.filter.tags,
+            vec![
+                TagPredicate::Has(TagId(1)),
+                TagPredicate::Not(TagId(4)),
+                TagPredicate::HasExact(TagId(3)),
+                TagPredicate::NotExact(TagId(6)),
+            ]
+        );
+        let expanded = p
+            .to_query_with_descendants(&tags, &parents, &folders)
+            .unwrap();
+        assert_eq!(
+            expanded.filter.tags,
+            vec![
+                TagPredicate::AnyOf(vec![TagId(1), TagId(2), TagId(3)]),
+                TagPredicate::NotExact(TagId(4)),
+                TagPredicate::NotExact(TagId(5)),
+                TagPredicate::HasExact(TagId(3)),
+                TagPredicate::NotExact(TagId(6)),
+            ]
+        );
+
+        // Cycle safety: 10 -> 11 -> 10 terminates cleanly.
+        let cyclic = HashMap::from([(TagId(10), Some(TagId(11))), (TagId(11), Some(TagId(10)))]);
+        assert_eq!(
+            expand_tag_descendants(TagId(10), &cyclic),
+            vec![TagId(10), TagId(11)]
+        );
     }
 }

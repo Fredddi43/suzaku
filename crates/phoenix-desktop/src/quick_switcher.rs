@@ -639,8 +639,8 @@ pub fn read_tag_filter(preds: &[TagPredicate]) -> TagFilterView {
     };
     for pred in preds {
         match pred {
-            TagPredicate::Has(id) => push(&mut view, *id, false),
-            TagPredicate::Not(id) => push(&mut view, *id, true),
+            TagPredicate::Has(id) | TagPredicate::HasExact(id) => push(&mut view, *id, false),
+            TagPredicate::Not(id) | TagPredicate::NotExact(id) => push(&mut view, *id, true),
             TagPredicate::AllOf(ids) => ids.iter().for_each(|id| push(&mut view, *id, false)),
             TagPredicate::AnyOf(ids) if !ids.is_empty() => {
                 view.mode = TagMatchMode::Any;

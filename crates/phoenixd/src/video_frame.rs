@@ -1317,6 +1317,7 @@ mod tests {
                     id: TagId(1),
                     name: "cinematic".into(),
                     group_id: None,
+                    parent_id: None,
                 })
                 .unwrap();
             let mut public_video = make_item(

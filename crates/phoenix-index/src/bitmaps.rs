@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 
 use phoenix_core::{
-    ContentRating, Folder, FolderId, Item, ItemId, MediaKind, TagId, clamp_rating, normalize_ext,
+    ContentRating, Folder, FolderId, Item, ItemId, MediaKind, Tag, TagId, clamp_rating,
+    normalize_ext,
 };
 use roaring::RoaringBitmap;
 
@@ -23,6 +24,9 @@ pub struct BitmapStore {
     pub by_folder_direct: HashMap<FolderId, RoaringBitmap>,
     pub by_folder_recursive: HashMap<FolderId, RoaringBitmap>,
     pub by_tag: HashMap<TagId, RoaringBitmap>,
+    /// Union of each tag's direct confirmed items (`by_tag`) and the recursive sets of all
+    /// descendant tags, mirroring `by_folder_recursive`.
+    pub by_tag_recursive: HashMap<TagId, RoaringBitmap>,
     pub by_suggested_tag: HashMap<TagId, RoaringBitmap>,
     pub by_kind: HashMap<MediaKind, RoaringBitmap>,
     pub by_content_rating: HashMap<ContentRating, RoaringBitmap>,
@@ -33,6 +37,11 @@ pub struct BitmapStore {
     /// `id -> parent_id` snapshot from the last `rebuild_recursive_folders` call, used to restore
     /// recursive folder membership on incremental upserts without a full rebuild.
     folder_parent: HashMap<FolderId, FolderId>,
+    /// `id -> parent_id` snapshot from the last `rebuild_recursive_tags` call, used to keep
+    /// `by_tag_recursive` in sync during incremental tag edits.
+    tag_parent: HashMap<TagId, TagId>,
+    /// Direct child tags for each parent, mirroring `tag_parent` for fast bottom-up removal.
+    tag_children: HashMap<TagId, Vec<TagId>>,
 }
 
 /// Picks the dominant palette swatch (largest area share), whose OKLab bin represents the item.
@@ -76,6 +85,9 @@ impl BitmapStore {
             bm.remove(id);
         }
         for bm in self.by_tag.values_mut() {
+            bm.remove(id);
+        }
+        for bm in self.by_tag_recursive.values_mut() {
             bm.remove(id);
         }
         for bm in self.by_suggested_tag.values_mut() {
@@ -175,6 +187,7 @@ impl BitmapStore {
                     .entry(assignment.tag_id)
                     .or_default()
                     .insert(id.0);
+                self.insert_tag_recursive(id.0, assignment.tag_id);
                 self.tagged.insert(id.0);
             }
         }
@@ -313,6 +326,202 @@ impl BitmapStore {
         self.folder_parent = folder_parent;
     }
 
+    /// Rebuilds `by_tag_recursive` bottom-up: every tag's bitmap is the union of its direct
+    /// confirmed items (`by_tag`) and the full recursive sets of all descendant tags. Parent
+    /// cycles in malformed input are collapsed via Tarjan's strongly-connected components, so the
+    /// fold is exact, cycle-safe, and O(V + E).
+    pub fn rebuild_recursive_tags(&mut self, tags: &[Tag]) {
+        let links: Vec<(TagId, Option<TagId>)> = tags.iter().map(|t| (t.id, t.parent_id)).collect();
+        self.rebuild_recursive_tag_links(&links);
+    }
+
+    /// Same as [`BitmapStore::rebuild_recursive_tags`], taking only `(tag_id, parent_id)` links
+    /// so streaming hydration does not have to materialize full [`Tag`] rows.
+    pub fn rebuild_recursive_tag_links(&mut self, tags: &[(TagId, Option<TagId>)]) {
+        #[allow(clippy::too_many_arguments)]
+        fn visit(
+            id: TagId,
+            children: &HashMap<TagId, Vec<TagId>>,
+            index: &mut HashMap<TagId, u32>,
+            low: &mut HashMap<TagId, u32>,
+            on_stack: &mut HashSet<TagId>,
+            stack: &mut Vec<TagId>,
+            next_index: &mut u32,
+            scc_of: &mut HashMap<TagId, u32>,
+            scc_totals: &mut Vec<RoaringBitmap>,
+            direct: &HashMap<TagId, RoaringBitmap>,
+            out: &mut HashMap<TagId, RoaringBitmap>,
+        ) {
+            let idx = *next_index;
+            *next_index += 1;
+            index.insert(id, idx);
+            low.insert(id, idx);
+            stack.push(id);
+            on_stack.insert(id);
+
+            if let Some(kids) = children.get(&id) {
+                for &kid in kids {
+                    if !index.contains_key(&kid) {
+                        visit(
+                            kid, children, index, low, on_stack, stack, next_index, scc_of,
+                            scc_totals, direct, out,
+                        );
+                        let smallest = low[&id].min(low[&kid]);
+                        low.insert(id, smallest);
+                    } else if on_stack.contains(&kid) {
+                        let smallest = low[&id].min(index[&kid]);
+                        low.insert(id, smallest);
+                    }
+                }
+            }
+
+            if low[&id] == index[&id] {
+                let scc_id = scc_totals.len() as u32;
+                let mut total = RoaringBitmap::new();
+                let mut members = Vec::new();
+                loop {
+                    let member = stack.pop().expect("tarjan stack underflow");
+                    on_stack.remove(&member);
+                    scc_of.insert(member, scc_id);
+                    members.push(member);
+                    if let Some(bitmap) = direct.get(&member) {
+                        total |= bitmap;
+                    }
+                    if let Some(kids) = children.get(&member) {
+                        for &kid in kids {
+                            if let Some(&child_scc) = scc_of.get(&kid)
+                                && child_scc != scc_id
+                            {
+                                total |= &scc_totals[child_scc as usize];
+                            }
+                        }
+                    }
+                    if member == id {
+                        break;
+                    }
+                }
+                scc_totals.push(total.clone());
+                for member in members {
+                    if !total.is_empty() {
+                        out.insert(member, total.clone());
+                    }
+                }
+            }
+        }
+
+        let mut tag_parent: HashMap<TagId, TagId> = HashMap::new();
+        let mut children: HashMap<TagId, Vec<TagId>> = HashMap::new();
+        for &(id, parent_id) in tags {
+            if let Some(parent) = parent_id {
+                tag_parent.insert(id, parent);
+                children.entry(parent).or_default().push(id);
+            }
+        }
+
+        let mut tag_ids: Vec<TagId> = self.by_tag.keys().copied().collect();
+        tag_ids.extend(tags.iter().map(|&(id, _)| id));
+        tag_ids.sort_unstable();
+        tag_ids.dedup();
+
+        let mut index = HashMap::new();
+        let mut low = HashMap::new();
+        let mut on_stack = HashSet::new();
+        let mut stack = Vec::new();
+        let mut next_index = 0u32;
+        let mut scc_of = HashMap::new();
+        let mut scc_totals = Vec::new();
+        let mut out = HashMap::with_capacity(tag_ids.len());
+        for id in tag_ids {
+            if !index.contains_key(&id) {
+                visit(
+                    id,
+                    &children,
+                    &mut index,
+                    &mut low,
+                    &mut on_stack,
+                    &mut stack,
+                    &mut next_index,
+                    &mut scc_of,
+                    &mut scc_totals,
+                    &self.by_tag,
+                    &mut out,
+                );
+            }
+        }
+        self.by_tag_recursive = out;
+        self.tag_parent = tag_parent;
+        self.tag_children = children;
+    }
+
+    /// Inserts `item_id` into `by_tag_recursive` for `start` and every ancestor tag.
+    fn insert_tag_recursive(&mut self, item_id: u32, start: TagId) {
+        let mut current = Some(start);
+        let mut seen = HashSet::new();
+        while let Some(tag) = current {
+            if !seen.insert(tag) {
+                break;
+            }
+            self.by_tag_recursive
+                .entry(tag)
+                .or_default()
+                .insert(item_id);
+            current = self.tag_parent.get(&tag).copied();
+        }
+    }
+
+    /// Removes `item_id` from `by_tag_recursive` starting at `start` and walking upward while
+    /// neither the tag itself nor any direct child still contains `item_id`.
+    fn remove_tag_recursive(&mut self, item_id: u32, start: TagId) {
+        let mut current = Some(start);
+        let mut seen = HashSet::new();
+        while let Some(tag) = current {
+            if !seen.insert(tag) {
+                break;
+            }
+            let still_direct = self.by_tag.get(&tag).is_some_and(|bm| bm.contains(item_id));
+            let still_child = self.tag_children.get(&tag).is_some_and(|kids| {
+                kids.iter().any(|kid| {
+                    self.by_tag_recursive
+                        .get(kid)
+                        .is_some_and(|bm| bm.contains(item_id))
+                })
+            });
+            if still_direct || still_child {
+                break;
+            }
+            if let Some(bm) = self.by_tag_recursive.get_mut(&tag) {
+                bm.remove(item_id);
+            }
+            current = self.tag_parent.get(&tag).copied();
+        }
+    }
+
+    /// Recomputes `by_tag_recursive` from `start` upward along `tag_parent` (used after a tag
+    /// hierarchy mutation such as dropping a tag).
+    fn refresh_tag_ancestors_from(&mut self, start: TagId) {
+        let mut current = Some(start);
+        let mut seen = HashSet::new();
+        while let Some(tag) = current {
+            if !seen.insert(tag) {
+                break;
+            }
+            let mut members = self.by_tag.get(&tag).cloned().unwrap_or_default();
+            if let Some(kids) = self.tag_children.get(&tag) {
+                for kid in kids {
+                    if let Some(sub) = self.by_tag_recursive.get(kid) {
+                        members |= sub;
+                    }
+                }
+            }
+            if members.is_empty() {
+                self.by_tag_recursive.remove(&tag);
+            } else {
+                self.by_tag_recursive.insert(tag, members);
+            }
+            current = self.tag_parent.get(&tag).copied();
+        }
+    }
+
     /// Recomputes `self.tagged` from `self.by_tag.values()`.
     pub fn rebuild_tagged(&mut self) {
         self.tagged.clear();
@@ -359,10 +568,12 @@ impl BitmapStore {
             if let Some(confirmed) = self.by_tag.get_mut(&tag_id)
                 && confirmed.remove(id.0)
             {
+                self.remove_tag_recursive(id.0, tag_id);
                 maybe_untagged.insert(id.0);
             }
         } else {
             self.by_tag.entry(tag_id).or_default().insert(id.0);
+            self.insert_tag_recursive(id.0, tag_id);
             self.tagged.insert(id.0);
             if let Some(suggested_bm) = self.by_suggested_tag.get_mut(&tag_id) {
                 suggested_bm.remove(id.0);
@@ -389,6 +600,7 @@ impl BitmapStore {
         if let Some(confirmed) = self.by_tag.get_mut(&tag_id)
             && confirmed.remove(id.0)
         {
+            self.remove_tag_recursive(id.0, tag_id);
             maybe_untagged.insert(id.0);
         }
         if let Some(suggested) = self.by_suggested_tag.get_mut(&tag_id) {
@@ -410,18 +622,18 @@ impl BitmapStore {
         previous_tags: &[phoenix_core::TagAssignment],
         new_tags: &[phoenix_core::TagAssignment],
     ) {
-        let mut removed_confirmed = false;
+        let mut removed_confirmed = Vec::new();
         for tag in previous_tags {
             if let Some(confirmed) = self.by_tag.get_mut(&tag.tag_id)
                 && confirmed.remove(id.0)
             {
-                removed_confirmed = true;
+                removed_confirmed.push(tag.tag_id);
             }
             if let Some(suggested) = self.by_suggested_tag.get_mut(&tag.tag_id) {
                 suggested.remove(id.0);
             }
         }
-        let mut has_confirmed = false;
+        let mut added_confirmed = Vec::new();
         for tag in new_tags {
             if tag.suggested {
                 self.by_suggested_tag
@@ -431,19 +643,27 @@ impl BitmapStore {
                 if let Some(confirmed) = self.by_tag.get_mut(&tag.tag_id)
                     && confirmed.remove(id.0)
                 {
-                    removed_confirmed = true;
+                    removed_confirmed.push(tag.tag_id);
                 }
             } else {
                 self.by_tag.entry(tag.tag_id).or_default().insert(id.0);
                 if let Some(suggested) = self.by_suggested_tag.get_mut(&tag.tag_id) {
                     suggested.remove(id.0);
                 }
-                has_confirmed = true;
+                added_confirmed.push(tag.tag_id);
             }
         }
-        if has_confirmed {
+        for &tag_id in &added_confirmed {
+            self.insert_tag_recursive(id.0, tag_id);
+        }
+        for &tag_id in &removed_confirmed {
+            if !added_confirmed.contains(&tag_id) {
+                self.remove_tag_recursive(id.0, tag_id);
+            }
+        }
+        if !added_confirmed.is_empty() {
             self.tagged.insert(id.0);
-        } else if removed_confirmed {
+        } else if !removed_confirmed.is_empty() {
             self.refresh_tagged(id);
         }
     }
@@ -503,8 +723,36 @@ impl BitmapStore {
     /// Collect confirmed members for one reconciliation after all deleted tags are gone.
     pub(crate) fn drop_tag_deferred(&mut self, tag_id: TagId, maybe_untagged: &mut RoaringBitmap) {
         self.by_suggested_tag.remove(&tag_id);
+        self.by_tag_recursive.remove(&tag_id);
         if let Some(confirmed) = self.by_tag.remove(&tag_id) {
             *maybe_untagged |= confirmed;
+        }
+        // Promote direct children to `tag_id`'s former parent and refresh ancestors.
+        let former_parent = self.tag_parent.remove(&tag_id);
+        let children = self.tag_children.remove(&tag_id).unwrap_or_default();
+        if let Some(parent) = former_parent {
+            if let Some(siblings) = self.tag_children.get_mut(&parent) {
+                siblings.retain(|&c| c != tag_id);
+                siblings.extend(children.iter().copied());
+                if siblings.is_empty() {
+                    self.tag_children.remove(&parent);
+                }
+            } else if !children.is_empty() {
+                self.tag_children.insert(parent, children.clone());
+            }
+        }
+        for child in children {
+            match former_parent {
+                Some(parent) => {
+                    self.tag_parent.insert(child, parent);
+                }
+                None => {
+                    self.tag_parent.remove(&child);
+                }
+            }
+        }
+        if let Some(parent) = former_parent {
+            self.refresh_tag_ancestors_from(parent);
         }
     }
 
@@ -514,6 +762,7 @@ impl BitmapStore {
             suggested.remove(id.0);
         }
         self.by_tag.entry(tag_id).or_default().insert(id.0);
+        self.insert_tag_recursive(id.0, tag_id);
         self.tagged.insert(id.0);
     }
 
@@ -570,6 +819,9 @@ impl BitmapStore {
         for bitmap in self.by_tag.values() {
             add(bitmap);
         }
+        for bitmap in self.by_tag_recursive.values() {
+            add(bitmap);
+        }
         for bitmap in self.by_suggested_tag.values() {
             add(bitmap);
         }
@@ -591,6 +843,7 @@ impl BitmapStore {
         total += self.by_folder_direct.len() * size_of::<FolderId>();
         total += self.by_folder_recursive.len() * size_of::<FolderId>();
         total += self.by_tag.len() * size_of::<TagId>();
+        total += self.by_tag_recursive.len() * size_of::<TagId>();
         total += self.by_suggested_tag.len() * size_of::<TagId>();
         total += self.by_kind.len() * size_of::<MediaKind>();
         total += self.by_content_rating.len() * size_of::<ContentRating>();
@@ -598,6 +851,13 @@ impl BitmapStore {
         total += self.by_ext.keys().map(String::len).sum::<usize>();
         total += self.by_oklab_bin.len() * size_of::<u8>();
         total += self.folder_parent.len() * (size_of::<FolderId>() + size_of::<FolderId>());
+        total += self.tag_parent.len() * (size_of::<TagId>() + size_of::<TagId>());
+        total += self.tag_children.len() * (size_of::<TagId>() + size_of::<Vec<TagId>>());
+        total += self
+            .tag_children
+            .values()
+            .map(|kids| kids.capacity() * size_of::<TagId>())
+            .sum::<usize>();
         total
     }
 }

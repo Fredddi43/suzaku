@@ -797,6 +797,42 @@ impl LiveLibrary {
 
     // ── Tag management ───────────────────────────────────────────────────────────────────
 
+    /// Creates a new tag (optionally nested under `parent_id`).
+    pub fn create_tag(
+        &self,
+        name: &str,
+        group_id: Option<TagGroupId>,
+        parent_id: Option<TagId>,
+    ) -> phoenix_core::Result<phoenix_core::Tag> {
+        let mut db = self.lock_writer_ready()?;
+        let (tx, pre_dv) = self.begin_write(db.conn_mut())?;
+        let tag = phoenix_db::manage::create_tag(&tx, name, group_id, parent_id)?;
+        tx.commit().map_err(storage_err)?;
+        drop(db);
+        self.with_catalog_mut(pre_dv, |cat| {
+            cat.create_tag(tag.id, &tag.name, tag.parent_id);
+        });
+        Ok(tag)
+    }
+
+    /// Moves tag `id` under `new_parent` (`None` = root level) and returns its previous parent.
+    /// Rejects self-parenting and descendant targets.
+    pub fn reparent_tag(
+        &self,
+        id: TagId,
+        new_parent: Option<TagId>,
+    ) -> phoenix_core::Result<Option<TagId>> {
+        let mut db = self.lock_writer_ready()?;
+        let (tx, pre_dv) = self.begin_write(db.conn_mut())?;
+        let old_parent = phoenix_db::manage::reparent_tag(&tx, id, new_parent)?;
+        tx.commit().map_err(storage_err)?;
+        drop(db);
+        self.with_catalog_mut(pre_dv, |cat| {
+            cat.reparent_tag(id, new_parent);
+        });
+        Ok(old_parent)
+    }
+
     /// Renames a tag. A name that another tag already uses (compared without case) is refused
     /// with a clear error: use [`Self::merge_tags`] to combine them.
     pub fn rename_tag(&self, id: TagId, new_name: &str) -> phoenix_core::Result<TagRenameOutcome> {
@@ -863,7 +899,8 @@ impl LiveLibrary {
     }
 
     /// [`Self::delete_tag`] that also returns the tag as it was (for Undo; `None` when it had
-    /// too many items to keep).
+    /// too many items to keep). Promotes direct child tags to the deleted tag's former parent so
+    /// no subtree is orphaned.
     pub fn delete_tag_for_undo(
         &self,
         id: TagId,
@@ -872,12 +909,9 @@ impl LiveLibrary {
         let (tx, pre_dv) = self.begin_write(db.conn_mut())?;
         tag_exists(&tx, id)?;
         let snapshot = undo_support::snapshot_tag(&tx, id)?;
-        let holders = item_ids_with_tag(&tx, id)?;
-        tx.execute("DELETE FROM item_tags WHERE tag_id = ?1", [id.0])
-            .map_err(storage_err)?;
-        tx.execute("DELETE FROM tags WHERE id = ?1", [id.0])
-            .map_err(storage_err)?;
-        let ids: Vec<ItemId> = holders.iter().map(|i| ItemId(*i as u32)).collect();
+        let deleted = phoenix_db::manage::delete_tag(&tx, id)?;
+        let ids = deleted.holders;
+        let holders: Vec<i64> = ids.iter().map(|i| i64::from(i.0)).collect();
         let stamp = phoenix_db::items::next_item_stamp(&tx, now_ms())?;
         bump_items_modified(&tx, &ids, stamp)?;
         rebuild_tags_text(&tx, &holders)?;
@@ -887,7 +921,7 @@ impl LiveLibrary {
             cat.delete_tag(id, &ids);
             cat.touch_modified(&ids, stamp);
         });
-        Ok((holders.len(), snapshot))
+        Ok((ids.len(), snapshot))
     }
 
     /// Puts `tag` into the tag group named `group` (created when missing) and, when `color_hex`

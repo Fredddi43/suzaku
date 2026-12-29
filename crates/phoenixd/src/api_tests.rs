@@ -158,6 +158,7 @@ fn seed_item(
                 id: TagId(0),
                 name: (*tag_name).to_string(),
                 group_id: None,
+                parent_id: None,
             })
             .expect("upsert tag");
         assignments.push(TagAssignment {
@@ -763,6 +764,7 @@ async fn eagle_item_update_preserves_existing_tag_group_id() {
             id: TagId(0),
             name: "cinematic".to_string(),
             group_id: Some(gid),
+            parent_id: None,
         })
         .expect("grouped tag");
     }
@@ -9886,6 +9888,92 @@ async fn item_infos_batches_dedups_enforces_cap_auth_and_locked_folder_isolation
             .unwrap();
         assert_eq!(reply["data"]["existing"], expected);
     }
+}
+
+#[tokio::test]
+async fn hierarchical_tags_expand_in_dsl_and_tags_param_and_exact_mode_limits_to_direct() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let state = DaemonState::open(&dir.path().join("library.db")).expect("open state");
+    seed_item(
+        &state,
+        1,
+        "HTAG000000001",
+        "direct_light",
+        "png",
+        &["lighting"],
+        &[],
+    );
+    seed_item(&state, 2, "HTAG000000002", "rim_shot", "png", &["rim"], &[]);
+    seed_item(
+        &state,
+        3,
+        "HTAG000000003",
+        "plain_shot",
+        "png",
+        &["other"],
+        &[],
+    );
+    {
+        let db = state.lock_db().expect("lock db");
+        let lighting = db
+            .list_tags()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.name == "lighting")
+            .unwrap();
+        let studio =
+            phoenix_db::manage::create_tag(db.conn(), "studio", None, Some(lighting.id)).unwrap();
+        let rim = db
+            .list_tags()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.name == "rim")
+            .unwrap();
+        phoenix_db::manage::reparent_tag(db.conn(), rim.id, Some(studio.id)).unwrap();
+    }
+    let addr = spawn_daemon_with(state.clone()).await;
+
+    let query_ids = |query: String| async move {
+        let (status, body) = get_json(addr, &format!("/api/item/list?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        let mut ids: Vec<String> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    assert_eq!(
+        query_ids("dsl=tag%3Alighting".into()).await,
+        vec!["HTAG000000001", "HTAG000000002"]
+    );
+    assert_eq!(
+        query_ids("dsl=%23studio".into()).await,
+        vec!["HTAG000000002"]
+    );
+    assert_eq!(
+        query_ids("dsl=exact_tag%3Alighting".into()).await,
+        vec!["HTAG000000001"]
+    );
+    assert_eq!(
+        query_ids("dsl=-tag%3Alighting".into()).await,
+        vec!["HTAG000000003"]
+    );
+    assert_eq!(
+        query_ids("dsl=-exact_tag%3Alighting".into()).await,
+        vec!["HTAG000000002", "HTAG000000003"]
+    );
+    assert_eq!(
+        query_ids("tags=lighting".into()).await,
+        vec!["HTAG000000001", "HTAG000000002"]
+    );
+    assert_eq!(
+        query_ids("tags=lighting&exactTags=true".into()).await,
+        vec!["HTAG000000001"]
+    );
 }
 
 #[path = "library_api_tests.rs"]

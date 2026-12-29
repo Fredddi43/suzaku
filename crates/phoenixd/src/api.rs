@@ -2386,6 +2386,18 @@ fn plan_item_filter_in(
             );
         }
         for tag in &q.include_tags {
+            let roots = ids_named(db, NamedTable::Tags, tag)?;
+            if roots.is_empty() {
+                return Ok(None);
+            }
+            let ids = phoenix_db::tags::list_descendant_tag_ids_for_roots(db.conn(), &roots)
+                .map_err(storage)?;
+            if ids.is_empty() {
+                return Ok(None);
+            }
+            include_tag_groups.push(ids);
+        }
+        for tag in &q.exact_include_tags {
             let ids = ids_named(db, NamedTable::Tags, tag)?;
             if ids.is_empty() {
                 return Ok(None);
@@ -2394,6 +2406,15 @@ fn plan_item_filter_in(
         }
         let mut excluded_tag_ids: Vec<i64> = Vec::new();
         for tag in &q.exclude_tags {
+            let roots = ids_named(db, NamedTable::Tags, tag)?;
+            if !roots.is_empty() {
+                excluded_tag_ids.extend(
+                    phoenix_db::tags::list_descendant_tag_ids_for_roots(db.conn(), &roots)
+                        .map_err(storage)?,
+                );
+            }
+        }
+        for tag in &q.exact_exclude_tags {
             excluded_tag_ids.extend(ids_named(db, NamedTable::Tags, tag)?);
         }
         excluded_tag_ids.sort_unstable();
@@ -2534,7 +2555,9 @@ fn plan_item_filter_in(
         }
     }
 
-    // Tag filter is an AND over the requested (confirmed) exact tag names.
+    // Tag filter is an AND over the requested (confirmed) tag names (including descendants
+    // unless `exactTags=true`).
+    let exact_tags_param = parse_bool(params, "exactTags") == Some(true);
     let mut seen_exact_tags = HashSet::new();
     for tag in split_csv(params.get("tags")) {
         if !seen_exact_tags.insert(tag.clone()) {
@@ -2543,7 +2566,18 @@ fn plan_item_filter_in(
         let Some(tag_id) = exact_tag_id(db, &tag)? else {
             return Ok(None);
         };
-        include_tag_groups.push(vec![tag_id]);
+        if exact_tags_param {
+            include_tag_groups.push(vec![tag_id]);
+        } else {
+            let expanded =
+                phoenix_db::tags::list_descendant_tag_ids_for_roots(db.conn(), &[tag_id])
+                    .map_err(storage)?;
+            include_tag_groups.push(if expanded.is_empty() {
+                vec![tag_id]
+            } else {
+                expanded
+            });
+        }
     }
     match push_include_tag_clauses(db, &mut sql, &mut args, include_tag_groups)? {
         IncludeTagDrive::Empty => return Ok(None),

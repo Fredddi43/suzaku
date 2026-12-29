@@ -914,6 +914,32 @@ pub async fn tag_delete(
             changed.extend(items.into_iter().map(ItemId));
         }
         if !unique_ids.is_empty() {
+            // Promote direct children of each deleted tag to the nearest surviving ancestor so
+            // deleting a parent (or a chain of parents) never orphans any surviving subtree.
+            let deleting: std::collections::HashSet<u32> = unique_ids.iter().copied().collect();
+            for &id in &unique_ids {
+                let mut cursor: Option<u32> = tx
+                    .prepare_cached("SELECT parent_id FROM tags WHERE id = ?1")
+                    .and_then(|mut s| s.query_row([id], |r| r.get(0)))
+                    .unwrap_or(None);
+                let mut seen = std::collections::HashSet::from([id]);
+                while let Some(p) = cursor {
+                    if !deleting.contains(&p) {
+                        break;
+                    }
+                    if !seen.insert(p) {
+                        cursor = None;
+                        break;
+                    }
+                    cursor = tx
+                        .prepare_cached("SELECT parent_id FROM tags WHERE id = ?1")
+                        .and_then(|mut s| s.query_row([p], |r| r.get(0)))
+                        .unwrap_or(None);
+                }
+                tx.prepare_cached("UPDATE tags SET parent_id = ?1 WHERE parent_id = ?2")
+                    .and_then(|mut s| s.execute(rusqlite::params![cursor, id]))
+                    .map_err(sql_err("promote child tags"))?;
+            }
             let all_json = serde_json::to_string(&unique_ids)
                 .map_err(|e| ApiError::internal(format!("encode deleted tag ids: {e}")))?;
             tx.prepare_cached("DELETE FROM tags WHERE id IN (SELECT value FROM json_each(?1))")

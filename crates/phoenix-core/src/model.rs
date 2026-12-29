@@ -162,6 +162,9 @@ pub struct Tag {
     pub id: TagId,
     pub name: String,
     pub group_id: Option<TagGroupId>,
+    /// Optional parent tag in the tag hierarchy (`None` = root-level tag).
+    #[serde(default)]
+    pub parent_id: Option<TagId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -667,5 +670,25 @@ mod tests {
             ContentRating::from_str_or_unrated("unknown"),
             ContentRating::Unrated
         );
+    }
+
+    #[test]
+    fn tag_deserializes_without_parent_id_for_backward_compat() {
+        let legacy = r#"{"id":7,"name":"lighting","group_id":null}"#;
+        let tag: Tag = serde_json::from_str(legacy).expect("legacy tag json");
+        assert_eq!(tag.id, TagId(7));
+        assert_eq!(tag.name, "lighting");
+        assert_eq!(tag.group_id, None);
+        assert_eq!(tag.parent_id, None);
+
+        let child = Tag {
+            id: TagId(8),
+            name: "rim_light".into(),
+            group_id: None,
+            parent_id: Some(TagId(7)),
+        };
+        let encoded = serde_json::to_string(&child).expect("encode");
+        let decoded: Tag = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, child);
     }
 }

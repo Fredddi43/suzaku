@@ -2463,6 +2463,7 @@ fn edit_size(edit: &Edit) -> usize {
         | Edit::Image(..)
         | Edit::Thumbnail(..)
         | Edit::RenameTag(..)
+        | Edit::ReparentTag { .. }
         | Edit::DeleteTag(..)
         | Edit::MergeTag { .. }
         | Edit::MoveFolder { .. }

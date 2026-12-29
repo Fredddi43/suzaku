@@ -2833,6 +2833,8 @@ fn tag_predicate_label(state: &DesktopState, pred: &phoenix_core::TagPredicate) 
     match pred {
         phoenix_core::TagPredicate::Has(id) => (format!("#{}", name_of(*id)), false),
         phoenix_core::TagPredicate::Not(id) => (format!("−#{}", name_of(*id)), true),
+        phoenix_core::TagPredicate::HasExact(id) => (format!("=#{}", name_of(*id)), false),
+        phoenix_core::TagPredicate::NotExact(id) => (format!("−=#{}", name_of(*id)), true),
         phoenix_core::TagPredicate::AnyOf(ids) => {
             let joined = ids
                 .iter()

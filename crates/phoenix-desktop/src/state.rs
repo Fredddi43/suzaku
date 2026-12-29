@@ -942,12 +942,15 @@ pub enum AuxDelivery {
         snapshot: HashMap<u32, u32>,
         result: Box<Result<crate::library::FolderTree, String>>,
     },
-    /// Only the tag catalog & tag groups changed: re-read off the UI thread.
+    /// Only the tag catalog, tag groups & parent links changed: re-read off the UI thread.
     TagCatalog {
         catalog: HashMap<TagId, TagDisplayInfo>,
         groups: Vec<TagGroup>,
         members: HashMap<TagGroupId, Vec<TagId>>,
+        parents: HashMap<TagId, TagId>,
     },
+    /// Recursive active item counts per tag (respecting locked folders), computed off-thread.
+    TagRecursiveCounts(HashMap<TagId, u32>),
     /// Tag item counts and group colours for the Quick Switcher's Tags tab.
     TagStats(Arc<crate::quick_switcher::TagStats>),
     /// Cover thumbnails for `requested` folders (`covers` holds the ones that resolved).
@@ -1955,6 +1958,20 @@ pub struct DesktopState {
     pub tag_catalog: HashMap<TagId, TagDisplayInfo>,
     pub tag_groups: Vec<TagGroup>,
     pub tag_group_members: HashMap<TagGroupId, Vec<TagId>>,
+    /// Direct parent of each child tag (`tag_id -> parent_tag_id`; root tags are absent).
+    pub tag_parents: HashMap<TagId, TagId>,
+    /// Active, non-locked recursive item count per tag (including descendant tags).
+    pub tag_recursive_counts: HashMap<TagId, u32>,
+    /// Whether the collapsible "Tags" hierarchy section in the sidebar is collapsed.
+    pub sidebar_tags_collapsed: bool,
+    /// Parent tags currently expanded in the sidebar tag tree.
+    pub sidebar_tags_expanded: HashSet<TagId>,
+    /// Sidebar tag row currently hovered by a dragged tag.
+    pub tag_drop_hover: Option<TagId>,
+    /// Whether the sidebar "Tags" header is hovered by a dragged tag (promote to root).
+    pub tag_drop_root_hover: bool,
+    /// When true, clicking a tag in the sidebar filters by direct assignments only (`HasExact`).
+    pub sidebar_tag_exact_only: bool,
     /// Sections collapsed in the All Tags browser.
     pub collapsed_tag_groups: HashSet<TagSection>,
     /// Tag Group currently filtering the grid (from the sidebar or All Tags view).
@@ -3903,6 +3920,13 @@ impl Default for DesktopState {
             tag_catalog: HashMap::new(),
             tag_groups: Vec::new(),
             tag_group_members: HashMap::new(),
+            tag_parents: HashMap::new(),
+            tag_recursive_counts: HashMap::new(),
+            sidebar_tags_collapsed: false,
+            sidebar_tags_expanded: HashSet::new(),
+            tag_drop_hover: None,
+            tag_drop_root_hover: false,
+            sidebar_tag_exact_only: false,
             collapsed_tag_groups: HashSet::new(),
             active_tag_group: None,
             inspector_extra: None,
@@ -4637,14 +4661,21 @@ impl DesktopState {
                     catalog,
                     groups,
                     members,
+                    parents,
                 } => {
                     self.tag_catalog = catalog;
                     self.tag_groups = groups;
                     self.tag_group_members = members;
+                    self.tag_parents = parents;
                     self.invalidate_tags_browser();
+                    self.refresh_tag_recursive_counts();
                     if self.tags_browser_open {
                         self.ensure_tags_browser_loaded();
                     }
+                    changed = true;
+                }
+                AuxDelivery::TagRecursiveCounts(counts) => {
+                    self.tag_recursive_counts = counts;
                     changed = true;
                 }
                 AuxDelivery::Originals(result) => {
@@ -5802,6 +5833,8 @@ impl DesktopState {
                             p,
                             phoenix_core::TagPredicate::Has(id)
                                 | phoenix_core::TagPredicate::Not(id)
+                                | phoenix_core::TagPredicate::HasExact(id)
+                                | phoenix_core::TagPredicate::NotExact(id)
                                 if *id == tag_id
                         )
                     });
@@ -6627,6 +6660,7 @@ impl DesktopState {
             tag_catalog: boot.tag_catalog,
             tag_groups: boot.tag_groups,
             tag_group_members: boot.tag_group_members,
+            tag_parents: boot.tag_parents,
             total_items: boot.total_items,
             recent_count: boot.recent_count,
             unsorted_count: boot.unsorted_count,
@@ -6647,6 +6681,143 @@ impl DesktopState {
         state.load_item_edits_from_library();
         state.apply_loaded_boards(boot.boards);
         state
+    }
+
+    /// Cycle-safe set of all descendant tag ids strictly below `root`.
+    pub fn tag_descendants(&self, root: TagId) -> HashSet<TagId> {
+        let mut children: HashMap<TagId, Vec<TagId>> = HashMap::new();
+        for (&child, &parent) in &self.tag_parents {
+            children.entry(parent).or_default().push(child);
+        }
+        let mut out = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if let Some(kids) = children.get(&cur) {
+                for &kid in kids {
+                    if kid != root && out.insert(kid) {
+                        stack.push(kid);
+                    }
+                }
+            }
+            if out.len() > 1_000_000 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// `lighting / studio` ancestor path above `id` (empty for root tags). Cycle-safe.
+    pub fn tag_ancestor_path(&self, id: TagId) -> String {
+        let mut parts = Vec::new();
+        let mut cursor = self.tag_parents.get(&id).copied();
+        let mut seen = HashSet::from([id]);
+        while let Some(current) = cursor {
+            if !seen.insert(current) || parts.len() >= 64 {
+                break;
+            }
+            let Some(info) = self.tag_catalog.get(&current) else {
+                break;
+            };
+            parts.push(info.name.clone());
+            cursor = self.tag_parents.get(&current).copied();
+        }
+        parts.reverse();
+        parts.join(" / ")
+    }
+
+    /// Toggles expand/collapse state for a parent tag in the sidebar tag tree.
+    pub fn toggle_sidebar_tag(&mut self, id: TagId) {
+        if !self.sidebar_tags_expanded.remove(&id) {
+            self.sidebar_tags_expanded.insert(id);
+        }
+    }
+
+    /// Recomputes `tag_recursive_counts` (active, non-locked items per tag including descendants),
+    /// off the UI thread when interactive and inline in tests/headless mode.
+    pub fn refresh_tag_recursive_counts(&mut self) {
+        let Some(lib) = self.live_library.clone() else {
+            return;
+        };
+        let excluded = self.locked_folder_ids_set();
+        let Some(waker) = self.waker.clone() else {
+            self.tag_recursive_counts = lib.tag_recursive_counts(&excluded);
+            return;
+        };
+        let inbox = Arc::clone(&self.aux_inbox);
+        self.counts_worker.submit(move || {
+            let counts = lib.tag_recursive_counts(&excluded);
+            inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(AuxDelivery::TagRecursiveCounts(counts));
+            waker();
+        });
+    }
+
+    /// Filters the library grid by a sidebar tag (recursively including descendant tags by
+    /// default, or direct assignments only when `exact` is true).
+    pub fn apply_sidebar_tag_filter(&mut self, id: TagId, exact: bool) {
+        let Some(name) = self.tag_catalog.get(&id).map(|t| t.name.clone()) else {
+            return;
+        };
+        let pred = if exact {
+            phoenix_core::TagPredicate::HasExact(id)
+        } else {
+            phoenix_core::TagPredicate::Has(id)
+        };
+        self.push_nav_history();
+        self.reset_folder_unlock_prompt();
+        self.active_folder = None;
+        self.clear_filter_criteria();
+        self.trash_view = false;
+        self.untagged_only = false;
+        self.unsorted_only = false;
+        self.tags_browser_open = false;
+        self.active_smart_folder = None;
+        self.active_tag_group = None;
+        self.active_view = ActiveView::AllItems;
+        self.filter.tags = vec![pred];
+        self.reset_scroll();
+        self.refresh_live_query();
+        self.status_toast = Some(if exact {
+            format!("Filtering exact tag “{name}”")
+        } else {
+            format!("Filtering tag “{name}”")
+        });
+        self.status_toast_filter = Some(ToastFilterLink::Tag(id));
+    }
+
+    /// Excludes a sidebar tag (and its descendants unless `exact` is true) from the active grid.
+    pub fn exclude_sidebar_tag_filter(&mut self, id: TagId, exact: bool) {
+        let Some(name) = self.tag_catalog.get(&id).map(|t| t.name.clone()) else {
+            return;
+        };
+        let pred = if exact {
+            phoenix_core::TagPredicate::NotExact(id)
+        } else {
+            phoenix_core::TagPredicate::Not(id)
+        };
+        self.filter.tags.retain(|p| {
+            !matches!(
+                p,
+                phoenix_core::TagPredicate::Has(t)
+                    | phoenix_core::TagPredicate::HasExact(t)
+                    | phoenix_core::TagPredicate::Not(t)
+                    | phoenix_core::TagPredicate::NotExact(t)
+                    if *t == id
+            )
+        });
+        self.filter.tags.push(pred);
+        self.tags_browser_open = false;
+        self.active_view = ActiveView::AllItems;
+        self.reset_scroll();
+        self.refresh_live_query();
+        self.status_toast = Some(if exact {
+            format!("Excluding exact tag “{name}”")
+        } else {
+            format!("Excluding tag “{name}”")
+        });
+        self.status_toast_filter = Some(ToastFilterLink::Tag(id));
     }
 
     /// Starts switching to the Suzaku database at `db_path`: it opens (and migrates, and
