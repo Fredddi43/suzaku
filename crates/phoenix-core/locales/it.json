@@ -1581,5 +1581,22 @@
   "backup.paused_charging": "In pausa fino alla ricarica",
   "backup.scan_now": "Esegui backup ora",
   "backup.scanning": "Scansione…",
-  "backup.pair_required": "Abbina una libreria desktop per attivare il backup automatico."
+  "backup.pair_required": "Abbina una libreria desktop per attivare il backup automatico.",
+  "backup.open_settings": "Apri Impostazioni",
+  "backup.open_settings_failed": "Impossibile aprire le impostazioni di sistema.",
+  "backup.diagnostics_title": "Problemi di backup",
+  "backup.recent_failures": "Elementi non riusciti di recente",
+  "backup.retry_failed": "Riprova non riusciti",
+  "backup.inspect_failed": "Mostra problemi di backup",
+  "backup.run_complete": "Backup fotocamera completato.",
+  "backup.run_failed": "Impossibile completare il backup della fotocamera.",
+  "backup.run_failed_count": "Backup fotocamera terminato con {count} elemento non riuscito. || Backup fotocamera terminato con {count} elementi non riusciti.",
+  "backup.reason_too_large": "Supera il limite di dimensione di 8 GiB",
+  "backup.reason_read_error": "Impossibile leggere foto o video dal dispositivo",
+  "backup.reason_auth": "Codice di accesso desktop scaduto o non autorizzato",
+  "backup.reason_library_changed": "La libreria desktop è cambiata; riconnettiti per riprendere",
+  "backup.reason_network": "Impossibile raggiungere il desktop in rete",
+  "backup.reason_server_rejected": "Il desktop ha rifiutato il caricamento",
+  "backup.reason_unknown": "Caricamento non riuscito",
+  "backup.reason_storage_full": "Spazio di archiviazione insufficiente sul dispositivo"
 }

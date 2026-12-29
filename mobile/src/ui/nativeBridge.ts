@@ -63,6 +63,7 @@ interface NativeModule {
   configureCameraBackup?(configJson: string, bearerToken: string): boolean
   runCameraBackup?(scope: string): Promise<boolean>
   cameraBackupStatus?(scope: string): Promise<string>
+  openAppSettings?(): Promise<boolean>
   configurePaste(view: import("nitro-ui-renderer").ViewRef, onLink?: (text: string) => void): void
   supportsMenus(): boolean
   supportsSymbols?(): boolean
@@ -994,3 +995,6 @@ export const runCameraBackup = (scope: string) =>
 
 export const cameraBackupStatus = (scope: string) =>
   optional("", n => n.cameraBackupStatus?.(scope) ?? Promise.resolve(""));
+
+export const openAppSettings = () =>
+  optional(false, n => (typeof n.openAppSettings === "function" ? n.openAppSettings() : Promise.resolve(false)));

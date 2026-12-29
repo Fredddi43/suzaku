@@ -1581,5 +1581,22 @@
   "backup.paused_charging": "Pausiert bis das Gerät lädt",
   "backup.scan_now": "Jetzt sichern",
   "backup.scanning": "Scanne…",
-  "backup.pair_required": "Kopple eine Desktop-Bibliothek für automatisches Kamera-Backup."
+  "backup.pair_required": "Kopple eine Desktop-Bibliothek für automatisches Kamera-Backup.",
+  "backup.open_settings": "Einstellungen öffnen",
+  "backup.open_settings_failed": "Systemeinstellungen konnten nicht geöffnet werden.",
+  "backup.diagnostics_title": "Backup-Probleme",
+  "backup.recent_failures": "Zuletzt fehlgeschlagene Elemente",
+  "backup.retry_failed": "Fehlgeschlagene wiederholen",
+  "backup.inspect_failed": "Backup-Probleme anzeigen",
+  "backup.run_complete": "Kamera-Backup abgeschlossen.",
+  "backup.run_failed": "Kamera-Backup konnte nicht abgeschlossen werden.",
+  "backup.run_failed_count": "Kamera-Backup mit {count} fehlgeschlagenem Element beendet. || Kamera-Backup mit {count} fehlgeschlagenen Elementen beendet.",
+  "backup.reason_too_large": "Überschreitet das Dateigrößenlimit von 8 GiB",
+  "backup.reason_read_error": "Foto oder Video konnte nicht vom Gerät gelesen werden",
+  "backup.reason_auth": "Desktop-Zugangscode abgelaufen oder nicht autorisiert",
+  "backup.reason_library_changed": "Desktop-Bibliothek wurde geändert; zum Fortsetzen neu verbinden",
+  "backup.reason_network": "Desktop konnte über das Netzwerk nicht erreicht werden",
+  "backup.reason_server_rejected": "Desktop hat den Upload abgelehnt",
+  "backup.reason_unknown": "Upload fehlgeschlagen",
+  "backup.reason_storage_full": "Nicht genügend freier Speicherplatz auf dem Gerät"
 }

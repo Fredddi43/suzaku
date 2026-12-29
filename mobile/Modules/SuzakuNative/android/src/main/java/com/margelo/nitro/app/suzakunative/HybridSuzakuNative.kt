@@ -111,6 +111,23 @@ class HybridSuzakuNative : HybridSuzakuNativeSpec() {
   override fun configureCameraBackup(configJson: String, bearerToken: String): Boolean = CameraBackup.configure(configJson, bearerToken)
   override fun runCameraBackup(scope: String): Promise<Boolean> = io { CameraBackup.runPass(scope) }
   override fun cameraBackupStatus(scope: String): Promise<String> = io { CameraBackup.status(scope) }
+  override fun openAppSettings(): Promise<Boolean> = Promise.async {
+    withContext(Dispatchers.Main) {
+      val ctx = runCatching { SuzakuNativeModule.activity() }.getOrNull()
+        ?: runCatching { SuzakuNativeModule.context }.getOrNull()
+        ?: return@withContext false
+      val intent = android.content.Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        android.net.Uri.fromParts("package", ctx.packageName, null),
+      ).apply {
+        if (ctx !is android.app.Activity) addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      runCatching {
+        ctx.startActivity(intent)
+        true
+      }.getOrDefault(false)
+    }
+  }
   override fun configurePaste(view: HybridViewSpec, onLink: Callback<(String) -> Unit>?) = onMain { host(view)?.let { Paste.configure(it, onLink) } ?: Unit }
   override fun supportsMenus(): Boolean = true
   override fun deviceIdentity(): String = DeviceIdentity.json()

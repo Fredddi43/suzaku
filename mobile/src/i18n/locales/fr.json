@@ -1581,5 +1581,22 @@
   "backup.paused_charging": "En pause jusqu’au branchement",
   "backup.scan_now": "Sauvegarder maintenant",
   "backup.scanning": "Analyse…",
-  "backup.pair_required": "Associez une bibliothèque de bureau pour activer la sauvegarde automatique."
+  "backup.pair_required": "Associez une bibliothèque de bureau pour activer la sauvegarde automatique.",
+  "backup.open_settings": "Ouvrir les réglages",
+  "backup.open_settings_failed": "Impossible d’ouvrir les réglages système.",
+  "backup.diagnostics_title": "Problèmes de sauvegarde",
+  "backup.recent_failures": "Éléments récents en échec",
+  "backup.retry_failed": "Réessayer les échecs",
+  "backup.inspect_failed": "Afficher les problèmes de sauvegarde",
+  "backup.run_complete": "Sauvegarde de l’appareil photo terminée.",
+  "backup.run_failed": "La sauvegarde de l’appareil photo n’a pas pu aboutir.",
+  "backup.run_failed_count": "Sauvegarde terminée avec {count} élément en échec. || Sauvegarde terminée avec {count} éléments en échec.",
+  "backup.reason_too_large": "Dépasse la limite de taille de 8 Gio",
+  "backup.reason_read_error": "Impossible de lire la photo ou la vidéo depuis l’appareil",
+  "backup.reason_auth": "Code d’accès du bureau expiré ou non autorisé",
+  "backup.reason_library_changed": "La bibliothèque du bureau a changé ; reconnectez-vous pour reprendre",
+  "backup.reason_network": "Impossible de joindre le bureau sur le réseau",
+  "backup.reason_server_rejected": "Le bureau a refusé l’envoi",
+  "backup.reason_unknown": "Échec de l’envoi",
+  "backup.reason_storage_full": "Espace de stockage insuffisant sur l’appareil"
 }
