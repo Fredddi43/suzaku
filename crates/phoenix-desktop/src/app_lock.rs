@@ -274,7 +274,7 @@ impl DesktopState {
         self.cancel_active_board_drag();
         self.clear_ai_confirmations();
         self.board.clear_selection();
-        self.board.arrange_menu_open = false;
+        self.board.close_popovers();
         self.lock.locked = true;
         self.popup = None;
         self.detached_popup = None;
@@ -1038,7 +1038,7 @@ impl DesktopState {
         crate::grid::cancel_copy_image(self);
         self.cancel_active_board_drag();
         self.board.clear_selection();
-        self.board.arrange_menu_open = false;
+        self.board.close_popovers();
         self.clear_selection();
         self.inspector_extra = None;
         self.invalidate_multi_meta();
@@ -1074,6 +1074,7 @@ impl DesktopState {
                     | crate::dialogs::Dialog::CreateBoard
                     | crate::dialogs::Dialog::RenameBoard
                     | crate::dialogs::Dialog::DeleteBoard
+                    | crate::dialogs::Dialog::EditBoardNote
             )
         ) {
             self.close_dialog();

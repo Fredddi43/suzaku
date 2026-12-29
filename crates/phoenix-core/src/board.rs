@@ -42,6 +42,18 @@ pub const MIN_ITEM_EXTENT: f32 = 16.0;
 pub const MAX_ITEM_EXTENT: f32 = 100_000.0;
 /// Maximum absolute value for world/viewport coordinates.
 pub const MAX_COORD_ABS: f32 = 1_000_000.0;
+/// Sentinel `BoardItem::item_id` for standalone sticky notes placed on a moodboard canvas.
+///
+/// Matches `BOARD_NOTE_ITEM_ID` in Suzaku Mobile (`mobile/src/ui/boards.ts`), passes
+/// [`is_valid_item_ref`], never collides with a library item ID, and round-trips cleanly in
+/// `boards.json` schema v1.
+pub const BOARD_NOTE_ITEM_ID: &str = "board-note";
+/// Default world width for newly created standalone sticky notes (matches Suzaku Mobile).
+pub const DEFAULT_NOTE_WIDTH: f32 = 240.0;
+/// Default world height for newly created standalone sticky notes (matches Suzaku Mobile).
+pub const DEFAULT_NOTE_HEIGHT: f32 = 160.0;
+/// Minimum card opacity exposed in desktop UI controls so cards remain visible and clickable.
+pub const MIN_UI_OPACITY: f32 = 0.10;
 
 fn default_viewport_zoom() -> f32 {
     1.0
@@ -173,7 +185,31 @@ fn check_finite_coord(value: f32, field: &str) -> Result<()> {
     Ok(())
 }
 
+/// Sanitizes a board note or caption to match [`BoardItem::validate`] and Suzaku Mobile's
+/// `sanitizeBoardNote`: normalizes line endings to `\n`, strips disallowed control characters
+/// (keeping `\n` and `\t`), truncates to [`MAX_BOARD_NOTE_CHARS`] Unicode scalar values, and
+/// returns `None` when the remaining text is blank.
+pub fn sanitize_board_note(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned: String = normalized
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .take(MAX_BOARD_NOTE_CHARS)
+        .collect();
+    if cleaned.trim().is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 impl BoardItem {
+    /// Returns `true` when this placement is a standalone sticky note rather than a library item.
+    #[inline]
+    pub fn is_sticky_note(&self) -> bool {
+        self.item_id == BOARD_NOTE_ITEM_ID
+    }
+
     /// Validates geometry, floats, identifiers, and text limits for one placed item.
     pub fn validate(&self) -> Result<()> {
         if !is_valid_board_id(&self.id) {
@@ -678,5 +714,55 @@ mod tests {
             .map(|i| Moodboard::new(format!("b-{i}"), format!("Board {i}"), 0))
             .collect();
         assert!(validate_boards(&too_many_boards).is_err());
+    }
+
+    #[test]
+    fn sticky_note_sentinel_helper_sanitization_and_v1_round_trip() {
+        assert!(is_valid_item_ref(BOARD_NOTE_ITEM_ID));
+
+        let regular = sample_item("bi-img", "EAGLE00001");
+        assert!(!regular.is_sticky_note());
+
+        let sticky = BoardItem {
+            id: "bi-note-1".to_string(),
+            item_id: BOARD_NOTE_ITEM_ID.to_string(),
+            x: 12.0,
+            y: 34.0,
+            width: DEFAULT_NOTE_WIDTH,
+            height: DEFAULT_NOTE_HEIGHT,
+            z_index: 2,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 0.9,
+            note: sanitize_board_note("Line 1\r\nLine 2\x07\tindented"),
+        };
+        assert!(sticky.is_sticky_note());
+        assert_eq!(sticky.note.as_deref(), Some("Line 1\nLine 2\tindented"));
+        assert!(sticky.validate().is_ok());
+
+        // Whitespace-only or control-only text sanitizes to None.
+        assert_eq!(sanitize_board_note("   \r\n\t  "), None);
+        assert_eq!(sanitize_board_note("\x00\x07"), None);
+
+        // Overlong notes truncate cleanly to MAX_BOARD_NOTE_CHARS Unicode scalar values.
+        let long = "あ".repeat(MAX_BOARD_NOTE_CHARS + 50);
+        let truncated = sanitize_board_note(&long).expect("non-empty");
+        assert_eq!(truncated.chars().count(), MAX_BOARD_NOTE_CHARS);
+
+        // Persists cleanly under schema v1 with exact mobile-compatible JSON.
+        let dir = TestDir::new("sticky-v1");
+        let mut board = Moodboard::new("board-sticky", "Notes", 1_700_000_000_000);
+        board.items = vec![regular, sticky.clone()];
+        save_boards(&dir.0, &[board.clone()]).expect("save sticky board");
+
+        let raw_json = fs::read_to_string(boards_file_path(&dir.0)).expect("read boards.json");
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json).expect("valid json");
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["boards"][0]["items"][1]["item_id"], "board-note");
+
+        let reloaded = load_boards(&dir.0).expect("reload sticky board");
+        assert_eq!(reloaded, vec![board]);
+        assert!(reloaded[0].items[1].is_sticky_note());
     }
 }

@@ -58,6 +58,8 @@ pub enum Dialog {
     RenameBoard,
     /// Confirm deleting the moodboard whose id is in `DesktopState::board.dialog_board_id`.
     DeleteBoard,
+    /// Create a standalone sticky note or edit a moodboard placement's note/caption.
+    EditBoardNote,
     DeleteFolder(FolderId),
     /// Pick the new parent of this folder.
     MoveFolder(FolderId),
@@ -165,6 +167,20 @@ impl DesktopState {
                 .and_then(|id| self.board.boards.iter().find(|b| b.id == id))
                 .map(|b| b.name.clone())
                 .unwrap_or_default(),
+            Dialog::EditBoardNote => match self.board.dialog_note_target.as_ref() {
+                Some(crate::board::BoardNoteDialogTarget::Existing {
+                    board_id,
+                    placement_id,
+                }) => self
+                    .board
+                    .boards
+                    .iter()
+                    .find(|b| b.id == *board_id)
+                    .and_then(|b| b.items.iter().find(|it| it.id == *placement_id))
+                    .and_then(|it| it.note.clone())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            },
             Dialog::RenameTag(id) => self
                 .tag_catalog
                 .get(&id)
@@ -220,6 +236,7 @@ impl DesktopState {
         self.dialog_smart_folder = None;
         self.board.dialog_board_id = None;
         self.board.dialog_board_seed_items.clear();
+        self.board.dialog_note_target = None;
     }
 
     /// `M`: the Quick Move picker for the selected items.
@@ -502,6 +519,26 @@ impl DesktopState {
                     None => true,
                 }
             }
+            Dialog::EditBoardNote => {
+                let raw = self.dialog_text.clone();
+                match self.board.dialog_note_target.clone() {
+                    Some(crate::board::BoardNoteDialogTarget::New { world_pos }) => {
+                        if phoenix_core::board::sanitize_board_note(&raw).is_none() {
+                            self.status_toast =
+                                Some("Enter note text to add a sticky note".to_string());
+                            false
+                        } else {
+                            self.add_sticky_note_to_active_board(&raw, world_pos)
+                                .is_some()
+                        }
+                    }
+                    Some(crate::board::BoardNoteDialogTarget::Existing {
+                        board_id,
+                        placement_id,
+                    }) => self.set_board_item_note(&board_id, &placement_id, &raw),
+                    None => true,
+                }
+            }
             Dialog::DeleteFolder(id) => {
                 self.dialog = None;
                 self.delete_folder_now(id, FolderDeleteMode::Reparent)
@@ -623,6 +660,7 @@ impl DesktopState {
             self.dialog_smart_folder = None;
             self.board.dialog_board_id = None;
             self.board.dialog_board_seed_items.clear();
+            self.board.dialog_note_target = None;
         }
         done
     }
@@ -747,6 +785,27 @@ fn dialog_input_key(state: &mut DesktopState, ev: &KeyEvent, _tx: &mut Tx) -> bo
 
 /// [`dialog_input_key`] without the window handle (what the unit tests drive).
 pub(crate) fn dialog_key_action(state: &mut DesktopState, ev: &KeyEvent) -> bool {
+    if state.dialog == Some(Dialog::EditBoardNote) {
+        if (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.alt && matches!(ev.key, Key::Enter) {
+            state.dialog_confirm();
+            return true;
+        }
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+            return false;
+        }
+        return match &ev.key {
+            Key::Escape => {
+                state.close_dialog();
+                true
+            }
+            Key::Enter if !ev.mods.shift => {
+                state.dialog_confirm();
+                true
+            }
+            // Let Shift+Enter insert a newline and Up/Down navigate lines inside the multiline note.
+            _ => false,
+        };
+    }
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
     }
@@ -826,6 +885,7 @@ fn dialog_title(dialog: Dialog) -> (&'static rune::Icon, &'static str) {
         Dialog::CreateBoard => (&assets::SQUARES_FOUR, "New Moodboard"),
         Dialog::RenameBoard => (&assets::SQUARES_FOUR, "Rename Moodboard"),
         Dialog::DeleteBoard => (&assets::TRASH, "Delete Moodboard"),
+        Dialog::EditBoardNote => (&assets::CAPTIONS, "Board Note"),
         Dialog::DeleteFolder(_) => (&assets::TRASH, "Delete Folder"),
         Dialog::MoveFolder(_) => (&assets::FOLDER_OPEN, "Move Folder"),
         Dialog::QuickMove => (&assets::FOLDER_OPEN, "Add to Folder"),
@@ -887,6 +947,7 @@ fn dialog_body(state: &DesktopState, theme: &PhoenixTheme, dialog: Dialog) -> El
             "Rename",
             "dialog-primary",
         ),
+        Dialog::EditBoardNote => board_note_dialog(state, theme),
         Dialog::RenameTag(_) => text_dialog(
             state,
             theme,
@@ -1457,6 +1518,132 @@ fn empty_trash_message(state: &DesktopState) -> String {
 #[cfg(test)]
 pub(crate) fn empty_trash_message_for_test(state: &DesktopState) -> String {
     empty_trash_message(state)
+}
+
+/// Multiline sticky-note / card-caption editor dialog capped at `MAX_BOARD_NOTE_CHARS`.
+fn board_note_dialog(state: &DesktopState, theme: &PhoenixTheme) -> El {
+    let (label, primary, placeholder) = match state.board.dialog_note_target.as_ref() {
+        Some(crate::board::BoardNoteDialogTarget::New { .. }) => (
+            "Sticky note text",
+            "Add Note",
+            "Type a note for this moodboard…",
+        ),
+        Some(crate::board::BoardNoteDialogTarget::Existing {
+            board_id,
+            placement_id,
+        }) => {
+            let is_sticky = state
+                .board
+                .boards
+                .iter()
+                .find(|b| b.id == *board_id)
+                .and_then(|b| b.items.iter().find(|it| it.id == *placement_id))
+                .is_some_and(|it| it.is_sticky_note());
+            if is_sticky {
+                (
+                    "Sticky note text (clear text to remove note)",
+                    "Save Note",
+                    "Edit sticky note…",
+                )
+            } else {
+                (
+                    "Card caption (clear text to remove caption)",
+                    "Save Caption",
+                    "Add a caption for this card…",
+                )
+            }
+        }
+        None => ("Note text", "Save", "Type a note…"),
+    };
+    let char_count = state.dialog_text.chars().count();
+    let max_chars = phoenix_core::board::MAX_BOARD_NOTE_CHARS;
+
+    col()
+        .key("dialog-body")
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(section_label(label, theme))
+                .child(el().grow(1.0))
+                .child(
+                    text(format!("{char_count} / {max_chars}"))
+                        .key("board-note-char-count")
+                        .font(TYPE_MICRO)
+                        .color(if char_count >= max_chars {
+                            theme.accent
+                        } else {
+                            theme.text_tertiary
+                        }),
+                ),
+        )
+        .child(
+            col()
+                .key("dialog-field-wrap")
+                .w_full()
+                .min_h(96.0)
+                .max_h(180.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(ui::RADIUS_SMALL)
+                .fill(theme.surface)
+                .border(1.0, theme.border)
+                .scroll(rune::ScrollSpec::default())
+                .child(
+                    text_input(&state.dialog_edit, TYPE_CONTROL)
+                        .key("dialog-input")
+                        .max_len(max_chars)
+                        .w_full()
+                        .min_h(76.0)
+                        .min_w(0.0)
+                        .fill(Color::TRANSPARENT)
+                        .focusable(true)
+                        .autofocus()
+                        .label(label)
+                        .placeholder(placeholder, theme.text_tertiary)
+                        .color(theme.text_primary)
+                        .caret_color(theme.accent)
+                        .selection_color(with_alpha(theme.accent, 0.25))
+                        .on_edit(|s: &mut DesktopState| &mut s.dialog_edit)
+                        .on_input_change(|s: &mut DesktopState, _tx| {
+                            s.dialog_text.clone_from(&s.dialog_edit.text);
+                        })
+                        .on_input_key(dialog_input_key),
+                ),
+        )
+        .child(
+            text("Enter saves · Shift+Enter adds a line · Esc cancels")
+                .font(TYPE_MICRO)
+                .color(theme.text_tertiary),
+        )
+        .child(
+            row()
+                .key("dialog-actions")
+                .w_full()
+                .gap(ui::GAP_ROW)
+                .center_y()
+                .pt(4.0)
+                .child(modal_button(
+                    "dialog-primary",
+                    primary,
+                    true,
+                    theme,
+                    |s: &mut DesktopState, _tx: &mut Tx| {
+                        s.dialog_confirm();
+                    },
+                ))
+                .child(el().grow(1.0))
+                .child(modal_button(
+                    "dialog-cancel",
+                    "Cancel",
+                    false,
+                    theme,
+                    |s: &mut DesktopState, _tx: &mut Tx| s.close_dialog(),
+                )),
+        )
 }
 
 /// A single-line text prompt with a primary button and Cancel.

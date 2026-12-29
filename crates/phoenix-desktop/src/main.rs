@@ -49,6 +49,7 @@ mod auto_filing_ui;
 mod auto_import;
 mod autotagger;
 mod board;
+mod board_export;
 mod bookmark_preview;
 mod command_palette;
 mod comments_ui;
@@ -1964,8 +1965,8 @@ fn global_shortcut_with_focus(state: &mut DesktopState, event: &KeyEvent, typing
             } else if state.active_view == ActiveView::Board {
                 if state.cancel_active_board_drag() {
                     true
-                } else if state.board.arrange_menu_open {
-                    state.board.arrange_menu_open = false;
+                } else if state.board.has_open_popover() {
+                    state.board.close_popovers();
                     true
                 } else if state.board.has_selection() {
                     state.board.clear_selection();
@@ -4251,7 +4252,7 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     let drained = state.drain_live_query();
     // Folder covers, selection detail, and batch metadata arrive the same way.
     let aux = state.drain_aux();
-    let board_saved = state.drain_board_autosave();
+    let board_saved = state.drain_board_autosave() | state.drain_board_export();
     state.sync_batch_edits_selection();
     if let Some(wait) = state.poll_scope_summary() {
         tx.wake_after(wait);
