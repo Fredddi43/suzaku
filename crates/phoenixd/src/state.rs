@@ -18,7 +18,7 @@ use crate::render_cache::{
 };
 use phoenix_core::{
     ChangeOp, ChangeSet, ChangeSetId, ContentRating, FolderId, Item, ItemId, MediaKind,
-    PhoenixError, Result, Tag, TagAssignment, TagGroupId, TagId, clamp_rating,
+    PhoenixError, Result, Tag, TagAssignment, TagGroupId, TagId, clamp_rating, now_ms,
 };
 use phoenix_db::PhoenixDb;
 use phoenix_db::folders::FolderRepository;
@@ -2566,13 +2566,6 @@ fn error_code(error: &PhoenixError) -> &'static str {
         PhoenixError::ReadOnly(_) => "read_only",
         PhoenixError::Unsupported(_) => "unsupported",
     }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
 }
 
 fn new_boot_id() -> u64 {

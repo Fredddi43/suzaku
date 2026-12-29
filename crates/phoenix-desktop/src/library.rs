@@ -25,7 +25,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use phoenix_core::{
     ColorSwatch, ContentRating, EagleId, Filter, Folder, FolderId, Item, ItemId, MediaKind,
-    Provenance, SortDir, SortKey, TagAssignment, TagGroup, TagGroupId, TagId, TagPredicate,
+    Provenance, SortDir, SortKey, TagAssignment, TagGroup, TagGroupId, TagId, TagPredicate, now_ms,
 };
 use phoenix_db::PhoenixDb;
 use phoenix_db::tags::TagRepository;
@@ -8039,13 +8039,6 @@ fn bump_items_modified(
         stmt.execute(params![stamp, id.0]).map_err(storage_err)?;
     }
     Ok(())
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// `true` when `s` is safe to splice into a single path component (no separators, `..`, or

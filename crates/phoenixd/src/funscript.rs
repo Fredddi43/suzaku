@@ -13,7 +13,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     Json,
@@ -21,7 +20,7 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use phoenix_core::{Item, ItemId};
+use phoenix_core::{Item, ItemId, now_ms};
 use phoenix_db::funscript::{
     FunscriptLink, LibraryScript, LinkTarget, clear_target, funscripts_in_video_folders, get_link,
     set_settings, set_target,
@@ -56,12 +55,6 @@ enum Location {
 
 type Candidate = funscript::Candidate<Location>;
 type Resolved = funscript::Resolution<Location>;
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
 
 /// The stored upload file name for a video: `<id>.funscript`.
 fn upload_name(video: ItemId) -> String {

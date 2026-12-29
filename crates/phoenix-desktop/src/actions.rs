@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use phoenix_core::{FolderId, ItemId, TagId};
+use phoenix_core::{FolderId, ItemId, TagId, now_ms};
 use rune::TextEdit;
 use serde::{Deserialize, Serialize};
 
@@ -1750,13 +1750,6 @@ pub fn parse_stored_actions(raw: &str) -> Vec<ActionDef> {
         .filter(|a| !a.id.is_empty() && a.validate().is_ok() && seen.insert(a.id.clone()))
         .take(MAX_ACTIONS)
         .collect()
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// A new id no saved action uses.

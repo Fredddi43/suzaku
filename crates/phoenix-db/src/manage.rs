@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use phoenix_core::{Folder, FolderId, ItemId, PhoenixError, Result, TagGroup, TagGroupId, TagId};
+use phoenix_core::{
+    Folder, FolderId, ItemId, PhoenixError, Result, TagGroup, TagGroupId, TagId, now_ms,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// Rows per `WHERE id IN (...)` statement.
@@ -21,13 +23,6 @@ fn storage(what: &'static str) -> impl Fn(rusqlite::Error) -> PhoenixError {
 
 fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 fn folder_exists(conn: &Connection, id: u32) -> Result<bool> {

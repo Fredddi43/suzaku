@@ -11,7 +11,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     Extension, Json,
@@ -21,11 +20,11 @@ use axum::{
 };
 use base64::Engine as _;
 use phoenix_core::ingest::kind_for;
-pub use phoenix_core::sanitize_filename;
 use phoenix_core::{
     ContentRating, EagleId, FolderId, Item, ItemId, MediaKind, PhoenixError, Provenance,
     TagAssignment, TagId, clamp_rating, normalize_ext,
 };
+pub use phoenix_core::{now_ms, sanitize_filename};
 use phoenix_db::PhoenixDb;
 use phoenix_db::folders::FolderRepository;
 use phoenix_db::items::{ItemMedia, ItemRepository};
@@ -140,13 +139,6 @@ pub(crate) fn read_db(state: &DaemonState) -> Result<MutexGuard<'_, PhoenixDb>, 
 pub(crate) fn snapshot(db: &PhoenixDb) -> Result<rusqlite::Transaction<'_>, ApiError> {
     rusqlite::Transaction::new_unchecked(db.conn(), rusqlite::TransactionBehavior::Deferred)
         .map_err(sql_err("start read snapshot"))
-}
-
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 tokio::task_local! {

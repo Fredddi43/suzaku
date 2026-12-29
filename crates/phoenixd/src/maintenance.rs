@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use phoenix_core::{PhoenixError, Result};
+use phoenix_core::{PhoenixError, Result, now_ms};
 use phoenix_db::items::ItemRepository;
 use phoenix_db::maintenance::{
     DEFAULT_INCREMENTAL_VACUUM_PAGES, TombstonePruneOptions, TombstonePruneReport,
@@ -305,13 +305,6 @@ pub(crate) fn remove_upload_dirs(
         }
     }
     removed
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 /// The daemon's housekeeping task: waits `first_delay`, then runs [`run_retention`] on the

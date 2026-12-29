@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use phoenix_core::{FolderId, ItemId, TagAssignment, TagGroupId, TagId};
+use phoenix_core::{FolderId, ItemId, TagAssignment, TagGroupId, TagId, now_ms};
 use rune::{FileDialogOptions, Tx};
 
 use crate::dialogs::Dialog;
@@ -108,13 +108,6 @@ impl Drop for TaskGuard {
             });
         }
     }
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {

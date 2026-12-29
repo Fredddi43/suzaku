@@ -5,8 +5,7 @@
 //! `model_download`. The views here only read snapshots those hand out (a short lock), so opening the popover or the panel never
 //! waits on a disk, a process or the network.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
+use phoenix_core::now_ms;
 use rune::{Align, Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::assets;
@@ -59,13 +58,6 @@ fn failure(theme: &PhoenixTheme) -> Color {
     } else {
         rgba(153, 35, 44, 1.0)
     }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 // ── State ────────────────────────────────────────────────────────────────────────────────────

@@ -20,7 +20,6 @@ phoenix-index.workspace = true
 phoenix-eagle.workspace = true
 phoenix-media.workspace = true
 phoenix-ai.workspace = true
-phoenix-watch.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 tower-http.workspace = true

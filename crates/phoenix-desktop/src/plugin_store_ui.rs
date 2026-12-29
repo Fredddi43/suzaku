@@ -14,8 +14,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use phoenix_core::now_ms;
 use phoenix_core::plugin_store::{
     AggregatedStorePlugin, InstalledPluginOrigin, MAX_PLUGIN_SOURCES, PluginSourceCatalog,
     PluginSourceConfig, PluginSourceOffer, PluginSourceRecord, PluginStoreSnapshot,
@@ -1786,13 +1787,6 @@ fn config_from_store_value(store: &Value) -> Result<PluginSourceConfig, String> 
         installed_sources: snap.installed_sources,
         auto_install_on_add: snap.auto_install_on_add,
     })
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(not(test))]

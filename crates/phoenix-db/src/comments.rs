@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use phoenix_core::comment::{CommentAnchor, ItemComment, validate_comment_id};
-use phoenix_core::{ItemId, PhoenixError, Result, eagle_style_id};
+use phoenix_core::{ItemId, PhoenixError, Result, eagle_style_id, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
@@ -299,13 +299,6 @@ pub fn delete_comment(
         mark_edited(conn, item_id)?;
     }
     Ok(previous)
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// Writes one row. `suzaku_edit_ms` is the time of a Suzaku edit, `None` for Eagle's comment.

@@ -1,22 +1,12 @@
 //! Tag & tag-group CRUD, provenance-preserving tag assignments, and suggested-tag acceptance.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use phoenix_core::{
     ItemId, PhoenixError, Provenance, Result, Tag, TagAssignment, TagGroup, TagGroupId, TagId,
+    now_ms,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::PhoenixDb;
-
-/// Current Unix timestamp in milliseconds, used when a user action confirms or refreshes
-/// tag provenance.
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
 
 /// Rebuilds `items.tags_text` as the space-joined, name-sorted list of the item's current tags.
 /// The `items_fts_au` trigger watches this column, so FTS5 stays in sync with the assignment.

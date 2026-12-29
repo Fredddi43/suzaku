@@ -352,10 +352,9 @@ pub(crate) fn write_item_cached(
     let tags_text = item_tags_text_cached(tx, item, tag_cache)?;
 
     // Eagle's `comments` live in `item_comments`, not in the stored extra JSON.
-    let eagle_comments = item
-        .eagle_extra_json
-        .as_deref()
-        .and_then(|raw| crate::comments::split_eagle_comments(raw, item.id, chrono_now_ms()));
+    let eagle_comments = item.eagle_extra_json.as_deref().and_then(|raw| {
+        crate::comments::split_eagle_comments(raw, item.id, phoenix_core::now_ms())
+    });
     let extra_json = match &eagle_comments {
         Some((rest, _)) => rest.as_deref(),
         None => item.eagle_extra_json.as_deref(),
@@ -1253,13 +1252,6 @@ impl ItemRepository for PhoenixDb {
             .map_err(storage("purge expired trash"))?;
         Ok(deleted as u64)
     }
-}
-
-fn chrono_now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

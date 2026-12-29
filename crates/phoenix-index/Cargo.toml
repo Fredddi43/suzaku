@@ -11,7 +11,6 @@ repository.workspace = true
 phoenix-core.workspace = true
 roaring.workspace = true
 rayon.workspace = true
-serde.workspace = true
 
 [[bench]]
 name = "scale_2m"

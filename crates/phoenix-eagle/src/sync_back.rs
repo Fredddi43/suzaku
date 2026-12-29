@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use phoenix_core::now_ms;
 use rusqlite::OptionalExtension;
 use serde_json::{Map, Value, json};
 
@@ -331,13 +332,6 @@ pub struct SyncReport {
 enum Mode {
     DryRun,
     Apply,
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 /// Dry run: what a sync would do.

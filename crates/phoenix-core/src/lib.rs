@@ -19,6 +19,7 @@ pub mod plugin_store;
 #[cfg(feature = "plugin-store-fetch")]
 pub mod plugin_store_fetch;
 pub mod query;
+pub mod time;
 
 pub use auto_filing::{
     AUTO_FILING_ACTOR, AUTO_FILING_RULES_FILENAME, AutoFilingRule, AutoFilingScratch,
@@ -41,3 +42,4 @@ pub use model::{
     Provenance, Tag, TagAssignment, TagGroup, TagGroupId, TagId, clamp_rating, normalize_ext,
 };
 pub use query::{Filter, ParsedQuery, Query, SortDir, SortKey, TagPredicate, parse_query_dsl};
+pub use time::now_ms;

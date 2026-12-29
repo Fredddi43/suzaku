@@ -6,10 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use phoenix_core::{FolderId, Item, ItemId, ParsedQuery, PhoenixError, Result, Tag, TagId};
+use phoenix_core::{FolderId, Item, ItemId, ParsedQuery, PhoenixError, Result, Tag, TagId, now_ms};
 use phoenix_db::PhoenixDb;
 use phoenix_db::folders::FolderRepository;
 use phoenix_db::items::{ItemRepository, write_adopted_eagle_items};
@@ -1355,13 +1354,6 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
             .create_parent(),
     )?;
     Ok(())
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
