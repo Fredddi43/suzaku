@@ -1086,8 +1086,14 @@ mod tests {
             let meta = read_camera_exif_bytes(&bytes)
                 .unwrap_or_else(|| panic!("expected exif+gps for {kind}"));
             let (lat, lon) = meta.gps_coords().expect("gps coords");
-            assert!((lat - 35.6762).abs() < 1e-4, "{kind} lat={lat}");
-            assert!((lon - 139.6503).abs() < 1e-4, "{kind} lon={lon}");
+            assert!(
+                (lat - 35.6762).abs() < 1e-4,
+                "unexpected latitude for {kind}"
+            );
+            assert!(
+                (lon - 139.6503).abs() < 1e-4,
+                "unexpected longitude for {kind}"
+            );
             assert!((meta.gps_altitude_m.unwrap() - 42.5).abs() < 1e-4);
             assert_eq!(
                 meta.gps_label().as_deref(),
@@ -1116,8 +1122,8 @@ mod tests {
         });
         let sw = read_camera_exif_bytes(&jpeg_with_exif(&sw_tiff)).expect("sw gps");
         let (lat, lon) = sw.gps_coords().expect("sw coords");
-        assert!((lat - (-34.6037)).abs() < 1e-4, "lat={lat}");
-        assert!((lon - (-58.3816)).abs() < 1e-4, "lon={lon}");
+        assert!((lat - (-34.6037)).abs() < 1e-4, "unexpected S latitude");
+        assert!((lon - (-58.3816)).abs() < 1e-4, "unexpected W longitude");
         assert!((sw.gps_altitude_m.unwrap() - (-430.5)).abs() < 1e-4);
         assert_eq!(
             sw.gps_label().as_deref(),
