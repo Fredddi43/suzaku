@@ -419,12 +419,53 @@ fn primary_route_ip() -> Option<IpAddr> {
     socket.local_addr().ok().map(|addr| addr.ip())
 }
 
-fn tailscale_cli_ip() -> Option<IpAddr> {
-    let candidates: &[&str] = if cfg!(windows) {
-        &["tailscale", "C:\\Program Files\\Tailscale\\tailscale.exe"]
-    } else {
-        &["tailscale"]
-    };
+const WINDOWS_TAILSCALE_CLI_CANDIDATES: &[&str] =
+    &["tailscale", "C:\\Program Files\\Tailscale\\tailscale.exe"];
+const MACOS_TAILSCALE_CLI_CANDIDATES: &[&str] = &[
+    "tailscale",
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    "/opt/homebrew/bin/tailscale",
+    "/usr/local/bin/tailscale",
+];
+const OTHER_TAILSCALE_CLI_CANDIDATES: &[&str] = &["tailscale"];
+
+fn tailscale_cli_candidates_for_os(os: &str) -> &'static [&'static str] {
+    match os {
+        "windows" => WINDOWS_TAILSCALE_CLI_CANDIDATES,
+        "macos" => MACOS_TAILSCALE_CLI_CANDIDATES,
+        _ => OTHER_TAILSCALE_CLI_CANDIDATES,
+    }
+}
+
+fn tailscale_cli_candidates() -> &'static [&'static str] {
+    tailscale_cli_candidates_for_os(std::env::consts::OS)
+}
+
+fn first_tailscale_interface_ip(ips: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
+    ips.into_iter().find(|&ip| match ip {
+        IpAddr::V4(v4) => usable(ip) && is_tailscale(v4),
+        IpAddr::V6(_) => false,
+    })
+}
+
+fn tailscale_interface_ip() -> Option<IpAddr> {
+    let interfaces = if_addrs::get_if_addrs().ok()?;
+    first_tailscale_interface_ip(
+        interfaces
+            .into_iter()
+            .filter(|nic| {
+                !matches!(
+                    nic.oper_status,
+                    if_addrs::IfOperStatus::Down
+                        | if_addrs::IfOperStatus::NotPresent
+                        | if_addrs::IfOperStatus::LowerLayerDown
+                )
+            })
+            .map(|nic| nic.ip()),
+    )
+}
+
+fn tailscale_cli_ip_from_candidates(candidates: &[&str]) -> Option<IpAddr> {
     for program in candidates {
         let mut command = Command::new(program);
         command
@@ -441,9 +482,13 @@ fn tailscale_cli_ip() -> Option<IpAddr> {
             continue;
         };
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut exited_cleanly = false;
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(status)) => {
+                    exited_cleanly = status.success();
+                    break;
+                }
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -454,10 +499,12 @@ fn tailscale_cli_ip() -> Option<IpAddr> {
                 }
             }
         }
-        if let Ok(output) = child.wait_with_output()
+        if exited_cleanly
+            && let Ok(output) = child.wait_with_output()
             && let Some(ip) = String::from_utf8_lossy(&output.stdout)
                 .lines()
                 .find_map(|line| line.trim().parse::<IpAddr>().ok())
+                .filter(|ip| usable(*ip))
         {
             return Some(ip);
         }
@@ -465,14 +512,12 @@ fn tailscale_cli_ip() -> Option<IpAddr> {
     None
 }
 
-/// Queries Tailscale MagicDNS hostname (e.g. `desktop.tailnet.ts.net`) when available.
-fn tailscale_dns_name() -> Option<String> {
+fn tailscale_cli_ip() -> Option<IpAddr> {
+    tailscale_cli_ip_from_candidates(tailscale_cli_candidates()).or_else(tailscale_interface_ip)
+}
+
+fn tailscale_dns_name_from_candidates(candidates: &[&str]) -> Option<String> {
     use std::io::Read;
-    let candidates: &[&str] = if cfg!(windows) {
-        &["tailscale", "C:\\Program Files\\Tailscale\\tailscale.exe"]
-    } else {
-        &["tailscale"]
-    };
     for program in candidates {
         let mut command = Command::new(program);
         command
@@ -533,6 +578,11 @@ fn tailscale_dns_name() -> Option<String> {
     None
 }
 
+/// Queries Tailscale MagicDNS hostname (e.g. `desktop.tailnet.ts.net`) when available.
+fn tailscale_dns_name() -> Option<String> {
+    tailscale_dns_name_from_candidates(tailscale_cli_candidates())
+}
+
 /// Combines the primary outbound route IP and an optional Tailscale IP: private LAN first,
 /// Tailscale last.
 fn merge_candidate_addresses(primary: Option<IpAddr>, tailscale: Option<IpAddr>) -> Vec<IpAddr> {
@@ -559,20 +609,70 @@ pub fn candidate_addresses() -> Vec<IpAddr> {
     merge_candidate_addresses(primary_route_ip(), tailscale_cli_ip())
 }
 
-/// Machine name shown on the phone.
-pub fn host_name() -> String {
-    for var in ["COMPUTERNAME", "HOSTNAME"] {
-        if let Ok(value) = std::env::var(var)
-            && !value.trim().is_empty()
-        {
-            return value.trim().to_string();
+fn normalize_host_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = if trimmed
+        .len()
+        .checked_sub(b".local".len())
+        .is_some_and(|start| trimmed.as_bytes()[start..].eq_ignore_ascii_case(b".local"))
+    {
+        &trimmed[..trimmed.len() - b".local".len()]
+    } else {
+        trimmed
+    };
+    let normalized = stripped.trim();
+    (!normalized.is_empty()).then(|| normalized.to_string())
+}
+
+#[cfg(unix)]
+fn unix_host_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    // Guarantee NUL termination even if the OS truncated the name to `buf.len()`.
+    buf[buf.len() - 1] = 0;
+    let cstr = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?;
+    let raw = cstr.to_str().ok()?;
+    normalize_host_name(raw)
+}
+
+fn resolve_host_name(
+    env_candidates: impl IntoIterator<Item = Option<String>>,
+    etc_hostname: impl FnOnce() -> Option<String>,
+    os_hostname: impl FnOnce() -> Option<String>,
+) -> String {
+    for candidate in env_candidates.into_iter().flatten() {
+        if let Some(name) = normalize_host_name(&candidate) {
+            return name;
         }
     }
-    std::fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "suzaku".to_string())
+    if let Some(name) = etc_hostname().as_deref().and_then(normalize_host_name) {
+        return name;
+    }
+    if let Some(name) = os_hostname().as_deref().and_then(normalize_host_name) {
+        return name;
+    }
+    "suzaku".to_string()
+}
+
+/// Machine name shown on the phone.
+pub fn host_name() -> String {
+    resolve_host_name(
+        ["COMPUTERNAME", "HOSTNAME"].map(|var| std::env::var(var).ok()),
+        || std::fs::read_to_string("/etc/hostname").ok(),
+        || {
+            #[cfg(unix)]
+            {
+                unix_host_name()
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        },
+    )
 }
 
 fn percent_encode(value: &str) -> String {
@@ -1589,5 +1689,194 @@ mod tests {
         let loaded = load_device_tokens(dir.path());
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.get(&valid_hash), Some(&valid_token));
+    }
+
+    #[test]
+    fn tailscale_cli_candidates_include_macos_and_windows_paths() {
+        assert_eq!(
+            tailscale_cli_candidates_for_os("macos"),
+            &[
+                "tailscale",
+                "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                "/opt/homebrew/bin/tailscale",
+                "/usr/local/bin/tailscale",
+            ]
+        );
+        assert_eq!(
+            tailscale_cli_candidates_for_os("windows"),
+            &["tailscale", "C:\\Program Files\\Tailscale\\tailscale.exe"]
+        );
+        assert_eq!(tailscale_cli_candidates_for_os("linux"), &["tailscale"]);
+        assert_eq!(
+            tailscale_cli_candidates(),
+            tailscale_cli_candidates_for_os(std::env::consts::OS)
+        );
+        assert_eq!(tailscale_cli_candidates().first(), Some(&"tailscale"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tailscale_candidate_path_probing_falls_through_to_working_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-tailscale");
+        let failing = dir.path().join("failing-tailscale");
+        let working = dir.path().join("working-tailscale");
+
+        std::fs::write(&failing, "#!/bin/sh\necho 100.64.99.99\nexit 1\n").unwrap();
+        std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(
+            &working,
+            "#!/bin/sh\nif [ \"$1\" = \"ip\" ]; then\n  echo \"100.88.12.34\"\nelse\n  echo '{\"Self\":{\"DNSName\":\"mac-studio.tailnet.ts.net.\"}}'\nfi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&working, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let missing_s = missing.to_str().unwrap();
+        let failing_s = failing.to_str().unwrap();
+        let working_s = working.to_str().unwrap();
+
+        assert_eq!(
+            tailscale_cli_ip_from_candidates(&[missing_s, failing_s, working_s]),
+            Some("100.88.12.34".parse().unwrap())
+        );
+        assert_eq!(
+            tailscale_dns_name_from_candidates(&[missing_s, failing_s, working_s]).as_deref(),
+            Some("mac-studio.tailnet.ts.net")
+        );
+        assert_eq!(
+            tailscale_cli_ip_from_candidates(&[missing_s, failing_s]),
+            None
+        );
+        assert_eq!(
+            tailscale_dns_name_from_candidates(&[missing_s, failing_s]),
+            None
+        );
+    }
+
+    #[test]
+    fn is_tailscale_matches_only_cgnat_ipv4_range() {
+        assert!(!is_tailscale(Ipv4Addr::new(100, 63, 255, 255)));
+        assert!(is_tailscale(Ipv4Addr::new(100, 64, 0, 0)));
+        assert!(is_tailscale(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_tailscale(Ipv4Addr::new(100, 100, 100, 100)));
+        assert!(is_tailscale(Ipv4Addr::new(100, 127, 255, 255)));
+        assert!(!is_tailscale(Ipv4Addr::new(100, 128, 0, 0)));
+        assert!(!is_tailscale(Ipv4Addr::new(192, 168, 1, 10)));
+        assert!(!is_tailscale(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(!is_tailscale(Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn first_tailscale_interface_ip_selects_first_usable_cgnat_ipv4() {
+        let ips: Vec<IpAddr> = vec![
+            "127.0.0.1".parse().unwrap(),
+            "169.254.1.2".parse().unwrap(),
+            "192.168.1.10".parse().unwrap(),
+            "fd7a:115c:a1e0::1".parse().unwrap(),
+            "100.63.255.255".parse().unwrap(),
+            "100.128.0.1".parse().unwrap(),
+            "100.77.88.99".parse().unwrap(),
+            "100.64.0.2".parse().unwrap(),
+        ];
+        assert_eq!(
+            first_tailscale_interface_ip(ips),
+            Some("100.77.88.99".parse().unwrap())
+        );
+
+        let non_tailscale: Vec<IpAddr> = vec![
+            "127.0.0.1".parse().unwrap(),
+            "192.168.1.10".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+        ];
+        assert_eq!(first_tailscale_interface_ip(non_tailscale), None);
+    }
+
+    #[test]
+    fn merge_candidate_addresses_keeps_lan_first_and_tailscale_last() {
+        let lan: IpAddr = "192.168.1.50".parse().unwrap();
+        let ts: IpAddr = "100.77.88.99".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        assert_eq!(
+            merge_candidate_addresses(Some(lan), Some(ts)),
+            vec![lan, ts]
+        );
+        assert_eq!(
+            merge_candidate_addresses(Some(ts), Some(lan)),
+            vec![lan, ts]
+        );
+        assert_eq!(merge_candidate_addresses(Some(ts), Some(ts)), vec![ts]);
+        assert_eq!(
+            merge_candidate_addresses(Some(loopback), Some(ts)),
+            vec![ts]
+        );
+        assert_eq!(merge_candidate_addresses(None, Some(ts)), vec![ts]);
+    }
+
+    #[test]
+    fn normalize_host_name_trims_and_strips_local_suffix() {
+        assert_eq!(
+            normalize_host_name("Freds-MacBook-Pro.local").as_deref(),
+            Some("Freds-MacBook-Pro")
+        );
+        assert_eq!(
+            normalize_host_name("  Studio-Mac.LOCAL \n").as_deref(),
+            Some("Studio-Mac")
+        );
+        assert_eq!(
+            normalize_host_name("My-Mac.Local").as_deref(),
+            Some("My-Mac")
+        );
+        assert_eq!(
+            normalize_host_name("東京-Mac.local").as_deref(),
+            Some("東京-Mac")
+        );
+        assert_eq!(
+            normalize_host_name("東京マック").as_deref(),
+            Some("東京マック")
+        );
+        assert_eq!(
+            normalize_host_name("studio-pc").as_deref(),
+            Some("studio-pc")
+        );
+        assert_eq!(normalize_host_name(".local"), None);
+        assert_eq!(normalize_host_name("  .LOCAL \t\n"), None);
+        assert_eq!(normalize_host_name(""), None);
+        assert_eq!(normalize_host_name("   \n\t "), None);
+    }
+
+    #[test]
+    fn resolve_host_name_uses_unix_fallback_and_defaults_to_suzaku() {
+        assert_eq!(
+            resolve_host_name(
+                [Some("Studio-Mac.local".to_string()), None],
+                || Some("etc-host".to_string()),
+                || Some("unix-host.local".to_string()),
+            ),
+            "Studio-Mac"
+        );
+        assert_eq!(
+            resolve_host_name(
+                [Some("   ".to_string()), Some(".local".to_string())],
+                || Some("  \n".to_string()),
+                || Some("MacBook-Pro.local".to_string()),
+            ),
+            "MacBook-Pro"
+        );
+        assert_eq!(
+            resolve_host_name([None, None], || None, || Some("  .LOCAL  ".to_string()),),
+            "suzaku"
+        );
+        assert_eq!(resolve_host_name([None, None], || None, || None), "suzaku");
+
+        #[cfg(unix)]
+        {
+            let resolved = unix_host_name().expect("unix gethostname should succeed");
+            assert!(!resolved.is_empty());
+            assert!(!resolved.to_ascii_lowercase().ends_with(".local"));
+        }
     }
 }
