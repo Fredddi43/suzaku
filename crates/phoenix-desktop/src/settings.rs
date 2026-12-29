@@ -2707,8 +2707,18 @@ pub(crate) const MCP_CONFIG_LIBRARY_NOTE: &str =
 /// The text of the config row: the command the copied config runs (the literal `command` and
 /// first argument an MCP client starts), or why there is nothing to copy.
 pub(crate) fn mcp_command_label(daemon: Option<&std::path::Path>) -> String {
+    mcp_command_label_for(daemon, crate::MICROSOFT_STORE)
+}
+
+pub(crate) fn mcp_command_label_for(
+    daemon: Option<&std::path::Path>,
+    microsoft_store: bool,
+) -> String {
     match daemon {
-        Some(bin) => format!("{} --mcp-stdio", bin.display()),
+        Some(bin) => format!(
+            "{} --mcp-stdio",
+            crate::library::mcp_daemon_command_for(bin, microsoft_store)
+        ),
         None => "Suzaku's background server isn't installed next to this app, so there is no \
                  config to copy."
             .to_string(),
@@ -3833,6 +3843,7 @@ mod tests {
         "set-eagle-auto-sync",
     ];
 
+    #[cfg(not(all(windows, feature = "microsoft-store")))]
     #[test]
     fn updates_can_be_disabled_without_losing_the_manual_check_in_general() {
         for size in [(1440.0, 900.0), (1280.0, 720.0)] {
@@ -4414,5 +4425,28 @@ mod tests {
         assert_eq!(rt.state.prefs.auto_import.folders.len(), 1);
 
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mcp_command_label_uses_execution_alias_for_microsoft_store_builds() {
+        let windows_apps = std::path::Path::new(
+            r"C:\Program Files\WindowsApps\FriedemannLipphardt.Suzaku_1.1.30.0_x64__abc\suzakud.exe",
+        );
+        assert_eq!(
+            mcp_command_label_for(Some(windows_apps), true),
+            "suzakud.exe --mcp-stdio"
+        );
+        assert_eq!(
+            mcp_command_label_for(Some(windows_apps), false),
+            format!("{} --mcp-stdio", windows_apps.display())
+        );
+        assert!(!mcp_command_label_for(None, true).contains("suzakud"));
+        assert!(!mcp_command_label_for(None, false).contains("suzakud"));
+
+        #[cfg(all(windows, feature = "microsoft-store"))]
+        assert_eq!(
+            mcp_command_label(Some(windows_apps)),
+            "suzakud.exe --mcp-stdio"
+        );
     }
 }

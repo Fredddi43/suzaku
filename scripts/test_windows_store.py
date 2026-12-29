@@ -51,6 +51,48 @@ class StoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build.package_version(bad)
 
+    def test_app_execution_aliases_and_start_menu_visibility(self):
+        uap = "http://schemas.microsoft.com/appx/manifest/uap/windows10"
+        uap5 = "http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+        desktop4 = "http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+        manifest = ElementTree.fromstring(build.manifest("0.1.3"))
+        apps = manifest.findall(".//{*}Application")
+        self.assertEqual([a.get("Executable") for a in apps], list(build.PROGRAMS))
+
+        visible = []
+        aliases = {}
+        for app in apps:
+            exe = app.get("Executable")
+            visual = app.find(f"{{{uap}}}VisualElements")
+            self.assertIsNotNone(visual)
+            if visual.get("AppListEntry") != "none":
+                visible.append(exe)
+            alias_exts = [
+                ext
+                for ext in app.findall(f".//{{{uap5}}}Extension")
+                if ext.get("Category") == "windows.appExecutionAlias"
+            ]
+            # Windows 11 24H2+ rejects more than one windows.appExecutionAlias per Application.
+            self.assertLessEqual(len(alias_exts), 1, exe)
+            for ext in alias_exts:
+                self.assertEqual(ext.get("Executable"), exe)
+                self.assertEqual(ext.get("EntryPoint"), "Windows.FullTrustApplication")
+                self.assertEqual(app.get(f"{{{desktop4}}}SupportsMultipleInstances"), "true")
+                container = ext.find(f"{{{uap5}}}AppExecutionAlias")
+                self.assertIsNotNone(container)
+                subsystem = container.get(f"{{{desktop4}}}Subsystem")
+                for entry in container.findall(f"{{{uap5}}}ExecutionAlias"):
+                    aliases[entry.get("Alias")] = (exe, subsystem)
+
+        self.assertEqual(visible, ["suzaku.exe"])
+        self.assertEqual(
+            aliases,
+            {
+                "suzakud.exe": ("suzakud.exe", "windows"),
+                "suzaku-cli.exe": ("suzaku-cli.exe", "console"),
+            },
+        )
+
     @patch.object(submit, "request")
     def test_update_replaces_only_x64_and_commits_after_upload(self, http):
         http.side_effect = [self.app, self.live, self.draft, {}, {}, {}, {"status": "Certification"}]

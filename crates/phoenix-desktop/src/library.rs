@@ -7288,6 +7288,26 @@ pub(crate) fn set_test_daemon_binary(binary: Option<PathBuf>) {
     TEST_DAEMON_BINARY.with(|b| *b.borrow_mut() = Some(binary));
 }
 
+/// The execution alias registered in `scripts/windows/store/AppxManifest.xml` for Microsoft Store
+/// installs. Unpackaged MCP clients invoke this alias instead of a versioned `WindowsApps` path.
+pub(crate) const STORE_DAEMON_EXECUTION_ALIAS: &str = "suzakud.exe";
+
+/// Resolves the command string that external MCP clients should launch for `daemon`.
+///
+/// Microsoft Store builds emit the stable `uap5:AppExecutionAlias` (`suzakud.exe`) so unpackaged
+/// clients can launch the packaged server with Suzaku's package identity and keep working across
+/// Store updates. Non-Store builds emit the resolved sibling binary path.
+pub(crate) fn mcp_daemon_command_for(
+    daemon: &Path,
+    microsoft_store: bool,
+) -> std::borrow::Cow<'_, str> {
+    if microsoft_store {
+        std::borrow::Cow::Borrowed(STORE_DAEMON_EXECUTION_ALIAS)
+    } else {
+        daemon.to_string_lossy()
+    }
+}
+
 /// The MCP client config (`mcpServers`) that starts `daemon --mcp-stdio`. Stdio only: the stdio
 /// server reads the per-run token itself and forwards to the running background server, so the
 /// config keeps working across restarts without carrying a secret. `db` and `data_dir` match how
@@ -7296,6 +7316,16 @@ pub(crate) fn set_test_daemon_binary(binary: Option<PathBuf>) {
 /// --db --data-dir`) and forwards to it; the server keeps running after the client quits, and
 /// the desktop's own start-up then finds it already listening instead of a locked library.
 pub fn mcp_stdio_config(daemon: &Path, db: Option<&Path>, data_dir: Option<&Path>) -> String {
+    mcp_stdio_config_for(daemon, db, data_dir, crate::MICROSOFT_STORE)
+}
+
+pub(crate) fn mcp_stdio_config_for(
+    daemon: &Path,
+    db: Option<&Path>,
+    data_dir: Option<&Path>,
+    microsoft_store: bool,
+) -> String {
+    let command = mcp_daemon_command_for(daemon, microsoft_store);
     let mut args = vec![serde_json::Value::from("--mcp-stdio")];
     if let Some(db) = db {
         args.push("--db".into());
@@ -7308,7 +7338,7 @@ pub fn mcp_stdio_config(daemon: &Path, db: Option<&Path>, data_dir: Option<&Path
     let config = serde_json::json!({
         "mcpServers": {
             "suzaku": {
-                "command": daemon.to_string_lossy(),
+                "command": command,
                 "args": args,
             }
         }
@@ -10735,7 +10765,10 @@ pub(crate) mod tests {
             ["args", "command"],
             "stdio fields only: no url, headers or env"
         );
-        assert_eq!(server["command"], daemon.to_string_lossy().as_ref());
+        assert_eq!(
+            server["command"],
+            mcp_daemon_command_for(daemon, crate::MICROSOFT_STORE).as_ref()
+        );
         assert_eq!(
             server["args"],
             serde_json::json!([
@@ -10756,6 +10789,54 @@ pub(crate) mod tests {
             bare["mcpServers"]["suzaku"]["args"],
             serde_json::json!(["--mcp-stdio"])
         );
+    }
+
+    #[test]
+    fn mcp_config_uses_execution_alias_for_microsoft_store_builds() {
+        let daemon = Path::new(
+            r"C:\Program Files\WindowsApps\FriedemannLipphardt.Suzaku_1.1.30.0_x64__abc\suzakud.exe",
+        );
+        let db = Path::new(r"C:\Users\Ann\AppData\Local\Suzaku\suzaku.db");
+        let dir = Path::new(r"C:\Users\Ann\AppData\Local\Suzaku");
+
+        let store_raw = mcp_stdio_config_for(daemon, Some(db), Some(dir), true);
+        let store: serde_json::Value = serde_json::from_str(&store_raw).expect("store JSON parses");
+        let server = store["mcpServers"]["suzaku"]
+            .as_object()
+            .expect("suzaku server");
+        let mut keys: Vec<&str> = server.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["args", "command"], "stdio fields only: no secrets");
+        assert_eq!(server["command"], STORE_DAEMON_EXECUTION_ALIAS);
+        assert_eq!(
+            server["args"],
+            serde_json::json!([
+                "--mcp-stdio",
+                "--db",
+                db.to_string_lossy(),
+                "--data-dir",
+                dir.to_string_lossy(),
+            ])
+        );
+
+        let direct_raw = mcp_stdio_config_for(daemon, Some(db), Some(dir), false);
+        let direct: serde_json::Value =
+            serde_json::from_str(&direct_raw).expect("direct JSON parses");
+        assert_eq!(
+            direct["mcpServers"]["suzaku"]["command"],
+            daemon.to_string_lossy().as_ref()
+        );
+
+        #[cfg(all(windows, feature = "microsoft-store"))]
+        {
+            let built: serde_json::Value =
+                serde_json::from_str(&mcp_stdio_config(daemon, Some(db), Some(dir)))
+                    .expect("built Store JSON parses");
+            assert_eq!(
+                built["mcpServers"]["suzaku"]["command"],
+                STORE_DAEMON_EXECUTION_ALIAS
+            );
+        }
     }
 
     #[test]

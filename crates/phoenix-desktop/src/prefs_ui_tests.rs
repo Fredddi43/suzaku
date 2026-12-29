@@ -977,10 +977,15 @@ fn the_mcp_settings_page_shows_the_literal_command_when_the_server_is_installed(
     } else {
         "/opt/Suzaku/suzakud"
     });
-    assert_eq!(
-        mcp_command_label(Some(&bin)),
+    let expected = if crate::MICROSOFT_STORE {
+        format!(
+            "{} --mcp-stdio",
+            crate::library::STORE_DAEMON_EXECUTION_ALIAS
+        )
+    } else {
         format!("{} --mcp-stdio", bin.display())
-    );
+    };
+    assert_eq!(mcp_command_label(Some(&bin)), expected);
     assert!(!mcp_command_label(None).contains("suzakud"));
     for status in [
         McpStatus::Off,
@@ -1002,7 +1007,7 @@ fn the_mcp_settings_page_shows_the_literal_command_when_the_server_is_installed(
     state.settings_open = true;
     state.settings_tab = SettingsTab::McpAndSync;
     let rt = runtime(state);
-    assert!(shows_text(&rt, &format!("{} --mcp-stdio", bin.display())));
+    assert!(shows_text(&rt, &expected));
     assert!(live(&rt, "settings-copy-mcp"), "the config can be copied");
     assert!(!shows_text(&rt, "ChangeSet"));
     crate::library::set_test_daemon_binary(None);
