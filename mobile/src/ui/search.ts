@@ -1,6 +1,6 @@
 import { tr, type TranslationKey } from "../i18n/core.ts";
 import { mediaKindLabel, shapeFilterLabel } from "./filterLabels.ts";
-import {FONT_EXTENSIONS,activeRefine,resolveRefine,validRefine,type Refine} from "./refine.ts";
+import { FONT_EXTENSIONS, activeRefine, isValidBboxValue, resolveRefine, validRefine, type Refine } from "./refine.ts";
 // Interactive grammar in phoenix-core/src/query.rs. Keep malformed terms searchable as text.
 import { isFavourite, SORTS, type BrowseOptions, type Orientation, type SortId } from "./logic.ts";
 import type { MediaKind, PhoenixFolder, PhoenixItem } from "./protocol.ts";
@@ -42,6 +42,8 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
   let min = 0, max = 5, fav = false, unseen = false, untagged = false, unsorted = false;
   let after = -Infinity, before = Infinity;
   let folder: string | undefined, orientation: Orientation | undefined, panoramic = false, sort: SortId = "newest";
+  const serverOnlyTerms: string[] = [];
+  let serverOnly = false;
 
   let sorted = false;
   function operator(token: string): boolean {
@@ -113,6 +115,16 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
       case "last:":
         if (!/^[1-9]\d{0,3}d$/.test(value)) return false;
         after = Math.max(after, now - Number(value.slice(0, -1)) * 86400000); break;
+      case "has:": case "-has:":
+        if (value !== "gps") return false;
+        serverOnly = true;
+        serverOnlyTerms.push(token);
+        break;
+      case "bbox:":
+        if (!isValidBboxValue(value)) return false;
+        serverOnly = true;
+        serverOnlyTerms.push(token);
+        break;
       default: return false;
     }
     return true;
@@ -150,7 +162,7 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
     matches,
     constraints: { refine, include, exclude, kinds: [...kinds], extensions: [...extensions], terms, min, max, fav, unseen, untagged, unsorted, scope, after, before },
   };
-  return { options, keyword: words.join(" ") };
+  return { options, keyword: words.join(" "), serverOnly, serverOnlyTerms };
 }
 
 export function savedQueries(raw?: string): string[] {
@@ -173,7 +185,7 @@ export type StatusFlag = "unseen" | "favorite" | "untagged" | "unsorted";
 
 /** Recognizes only tokens that `compileSearch` parses as a specific filter family, leaving malformed text intact. */
 export function classifyFilterToken(raw: string):
-  | { kind: "tags" | "formats" | "rating" | "kind" | "shape" | "date" | "folder" }
+  | { kind: "tags" | "formats" | "rating" | "kind" | "shape" | "date" | "folder" | "location" }
   | { kind: "status"; flag: StatusFlag }
   | null {
   const token = raw.replace(/"/g, "");
@@ -222,6 +234,11 @@ export function classifyFilterToken(raw: string):
       return /^[1-9]\d{0,3}d$/.test(value) ? { kind: "date" } : null;
     case "folder:":
       return { kind: "folder" };
+    case "has:":
+    case "-has:":
+      return value === "gps" ? { kind: "location" } : null;
+    case "bbox:":
+      return isValidBboxValue(value) ? { kind: "location" } : null;
     default:
       return null;
   }

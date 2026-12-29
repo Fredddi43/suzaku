@@ -410,6 +410,19 @@ fn preset_summary_lines(preset: &SmartFolderPreset) -> Vec<String> {
             (None, None) => unreachable!(),
         });
     }
+    if let Some(has_gps) = preset.extra.exif.has_gps {
+        lines.push(if has_gps {
+            "Has GPS location".to_string()
+        } else {
+            "No GPS location".to_string()
+        });
+    }
+    if let Some(bbox) = preset.extra.exif.gps_bbox {
+        lines.push(format!(
+            "GPS area: {:.2},{:.2}–{:.2},{:.2}",
+            bbox.min_lat, bbox.min_lon, bbox.max_lat, bbox.max_lon
+        ));
+    }
     if preset.untagged_only || preset.tag_untagged {
         lines.push("Untagged only".to_string());
     }
@@ -1157,6 +1170,42 @@ fn rules_builder_section(state: &DesktopState, theme: &PhoenixTheme) -> El {
             16,
             |s| &mut s.smart_folder_exif_edits.shutter_max,
         ));
+    let exif_gps_row = row()
+        .key("sf-exif-gps-row")
+        .w_full()
+        .gap(5.0)
+        .center_y()
+        .child(text("GPS").font(TYPE_MICRO).color(theme.text_tertiary))
+        .child(rule_chip(
+            "sf-exif-has-gps",
+            "Has GPS",
+            draft.extra.exif.has_gps == Some(true),
+            theme,
+            |s: &mut DesktopState| {
+                let next = if s.smart_folder_draft.extra.exif.has_gps == Some(true) {
+                    None
+                } else {
+                    Some(true)
+                };
+                s.smart_folder_exif_edits.has_gps = next;
+                s.sync_smart_folder_exif_from_edits();
+            },
+        ))
+        .child(rule_chip(
+            "sf-exif-no-gps",
+            "No GPS",
+            draft.extra.exif.has_gps == Some(false),
+            theme,
+            |s: &mut DesktopState| {
+                let next = if s.smart_folder_draft.extra.exif.has_gps == Some(false) {
+                    None
+                } else {
+                    Some(false)
+                };
+                s.smart_folder_exif_edits.has_gps = next;
+                s.sync_smart_folder_exif_from_edits();
+            },
+        ));
 
     let mut rules = col()
         .key("smart-folder-rules")
@@ -1185,6 +1234,7 @@ fn rules_builder_section(state: &DesktopState, theme: &PhoenixTheme) -> El {
         .child(exif_cam_lens)
         .child(exif_iso_ap)
         .child(exif_focal_shutter)
+        .child(exif_gps_row)
 }
 
 fn smart_folder_panel(state: &DesktopState, theme: &PhoenixTheme, width: f32, window_h: f32) -> El {
@@ -1736,12 +1786,30 @@ mod tests {
             "sf-exif-focal-max",
             "sf-exif-shutter-min",
             "sf-exif-shutter-max",
+            "sf-exif-has-gps",
+            "sf-exif-no-gps",
             "sf-exif-clear",
         ] {
             assert!(rt.presented(key).is_some(), "expected {key} to mount");
         }
+        rt.state.smart_folder_exif_edits.has_gps = Some(true);
+        rt.state.smart_folder_exif_edits.gps_bbox =
+            phoenix_core::GeoBbox::new(35.0, 139.0, 36.0, 140.0);
+        rt.state.sync_smart_folder_exif_from_edits();
+        let summary = preset_summary_lines(&rt.state.smart_folder_draft);
+        assert!(
+            summary.iter().any(|l| l == "Has GPS location"),
+            "{summary:?}"
+        );
+        assert!(
+            summary.iter().any(|l| l.starts_with("GPS area:")),
+            "{summary:?}"
+        );
+
         rt.state.clear_smart_folder_draft_exif();
         assert!(rt.state.smart_folder_draft.extra.exif.is_empty());
         assert!(rt.state.smart_folder_exif_edits.camera.text.is_empty());
+        assert_eq!(rt.state.smart_folder_exif_edits.has_gps, None);
+        assert_eq!(rt.state.smart_folder_exif_edits.gps_bbox, None);
     }
 }

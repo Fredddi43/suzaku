@@ -4611,7 +4611,10 @@ impl DesktopState {
                 }
                 AuxDelivery::ExifBackfillDone => {
                     // One refresh answers every query that was waiting on the same pass.
-                    if !exif_refreshed && !self.extra.exif.is_empty() {
+                    if !exif_refreshed
+                        && crate::filters::effective_exif_filter(&self.extra, &self.search_query)
+                            .is_active()
+                    {
                         exif_refreshed = true;
                         self.refresh_live_query();
                         changed = true;
@@ -4890,7 +4893,9 @@ impl DesktopState {
             return;
         };
         #[cfg(not(test))]
-        if !self.is_read_only() && !query.extra.exif.is_empty() {
+        if !self.is_read_only()
+            && crate::filters::effective_exif_filter(&query.extra, &query.search).is_active()
+        {
             let backfill_inbox = Arc::clone(&self.aux_inbox);
             let backfill_waker = self.waker.clone();
             LiveLibrary::spawn_exif_backfill_notifying(&lib, move || {
@@ -9309,6 +9314,9 @@ impl DesktopState {
             ("is:untagged", "Items with no tags"),
             ("is:fav", "Favorite items only"),
             ("is:unseen", "Unseen items only"),
+            ("has:gps", "Photos with GPS location"),
+            ("-has:gps", "Items without GPS location"),
+            ("bbox:", "Filter by GPS bounding box"),
         ];
         let mut added_ops = 0;
         for (op, hint) in ops {
@@ -13862,5 +13870,36 @@ mod tests {
             Some(summary),
             "the strip keeps its last good value"
         );
+    }
+
+    #[test]
+    fn exif_backfill_done_refreshes_typed_gps_search_queries() {
+        for q in ["has:gps", "-has:gps", "bbox:35,139,36,140"] {
+            let mut s = DesktopState {
+                search_query: q.into(),
+                ..DesktopState::default()
+            };
+            assert!(s.extra.exif.is_empty());
+            s.aux_inbox
+                .lock()
+                .unwrap()
+                .push(AuxDelivery::ExifBackfillDone);
+            assert!(
+                s.drain_aux(),
+                "ExifBackfillDone must trigger refresh for typed GPS query `{q}`"
+            );
+        }
+
+        // Plain non-GPS search query must NOT trigger an unnecessary refresh.
+        let mut plain = DesktopState {
+            search_query: "sunset".into(),
+            ..DesktopState::default()
+        };
+        plain
+            .aux_inbox
+            .lock()
+            .unwrap()
+            .push(AuxDelivery::ExifBackfillDone);
+        assert!(!plain.drain_aux());
     }
 }

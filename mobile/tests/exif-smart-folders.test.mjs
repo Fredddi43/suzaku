@@ -6,8 +6,17 @@ import {
   allSmartFolderPresets,
   parseDesktopSmartFolder,
   queryFromDesktopSaved,
+  queryFromSaved,
 } from "../src/ui/collections/presets.ts";
-import { normalizeItem } from "../src/ui/protocol.ts";
+import { compileCollectionQuery } from "../src/ui/collections/query.ts";
+import {
+  buildGpsMapsUrl,
+  formatGpsCoordinates,
+  formatGpsCopyText,
+  normalizeItem,
+} from "../src/ui/protocol.ts";
+import { compileSearch } from "../src/ui/search.ts";
+import { createSearchPager } from "../src/ui/searchPager.ts";
 
 const FOLDERS = [
   {
@@ -54,6 +63,9 @@ test("smartFolder rejects every active EXIF camera rule so Search, Sidebar, and 
     { aperture: { min: 1.4, max: 2.8 } },
     { focal_length_mm: { min: 35, max: 85 } },
     { exposure_secs: { min: null, max: 0.004 } },
+    { has_gps: true },
+    { has_gps: false },
+    { gps_bbox: { min_lat: 35.0, min_lon: 139.0, max_lat: 36.0, max_lon: 140.0 } },
     // Combined with normal tags/rating: MUST still be rejected as a unit rather than dropping EXIF!
     { camera_text: "Canon", iso: { min: 100, max: 1600 } },
     // Malformed non-object EXIF payload: must fail closed.
@@ -73,6 +85,45 @@ test("smartFolder rejects every active EXIF camera rule so Search, Sidebar, and 
     assert.ok(parsed, "parseDesktopSmartFolder keeps the row visible as desktop-only");
     assert.equal(parsed.supported, false);
     assert.equal(parsed.unsupportedReason, "Open on desktop");
+  }
+});
+
+test("queryFromSaved preserves GPS operators and compileCollectionQuery fails closed instead of broadening", () => {
+  const plainItem = normalizeItem({
+    id: "PLAIN_1",
+    name: "studio",
+    ext: "jpg",
+    kind: "image",
+    size: 100,
+    width: 100,
+    height: 100,
+    star: 0,
+    tags: [],
+    folders: [],
+    url: "",
+    annotation: "",
+    palettes: [],
+  });
+  assert.ok(plainItem);
+
+  for (const query of ["has:gps", "-has:gps", "bbox:35,139,36,140", "tokyo has:gps"]) {
+    const converted = queryFromSaved({
+      id: "saved-gps",
+      name: "Saved GPS",
+      query,
+      any: false,
+    });
+    assert.ok(
+      converted.searchText && converted.searchText.includes(query.split(" ").pop()),
+      `queryFromSaved must preserve GPS operator in searchText for ${query}, got ${converted.searchText}`,
+    );
+    const compiled = compileCollectionQuery(converted, FOLDERS);
+    assert.equal(compiled.supported, false, `compileCollectionQuery must not broaden ${query}`);
+    assert.equal(
+      compiled.matches(plainItem),
+      false,
+      `compileCollectionQuery must not match non-GPS item locally for ${query}`,
+    );
   }
 });
 
@@ -188,6 +239,9 @@ test("normalizeItem parses daemon /api/item/info camera EXIF fields and drops in
       exposureSecs: 0.004,
       exposureLabel: "1/250 s",
       takenAt: "2026-06-15 14:23:10",
+      gpsLatitude: 35.6762,
+      gpsLongitude: 139.6503,
+      gpsAltitudeM: 42.5,
     },
   });
   assert.ok(withExif);
@@ -205,7 +259,67 @@ test("normalizeItem parses daemon /api/item/info camera EXIF fields and drops in
     exposureSecs: 0.004,
     exposureLabel: "1/250 s",
     takenAt: "2026-06-15 14:23:10",
+    gpsLatitude: 35.6762,
+    gpsLongitude: 139.6503,
+    gpsAltitudeM: 42.5,
   });
+
+  // Equator / prime meridian with one zero coordinate is retained; Null Island (0, 0) and
+  // out-of-range coordinates are rejected.
+  const equator = normalizeItem({
+    id: "ITEM_EQUATOR",
+    name: "equator",
+    ext: "jpg",
+    kind: "image",
+    size: 100,
+    width: 100,
+    height: 100,
+    star: 0,
+    tags: [],
+    folders: [],
+    url: "",
+    annotation: "",
+    palettes: [],
+    exif: { gpsLatitude: 0, gpsLongitude: 15.5 },
+  });
+  assert.deepEqual(equator?.exif, { gpsLatitude: 0, gpsLongitude: 15.5 });
+
+  for (const rawExif of [
+    { gpsLatitude: 0, gpsLongitude: 0 },
+    { gpsLatitude: 95, gpsLongitude: 139.65, gpsAltitudeM: 10 },
+  ]) {
+    const badGps = normalizeItem({
+      id: "ITEM_BAD_GPS",
+      name: "bad",
+      ext: "jpg",
+      kind: "image",
+      size: 100,
+      width: 100,
+      height: 100,
+      star: 0,
+      tags: [],
+      folders: [],
+      url: "",
+      annotation: "",
+      palettes: [],
+      exif: rawExif,
+    });
+    assert.equal(badGps?.exif, undefined, `must drop ${JSON.stringify(rawExif)}`);
+  }
+
+  assert.equal(formatGpsCoordinates(35.6762, 139.6503, 42.5), "35.6762° N, 139.6503° E · 43 m");
+  assert.equal(formatGpsCoordinates(-34.6037, -58.3816, -430.5), "34.6037° S, 58.3816° W · -431 m");
+  assert.equal(formatGpsCoordinates(35.6762, 139.6503, -0.2), "35.6762° N, 139.6503° E · 0 m");
+  assert.equal(formatGpsCoordinates(-34.6037, -58.3816), "34.6037° S, 58.3816° W");
+  assert.equal(formatGpsCopyText(35.6762, 139.6503), "35.676200, 139.650300");
+  assert.equal(
+    buildGpsMapsUrl(35.6762, 139.6503, "ios").primary,
+    "https://maps.apple.com/?ll=35.676200,139.650300&q=35.676200,139.650300",
+  );
+  assert.equal(
+    buildGpsMapsUrl(35.6762, 139.6503, "android").primary,
+    "geo:35.676200,139.650300?q=35.676200,139.650300",
+  );
 
   const withoutExif = normalizeItem({
     id: "ITEM2",
@@ -294,4 +408,130 @@ test("ExifInfoCache clears cached and in-flight entries on invalidate and drops 
   // Another invalidate clears the cached entry immediately.
   cache.invalidate();
   assert.equal(cache.has(key), false);
+});
+
+test("compileSearch recognizes GPS operators as server-only, searchPager trusts daemon online and flags offline", async () => {
+  const tokyoItem = normalizeItem({
+    id: "GPS_TOKYO",
+    name: "shibuya",
+    ext: "jpg",
+    kind: "image",
+    size: 1024,
+    width: 4000,
+    height: 3000,
+    star: 5,
+    tags: ["travel"],
+    folders: [],
+    url: "",
+    annotation: "",
+    palettes: [],
+  });
+  assert.ok(tokyoItem);
+
+  for (const expr of ["has:gps", "-has:gps", "bbox:35.0,139.0,36.0,140.0", "has:gps tag:travel"]) {
+    const compiled = compileSearch(expr, []);
+    assert.equal(compiled.serverOnly, true, `${expr} must be serverOnly`);
+    assert.equal(compiled.keyword, "", `${expr} must not leak GPS operators into keyword`);
+    assert.equal(compiled.options.matches?.(tokyoItem), true, `${expr} must keep daemon-matched row`);
+  }
+
+  // Invalid bbox stays plain text, not serverOnly.
+  const badBbox = compileSearch("bbox:99,0,100,1", []);
+  assert.equal(badBbox.serverOnly, false);
+  assert.equal(badBbox.keyword, "bbox:99,0,100,1");
+
+  // Online serverOnly pager returns daemon rows and ignores local rows.
+  const onlinePager = createSearchPager();
+  let localCalled = false;
+  const compiled = compileSearch("has:gps", []);
+  await new Promise((resolve) => {
+    const unsub = onlinePager.subscribe(() => {
+      if (!onlinePager.snapshot().loading) {
+        unsub();
+        resolve(undefined);
+      }
+    });
+    onlinePager.start({
+      options: compiled.options,
+      serverOnly: true,
+      immediate: () => [tokyoItem],
+      local: async () => {
+        localCalled = true;
+        return [];
+      },
+      remote: async () => [tokyoItem],
+      remotePaging: true,
+    });
+  });
+  assert.equal(localCalled, false, "serverOnly query must not run local fallback");
+  assert.equal(onlinePager.snapshot().needsDesktop, false);
+  assert.deepEqual(onlinePager.snapshot().items.map((i) => i.id), ["GPS_TOKYO"]);
+
+  // Offline serverOnly pager sets needsDesktop immediately with 0 items.
+  const offlinePager = createSearchPager();
+  offlinePager.start({
+    options: compiled.options,
+    serverOnly: true,
+    immediate: () => [tokyoItem],
+    local: async () => [tokyoItem],
+    remote: undefined,
+  });
+  assert.equal(offlinePager.snapshot().loading, false);
+  assert.equal(offlinePager.snapshot().needsDesktop, true);
+  assert.deepEqual(offlinePager.snapshot().items, []);
+});
+
+test("smartFolder rejects desktop smart folders with GPS operators in search_query", () => {
+  for (const search_query of ["has:gps", "-has:gps", "bbox:35,139,36,140", "tokyo has:gps"]) {
+    const raw = desktopExifPreset(undefined, {
+      id: "sf-gps-search",
+      name: "Geotagged Trips",
+      search_query,
+      extra: {},
+    });
+    assert.equal(smartFolder(raw), undefined, `smartFolder must reject ${search_query}`);
+    const parsed = parseDesktopSmartFolder(raw, FOLDERS);
+    assert.ok(parsed);
+    assert.equal(parsed.supported, false);
+    assert.equal(parsed.unsupportedReason, "Open on desktop");
+  }
+});
+
+test("queryFromSaved preserves GPS operators and compileCollectionQuery fails closed instead of broadening", () => {
+  const plainItem = normalizeItem({
+    id: "PLAIN_1",
+    name: "studio",
+    ext: "jpg",
+    kind: "image",
+    size: 100,
+    width: 100,
+    height: 100,
+    star: 0,
+    tags: [],
+    folders: [],
+    url: "",
+    annotation: "",
+    palettes: [],
+  });
+  assert.ok(plainItem);
+
+  for (const query of ["has:gps", "-has:gps", "bbox:35,139,36,140", "tokyo has:gps"]) {
+    const converted = queryFromSaved({
+      id: "saved-gps",
+      name: "Saved GPS",
+      query,
+      any: false,
+    });
+    assert.ok(
+      converted.searchText && converted.searchText.includes(query.split(" ").pop()),
+      `queryFromSaved must preserve GPS operator in searchText for ${query}, got ${converted.searchText}`,
+    );
+    const compiled = compileCollectionQuery(converted, FOLDERS);
+    assert.equal(compiled.supported, false, `compileCollectionQuery must not broaden ${query}`);
+    assert.equal(
+      compiled.matches(plainItem),
+      false,
+      `compileCollectionQuery must not match non-GPS item locally for ${query}`,
+    );
+  }
 });

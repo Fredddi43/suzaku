@@ -41,5 +41,7 @@ pub use model::{
     ColorSwatch, ContentRating, EagleId, Folder, FolderId, Item, ItemId, MAX_RATING, MediaKind,
     Provenance, Tag, TagAssignment, TagGroup, TagGroupId, TagId, clamp_rating, normalize_ext,
 };
-pub use query::{Filter, ParsedQuery, Query, SortDir, SortKey, TagPredicate, parse_query_dsl};
+pub use query::{
+    Filter, GeoBbox, ParsedQuery, Query, SortDir, SortKey, TagPredicate, parse_query_dsl,
+};
 pub use time::now_ms;

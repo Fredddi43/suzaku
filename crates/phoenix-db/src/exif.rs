@@ -26,9 +26,12 @@ pub fn is_exif_capable_ext(ext: &str) -> bool {
         )
 }
 
-/// `true` for an item (`i`) whose left-joined `item_exif` row (`ie`) is missing or was written for
-/// another catalog size. Rows record the size at probe time, so one probe always settles an item.
-pub const EXIF_STALE_SQL: &str = "(ie.item_id IS NULL OR ie.catalog_size IS NOT i.size_bytes)";
+/// `true` for an item (`i`) whose left-joined `item_exif` row (`ie`) is missing, was written for
+/// another catalog size, or has not yet been probed for GPS coordinates (`gps_probed = 0`, e.g.
+/// upgraded from schema v24). Rows record the size and `gps_probed = 1` at probe time, so one
+/// probe always settles an item.
+pub const EXIF_STALE_SQL: &str =
+    "(ie.item_id IS NULL OR ie.catalog_size IS NOT i.size_bytes OR ie.gps_probed = 0)";
 
 /// Epsilon tolerances matching `phoenix-desktop`'s `ExifFilter::matches`.
 pub const APERTURE_EPS: f64 = 0.05;
@@ -53,11 +56,15 @@ pub struct ItemExifRow {
     pub exposure_secs: Option<f64>,
     pub exposure_label: Option<String>,
     pub taken_at: Option<String>,
+    pub gps_lat: Option<f64>,
+    pub gps_lon: Option<f64>,
+    pub gps_alt_m: Option<f64>,
+    pub gps_probed: bool,
     pub indexed_at_ms: i64,
 }
 
 impl ItemExifRow {
-    /// Builds a negative-probe row recording that an image was inspected and has no camera EXIF.
+    /// Builds a negative-probe row recording that an image was inspected and has no camera/GPS EXIF.
     pub fn empty_probe(
         item_id: ItemId,
         file_mtime_ns: i64,
@@ -80,6 +87,10 @@ impl ItemExifRow {
             exposure_secs: None,
             exposure_label: None,
             taken_at: None,
+            gps_lat: None,
+            gps_lon: None,
+            gps_alt_m: None,
+            gps_probed: true,
             indexed_at_ms,
         }
     }
@@ -94,7 +105,20 @@ impl ItemExifRow {
         compute_camera_label(self.camera_make.as_deref(), self.camera_model.as_deref())
     }
 
-    /// Returns `true` when any camera EXIF field is populated.
+    /// Validated `(lat, lon)` pair when both coordinates are finite, in WGS-84 bounds, and not
+    /// the `(0.0, 0.0)` no-fix sentinel.
+    pub fn valid_gps_coords(&self) -> Option<(f64, f64)> {
+        let lat = self.gps_lat?;
+        let lon = self.gps_lon?;
+        (lat.is_finite()
+            && lon.is_finite()
+            && (-90.0..=90.0).contains(&lat)
+            && (-180.0..=180.0).contains(&lon)
+            && !(lat == 0.0 && lon == 0.0))
+            .then_some((lat, lon))
+    }
+
+    /// Returns `true` when any camera or GPS EXIF field is populated.
     pub fn has_any_metadata(&self) -> bool {
         self.camera_make.is_some()
             || self.camera_model.is_some()
@@ -106,6 +130,7 @@ impl ItemExifRow {
             || self.focal_length_35mm.is_some()
             || self.exposure_secs.is_some()
             || self.taken_at.is_some()
+            || self.valid_gps_coords().is_some()
     }
 }
 
@@ -143,11 +168,32 @@ pub struct ExifSqlFilter<'a> {
     pub focal_length_max: Option<f64>,
     pub exposure_min: Option<f64>,
     pub exposure_max: Option<f64>,
+    pub has_gps: Option<bool>,
+    pub gps_bbox: Option<phoenix_core::GeoBbox>,
 }
 
 impl<'a> ExifSqlFilter<'a> {
     pub fn is_empty(&self) -> bool {
         self.camera_text.trim().is_empty()
+            && self.lens_text.trim().is_empty()
+            && self.iso_min.is_none()
+            && self.iso_max.is_none()
+            && self.aperture_min.is_none()
+            && self.aperture_max.is_none()
+            && self.focal_length_min.is_none()
+            && self.focal_length_max.is_none()
+            && self.exposure_min.is_none()
+            && self.exposure_max.is_none()
+            && self.has_gps.is_none()
+            && self.gps_bbox.is_none()
+    }
+
+    /// True when the ONLY active predicate is `-has:gps` (`has_gps == Some(false)`), which matches
+    /// items lacking GPS coordinates (including non-EXIF items that have no `item_exif` row).
+    pub fn is_negated_gps_only(&self) -> bool {
+        self.has_gps == Some(false)
+            && self.gps_bbox.is_none()
+            && self.camera_text.trim().is_empty()
             && self.lens_text.trim().is_empty()
             && self.iso_min.is_none()
             && self.iso_max.is_none()
@@ -237,6 +283,40 @@ impl<'a> ExifSqlFilter<'a> {
             }
         }
 
+        if self.has_gps == Some(false) && self.gps_bbox.is_some() {
+            clauses.push("0".to_string());
+        } else {
+            if self.has_gps == Some(true) || self.gps_bbox.is_some() {
+                clauses.push(format!("{alias}.gps_lat IS NOT NULL"));
+                clauses.push(format!("{alias}.gps_lon IS NOT NULL"));
+            }
+            if let Some(bbox) = self.gps_bbox {
+                if !bbox.min_lat.is_finite()
+                    || !bbox.max_lat.is_finite()
+                    || !bbox.min_lon.is_finite()
+                    || !bbox.max_lon.is_finite()
+                    || bbox.min_lat > bbox.max_lat
+                    || bbox.min_lon > bbox.max_lon
+                {
+                    clauses.push("0".to_string());
+                } else {
+                    let i_min_lat = bind(Value::Real(bbox.min_lat), bind_vals);
+                    let i_max_lat = bind(Value::Real(bbox.max_lat), bind_vals);
+                    let i_min_lon = bind(Value::Real(bbox.min_lon), bind_vals);
+                    let i_max_lon = bind(Value::Real(bbox.max_lon), bind_vals);
+                    clauses.push(format!("{alias}.gps_lat >= ?{i_min_lat}"));
+                    clauses.push(format!("{alias}.gps_lat <= ?{i_max_lat}"));
+                    clauses.push(format!("{alias}.gps_lon >= ?{i_min_lon}"));
+                    clauses.push(format!("{alias}.gps_lon <= ?{i_max_lon}"));
+                }
+            }
+            if self.has_gps == Some(false) {
+                clauses.push(format!(
+                    "({alias}.gps_lat IS NULL OR {alias}.gps_lon IS NULL)"
+                ));
+            }
+        }
+
         clauses
     }
 
@@ -249,6 +329,17 @@ impl<'a> ExifSqlFilter<'a> {
         bind_vals: &mut Vec<Value>,
     ) {
         if self.is_empty() {
+            return;
+        }
+        if self.has_gps == Some(false) && self.gps_bbox.is_some() {
+            wheres.push("0".to_string());
+            return;
+        }
+        if self.is_negated_gps_only() {
+            wheres.push(format!(
+                "NOT EXISTS (SELECT 1 FROM item_exif ie \
+                 WHERE ie.item_id = {item_alias}.id AND ie.gps_lat IS NOT NULL AND ie.gps_lon IS NOT NULL)"
+            ));
             return;
         }
         let clauses = self.build_where_clauses("ie", bind_vals);
@@ -271,12 +362,16 @@ INSERT INTO item_exif (
     item_id, file_mtime_ns, file_size, has_exif,
     camera_make, camera_model, camera_label, lens_model,
     iso, aperture, focal_length_mm, focal_length_35mm,
-    exposure_secs, exposure_label, taken_at, indexed_at_ms, catalog_size
+    exposure_secs, exposure_label, taken_at,
+    gps_lat, gps_lon, gps_alt_m, gps_probed,
+    indexed_at_ms, catalog_size
 ) VALUES (
     ?1, ?2, ?3, ?4,
     ?5, ?6, ?7, ?8,
     ?9, ?10, ?11, ?12,
-    ?13, ?14, ?15, ?16, (SELECT size_bytes FROM items WHERE id = ?1)
+    ?13, ?14, ?15,
+    ?16, ?17, ?18, ?19,
+    ?20, (SELECT size_bytes FROM items WHERE id = ?1)
 )
 ON CONFLICT(item_id) DO UPDATE SET
     file_mtime_ns     = excluded.file_mtime_ns,
@@ -293,6 +388,10 @@ ON CONFLICT(item_id) DO UPDATE SET
     exposure_secs     = excluded.exposure_secs,
     exposure_label    = excluded.exposure_label,
     taken_at          = excluded.taken_at,
+    gps_lat           = excluded.gps_lat,
+    gps_lon           = excluded.gps_lon,
+    gps_alt_m         = excluded.gps_alt_m,
+    gps_probed        = excluded.gps_probed,
     indexed_at_ms     = excluded.indexed_at_ms,
     catalog_size      = excluded.catalog_size
 ";
@@ -305,6 +404,15 @@ fn exec_upsert(stmt: &mut rusqlite::Statement<'_>, row: &ItemExifRow) -> rusqlit
     let camera_label = row.resolved_camera_label();
     let has_exif = row.has_exif || row.has_any_metadata() || camera_label.is_some();
     let file_size = i64::try_from(row.file_size).unwrap_or(i64::MAX);
+    let (gps_lat, gps_lon) = match row.valid_gps_coords() {
+        Some((lat, lon)) => (Some(lat), Some(lon)),
+        None => (None, None),
+    };
+    let gps_alt_m = if gps_lat.is_some() {
+        clean_f64(row.gps_alt_m)
+    } else {
+        None
+    };
     stmt.execute(params![
         i64::from(row.item_id.0),
         row.file_mtime_ns,
@@ -321,6 +429,10 @@ fn exec_upsert(stmt: &mut rusqlite::Statement<'_>, row: &ItemExifRow) -> rusqlit
         clean_f64(row.exposure_secs),
         row.exposure_label.as_deref(),
         row.taken_at.as_deref(),
+        gps_lat,
+        gps_lon,
+        gps_alt_m,
+        i64::from(row.gps_probed),
         row.indexed_at_ms,
     ])
 }
@@ -356,7 +468,9 @@ pub fn get_item_exif(conn: &Connection, item_id: ItemId) -> Result<Option<ItemEx
             "SELECT item_id, file_mtime_ns, file_size, has_exif,
                     camera_make, camera_model, camera_label, lens_model,
                     iso, aperture, focal_length_mm, focal_length_35mm,
-                    exposure_secs, exposure_label, taken_at, indexed_at_ms
+                    exposure_secs, exposure_label, taken_at,
+                    gps_lat, gps_lon, gps_alt_m, gps_probed,
+                    indexed_at_ms
              FROM item_exif
              WHERE item_id = ?1",
         )
@@ -386,7 +500,11 @@ pub fn get_item_exif(conn: &Connection, item_id: ItemId) -> Result<Option<ItemEx
             exposure_secs: r.get(12)?,
             exposure_label: r.get(13)?,
             taken_at: r.get(14)?,
-            indexed_at_ms: r.get(15)?,
+            gps_lat: r.get(15)?,
+            gps_lon: r.get(16)?,
+            gps_alt_m: r.get(17)?,
+            gps_probed: r.get::<_, i64>(18)? != 0,
+            indexed_at_ms: r.get(19)?,
         })
     })
     .optional()
@@ -555,6 +673,10 @@ mod tests {
             exposure_secs: Some(0.004),
             exposure_label: Some("1/250 s".into()),
             taken_at: Some("2026-06-15 14:23:10".into()),
+            gps_lat: Some(35.6762),
+            gps_lon: Some(139.6503),
+            gps_alt_m: Some(42.0),
+            gps_probed: true,
             indexed_at_ms: 1000,
         };
         let canon = ItemExifRow {
@@ -573,6 +695,10 @@ mod tests {
             exposure_secs: Some(0.001),
             exposure_label: Some("1/1000 s".into()),
             taken_at: Some("2026-06-16 10:00:00".into()),
+            gps_lat: None,
+            gps_lon: None,
+            gps_alt_m: None,
+            gps_probed: true,
             indexed_at_ms: 1000,
         };
         upsert_item_exif(&conn, &sony).expect("upsert sony");
@@ -605,6 +731,62 @@ mod tests {
             query_matching_within_candidates(&conn, &filter, &[1, 2, 3, 4]).unwrap();
         assert_eq!(matched, vec![1]);
         assert_eq!(unindexed, vec![4]);
+
+        // GPS filters: has_gps = Some(true), bbox, and has_gps = Some(false).
+        assert_eq!(loaded.gps_lat, Some(35.6762));
+        assert_eq!(loaded.gps_lon, Some(139.6503));
+        assert_eq!(loaded.gps_alt_m, Some(42.0));
+        assert!(loaded.gps_probed);
+
+        let has_gps_filter = ExifSqlFilter {
+            has_gps: Some(true),
+            ..ExifSqlFilter::default()
+        };
+        assert_eq!(
+            query_matching_item_ids(&conn, &has_gps_filter).unwrap(),
+            vec![1]
+        );
+
+        let tokyo_bbox = ExifSqlFilter {
+            gps_bbox: phoenix_core::GeoBbox::new(35.0, 139.0, 36.0, 140.0),
+            ..ExifSqlFilter::default()
+        };
+        assert_eq!(
+            query_matching_item_ids(&conn, &tokyo_bbox).unwrap(),
+            vec![1]
+        );
+
+        let paris_bbox = ExifSqlFilter {
+            gps_bbox: phoenix_core::GeoBbox::new(48.0, 2.0, 49.0, 3.0),
+            ..ExifSqlFilter::default()
+        };
+        assert!(
+            query_matching_item_ids(&conn, &paris_bbox)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Negated GPS subquery matches items lacking GPS (including unindexed items 4 & 5).
+        let no_gps_filter = ExifSqlFilter {
+            has_gps: Some(false),
+            ..ExifSqlFilter::default()
+        };
+        assert!(no_gps_filter.is_negated_gps_only());
+        let mut wheres = Vec::new();
+        let mut binds = Vec::new();
+        no_gps_filter.push_item_subquery_sql("i", &mut wheres, &mut binds);
+        let sql = format!(
+            "SELECT i.id FROM items i WHERE {} ORDER BY i.id",
+            wheres.join(" AND ")
+        );
+        let ids: Vec<u32> = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(binds.iter()), |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(ids, vec![2, 3, 4, 5]);
     }
 
     #[test]

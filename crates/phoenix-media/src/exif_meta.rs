@@ -1,6 +1,6 @@
-//! Standard EXIF camera metadata extraction (Make, Model, LensModel, ISO, Aperture/FNumber,
-//! Shutter speed/ExposureTime, FocalLength, DateTimeOriginal) for JPEG, WebP, TIFF, and PNG
-//! files using `kamadak-exif`.
+//! Standard EXIF camera and GPS metadata extraction (Make, Model, LensModel, ISO,
+//! Aperture/FNumber, Shutter speed/ExposureTime, FocalLength, DateTimeOriginal, GPS coordinates)
+//! for JPEG, WebP, TIFF, PNG, and supported RAW files using `kamadak-exif`.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
@@ -34,10 +34,16 @@ pub struct CameraExif {
     pub focal_length_35mm: Option<u32>,
     /// Capture timestamp (`DateTimeOriginal`), normalized to `YYYY-MM-DD HH:MM:SS`.
     pub taken_at: Option<String>,
+    /// WGS-84 latitude in decimal degrees (`-90.0..=90.0`; positive = North, negative = South).
+    pub gps_latitude: Option<f64>,
+    /// WGS-84 longitude in decimal degrees (`-180.0..=180.0`; positive = East, negative = West).
+    pub gps_longitude: Option<f64>,
+    /// Optional altitude in metres relative to sea level (negative = below sea level).
+    pub gps_altitude_m: Option<f64>,
 }
 
 impl CameraExif {
-    /// Returns `true` when no camera EXIF fields were found.
+    /// Returns `true` when no camera or GPS EXIF fields were found.
     pub fn is_empty(&self) -> bool {
         self.make.is_none()
             && self.model.is_none()
@@ -48,6 +54,49 @@ impl CameraExif {
             && self.focal_length_mm.is_none()
             && self.focal_length_35mm.is_none()
             && self.taken_at.is_none()
+            && self.gps_coords().is_none()
+    }
+
+    /// Validated WGS-84 `(latitude, longitude)` pair, if both are present, finite, in bounds,
+    /// and not the `(0.0, 0.0)` no-fix sentinel.
+    pub fn gps_coords(&self) -> Option<(f64, f64)> {
+        let lat = self.gps_latitude?;
+        let lon = self.gps_longitude?;
+        (lat.is_finite()
+            && lon.is_finite()
+            && (-90.0..=90.0).contains(&lat)
+            && (-180.0..=180.0).contains(&lon)
+            && !(lat == 0.0 && lon == 0.0))
+            .then_some((lat, lon))
+    }
+
+    /// Human-readable formatted coordinates (e.g. `"35.6762° N, 139.6503° E"` or
+    /// `"35.6762° N, 139.6503° E · 43 m"` when altitude is available).
+    pub fn gps_label(&self) -> Option<String> {
+        let (lat, lon) = self.gps_coords()?;
+        let lat_hem = if lat < 0.0 { 'S' } else { 'N' };
+        let lon_hem = if lon < 0.0 { 'W' } else { 'E' };
+        let base = format!("{:.4}° {lat_hem}, {:.4}° {lon_hem}", lat.abs(), lon.abs());
+        if let Some(alt) = self.gps_altitude_m.filter(|a| a.is_finite()) {
+            let rounded = normalize_zero(alt.round());
+            Some(format!("{base} · {rounded:.0} m"))
+        } else {
+            Some(base)
+        }
+    }
+
+    /// Plain decimal coordinates string suitable for clipboard copy (`"35.676200, 139.650300"`).
+    pub fn gps_copy_text(&self) -> Option<String> {
+        let (lat, lon) = self.gps_coords()?;
+        Some(format!("{lat:.6}, {lon:.6}"))
+    }
+
+    /// External map URL for opening these coordinates in the user's browser/system maps app.
+    pub fn gps_maps_url(&self) -> Option<String> {
+        let (lat, lon) = self.gps_coords()?;
+        Some(format!(
+            "https://www.openstreetmap.org/?mlat={lat:.6}&mlon={lon:.6}#map=15/{lat:.6}/{lon:.6}"
+        ))
     }
 
     /// Clean combined camera name (`"Canon EOS R5"` instead of `"Canon Canon EOS R5"`).
@@ -237,12 +286,21 @@ fn read_cr3_exif_fallback<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<Ca
     {
         // Real Canon CR3 CMT2 boxes store ExifIFD entries directly inside IFD0 (tagged with
         // Context::Tiff by kamadak-exif rather than Context::Exif via an ExifIFDPointer).
-        merge_camera_exif(&mut merged, extract_camera_exif_inner(&parsed, true));
+        merge_camera_exif(&mut merged, extract_camera_exif_inner(&parsed, true, false));
+    }
+    if let Some(cmt4) = blocks.cmt4
+        && let Ok(parsed) = exif::Reader::new().read_raw(cmt4)
+    {
+        // Real Canon CR3 CMT4 boxes store GPS IFD entries directly inside IFD0 (tagged with
+        // Context::Tiff by kamadak-exif rather than Context::Gps via a GPSInfoIFDPointer).
+        merge_camera_exif(&mut merged, extract_camera_exif_inner(&parsed, false, true));
     }
     (!merged.is_empty()).then_some(merged)
 }
 
 fn merge_camera_exif(dst: &mut CameraExif, src: CameraExif) {
+    let src_gps = src.gps_coords();
+    let src_alt = src.gps_altitude_m;
     if dst.make.is_none() {
         dst.make = src.make;
     }
@@ -272,6 +330,13 @@ fn merge_camera_exif(dst: &mut CameraExif, src: CameraExif) {
     }
     if dst.taken_at.is_none() {
         dst.taken_at = src.taken_at;
+    }
+    if dst.gps_coords().is_none()
+        && let Some((lat, lon)) = src_gps
+    {
+        dst.gps_latitude = Some(lat);
+        dst.gps_longitude = Some(lon);
+        dst.gps_altitude_m = src_alt;
     }
 }
 
@@ -333,10 +398,14 @@ fn read_png_exif_fallback<R: Read + Seek>(r: &mut R) -> Option<exif::Exif> {
 }
 
 fn extract_camera_exif(exif: &exif::Exif) -> CameraExif {
-    extract_camera_exif_inner(exif, false)
+    extract_camera_exif_inner(exif, false, false)
 }
 
-fn extract_camera_exif_inner(exif: &exif::Exif, allow_ifd0_exif_tags: bool) -> CameraExif {
+fn extract_camera_exif_inner(
+    exif: &exif::Exif,
+    allow_ifd0_exif_tags: bool,
+    allow_ifd0_gps_tags: bool,
+) -> CameraExif {
     use exif::{Context, In, Tag};
 
     let ascii = |tag: Tag| -> Option<String> {
@@ -381,6 +450,7 @@ fn extract_camera_exif_inner(exif: &exif::Exif, allow_ifd0_exif_tags: bool) -> C
         .and_then(|(num, den)| (num > 0 && den > 0).then(|| f64::from(num) / f64::from(den)));
     let focal_length_35mm = uint(Tag::FocalLengthIn35mmFilm).filter(|&v| v > 0);
     let taken_at = ascii(Tag::DateTimeOriginal).map(|s| normalize_exif_datetime(&s));
+    let (gps_latitude, gps_longitude, gps_altitude_m) = extract_gps(exif, allow_ifd0_gps_tags);
 
     CameraExif {
         make,
@@ -393,7 +463,122 @@ fn extract_camera_exif_inner(exif: &exif::Exif, allow_ifd0_exif_tags: bool) -> C
         focal_length_mm,
         focal_length_35mm,
         taken_at,
+        gps_latitude,
+        gps_longitude,
+        gps_altitude_m,
     }
+}
+
+fn extract_gps(
+    exif: &exif::Exif,
+    allow_ifd0_gps_tags: bool,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    use exif::{Context, In, Tag};
+
+    let gps_field = |tag: Tag| -> Option<&exif::Field> {
+        exif.get_field(tag, In::PRIMARY).or_else(|| {
+            allow_ifd0_gps_tags
+                .then(|| exif.get_field(Tag(Context::Tiff, tag.number()), In::PRIMARY))
+                .flatten()
+        })
+    };
+
+    let gps_ref = |tag: Tag| -> Option<String> {
+        let field = gps_field(tag)?;
+        let raw = match &field.value {
+            exif::Value::Ascii(values) => {
+                let first = values.first()?;
+                String::from_utf8_lossy(first).into_owned()
+            }
+            _ => return None,
+        };
+        let cleaned = raw
+            .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+            .to_ascii_uppercase();
+        (!cleaned.is_empty()).then_some(cleaned)
+    };
+
+    let gps_dms = |tag: Tag| -> Option<f64> {
+        let field = gps_field(tag)?;
+        let vals = match &field.value {
+            exif::Value::Rational(vals) if vals.len() == 3 => vals,
+            _ => return None,
+        };
+        // Reject zero denominators in degrees or minutes, or non-zero/0 in seconds.
+        // Some cameras write 0/0 for unused seconds alongside fractional minutes: treat as 0.0.
+        if vals[0].denom == 0 || vals[1].denom == 0 {
+            return None;
+        }
+        let deg = f64::from(vals[0].num) / f64::from(vals[0].denom);
+        let min = f64::from(vals[1].num) / f64::from(vals[1].denom);
+        let sec = if vals[2].denom == 0 {
+            if vals[2].num == 0 {
+                0.0
+            } else {
+                return None;
+            }
+        } else {
+            f64::from(vals[2].num) / f64::from(vals[2].denom)
+        };
+        if !deg.is_finite() || !min.is_finite() || !sec.is_finite() {
+            return None;
+        }
+        if deg < 0.0 || min < 0.0 || sec < 0.0 {
+            return None;
+        }
+        let dd = deg + (min / 60.0) + (sec / 3600.0);
+        dd.is_finite().then_some(dd)
+    };
+
+    let lat_sign = match gps_ref(Tag::GPSLatitudeRef).as_deref() {
+        Some("N") => 1.0,
+        Some("S") => -1.0,
+        _ => return (None, None, None),
+    };
+    let lon_sign = match gps_ref(Tag::GPSLongitudeRef).as_deref() {
+        Some("E") => 1.0,
+        Some("W") => -1.0,
+        _ => return (None, None, None),
+    };
+
+    let Some(lat_abs) = gps_dms(Tag::GPSLatitude) else {
+        return (None, None, None);
+    };
+    let Some(lon_abs) = gps_dms(Tag::GPSLongitude) else {
+        return (None, None, None);
+    };
+
+    let lat = normalize_zero(lat_abs * lat_sign);
+    let lon = normalize_zero(lon_abs * lon_sign);
+    if !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+        || (lat == 0.0 && lon == 0.0)
+    {
+        return (None, None, None);
+    }
+
+    let alt = gps_field(Tag::GPSAltitude).and_then(|field| {
+        let (num, den) = match &field.value {
+            exif::Value::Rational(vals) => vals.first().map(|r| (r.num, r.denom))?,
+            _ => return None,
+        };
+        if den == 0 {
+            return None;
+        }
+        let sign = match gps_field(Tag::GPSAltitudeRef).and_then(|f| f.value.get_uint(0)) {
+            None | Some(0) => 1.0,
+            Some(1) => -1.0,
+            Some(_) => return None,
+        };
+        let meters = normalize_zero((f64::from(num) / f64::from(den)) * sign);
+        meters.is_finite().then_some(meters)
+    });
+
+    (Some(lat), Some(lon), alt)
+}
+
+fn normalize_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
 }
 
 fn exif_ascii(exif: &exif::Exif, tag: exif::Tag, ifd: exif::In) -> Option<String> {
@@ -732,5 +917,365 @@ mod tests {
         assert_eq!(cr3_exif.exposure_display().as_deref(), Some("1/500 s"));
         assert_eq!(cr3_exif.focal_length_label().as_deref(), Some("85 mm"));
         assert_eq!(cr3_exif.taken_at.as_deref(), Some("2026-08-20 17:45:00"));
+    }
+
+    struct GpsSpec<'a> {
+        lat_ref: Option<&'a [u8]>,
+        lat_dms: Option<[(u32, u32); 3]>,
+        lon_ref: Option<&'a [u8]>,
+        lon_dms: Option<[(u32, u32); 3]>,
+        alt_ref: Option<u8>,
+        alt_m: Option<(u32, u32)>,
+    }
+
+    fn tiff_with_gps(spec: &GpsSpec<'_>) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, val: u32| -> [u8; 12] {
+            let mut e = [0u8; 12];
+            e[0..2].copy_from_slice(&tag.to_le_bytes());
+            e[2..4].copy_from_slice(&ty.to_le_bytes());
+            e[4..8].copy_from_slice(&count.to_le_bytes());
+            e[8..12].copy_from_slice(&val.to_le_bytes());
+            e
+        };
+        let inline_ascii = |bytes: &[u8]| -> u32 {
+            let mut b = [0u8; 4];
+            let n = bytes.len().min(4);
+            b[..n].copy_from_slice(&bytes[..n]);
+            u32::from_le_bytes(b)
+        };
+
+        struct GpsEntry {
+            tag: u16,
+            ty: u16,
+            count: u32,
+            inline: Option<u32>,
+            ool: Option<Vec<u8>>,
+        }
+        let mut gps_entries: Vec<GpsEntry> = Vec::new();
+        if let Some(r) = spec.lat_ref {
+            gps_entries.push(GpsEntry {
+                tag: 0x0001,
+                ty: 2,
+                count: r.len() as u32,
+                inline: Some(inline_ascii(r)),
+                ool: None,
+            });
+        }
+        if let Some(dms) = spec.lat_dms {
+            let mut blob = Vec::with_capacity(24);
+            for (n, d) in dms {
+                blob.extend_from_slice(&n.to_le_bytes());
+                blob.extend_from_slice(&d.to_le_bytes());
+            }
+            gps_entries.push(GpsEntry {
+                tag: 0x0002,
+                ty: 5,
+                count: 3,
+                inline: None,
+                ool: Some(blob),
+            });
+        }
+        if let Some(r) = spec.lon_ref {
+            gps_entries.push(GpsEntry {
+                tag: 0x0003,
+                ty: 2,
+                count: r.len() as u32,
+                inline: Some(inline_ascii(r)),
+                ool: None,
+            });
+        }
+        if let Some(dms) = spec.lon_dms {
+            let mut blob = Vec::with_capacity(24);
+            for (n, d) in dms {
+                blob.extend_from_slice(&n.to_le_bytes());
+                blob.extend_from_slice(&d.to_le_bytes());
+            }
+            gps_entries.push(GpsEntry {
+                tag: 0x0004,
+                ty: 5,
+                count: 3,
+                inline: None,
+                ool: Some(blob),
+            });
+        }
+        if let Some(alt_ref) = spec.alt_ref {
+            gps_entries.push(GpsEntry {
+                tag: 0x0005,
+                ty: 1,
+                count: 1,
+                inline: Some(u32::from(alt_ref)),
+                ool: None,
+            });
+        }
+        if let Some((n, d)) = spec.alt_m {
+            let mut blob = Vec::with_capacity(8);
+            blob.extend_from_slice(&n.to_le_bytes());
+            blob.extend_from_slice(&d.to_le_bytes());
+            gps_entries.push(GpsEntry {
+                tag: 0x0006,
+                ty: 5,
+                count: 1,
+                inline: None,
+                ool: Some(blob),
+            });
+        }
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+
+        // IFD0 at 8: 2 entries (Make + GPSInfoIFDPointer) -> 2 + 24 + 4 = 30 -> GPS IFD at 38
+        let gps_ifd_off: u32 = 38;
+        let gps_ifd_len = 2 + (gps_entries.len() as u32) * 12 + 4;
+        let mut data_off: u32 = gps_ifd_off + gps_ifd_len;
+        let mut data_blob = Vec::new();
+
+        let make_bytes = b"TestCam\0";
+        let make_off = data_off;
+        data_blob.extend_from_slice(make_bytes);
+        data_off += make_bytes.len() as u32;
+
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&entry(0x010F, 2, make_bytes.len() as u32, make_off));
+        buf.extend_from_slice(&entry(0x8825, 4, 1, gps_ifd_off));
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(buf.len(), gps_ifd_off as usize);
+
+        buf.extend_from_slice(&(gps_entries.len() as u16).to_le_bytes());
+        for GpsEntry {
+            tag,
+            ty,
+            count,
+            inline,
+            ool,
+        } in gps_entries
+        {
+            let val = if let Some(v) = inline {
+                v
+            } else {
+                let blob = ool.unwrap();
+                let off = data_off;
+                data_blob.extend_from_slice(&blob);
+                data_off += blob.len() as u32;
+                off
+            };
+            buf.extend_from_slice(&entry(tag, ty, count, val));
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&data_blob);
+        buf
+    }
+
+    #[test]
+    fn extracts_gps_dms_hemispheres_and_altitude_across_containers() {
+        // Tokyo: 35° 40' 34.32" N, 139° 39' 01.08" E, +42.5 m
+        let tokyo_tiff = tiff_with_gps(&GpsSpec {
+            lat_ref: Some(b"N\0"),
+            lat_dms: Some([(35, 1), (40, 1), (3432, 100)]),
+            lon_ref: Some(b"E\0"),
+            lon_dms: Some([(139, 1), (39, 1), (108, 100)]),
+            alt_ref: Some(0),
+            alt_m: Some((425, 10)),
+        });
+        for (kind, bytes) in [
+            ("jpeg", jpeg_with_exif(&tokyo_tiff)),
+            ("webp", webp_with_exif(&tokyo_tiff)),
+            ("tiff", tokyo_tiff),
+        ] {
+            let meta = read_camera_exif_bytes(&bytes)
+                .unwrap_or_else(|| panic!("expected exif+gps for {kind}"));
+            let (lat, lon) = meta.gps_coords().expect("gps coords");
+            assert!(
+                (lat - 35.6762).abs() < 1e-4,
+                "unexpected latitude for {kind}"
+            );
+            assert!(
+                (lon - 139.6503).abs() < 1e-4,
+                "unexpected longitude for {kind}"
+            );
+            assert!((meta.gps_altitude_m.unwrap() - 42.5).abs() < 1e-4);
+            assert_eq!(
+                meta.gps_label().as_deref(),
+                Some("35.6762° N, 139.6503° E · 43 m")
+            );
+            assert_eq!(
+                meta.gps_copy_text().as_deref(),
+                Some("35.676200, 139.650300")
+            );
+            assert_eq!(
+                meta.gps_maps_url().as_deref(),
+                Some(
+                    "https://www.openstreetmap.org/?mlat=35.676200&mlon=139.650300#map=15/35.676200/139.650300"
+                )
+            );
+        }
+
+        // Buenos Aires (S/W) & Dead Sea negative altitude (GPSAltitudeRef = 1)
+        let sw_tiff = tiff_with_gps(&GpsSpec {
+            lat_ref: Some(b"S\0"),
+            lat_dms: Some([(34, 1), (36, 1), (1332, 100)]),
+            lon_ref: Some(b"W\0"),
+            lon_dms: Some([(58, 1), (22, 1), (5376, 100)]),
+            alt_ref: Some(1),
+            alt_m: Some((4305, 10)),
+        });
+        let sw = read_camera_exif_bytes(&jpeg_with_exif(&sw_tiff)).expect("sw gps");
+        let (lat, lon) = sw.gps_coords().expect("sw coords");
+        assert!((lat - (-34.6037)).abs() < 1e-4, "unexpected S latitude");
+        assert!((lon - (-58.3816)).abs() < 1e-4, "unexpected W longitude");
+        assert!((sw.gps_altitude_m.unwrap() - (-430.5)).abs() < 1e-4);
+        assert_eq!(
+            sw.gps_label().as_deref(),
+            Some("34.6037° S, 58.3816° W · -431 m")
+        );
+
+        // Near-zero negative altitude formats as "0 m", never "-0 m", and 0/0 seconds are accepted.
+        let zero_sec_tiff = tiff_with_gps(&GpsSpec {
+            lat_ref: Some(b"N\0"),
+            lat_dms: Some([(35, 1), (4050, 100), (0, 0)]),
+            lon_ref: Some(b"E\0"),
+            lon_dms: Some([(139, 1), (3900, 100), (0, 0)]),
+            alt_ref: Some(1),
+            alt_m: Some((2, 10)),
+        });
+        let zsec = read_camera_exif_bytes(&jpeg_with_exif(&zero_sec_tiff)).expect("0/0 sec gps");
+        let (lat, lon) = zsec.gps_coords().expect("0/0 sec coords");
+        assert!((lat - 35.675).abs() < 1e-4);
+        assert!((lon - 139.65).abs() < 1e-4);
+        assert_eq!(
+            zsec.gps_label().as_deref(),
+            Some("35.6750° N, 139.6500° E · 0 m")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_gps_tags_and_missing_hemisphere_refs() {
+        let cases = [
+            // Missing latitude hemisphere ref
+            GpsSpec {
+                lat_ref: None,
+                lat_dms: Some([(35, 1), (0, 1), (0, 1)]),
+                lon_ref: Some(b"E\0"),
+                lon_dms: Some([(139, 1), (0, 1), (0, 1)]),
+                alt_ref: None,
+                alt_m: None,
+            },
+            // Invalid hemisphere ref
+            GpsSpec {
+                lat_ref: Some(b"X\0"),
+                lat_dms: Some([(35, 1), (0, 1), (0, 1)]),
+                lon_ref: Some(b"E\0"),
+                lon_dms: Some([(139, 1), (0, 1), (0, 1)]),
+                alt_ref: None,
+                alt_m: None,
+            },
+            // Latitude > 90
+            GpsSpec {
+                lat_ref: Some(b"N\0"),
+                lat_dms: Some([(91, 1), (0, 1), (0, 1)]),
+                lon_ref: Some(b"E\0"),
+                lon_dms: Some([(139, 1), (0, 1), (0, 1)]),
+                alt_ref: None,
+                alt_m: None,
+            },
+            // Longitude > 180
+            GpsSpec {
+                lat_ref: Some(b"N\0"),
+                lat_dms: Some([(35, 1), (0, 1), (0, 1)]),
+                lon_ref: Some(b"W\0"),
+                lon_dms: Some([(181, 1), (0, 1), (0, 1)]),
+                alt_ref: None,
+                alt_m: None,
+            },
+            // Zero denominator in degrees (NaN/inf)
+            GpsSpec {
+                lat_ref: Some(b"N\0"),
+                lat_dms: Some([(35, 0), (0, 1), (0, 1)]),
+                lon_ref: Some(b"E\0"),
+                lon_dms: Some([(139, 1), (0, 1), (0, 1)]),
+                alt_ref: None,
+                alt_m: None,
+            },
+            // Non-zero numerator with zero denominator in seconds
+            GpsSpec {
+                lat_ref: Some(b"N\0"),
+                lat_dms: Some([(35, 1), (0, 1), (5, 0)]),
+                lon_ref: Some(b"E\0"),
+                lon_dms: Some([(139, 1), (0, 1), (0, 1)]),
+                alt_ref: None,
+                alt_m: None,
+            },
+            // Null Island (0.0, 0.0) no-fix sentinel
+            GpsSpec {
+                lat_ref: Some(b"N\0"),
+                lat_dms: Some([(0, 1), (0, 1), (0, 1)]),
+                lon_ref: Some(b"E\0"),
+                lon_dms: Some([(0, 1), (0, 1), (0, 1)]),
+                alt_ref: None,
+                alt_m: None,
+            },
+            // Partial coordinates (missing longitude)
+            GpsSpec {
+                lat_ref: Some(b"N\0"),
+                lat_dms: Some([(35, 1), (0, 1), (0, 1)]),
+                lon_ref: None,
+                lon_dms: None,
+                alt_ref: None,
+                alt_m: None,
+            },
+        ];
+
+        for (idx, spec) in cases.iter().enumerate() {
+            let meta = read_camera_exif_bytes(&jpeg_with_exif(&tiff_with_gps(spec)))
+                .expect("Make tag still present");
+            assert!(
+                meta.gps_coords().is_none(),
+                "case {idx} should reject invalid GPS"
+            );
+            assert!(meta.gps_latitude.is_none());
+            assert!(meta.gps_longitude.is_none());
+            assert!(meta.gps_altitude_m.is_none());
+        }
+    }
+
+    #[test]
+    fn remove_location_export_strips_gps_while_keeping_camera_exif() {
+        let tiff = tiff_with_gps(&GpsSpec {
+            lat_ref: Some(b"N\0"),
+            lat_dms: Some([(35, 1), (40, 1), (3432, 100)]),
+            lon_ref: Some(b"E\0"),
+            lon_dms: Some([(139, 1), (39, 1), (108, 100)]),
+            alt_ref: Some(0),
+            alt_m: Some((42, 1)),
+        });
+        let jpg = jpeg_with_exif(&tiff);
+        let before = read_camera_exif_bytes(&jpg).expect("before");
+        assert!(before.gps_coords().is_some());
+
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            4,
+            4,
+            image::Rgb([100, 120, 140]),
+        ));
+        let copy = crate::image_copy::encode_copy(
+            &img,
+            crate::image_copy::CopyFormat::Jpeg,
+            crate::image_copy::ImageMeta {
+                icc: None,
+                exif: Some(tiff),
+            },
+            crate::image_copy::EncodeOptions {
+                remove_location: true,
+            },
+        )
+        .expect("copy with remove_location");
+
+        let after = read_camera_exif_bytes(&copy.bytes).expect("camera make retained");
+        assert_eq!(after.make.as_deref(), Some("TestCam"));
+        assert!(
+            after.gps_coords().is_none(),
+            "remove_location must strip GPS IFD from exported copy"
+        );
     }
 }

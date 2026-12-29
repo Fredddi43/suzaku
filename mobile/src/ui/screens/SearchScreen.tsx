@@ -124,19 +124,20 @@ export function SearchWorkspaceBody() {
     /\bkind:other\b/i.test(query);
   const remoteQuery = useMemo(()=>any ? lex(query).filter(t=>!fields.tags.test(t)).join(" ") : query,[any,query]);
   const hasExplicitSort = useMemo(() => lex(remoteQuery).some((t) => /^sort:/i.test(t)), [remoteQuery]);
-  const options = useMemo<BrowseOptions>(() => {
-    const compiled = compileSearch(remoteQuery, folders, Date.now(), fallback?.filters ?? extra).options;
-    return {
-      ...compiled,
+  const { options, serverOnly } = useMemo(() => {
+    const compiled = compileSearch(remoteQuery, folders, Date.now(), fallback?.filters ?? extra);
+    const merged: BrowseOptions = {
+      ...compiled.options,
       ...(hasExplicitSort ? {} : { sort: store.sort, sortSpec: store.sortSpec }),
       folderId: scopedFolderId ?? null,
       folderIds: scopedFolderIds,
       includeSubfolders: scopedFolderId ? store.includeSubfolders : undefined,
-      shape: filters.shape ?? compiled.shape ?? undefined,
+      shape: filters.shape ?? compiled.options.shape ?? undefined,
       colorFamily: colorFamily ?? fallback?.colorFamily,
       ...(fallback ? { kind: "image" as const } : {}),
       tagFilter: any ? filters.tagFilter : undefined,
     };
+    return { options: merged, serverOnly: compiled.serverOnly };
   }, [remoteQuery, hasExplicitSort, store.sort, store.sortSpec, folders, scopedFolderId, scopedFolderIds, store.includeSubfolders, filters.shape, colorFamily, any, filters.tagFilter, extra, fallback]);
   const remoteSortSpec = useMemo(
     () => options.sortSpec ?? sortFromLegacy(options.sort ?? "newest"),
@@ -150,13 +151,13 @@ export function SearchWorkspaceBody() {
   const previous = useRef<{ library: string; query: string; rows: readonly PhoenixItem[] } | undefined>(undefined);
   const pager = useMemo(() => {
     const old = previous.current;
-    const narrowing = !sourceId && old?.library === library && old.query && query.startsWith(old.query);
+    const narrowing = !sourceId && !serverOnly && old?.library === library && old.query && query.startsWith(old.query);
     // A handful of already-visible *matching* rows can stay during the debounce,
     // without running a full in-memory sort for every key.
     return createSearchPager(narrowing ? browseItems(old.rows.slice(0, 60), options) : []);
   }, [scope]);
   const window = useSyncExternalStore(pager.subscribe, pager.snapshot, pager.snapshot);
-  const { items: results, loading: searching, more, failed } = window;
+  const { items: results, loading: searching, more, failed, needsDesktop } = window;
   useLayoutEffect(() => {
     if (results.length || !searching) previous.current = { library, query, rows: results };
   }, [library, query, results, searching]);
@@ -167,19 +168,25 @@ export function SearchWorkspaceBody() {
       return;
     }
     if (!active || waiting || noSource) { pager.replace([]); return; }
+    const canSearchRemote =
+      !localOnly &&
+      !!remoteQuery &&
+      store.connectionStatus === "connected" &&
+      (!serverOnly || !!store.libraryStats.mobileSearchVersion);
     return pager.start({
       options,
+      serverOnly,
       immediate: () => actions.current.items,
       local: (offset, limit, current) => {
         if (!offset) return actions.current.searchIndex(options, limit, current);
         if (actions.current.demoMode) return Promise.resolve(browseItems(actions.current.items, options).slice(offset, offset + limit));
         return actions.current.archivePage(options, offset, limit);
       },
-      remote: !localOnly && remoteQuery && store.connectionStatus === "connected"
+      remote: canSearchRemote
         ? (offset, _limit, current) => actions.current.searchRemote(remoteQuery, offset, current, remoteSortSpec) : undefined,
       remotePaging: !!store.libraryStats.mobileSearchVersion,
     });
-  }, [pager, active, ranking, waiting, noSource, options, localOnly, remoteQuery, remoteSortSpec, store.connectionStatus, store.libraryStats.mobileSearchVersion, !!store.indexStatus, revision]);
+  }, [pager, active, ranking, waiting, noSource, options, serverOnly, localOnly, remoteQuery, remoteSortSpec, store.connectionStatus, store.libraryStats.mobileSearchVersion, !!store.indexStatus, revision]);
 
   // Keep later pages on return from the viewer. While it is open the source
   // stays mounted, but it need not walk thousands of rows on every mark-seen.
@@ -235,6 +242,7 @@ export function SearchWorkspaceBody() {
       onApplyFolderScope={(folder) => store.setSearchFolderScope(folder)}
       more={more} loadMore={() => void pager.more()} refresh={() => refreshResults(n => n + 1)}
       failed={failed}
+      needsDesktop={Boolean(needsDesktop)}
       results={results}
       active={active}
       localOnly={localOnly}
@@ -283,6 +291,7 @@ interface SearchBodyProps {
   readonly mode: SearchMode;
   readonly noSource: boolean;
   readonly failed: boolean;
+  readonly needsDesktop: boolean;
   readonly more:boolean;
   readonly loadMore:()=>void;
   readonly refresh:()=>void;
@@ -302,7 +311,7 @@ interface SearchBodyProps {
 }
 
 /** The search field stays mounted above the grid so typing never rebuilds a List row. */
-function SearchBody({ contextFolderId, contextFolderName, folderOnly, onToggleFolderOnly, onApplyFolderScope, mode, noSource, failed, more, loadMore, refresh, any, setAny, query, onQuery, results, active, localOnly, searching, filters, folders, popularTags, covers, onOpenTags, onOpen }: SearchBodyProps) {
+function SearchBody({ contextFolderId, contextFolderName, folderOnly, onToggleFolderOnly, onApplyFolderScope, mode, noSource, failed, needsDesktop, more, loadMore, refresh, any, setAny, query, onQuery, results, active, localOnly, searching, filters, folders, popularTags, covers, onOpenTags, onOpen }: SearchBodyProps) {
   const t = useT();
   const { locale } = useLocale();
   const prefs = useChromePrefs();
@@ -878,7 +887,15 @@ function SearchBody({ contextFolderId, contextFolderName, folderOnly, onToggleFo
           paneWidth={frame.width}
           scrollInsets={{ top: 0, bottom }}
           loading={searching}
-          emptyText={t(failed ? "searchui.could_not_load_results" : noSource ? "searchui.reconnect_to_compare" : "searchui.no_matches")}
+          emptyText={t(
+            failed
+              ? "searchui.could_not_load_results"
+              : needsDesktop
+                ? "searchui.connect_to_search_location"
+                : noSource
+                  ? "searchui.reconnect_to_compare"
+                  : "searchui.no_matches",
+          )}
           onClearFilters={hasAnyFilters ? clearAllFilters : undefined}
           onOpen={onOpen}
         />

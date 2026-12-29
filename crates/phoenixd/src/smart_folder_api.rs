@@ -557,6 +557,8 @@ fn parse_exif_filter(value: &Value) -> Result<Option<Value>, ApiError> {
             "aperture",
             "focal_length_mm",
             "exposure_secs",
+            "has_gps",
+            "gps_bbox",
         ],
         "extra.exif",
     )?;
@@ -610,6 +612,57 @@ fn parse_exif_filter(value: &Value) -> Result<Option<Value>, ApiError> {
         && let Some(span) = parse_f64_span(exp_val, "exif.exposure_secs", 0.0, 86_400.0)?
     {
         out.insert("exposure_secs".into(), span);
+    }
+    match map.get("has_gps") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(b)) => {
+            out.insert("has_gps".into(), json!(b));
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "extra.exif.has_gps must be a boolean",
+            ));
+        }
+    }
+    if let Some(bbox_val) = map.get("gps_bbox").filter(|v| !v.is_null()) {
+        let Value::Object(bbox_map) = bbox_val else {
+            return Err(ApiError::bad_request(
+                "extra.exif.gps_bbox must be an object",
+            ));
+        };
+        check_allowed_keys(
+            bbox_map,
+            &["min_lat", "min_lon", "max_lat", "max_lon"],
+            "extra.exif.gps_bbox",
+        )?;
+        let coord = |field: &str| -> Result<f64, ApiError> {
+            bbox_map
+                .get(field)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    ApiError::bad_request(format!(
+                        "extra.exif.gps_bbox.{field} must be a finite number"
+                    ))
+                })
+        };
+        let min_lat = coord("min_lat")?;
+        let min_lon = coord("min_lon")?;
+        let max_lat = coord("max_lat")?;
+        let max_lon = coord("max_lon")?;
+        let bbox =
+            phoenix_core::GeoBbox::new(min_lat, min_lon, max_lat, max_lon).ok_or_else(|| {
+                ApiError::bad_request("extra.exif.gps_bbox has out-of-range or inverted bounds")
+            })?;
+        out.insert(
+            "gps_bbox".into(),
+            json!({
+                "min_lat": bbox.min_lat,
+                "min_lon": bbox.min_lon,
+                "max_lat": bbox.max_lat,
+                "max_lon": bbox.max_lon,
+            }),
+        );
     }
     Ok((!out.is_empty()).then_some(Value::Object(out)))
 }
@@ -1395,4 +1448,54 @@ pub async fn smart_folder_delete(
 /// `GET /api/smartFolder/list` (any paired caller).
 pub async fn smart_folder_list(State(state): State<DaemonState>) -> Response {
     run_json(move || list(&state)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_exif_filter_accepts_gps_rules_and_nulls_and_rejects_bad_bboxes() {
+        // Plain camera EXIF with explicit null GPS keys (older desktop serialization) succeeds.
+        let plain = parse_exif_filter(&json!({
+            "camera_text": "SONY",
+            "has_gps": null,
+            "gps_bbox": null,
+        }))
+        .expect("plain exif with null gps")
+        .expect("non-empty");
+        assert_eq!(plain, json!({ "camera_text": "SONY" }));
+
+        // GPS-only & combined GPS + bbox round-trip cleanly.
+        let gps = parse_exif_filter(&json!({
+            "has_gps": true,
+            "gps_bbox": { "min_lat": 35.0, "min_lon": 139.0, "max_lat": 36.0, "max_lon": 140.0 }
+        }))
+        .expect("valid gps exif")
+        .expect("non-empty");
+        assert_eq!(gps["has_gps"], json!(true));
+        assert_eq!(gps["gps_bbox"]["min_lat"], json!(35.0));
+        assert_eq!(gps["gps_bbox"]["max_lon"], json!(140.0));
+
+        // Negated GPS works too.
+        let neg = parse_exif_filter(&json!({ "has_gps": false }))
+            .expect("negated gps")
+            .expect("non-empty");
+        assert_eq!(neg, json!({ "has_gps": false }));
+
+        // Invalid types and out-of-range / inverted bboxes fail cleanly.
+        for bad in [
+            json!({ "has_gps": "yes" }),
+            json!({ "gps_bbox": "35,139,36,140" }),
+            json!({ "gps_bbox": { "min_lat": 91.0, "min_lon": 0.0, "max_lat": 92.0, "max_lon": 1.0 } }),
+            json!({ "gps_bbox": { "min_lat": 36.0, "min_lon": 139.0, "max_lat": 35.0, "max_lon": 140.0 } }),
+            json!({ "gps_bbox": { "min_lat": 35.0, "min_lon": 140.0, "max_lat": 36.0, "max_lon": 139.0 } }),
+            json!({ "gps_bbox": { "min_lat": 35.0, "min_lon": 139.0, "max_lat": 36.0 } }),
+        ] {
+            assert!(
+                parse_exif_filter(&bad).is_err(),
+                "expected invalid exif payload to be rejected: {bad}"
+            );
+        }
+    }
 }

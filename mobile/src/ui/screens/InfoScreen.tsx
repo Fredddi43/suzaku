@@ -19,12 +19,21 @@ import { compileSearch } from "../search.ts";
 import { useTextSize } from "../accessibility.ts";
 import { useLayoutEffect, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ScrollView, ScrollViewContent, View, useKeyboardInset, useSafeAreaInsets } from "nitro-ui-renderer";
+import { Platform } from "nitro-ui-core";
 import { Linking } from "nitro-links";
 import { useNavigation, useRoute, type StackNavigationProp } from "nitro-ui-navigation";
-import { FAVOURITE_TAG, formatBytes, type CameraExifInfo, type PhoenixItem } from "../protocol.ts";
+import {
+  FAVOURITE_TAG,
+  buildGpsMapsUrl,
+  formatBytes,
+  formatGpsCoordinates,
+  formatGpsCopyText,
+  type CameraExifInfo,
+  type PhoenixItem,
+} from "../protocol.ts";
 import { anchorFromComment, commentBadgeText, parseCommentTimestamp, type CommentAnchor, type ItemComment } from "../comments.ts";
 import { colorFamilyFor, isFavourite, tagCounts, withTag, type InfoDraft, type InfoTouched } from "../logic.ts";
-import { choose, dismissKeyboard, triggerHaptic } from "../nativeBridge.ts";
+import { choose, copyText, dismissKeyboard, triggerHaptic } from "../nativeBridge.ts";
 import { useFrameUndo } from "../chrome/ChromeContext.tsx";
 import { useSheetDragGestures, useSheetSurfaceTransparent } from "../chrome/ContentSheet.tsx";
 import { usePanelScrollEdge, usePanelScrollViewEdge } from "../chrome/PanelScrollEdge.tsx";
@@ -929,9 +938,35 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
               const focal = exif.focalLengthLabel ?? (exif.focalLengthMm ? `${Math.round(exif.focalLengthMm)} mm` : "");
               const aperture = exif.apertureLabel ?? (exif.aperture ? `f/${exif.aperture.toFixed(1)}` : "");
               const shutter = exif.exposureLabel ?? (exif.exposureSecs ? `${exif.exposureSecs} s` : "");
-              if (!camera && !exif.lensModel && !focal && !aperture && !shutter && !exif.iso && !exif.takenAt) {
+              const hasGps =
+                typeof exif.gpsLatitude === "number" &&
+                typeof exif.gpsLongitude === "number" &&
+                Number.isFinite(exif.gpsLatitude) &&
+                Number.isFinite(exif.gpsLongitude);
+              const locationLabel = hasGps
+                ? formatGpsCoordinates(exif.gpsLatitude!, exif.gpsLongitude!, exif.gpsAltitudeM)
+                : "";
+              if (!camera && !exif.lensModel && !focal && !aperture && !shutter && !exif.iso && !exif.takenAt && !hasGps) {
                 return null;
               }
+              const copyLocation = () => {
+                if (!hasGps) return;
+                void copyText(formatGpsCopyText(exif.gpsLatitude!, exif.gpsLongitude!)).then((ok) => {
+                  if (ok) {
+                    void triggerHaptic("selection");
+                    show(tr("info.coordinates_copied"));
+                  }
+                });
+              };
+              const openMaps = () => {
+                if (!hasGps) return;
+                const { primary, fallback } = buildGpsMapsUrl(exif.gpsLatitude!, exif.gpsLongitude!, Platform.OS);
+                void Linking.openURL(primary).catch(() =>
+                  primary === fallback
+                    ? show(tr("info.could_not_open_link"))
+                    : Linking.openURL(fallback).catch(() => show(tr("info.could_not_open_link"))),
+                );
+              };
               return (
                 <Section title={t("info.camera_and_exif")}>
                   {camera ? <Spec label={t("inspector.camera")} value={camera} /> : null}
@@ -941,6 +976,19 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
                   {shutter ? <Spec label={t("info.shutter")} value={shutter} /> : null}
                   {exif.iso ? <Spec label={t("info.iso")} value={String(exif.iso)} /> : null}
                   {exif.takenAt ? <Spec label={t("info.taken")} value={exif.takenAt} /> : null}
+                  {hasGps ? (
+                    <View>
+                      <Spec label={t("info.location")} value={locationLabel} />
+                      <View layout={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 16 }}>
+                        <Tap label={t("info.copy_coordinates")} onTap={copyLocation} layout={{ minHeight: 44, justifyContent: "center" }}>
+                          <Label role="meta" weight={500} color={palette.accent}>{t("info.copy_coordinates")}</Label>
+                        </Tap>
+                        <Tap label={t("info.open_in_maps")} onTap={openMaps} layout={{ minHeight: 44, justifyContent: "center" }}>
+                          <Label role="meta" weight={500} color={palette.accent}>{t("info.open_in_maps")}</Label>
+                        </Tap>
+                      </View>
+                    </View>
+                  ) : null}
                 </Section>
               );
             })()}

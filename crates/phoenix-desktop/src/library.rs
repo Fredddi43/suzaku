@@ -2049,6 +2049,7 @@ impl LiveLibrary {
             || !query.extra.url_text.is_empty()
             || !query.extra.note_text.is_empty()
             || !query.extra.exif.is_empty()
+            || Self::unresolved_text_hits(query)
             || {
                 let q = crate::fast_catalog::search_free_text(&query.search);
                 let q = q.trim();
@@ -2056,7 +2057,7 @@ impl LiveLibrary {
                     || (!q.is_empty() && query.extra.scope.ocr_text)
             }
         {
-            // Needs SQLite (manual folder order, URL / note text, full-text search).
+            // Needs SQLite (manual folder order, URL / note text, EXIF / GPS, full-text search).
             return None;
         }
         // Counted from the match set alone (no ordering, no id lookup, nothing cached): the catalog's
@@ -2301,10 +2302,11 @@ impl LiveLibrary {
         let extra = &query.extra;
         (!extra.url_text.is_empty() && extra.hits.url.is_none())
             || (!extra.note_text.is_empty() && extra.hits.note.is_none())
-            || (!extra.exif.is_empty() && extra.hits.exif.is_none())
+            || (crate::filters::effective_exif_filter(extra, &query.search).is_active()
+                && extra.hits.exif.is_none())
     }
 
-    /// Resolves the URL / note keyword and EXIF camera filters of `query` to item ids for the
+    /// Resolves the URL / note keyword and EXIF camera/GPS filters of `query` to item ids for the
     /// warm [`FastCatalog`] and returns a copy of the query carrying them. `None` when the query
     /// has no such predicate or when the catalog is not in use (on the cold SQL path, URL/note
     /// and SQLite-indexed `item_exif` predicates are evaluated directly in SQL).
@@ -2317,7 +2319,8 @@ impl LiveLibrary {
     ) -> phoenix_core::Result<Option<LiveQuery>> {
         let extra = &query.extra;
         let has_text = !extra.url_text.is_empty() || !extra.note_text.is_empty();
-        let has_exif = !extra.exif.is_empty() && extra.hits.exif.is_none();
+        let has_exif = crate::filters::effective_exif_filter(extra, &query.search).is_active()
+            && extra.hits.exif.is_none();
         let catalog_warm = can_use_catalog && self.with_fresh_catalog(|_| ()).is_some();
         let resolve_text =
             catalog_warm && has_text && (extra.hits.url.is_none() || extra.hits.note.is_none());
@@ -2884,6 +2887,16 @@ impl LiveLibrary {
     /// and the full id snapshot ([`Self::query_snapshot`]). Chunk hydration
     /// ([`Self::hydrate_ids`]) does not use it: it loads rows by primary key.
     fn build_query(query: &LiveQuery) -> BuiltQuery {
+        Self::build_query_inner(query, true)
+    }
+
+    /// Same as [`Self::build_query`], omitting EXIF/GPS predicates so pre-EXIF candidate narrowing
+    /// can discover unindexed/unprobed rows before the main query runs.
+    fn build_query_without_exif(query: &LiveQuery) -> BuiltQuery {
+        Self::build_query_inner(query, false)
+    }
+
+    fn build_query_inner(query: &LiveQuery, include_exif: bool) -> BuiltQuery {
         let LiveQuery {
             folder: active_folder,
             search: search_query,
@@ -3074,7 +3087,13 @@ impl LiveLibrary {
             .and_then(|d| d.text.as_deref())
             .unwrap_or("")
             .trim();
-        Self::push_extra_sql(extra, &mut wheres, &mut bind_vals);
+        Self::push_extra_sql(
+            extra,
+            dsl.as_ref(),
+            include_exif,
+            &mut wheres,
+            &mut bind_vals,
+        );
         if !q.is_empty() {
             Self::push_text_sql(q, &extra.scope, &mut wheres, &mut bind_vals);
         }
@@ -3140,6 +3159,8 @@ impl LiveLibrary {
     /// [`FastCatalog`] loads). Mirrors `FastCatalog::apply_extra`.
     fn push_extra_sql(
         extra: &crate::filters::ExtraQuery,
+        dsl: Option<&phoenix_core::ParsedQuery>,
+        include_exif: bool,
         wheres: &mut Vec<String>,
         bind_vals: &mut Vec<rusqlite::types::Value>,
     ) {
@@ -3334,28 +3355,49 @@ impl LiveLibrary {
                 }
             }
         }
-        if !extra.exif.is_empty() {
-            let mut indexed = Vec::new();
-            exif_backfill::exif_sql_filter(&extra.exif).push_item_subquery_sql(
-                "i",
-                &mut indexed,
-                bind_vals,
-            );
-            // Matches probed in memory, which Read-Only Mode could not store in `item_exif`.
-            match &extra.hits.exif {
-                Some(ids) => {
-                    let list: Vec<String> = ids.iter().map(u32::to_string).collect();
-                    let list = list.join(", ");
-                    // Stale rows were probed too: the fresh answer replaces theirs.
-                    let fresh = "NOT EXISTS (SELECT 1 FROM item_exif st WHERE st.item_id = i.id \
-                                 AND st.catalog_size IS NOT i.size_bytes)";
-                    wheres.extend(
-                        indexed
-                            .into_iter()
-                            .map(|sql| format!("(({sql} AND {fresh}) OR i.id IN ({list}))")),
-                    );
+        if include_exif {
+            match crate::filters::effective_exif_from_parts(&extra.exif, dsl) {
+                crate::filters::EffectiveExif::None => {}
+                crate::filters::EffectiveExif::Contradictory => {
+                    wheres.push("0".to_string());
                 }
-                None => wheres.append(&mut indexed),
+                crate::filters::EffectiveExif::Active(ref exif_filter) => {
+                    let sql_filter = exif_backfill::exif_sql_filter(exif_filter);
+                    let mut indexed = Vec::new();
+                    sql_filter.push_item_subquery_sql("i", &mut indexed, bind_vals);
+                    // Matches probed in memory, which Read-Only Mode could not store in `item_exif`.
+                    match &extra.hits.exif {
+                        Some(crate::filters::ExifHits::Include(ids)) => {
+                            let list: Vec<String> = ids.iter().map(u32::to_string).collect();
+                            let list = list.join(", ");
+                            // Stale/unprobed rows were probed too: the fresh answer replaces theirs.
+                            let fresh = "NOT EXISTS (SELECT 1 FROM item_exif st WHERE st.item_id = i.id \
+                                         AND (st.catalog_size IS NOT i.size_bytes OR st.gps_probed = 0))";
+                            wheres.extend(
+                                indexed.into_iter().map(|sql| {
+                                    format!("(({sql} AND {fresh}) OR i.id IN ({list}))")
+                                }),
+                            );
+                        }
+                        Some(crate::filters::ExifHits::Exclude(geotagged_ids)) => {
+                            // Pure `-has:gps` in Read-Only Mode: exclude fresh SQLite geotagged
+                            // rows AND any in-memory probed geotagged rows (ignoring stale rows
+                            // that were re-probed in memory).
+                            wheres.push(
+                                "NOT EXISTS (SELECT 1 FROM item_exif ie WHERE ie.item_id = i.id \
+                                 AND ie.gps_lat IS NOT NULL AND ie.gps_lon IS NOT NULL \
+                                 AND ie.catalog_size IS i.size_bytes AND ie.gps_probed != 0)"
+                                    .to_string(),
+                            );
+                            if !geotagged_ids.is_empty() {
+                                let list: Vec<String> =
+                                    geotagged_ids.iter().map(u32::to_string).collect();
+                                wheres.push(format!("i.id NOT IN ({})", list.join(", ")));
+                            }
+                        }
+                        None => wheres.append(&mut indexed),
+                    }
+                }
             }
         }
         if let Some(similar) = &extra.similar {
@@ -5963,6 +6005,7 @@ impl LiveLibrary {
     pub fn try_fast_snapshot_sync(&self, query: &LiveQuery) -> Option<Arc<QuerySnapshot>> {
         if crate::fast_catalog::needs_sql_manual_order(query)
             || query.extra.needs_worker()
+            || Self::unresolved_text_hits(query)
             || crate::fast_catalog::search_free_text(&query.search)
                 .trim()
                 .chars()
