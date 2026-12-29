@@ -72,7 +72,7 @@ ttf-parser = "0.25"
 ab_glyph_rasterizer = "0.1"
 wuff = { version = "0.2.10", default-features = false }
 resvg = { version = "0.51", default-features = false }
-notify = "7"
+notify = "8"
 axum = "0.8"
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "compression-br"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
