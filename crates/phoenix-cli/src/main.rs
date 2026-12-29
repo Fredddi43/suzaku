@@ -140,6 +140,7 @@ enum Command {
     Status,
     /// Query items using the Suzaku query DSL (tag:, ext:, kind:, rating:, …).
     Query {
+        #[arg(allow_hyphen_values = true)]
         expr: String,
         #[arg(long, default_value_t = 100)]
         limit: usize,
@@ -2979,5 +2980,24 @@ mod tests {
                 .flatten()
                 .all(|e| !phoenix_core::atomic_fs::is_temp_name(&e.file_name().to_string_lossy()))
         );
+    }
+
+    #[test]
+    fn cli_query_accepts_leading_hyphen_expressions_while_preserving_flags_and_help() {
+        let parsed = Cli::try_parse_from(["suzaku", "query", "-has:gps"]).expect("parse -has:gps");
+        assert!(matches!(
+            parsed.command,
+            Command::Query { ref expr, limit: 100 } if expr == "-has:gps"
+        ));
+
+        let with_limit = Cli::try_parse_from(["suzaku", "query", "-has:gps", "--limit", "25"])
+            .expect("parse -has:gps with --limit");
+        assert!(matches!(
+            with_limit.command,
+            Command::Query { ref expr, limit: 25 } if expr == "-has:gps"
+        ));
+
+        let help = Cli::try_parse_from(["suzaku", "query", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
     }
 }

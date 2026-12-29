@@ -461,7 +461,7 @@ pub fn parse_query_dsl(
         return Err(invalid("is:unsorted is not supported here"));
     }
     if parsed.needs_post_filter() {
-        return Err(invalid("shape and date filters require a catalog"));
+        return Err(invalid("shape, date, and GPS filters require a catalog"));
     }
     parsed.to_query(tag_lookup, folder_lookup)
 }

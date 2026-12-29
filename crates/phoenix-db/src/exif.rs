@@ -105,15 +105,17 @@ impl ItemExifRow {
         compute_camera_label(self.camera_make.as_deref(), self.camera_model.as_deref())
     }
 
-    /// Validated `(lat, lon)` pair when both coordinates are finite and in WGS-84 bounds.
+    /// Validated `(lat, lon)` pair when both coordinates are finite, in WGS-84 bounds, and not
+    /// the `(0.0, 0.0)` no-fix sentinel.
     pub fn valid_gps_coords(&self) -> Option<(f64, f64)> {
         let lat = self.gps_lat?;
         let lon = self.gps_lon?;
         (lat.is_finite()
             && lon.is_finite()
             && (-90.0..=90.0).contains(&lat)
-            && (-180.0..=180.0).contains(&lon))
-        .then_some((lat, lon))
+            && (-180.0..=180.0).contains(&lon)
+            && !(lat == 0.0 && lon == 0.0))
+            .then_some((lat, lon))
     }
 
     /// Returns `true` when any camera or GPS EXIF field is populated.

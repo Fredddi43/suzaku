@@ -1058,6 +1058,7 @@
   "searchui.rating_is": "Valutazione {value}",
   "searchui.recent_searches": "Ricerche recenti",
   "searchui.reconnect_to_compare": "Riconnettiti per confrontare questo file. Il suo colore o le sue dimensioni non sono nella cache.",
+  "searchui.connect_to_search_location": "Connettiti a Suzaku Desktop per cercare per posizione GPS.",
   "searchui.refine_filters": "Affina filtri",
   "searchui.refine_filters_active": "Affina filtri, {count} attivo || Affina filtri, {count} attivi",
   "searchui.remove_named": "Rimuovi {name}",

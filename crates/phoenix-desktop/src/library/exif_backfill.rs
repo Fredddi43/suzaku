@@ -406,13 +406,20 @@ impl LiveLibrary {
         if self.is_read_only() {
             return Ok(0);
         }
-        Self::with_backfill_pragmas(&mut db, |db| {
+        let written: usize = Self::with_backfill_pragmas(&mut db, |db| -> Result<usize> {
             let (written, _) = self.run_bookkeeping_tx(db, |tx| {
                 let written = phoenix_db::exif::upsert_item_exif_batch(tx, rows)?;
                 Ok((written > 0, written))
             })?;
             Ok(written)
-        })
+        })?;
+        if written > 0
+            && let Ok(guard) = self.catalog.read()
+            && let Some((_, cat)) = guard.as_ref()
+        {
+            cat.invalidate_recent_queries();
+        }
+        Ok(written)
     }
 
     /// Starts the non-blocking background EXIF backfill thread (at most one per library).
@@ -1792,6 +1799,167 @@ mod tests {
                 "warm={warm} out of bbox"
             );
         }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn query_snapshot_arc_invalidates_after_write_exif_rows_for_gps_queries() {
+        let (lib, dir) = seeded_library("exif-gps-cache-invalidation");
+        lib.exec_sql_for_test(
+            "DELETE FROM items WHERE id > 2;
+             UPDATE items SET ext = 'jpg', kind = 'image', size_bytes = 512 WHERE id IN (1, 2);",
+        );
+        // Seed both rows as already probed without GPS so queries do not hit disk.
+        let r1_no_gps = ItemExifRow::empty_probe(ItemId(1), 10, 512, 100);
+        let r2_no_gps = ItemExifRow::empty_probe(ItemId(2), 10, 512, 100);
+        lib.write_exif_rows(&[r1_no_gps, r2_no_gps])
+            .expect("seed empty probes");
+
+        let cat = crate::fast_catalog::FastCatalog::build_from_conn(lib.aux().conn())
+            .expect("build catalog");
+        lib.install_fresh_catalog_for_test(cat);
+
+        let has_gps_q = LiveQuery {
+            search: "has:gps".into(),
+            ..LiveQuery::default()
+        };
+        let no_gps_q = LiveQuery {
+            search: "-has:gps".into(),
+            ..LiveQuery::default()
+        };
+
+        // Before GPS backfill writes: item 1 & 2 have no GPS.
+        assert!(
+            lib.query_snapshot_arc(&has_gps_q, None)
+                .unwrap()
+                .ids
+                .is_empty()
+        );
+        let mut before_neg = lib.query_snapshot_arc(&no_gps_q, None).unwrap().ids.clone();
+        before_neg.sort_unstable();
+        assert_eq!(before_neg, vec![1, 2]);
+
+        // Also verify catalog_match_count defers to SQL (returns None) for typed GPS queries.
+        assert_eq!(lib.catalog_match_count(&has_gps_q), None);
+        assert_eq!(lib.catalog_match_count(&no_gps_q), None);
+
+        // Now backfill GPS onto item 1 via write_exif_rows (bookkeeping commit).
+        let mut r1_gps = ItemExifRow::empty_probe(ItemId(1), 10, 512, 200);
+        r1_gps.has_exif = true;
+        r1_gps.gps_lat = Some(35.6762);
+        r1_gps.gps_lon = Some(139.6503);
+        lib.write_exif_rows(&[r1_gps]).expect("write gps");
+
+        // Cached query_snapshot_arc MUST immediately reflect item 1 having GPS!
+        assert_eq!(
+            lib.query_snapshot_arc(&has_gps_q, None).unwrap().ids,
+            vec![1]
+        );
+        assert_eq!(
+            lib.query_snapshot_arc(&no_gps_q, None).unwrap().ids,
+            vec![2]
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_only_gps_queries_match_without_writing_sqlite() {
+        let (lib, dir) = seeded_library("exif-gps-read-only");
+        let images = lib.library_root.clone().unwrap().join("images");
+        let tokyo = jpeg_with_gps(b"N\0", 35, b"E\0", 139);
+        let plain = plain_jpeg();
+        lib.exec_sql_for_test(&format!(
+            "DELETE FROM items WHERE id > 3;
+             UPDATE items SET ext = 'jpg', kind = 'image', size_bytes = {} WHERE id = 1;
+             UPDATE items SET ext = 'jpg', kind = 'image', size_bytes = {} WHERE id = 2;
+             UPDATE items SET ext = 'mp4', kind = 'video', size_bytes = 512 WHERE id = 3;",
+            tokyo.len(),
+            plain.len(),
+        ));
+        let p1 = images.join("EAGLE00000001.info/item1.jpg");
+        let p2 = images.join("EAGLE00000002.info/item2.jpg");
+        std::fs::create_dir_all(p1.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(p2.parent().unwrap()).unwrap();
+        std::fs::write(&p1, &tokyo).unwrap();
+        std::fs::write(&p2, &plain).unwrap();
+
+        for warm in [true, false] {
+            let ro = LiveLibrary::open(&lib.db_path).expect("open");
+            if warm {
+                let cat = crate::fast_catalog::FastCatalog::build_from_conn(ro.aux().conn())
+                    .expect("catalog");
+                ro.install_fresh_catalog_for_test(cat);
+            }
+            ro.set_read_only_mode(true);
+
+            let run = |search: &str| -> Vec<u32> {
+                let mut ids = ro
+                    .query_snapshot(
+                        &LiveQuery {
+                            search: search.into(),
+                            ..LiveQuery::default()
+                        },
+                        None,
+                    )
+                    .expect("read-only gps query")
+                    .ids;
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(run("has:gps"), vec![1], "warm={warm} has:gps");
+            assert_eq!(run("-has:gps"), vec![2, 3], "warm={warm} -has:gps");
+            assert_eq!(
+                run("bbox:35.0,139.0,36.0,140.0"),
+                vec![1],
+                "warm={warm} bbox"
+            );
+            assert!(ro.item_exif_for_test(ItemId(1)).is_none());
+            assert!(ro.item_exif_for_test(ItemId(2)).is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v24_gps_backfill_skips_locked_folders_until_unlocked() {
+        let (lib, dir) = seeded_library("exif-gps-v24-locked");
+        let images = lib.library_root.clone().unwrap().join("images");
+        let tokyo = jpeg_with_gps(b"N\0", 35, b"E\0", 139);
+        lib.exec_sql_for_test(&format!(
+            "DELETE FROM items WHERE id > 1;
+             UPDATE items SET ext = 'jpg', kind = 'image', size_bytes = {} WHERE id = 1;
+             INSERT INTO folders (id, name, modified_at_ms, sort_order, eagle_extra_json)
+             VALUES (99, 'Locked Trips', 1, 1, '{{\"password\":\"secret\"}}');
+             INSERT INTO item_folders (item_id, folder_id, position) VALUES (1, 99, 0);
+             INSERT INTO item_exif (item_id, file_mtime_ns, file_size, catalog_size, has_exif, camera_label, gps_probed, indexed_at_ms)
+             VALUES (1, 1, {}, {}, 1, 'SONY ILCE-7M4', 0, 100);",
+            tokyo.len(),
+            tokyo.len(),
+            tokyo.len(),
+        ));
+        let p1 = images.join("EAGLE00000001.info/item1.jpg");
+        std::fs::create_dir_all(p1.parent().unwrap()).unwrap();
+        std::fs::write(&p1, &tokyo).unwrap();
+
+        // While locked, backfill must NOT touch the pre-v25 row (`gps_probed = 0` stays 0).
+        assert!(lib.backfill_exif_step(0, 10).unwrap().is_none());
+        let before = lib.item_exif_for_test(ItemId(1)).expect("row1");
+        assert!(!before.gps_probed);
+        assert!(before.gps_lat.is_none());
+
+        // Once unlocked, backfill probes GPS and sets gps_probed = true.
+        lib.set_exif_unlocked_folders(&HashSet::from([FolderId(99)]));
+        let step = lib
+            .backfill_exif_step(0, 10)
+            .unwrap()
+            .expect("unlocked candidate");
+        assert_eq!(step.indexed, 1);
+        let after = lib.item_exif_for_test(ItemId(1)).expect("row1 updated");
+        assert!(after.gps_probed);
+        assert_eq!(after.gps_lat, Some(35.5));
+        assert_eq!(after.gps_lon, Some(139.5));
 
         let _ = std::fs::remove_dir_all(dir);
     }

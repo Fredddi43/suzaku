@@ -258,6 +258,38 @@ function isEmptyExtraValue(value: unknown): boolean {
   return false;
 }
 
+/** Validates a `bbox:minLat,minLon,maxLat,maxLon` value matching `phoenix_core::GeoBbox::new`. */
+export function isValidBboxValue(value: string): boolean {
+  const parts = value.split(",").map((s) => s.trim());
+  if (parts.length !== 4 || parts.some((p) => p === "")) return false;
+  const nums = parts.map(Number);
+  if (nums.some((n) => !Number.isFinite(n))) return false;
+  const [minLat, minLon, maxLat, maxLon] = nums as [number, number, number, number];
+  return (
+    minLat >= -90 &&
+    maxLat <= 90 &&
+    minLon >= -180 &&
+    maxLon <= 180 &&
+    minLat <= maxLat &&
+    minLon <= maxLon
+  );
+}
+
+/** True when `query` contains any server-only GPS operator (`has:gps`, `-has:gps`, `bbox:...`). */
+export function hasServerOnlyGpsOperator(query: string): boolean {
+  const tokens = query.match(/(?:[^"\s]+|"[^"]*"?)+/g) ?? [];
+  for (const raw of tokens) {
+    const token = raw.replace(/"/g, "");
+    const match = /^(-?#|[^:]+:)(.+)$/.exec(token);
+    if (!match) continue;
+    const key = match[1]!.toLowerCase();
+    const value = match[2]!.trim().toLowerCase();
+    if ((key === "has:" || key === "-has:") && value === "gps") return true;
+    if (key === "bbox:" && isValidBboxValue(value)) return true;
+  }
+  return false;
+}
+
 // Desktop SmartFolderPreset::to_json. Keep definitions read-only, and never
 // silently broaden a preset when a desktop-only predicate (such as `extra.exif`
 // or `extra.custom_color`) is present.
@@ -286,6 +318,7 @@ export function smartFolder(raw: unknown): Saved | undefined {
     return;
   if (p.min_rating != null && (!Number.isInteger(p.min_rating) || Number(p.min_rating)<0 || Number(p.min_rating)>5)) return;
   if (p.search_query != null && typeof p.search_query !== "string") return;
+  if (typeof p.search_query === "string" && hasServerOnlyGpsOperator(p.search_query)) return;
   if (p.orientation != null && !["square", "landscape", "portrait"].includes(String(p.orientation))) return;
   if (
     p.color != null &&

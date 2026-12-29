@@ -57,26 +57,29 @@ impl CameraExif {
             && self.gps_coords().is_none()
     }
 
-    /// Validated WGS-84 `(latitude, longitude)` pair, if both are present, finite, and in bounds.
+    /// Validated WGS-84 `(latitude, longitude)` pair, if both are present, finite, in bounds,
+    /// and not the `(0.0, 0.0)` no-fix sentinel.
     pub fn gps_coords(&self) -> Option<(f64, f64)> {
         let lat = self.gps_latitude?;
         let lon = self.gps_longitude?;
         (lat.is_finite()
             && lon.is_finite()
             && (-90.0..=90.0).contains(&lat)
-            && (-180.0..=180.0).contains(&lon))
-        .then_some((lat, lon))
+            && (-180.0..=180.0).contains(&lon)
+            && !(lat == 0.0 && lon == 0.0))
+            .then_some((lat, lon))
     }
 
     /// Human-readable formatted coordinates (e.g. `"35.6762° N, 139.6503° E"` or
-    /// `"35.6762° N, 139.6503° E · 42 m"` when altitude is available).
+    /// `"35.6762° N, 139.6503° E · 43 m"` when altitude is available).
     pub fn gps_label(&self) -> Option<String> {
         let (lat, lon) = self.gps_coords()?;
         let lat_hem = if lat < 0.0 { 'S' } else { 'N' };
         let lon_hem = if lon < 0.0 { 'W' } else { 'E' };
         let base = format!("{:.4}° {lat_hem}, {:.4}° {lon_hem}", lat.abs(), lon.abs());
         if let Some(alt) = self.gps_altitude_m.filter(|a| a.is_finite()) {
-            Some(format!("{base} · {:.0} m", alt))
+            let rounded = normalize_zero(alt.round());
+            Some(format!("{base} · {rounded:.0} m"))
         } else {
             Some(base)
         }
@@ -501,12 +504,22 @@ fn extract_gps(
             exif::Value::Rational(vals) if vals.len() == 3 => vals,
             _ => return None,
         };
-        if vals.iter().any(|r| r.denom == 0) {
+        // Reject zero denominators in degrees or minutes, or non-zero/0 in seconds.
+        // Some cameras write 0/0 for unused seconds alongside fractional minutes: treat as 0.0.
+        if vals[0].denom == 0 || vals[1].denom == 0 {
             return None;
         }
         let deg = f64::from(vals[0].num) / f64::from(vals[0].denom);
         let min = f64::from(vals[1].num) / f64::from(vals[1].denom);
-        let sec = f64::from(vals[2].num) / f64::from(vals[2].denom);
+        let sec = if vals[2].denom == 0 {
+            if vals[2].num == 0 {
+                0.0
+            } else {
+                return None;
+            }
+        } else {
+            f64::from(vals[2].num) / f64::from(vals[2].denom)
+        };
         if !deg.is_finite() || !min.is_finite() || !sec.is_finite() {
             return None;
         }
@@ -537,7 +550,10 @@ fn extract_gps(
 
     let lat = normalize_zero(lat_abs * lat_sign);
     let lon = normalize_zero(lon_abs * lon_sign);
-    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+    if !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+        || (lat == 0.0 && lon == 0.0)
+    {
         return (None, None, None);
     }
 
@@ -1075,7 +1091,7 @@ mod tests {
             assert!((meta.gps_altitude_m.unwrap() - 42.5).abs() < 1e-4);
             assert_eq!(
                 meta.gps_label().as_deref(),
-                Some("35.6762° N, 139.6503° E · 42 m")
+                Some("35.6762° N, 139.6503° E · 43 m")
             );
             assert_eq!(
                 meta.gps_copy_text().as_deref(),
@@ -1105,7 +1121,25 @@ mod tests {
         assert!((sw.gps_altitude_m.unwrap() - (-430.5)).abs() < 1e-4);
         assert_eq!(
             sw.gps_label().as_deref(),
-            Some("34.6037° S, 58.3816° W · -430 m")
+            Some("34.6037° S, 58.3816° W · -431 m")
+        );
+
+        // Near-zero negative altitude formats as "0 m", never "-0 m", and 0/0 seconds are accepted.
+        let zero_sec_tiff = tiff_with_gps(&GpsSpec {
+            lat_ref: Some(b"N\0"),
+            lat_dms: Some([(35, 1), (4050, 100), (0, 0)]),
+            lon_ref: Some(b"E\0"),
+            lon_dms: Some([(139, 1), (3900, 100), (0, 0)]),
+            alt_ref: Some(1),
+            alt_m: Some((2, 10)),
+        });
+        let zsec = read_camera_exif_bytes(&jpeg_with_exif(&zero_sec_tiff)).expect("0/0 sec gps");
+        let (lat, lon) = zsec.gps_coords().expect("0/0 sec coords");
+        assert!((lat - 35.675).abs() < 1e-4);
+        assert!((lon - 139.65).abs() < 1e-4);
+        assert_eq!(
+            zsec.gps_label().as_deref(),
+            Some("35.6750° N, 139.6500° E · 0 m")
         );
     }
 
@@ -1148,12 +1182,30 @@ mod tests {
                 alt_ref: None,
                 alt_m: None,
             },
-            // Zero denominator (NaN/inf)
+            // Zero denominator in degrees (NaN/inf)
             GpsSpec {
                 lat_ref: Some(b"N\0"),
                 lat_dms: Some([(35, 0), (0, 1), (0, 1)]),
                 lon_ref: Some(b"E\0"),
                 lon_dms: Some([(139, 1), (0, 1), (0, 1)]),
+                alt_ref: None,
+                alt_m: None,
+            },
+            // Non-zero numerator with zero denominator in seconds
+            GpsSpec {
+                lat_ref: Some(b"N\0"),
+                lat_dms: Some([(35, 1), (0, 1), (5, 0)]),
+                lon_ref: Some(b"E\0"),
+                lon_dms: Some([(139, 1), (0, 1), (0, 1)]),
+                alt_ref: None,
+                alt_m: None,
+            },
+            // Null Island (0.0, 0.0) no-fix sentinel
+            GpsSpec {
+                lat_ref: Some(b"N\0"),
+                lat_dms: Some([(0, 1), (0, 1), (0, 1)]),
+                lon_ref: Some(b"E\0"),
+                lon_dms: Some([(0, 1), (0, 1), (0, 1)]),
                 alt_ref: None,
                 alt_m: None,
             },

@@ -1179,7 +1179,9 @@ impl FastCatalog {
                 .get(&key)
                 .map(Arc::clone);
         }
-        if matches!(query.sort_key, SortKey::Random(_)) {
+        if matches!(query.sort_key, SortKey::Random(_))
+            || crate::filters::effective_exif_filter(&query.extra, &query.search).is_active()
+        {
             return None;
         }
         let mut cache = self.query_snapshot_cache.lock().ok()?;
@@ -1198,7 +1200,10 @@ impl FastCatalog {
             }
             return;
         }
-        if matches!(query.sort_key, SortKey::Random(_)) || snap.len() > QUERY_CACHE_MAX_IDS {
+        if matches!(query.sort_key, SortKey::Random(_))
+            || snap.len() > QUERY_CACHE_MAX_IDS
+            || crate::filters::effective_exif_filter(&query.extra, &query.search).is_active()
+        {
             return;
         }
         let Ok(mut cache) = self.query_snapshot_cache.lock() else {
@@ -1255,7 +1260,7 @@ impl FastCatalog {
     }
 
     /// Drops every recent folder / filter snapshot (smart views stay).
-    fn invalidate_recent_queries(&self) {
+    pub(crate) fn invalidate_recent_queries(&self) {
         if let Ok(mut cache) = self.query_snapshot_cache.lock() {
             cache.clear();
         }

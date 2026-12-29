@@ -691,8 +691,10 @@ pub struct ExifFilter {
     pub exposure_secs: Span<f64>,
     /// `Some(true)` = only geotagged items (`has:gps`), `Some(false)` = only items without GPS
     /// (`-has:gps`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_gps: Option<bool>,
     /// Optional WGS-84 geographic bounding box (`bbox:minLat,minLon,maxLat,maxLon`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gps_bbox: Option<phoenix_core::GeoBbox>,
 }
 
@@ -1618,6 +1620,17 @@ mod tests {
         };
         assert!(extra.has_predicates() && extra.needs_worker());
         let json = serde_json::to_string(&extra).unwrap();
+        assert!(json.contains("\"has_gps\":true"));
+        assert!(json.contains("\"gps_bbox\""));
+
+        // Plain camera EXIF without GPS must omit null has_gps / gps_bbox keys for daemon compat.
+        let plain_cam = ExifFilter {
+            camera_text: "Canon".into(),
+            ..ExifFilter::default()
+        };
+        let plain_json = serde_json::to_string(&plain_cam).unwrap();
+        assert!(!plain_json.contains("has_gps"), "{plain_json}");
+        assert!(!plain_json.contains("gps_bbox"), "{plain_json}");
         let back: ExtraQuery = serde_json::from_str(&json).unwrap();
         assert_eq!(back.exif, filter);
     }

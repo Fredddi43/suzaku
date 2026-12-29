@@ -510,7 +510,8 @@ export function normalizeCameraExif(raw: unknown): CameraExifInfo | undefined {
     rawLat >= -90 &&
     rawLat <= 90 &&
     rawLon >= -180 &&
-    rawLon <= 180;
+    rawLon <= 180 &&
+    !(rawLat === 0 && rawLon === 0);
   const out: CameraExifInfo = {
     ...(make !== undefined ? { make } : {}),
     ...(model !== undefined ? { model } : {}),
@@ -536,7 +537,9 @@ export function formatGpsCoordinates(lat: number, lon: number, altitudeM?: numbe
   const lonHem = lon < 0 ? "W" : "E";
   const base = `${Math.abs(lat).toFixed(4)}° ${latHem}, ${Math.abs(lon).toFixed(4)}° ${lonHem}`;
   if (typeof altitudeM === "number" && Number.isFinite(altitudeM)) {
-    return `${base} · ${Math.round(altitudeM)} m`;
+    // Match Rust `f64::round()` (ties away from zero) and normalize `-0` to `0`.
+    const rounded = (Math.sign(altitudeM) * Math.round(Math.abs(altitudeM))) || 0;
+    return `${base} · ${rounded} m`;
   }
   return base;
 }

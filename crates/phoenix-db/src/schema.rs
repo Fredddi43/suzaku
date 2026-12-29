@@ -2667,30 +2667,36 @@ mod tests {
         }
         conn.execute_batch("ANALYZE;").expect("analyze");
 
-        let explain = |sql: &str| -> String {
-            let mut stmt = conn.prepare(sql).expect("prepare explain");
-            stmt.query_map([], |r| r.get::<_, String>(3))
-                .expect("query explain")
-                .map(|r| r.expect("row"))
-                .collect::<Vec<_>>()
-                .join(" | ")
+        let explain_filter = |filter: &crate::exif::ExifSqlFilter<'_>| -> String {
+            let mut binds = Vec::new();
+            let clauses = filter.build_where_clauses("ie", &mut binds);
+            let sql = format!(
+                "EXPLAIN QUERY PLAN SELECT ie.item_id FROM item_exif ie WHERE {}",
+                clauses.join(" AND ")
+            );
+            let mut stmt = conn.prepare(&sql).expect("prepare explain");
+            stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+                r.get::<_, String>(3)
+            })
+            .expect("query explain")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join(" | ")
         };
 
-        let has_gps_plan = explain(
-            "EXPLAIN QUERY PLAN SELECT ie.item_id FROM item_exif ie \
-             WHERE ie.gps_lat IS NOT NULL AND ie.gps_lon IS NOT NULL",
-        );
+        let has_gps_plan = explain_filter(&crate::exif::ExifSqlFilter {
+            has_gps: Some(true),
+            ..crate::exif::ExifSqlFilter::default()
+        });
         assert!(
             has_gps_plan.contains("idx_item_exif_gps"),
             "has:gps query must use partial GPS index, got: {has_gps_plan}"
         );
 
-        let bbox_plan = explain(
-            "EXPLAIN QUERY PLAN SELECT ie.item_id FROM item_exif ie \
-             WHERE ie.gps_lat IS NOT NULL AND ie.gps_lon IS NOT NULL \
-               AND ie.gps_lat >= 35.1 AND ie.gps_lat <= 35.5 \
-               AND ie.gps_lon >= 139.1 AND ie.gps_lon <= 139.5",
-        );
+        let bbox_plan = explain_filter(&crate::exif::ExifSqlFilter {
+            gps_bbox: phoenix_core::GeoBbox::new(35.1, 139.1, 35.5, 139.5),
+            ..crate::exif::ExifSqlFilter::default()
+        });
         assert!(
             bbox_plan.contains("idx_item_exif_gps"),
             "bbox query must use partial GPS index, got: {bbox_plan}"

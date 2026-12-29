@@ -2049,6 +2049,7 @@ impl LiveLibrary {
             || !query.extra.url_text.is_empty()
             || !query.extra.note_text.is_empty()
             || !query.extra.exif.is_empty()
+            || Self::unresolved_text_hits(query)
             || {
                 let q = crate::fast_catalog::search_free_text(&query.search);
                 let q = q.trim();
@@ -2056,7 +2057,7 @@ impl LiveLibrary {
                     || (!q.is_empty() && query.extra.scope.ocr_text)
             }
         {
-            // Needs SQLite (manual folder order, URL / note text, full-text search).
+            // Needs SQLite (manual folder order, URL / note text, EXIF / GPS, full-text search).
             return None;
         }
         // Counted from the match set alone (no ordering, no id lookup, nothing cached): the catalog's
