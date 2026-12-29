@@ -90,32 +90,42 @@ test("camera backup Wi-Fi policy seeds from legacy cache/wifi once and stays ind
   const dest = activateCameraBackup(origin, token, library);
   // Simulate a pre-migration config without an explicit wifiOnly field while global cache/wifi is "yes".
   storage.set("cache/wifi", "yes");
-  storage.set("camera-backup/v2/" + encodeURIComponent(origin), JSON.stringify({
+  const legacyKey = "camera-backup/v2/" + encodeURIComponent(origin);
+  storage.set(legacyKey, JSON.stringify({
     scope: dest.scope, enabled: true, albumIds: ["camera"], folderId: "12", tags: ["phone"], chargingOnly: true,
   }));
-  const migrated = loadCameraBackupConfig(dest);
-  assert.equal(migrated.wifiOnly, true);
-  syncCameraBackup();
+  // Reactivating loads and persists the seeded wifiOnly value once.
+  stopCameraBackup();
+  const migratedDest = activateCameraBackup(origin, token, library);
+  assert.equal(calls.at(-1).config.wifiOnly, true);
+  assert.equal(JSON.parse(storage.getString(legacyKey)).wifiOnly, true);
+
+  // Toggling global cache/wifi afterwards does NOT alter camera backup's wifiOnly on next activation.
+  storage.set("cache/wifi", "no");
+  stopCameraBackup();
+  const afterToggleDest = activateCameraBackup(origin, token, library);
+  assert.equal(loadCameraBackupConfig(afterToggleDest).wifiOnly, true);
   assert.equal(calls.at(-1).config.wifiOnly, true);
 
   // Saving an explicit camera backup Wi-Fi preference decouples it from global cache/wifi.
-  saveCameraBackupConfig(dest, { ...enabled, wifiOnly: false });
+  storage.set("cache/wifi", "yes");
+  saveCameraBackupConfig(afterToggleDest, { ...enabled, wifiOnly: false });
   assert.equal(calls.at(-1).config.wifiOnly, false);
   assert.equal(storage.getString("cache/wifi"), "yes");
 
   storage.set("cache/wifi", "no");
-  saveCameraBackupConfig(dest, { ...enabled, wifiOnly: true });
+  saveCameraBackupConfig(afterToggleDest, { ...enabled, wifiOnly: true });
   assert.equal(calls.at(-1).config.wifiOnly, true);
   assert.equal(calls.at(-1).config.chargingOnly, true);
   assert.equal(storage.getString("cache/wifi"), "no");
 
-  saveCameraBackupConfig(dest, { ...enabled, enabled: false });
+  saveCameraBackupConfig(afterToggleDest, { ...enabled, enabled: false });
   assert.deepEqual(calls.at(-1), { config: null, credential: "" });
-  saveCameraBackupConfig(dest, enabled);
+  saveCameraBackupConfig(afterToggleDest, enabled);
   forgetCameraBackup(origin);
   assert.equal(calls.at(-1).config, null);
-  assert.equal(loadCameraBackupConfig(dest).enabled, false);
-  assert.equal(saveCameraBackupConfig(dest, enabled), false);
+  assert.equal(loadCameraBackupConfig(migratedDest).enabled, false);
+  assert.equal(saveCameraBackupConfig(afterToggleDest, enabled), false);
 });
 
 test("shows native receipt counts and structured failure diagnostics cleanly", async t => {
@@ -128,10 +138,11 @@ test("shows native receipt counts and structured failure diagnostics cleanly", a
         pending: 2,
         failed: 3,
         pausedReason: "wifi",
-        failureReasons: { network: 2, too_large: 1, bogus_code: 1 },
+        failureReasons: { network: 2, too_large: 1, storage_full: 1, bogus_code: 1 },
         recentFailures: [
           { id: "image:9", label: "BIG.MOV", reason: "too_large", failedAt: 1700000000000 },
           { id: "image:8", label: "IMG_0008.JPG", reason: "unexpected", failedAt: 1699999999000 },
+          { id: "image:7", label: "DISK.JPG", reason: "storage_full", failedAt: 1699999998000 },
         ],
         lastError: { reason: "network", at: 1700000001000 },
       });
@@ -144,10 +155,11 @@ test("shows native receipt counts and structured failure diagnostics cleanly", a
   assert.equal(status.summary.pending, 2);
   assert.equal(status.pausedReason, "wifi");
   assert.equal(status.running, false);
-  assert.deepEqual(status.failureReasons, { network: 2, too_large: 1, unknown: 1 });
+  assert.deepEqual(status.failureReasons, { network: 2, too_large: 1, storage_full: 1, unknown: 1 });
   assert.deepEqual(status.recentFailures, [
     { id: "image:9", label: "BIG.MOV", reason: "too_large", failedAt: 1700000000000 },
     { id: "image:8", label: "IMG_0008.JPG", reason: "unknown", failedAt: 1699999999000 },
+    { id: "image:7", label: "DISK.JPG", reason: "storage_full", failedAt: 1699999998000 },
   ]);
   assert.deepEqual(status.lastError, { reason: "network", at: 1700000001000 });
 });
@@ -287,6 +299,28 @@ test("active-only status monitor runs zero intervals when idle and polls only wh
   assert.equal(activeTimers.size, 1);
   runningMonitor.stop();
   assert.equal(activeTimers.size, 0);
+
+  // Case 4: monitor recreated right after persist() while a manual pass is in flight
+  // and before native reports running=true -> keeps polling until inFlight settles.
+  let manualInFlight = true;
+  current = makeStatus(false, 0);
+  const recreatedMonitor = startCameraBackupStatusMonitor("scope-3", () => {}, {
+    timers: fakeTimers,
+    isActive: () => manualInFlight,
+    readStatus: async () => current,
+  });
+  await Promise.resolve();
+  assert.equal(activeTimers.size, 1);
+  // Even after initial read returns running=false, polling stays active while manual pass is in flight.
+  const recreatedTick = [...activeTimers.values()][0];
+  recreatedTick();
+  await Promise.resolve();
+  assert.equal(activeTimers.size, 1);
+  // Once the manual pass promise settles and status is idle, polling stops immediately.
+  manualInFlight = false;
+  await recreatedMonitor.refresh();
+  assert.equal(activeTimers.size, 0);
+  recreatedMonitor.stop();
 });
 
 test("openAppSettings forwards to native bridge and falls back cleanly when unavailable", async t => {

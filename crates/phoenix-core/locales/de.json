@@ -1597,5 +1597,6 @@
   "backup.reason_library_changed": "Desktop-Bibliothek wurde geändert; zum Fortsetzen neu verbinden",
   "backup.reason_network": "Desktop konnte über das Netzwerk nicht erreicht werden",
   "backup.reason_server_rejected": "Desktop hat den Upload abgelehnt",
-  "backup.reason_unknown": "Upload fehlgeschlagen"
+  "backup.reason_unknown": "Upload fehlgeschlagen",
+  "backup.reason_storage_full": "Nicht genügend freier Speicherplatz auf dem Gerät"
 }

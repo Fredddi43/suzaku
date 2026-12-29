@@ -1597,5 +1597,6 @@
   "backup.reason_library_changed": "Desktop library changed; reconnect to resume",
   "backup.reason_network": "Could not reach desktop over the network",
   "backup.reason_server_rejected": "Desktop rejected the upload",
-  "backup.reason_unknown": "Upload failed"
+  "backup.reason_unknown": "Upload failed",
+  "backup.reason_storage_full": "Not enough free storage on device"
 }

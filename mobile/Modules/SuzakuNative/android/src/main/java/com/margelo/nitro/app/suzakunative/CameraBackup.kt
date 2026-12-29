@@ -50,13 +50,16 @@ internal object CameraBackup {
   private const val PREFS_NAME = "suzaku_camera_backup"
   private const val KEY_CONFIG = "config_json"
   private const val KEY_BINDING = "binding"
+  private const val KEY_PERMISSION_REQUESTED = "permission_requested"
   internal const val TRIGGER_WORK_NAME = "suzaku-camera-backup-trigger"
   internal const val PERIODIC_WORK_NAME = "suzaku-camera-backup-periodic"
   internal const val PAGE_SIZE = 256
+  internal const val MAX_PAGE_BYTES = 1024L * 1024L * 1024L
   private const val MAX_RECENT_FAILURES = 20
 
   internal object FailureReason {
     const val TOO_LARGE = "too_large"
+    const val STORAGE_FULL = "storage_full"
     const val READ_ERROR = "read_error"
     const val AUTH = "auth"
     const val LIBRARY_CHANGED = "library_changed"
@@ -125,15 +128,29 @@ internal object CameraBackup {
     return if (clean.length <= 120) clean else clean.take(120)
   }
 
-  private fun classifyError(error: Throwable): String = when (error) {
-    is BackupException -> error.reason
-    is SecurityException -> FailureReason.READ_ERROR
-    is java.net.SocketTimeoutException,
-    is java.net.UnknownHostException,
-    is java.net.ConnectException,
-    is java.net.SocketException,
-    is javax.net.ssl.SSLException,
-    is IOException -> FailureReason.NETWORK
+  private fun isStorageFull(error: Throwable?): Boolean {
+    var cursor = error
+    while (cursor != null) {
+      if (cursor is android.system.ErrnoException && cursor.errno == android.system.OsConstants.ENOSPC) return true
+      val msg = cursor.message
+      if (msg != null && (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space left on device", ignoreCase = true))) {
+        return true
+      }
+      cursor = cursor.cause
+    }
+    return false
+  }
+
+  private fun classifyError(error: Throwable): String = when {
+    error is BackupException -> error.reason
+    isStorageFull(error) -> FailureReason.STORAGE_FULL
+    error is SecurityException -> FailureReason.READ_ERROR
+    error is java.net.SocketTimeoutException ||
+      error is java.net.UnknownHostException ||
+      error is java.net.ConnectException ||
+      error is java.net.SocketException ||
+      error is javax.net.ssl.SSLException ||
+      error is IOException -> FailureReason.NETWORK
     else -> FailureReason.UNKNOWN
   }
 
@@ -168,7 +185,16 @@ internal object CameraBackup {
     if (cont.isActive) cont.resume(emptyMap())
   }
 
+  internal fun markPermissionRequested(context: Context = SuzakuNativeModule.context, requested: Boolean = true) {
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(KEY_PERMISSION_REQUESTED, requested)
+      .apply()
+  }
+
   fun currentPermissionStatus(context: Context = SuzakuNativeModule.context): String {
+    val wasRequested = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .getBoolean(KEY_PERMISSION_REQUESTED, false)
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       val images = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
       val video = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
@@ -180,12 +206,14 @@ internal object CameraBackup {
         "limited"
       } else if (images || video) {
         "limited"
+      } else if (wasRequested) {
+        "denied"
       } else {
         "not_determined"
       }
     } else {
       val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
-      if (granted) "authorized" else "not_determined"
+      if (granted) "authorized" else if (wasRequested) "denied" else "not_determined"
     }
   }
 
@@ -199,6 +227,7 @@ internal object CameraBackup {
     } else {
       arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
+    markPermissionRequested()
     withContext(Dispatchers.Main) {
       if (permissionContinuation != null) return@withContext
       val activity = SuzakuNativeModule.activity()
@@ -278,9 +307,12 @@ internal object CameraBackup {
   }
 
   // Walk both cursors to exhaustion. Only unconfirmed entries occupy a batch.
+  // Flush at PAGE_SIZE (256) or MAX_PAGE_BYTES (1 GiB) so video-heavy rolls
+  // commit incremental progress well inside WorkManager's execution window.
   internal fun scanPages(albumIds: Set<String>, context: Context, verified: (Asset) -> Boolean, consume: (List<Asset>) -> Unit) {
     if (albumIds.isEmpty()) return
     val page = ArrayList<Asset>(PAGE_SIZE)
+    var pageBytes = 0L
     fun scan(uri: Uri, prefix: String, isVideo: Boolean) {
       val projection = arrayOf(
         MediaStore.MediaColumns._ID,
@@ -321,9 +353,11 @@ internal object CameraBackup {
           val asset = Asset("$prefix:$mediaId", bucketId, filename, mimeType, size, modifiedMs, isVideo)
           if (verified(asset)) continue
           page.add(asset)
-          if (page.size >= PAGE_SIZE) {
+          pageBytes += asset.sizeBytes
+          if (page.size >= PAGE_SIZE || pageBytes >= MAX_PAGE_BYTES) {
             consume(page)
             page.clear()
+            pageBytes = 0L
           }
         }
       }
@@ -578,6 +612,34 @@ internal object CameraBackup {
     }
   }
 
+  internal fun pruneStaleFailures(db: SQLiteDatabase, scope: String, seenIds: Set<String>) {
+    val stale = ArrayList<String>()
+    db.rawQuery("SELECT id FROM assets WHERE scope=? AND status='failed'", arrayOf(scope)).use { cursor ->
+      while (cursor.moveToNext()) {
+        val id = cursor.getString(0)
+        if (id !in seenIds) stale.add(id)
+      }
+    }
+    if (stale.isEmpty()) return
+    db.beginTransactionNonExclusive()
+    try {
+      val stmt = db.compileStatement("DELETE FROM assets WHERE scope=? AND id=? AND status='failed'")
+      try {
+        for (id in stale) {
+          stmt.clearBindings()
+          stmt.bindString(1, scope)
+          stmt.bindString(2, id)
+          stmt.executeUpdateDelete()
+        }
+      } finally {
+        stmt.close()
+      }
+      db.setTransactionSuccessful()
+    } finally {
+      db.endTransaction()
+    }
+  }
+
   // Never follow a redirect with the user's bearer, hashes or photo bytes.
   internal fun post(config: Config, token: String, endpoint: String, digest: String?,
     size: Long, check: () -> Unit, write: (java.io.OutputStream) -> Unit): JSONObject {
@@ -643,7 +705,11 @@ internal object CameraBackup {
       stream.use { input ->
         val buffer = ByteArray(256 * 1024)
         while (true) {
-          val n = input.read(buffer)
+          val n = try {
+            input.read(buffer)
+          } catch (error: Exception) {
+            throw BackupException(FailureReason.READ_ERROR, "Asset read failed", error)
+          }
           if (n < 0) break
           check()
           out.write(buffer, 0, n)
@@ -660,11 +726,14 @@ internal object CameraBackup {
     try {
       val context = SuzakuNativeModule.context
       val (epoch, raw, expected) = synchronized(this) {
-        Triple(generation, prefs.getString(KEY_CONFIG, null) ?: return true, prefs.getString(KEY_BINDING, null))
+        val savedRaw = prefs.getString(KEY_CONFIG, null)
+          // Background worker (scope == null) returns true when disabled so WorkManager does not retry.
+          ?: return scope == null
+        Triple(generation, savedRaw, prefs.getString(KEY_BINDING, null))
       }
       val config = parseConfig(raw) ?: return false
       if (!config.enabled || (scope != null && config.scope != scope)) return false
-      if (currentPermissionStatus(context) !in setOf("authorized", "limited")) return true
+      if (currentPermissionStatus(context) !in setOf("authorized", "limited")) return scope == null
       val token = readToken("profile_token_${config.profileId}")
       if (token.isNullOrBlank() || expected != binding(raw, token)) {
         lastError = PassError(config.scope, FailureReason.AUTH, System.currentTimeMillis())
@@ -753,6 +822,8 @@ internal object CameraBackup {
           recordBatch(ledger, config.scope, batchWrites)
         }
       }
+      current()
+      pruneStaleFailures(ledger, config.scope, seenInPass)
       if (!failed && lastError?.scope == config.scope) lastError = null
       return !failed
     } catch (_: Exception) {

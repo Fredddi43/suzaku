@@ -1597,5 +1597,6 @@
   "backup.reason_library_changed": "Библиотека на компьютере изменилась; переподключитесь для продолжения",
   "backup.reason_network": "Не удалось связаться с компьютером по сети",
   "backup.reason_server_rejected": "Компьютер отклонил загрузку",
-  "backup.reason_unknown": "Ошибка загрузки"
+  "backup.reason_unknown": "Ошибка загрузки",
+  "backup.reason_storage_full": "Недостаточно свободного места на устройстве"
 }

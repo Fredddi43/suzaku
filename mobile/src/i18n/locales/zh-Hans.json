@@ -1597,5 +1597,6 @@
   "backup.reason_library_changed": "桌面资料库已更改，请重新连接以继续",
   "backup.reason_network": "无法通过网络连接到桌面端",
   "backup.reason_server_rejected": "桌面端拒绝了上传",
-  "backup.reason_unknown": "上传失败"
+  "backup.reason_unknown": "上传失败",
+  "backup.reason_storage_full": "设备可用存储空间不足"
 }

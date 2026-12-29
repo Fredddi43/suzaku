@@ -1597,5 +1597,6 @@
   "backup.reason_library_changed": "La libreria desktop è cambiata; riconnettiti per riprendere",
   "backup.reason_network": "Impossibile raggiungere il desktop in rete",
   "backup.reason_server_rejected": "Il desktop ha rifiutato il caricamento",
-  "backup.reason_unknown": "Caricamento non riuscito"
+  "backup.reason_unknown": "Caricamento non riuscito",
+  "backup.reason_storage_full": "Spazio di archiviazione insufficiente sul dispositivo"
 }

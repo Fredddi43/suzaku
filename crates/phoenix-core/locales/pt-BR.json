@@ -1597,5 +1597,6 @@
   "backup.reason_library_changed": "A biblioteca do desktop mudou; reconecte para continuar",
   "backup.reason_network": "Não foi possível alcançar o desktop na rede",
   "backup.reason_server_rejected": "O desktop rejeitou o envio",
-  "backup.reason_unknown": "Falha no envio"
+  "backup.reason_unknown": "Falha no envio",
+  "backup.reason_storage_full": "Espaço livre insuficiente no dispositivo"
 }

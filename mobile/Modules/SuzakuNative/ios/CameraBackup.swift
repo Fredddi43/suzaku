@@ -9,6 +9,7 @@ internal import SQLite3
 
 private enum FailureReason {
   static let tooLarge = "too_large"
+  static let storageFull = "storage_full"
   static let readError = "read_error"
   static let auth = "auth"
   static let libraryChanged = "library_changed"
@@ -171,6 +172,48 @@ private final class BackupLedger: @unchecked Sendable {
     }
   }
 
+  func pruneStaleFailures(retaining seenIds: Set<String>) throws {
+    try dbLock.withLock {
+      var selectStmt: OpaquePointer?
+      guard sqlite3_prepare_v2(db, "SELECT id FROM assets WHERE status='failed'", -1, &selectStmt, nil) == SQLITE_OK,
+            let selectStmt else {
+        throw CocoaError(.fileReadUnknown)
+      }
+      var stale = [String]()
+      while sqlite3_step(selectStmt) == SQLITE_ROW {
+        if let ptr = sqlite3_column_text(selectStmt, 0) {
+          let id = String(cString: ptr)
+          if !seenIds.contains(id) { stale.append(id) }
+        }
+      }
+      sqlite3_finalize(selectStmt)
+      guard !stale.isEmpty else { return }
+      guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+        throw CocoaError(.fileWriteUnknown)
+      }
+      var deleteStmt: OpaquePointer?
+      guard sqlite3_prepare_v2(db, "DELETE FROM assets WHERE id=? AND status='failed'", -1, &deleteStmt, nil) == SQLITE_OK,
+            let deleteStmt else {
+        _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+        throw CocoaError(.fileWriteUnknown)
+      }
+      defer { sqlite3_finalize(deleteStmt) }
+      for id in stale {
+        sqlite3_reset(deleteStmt)
+        sqlite3_clear_bindings(deleteStmt)
+        sqlite3_bind_text(deleteStmt, 1, id, -1, sqliteTransient)
+        guard sqlite3_step(deleteStmt) == SQLITE_DONE else {
+          _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+          throw CocoaError(.fileWriteUnknown)
+        }
+      }
+      guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+        _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+        throw CocoaError(.fileWriteUnknown)
+      }
+    }
+  }
+
   func snapshot(inMemoryLastError: (reason: String, atMs: Int64)?, maxRecentFailures: Int) -> [String: Any] {
     dbLock.withLock {
       var result = [String: Any]()
@@ -263,6 +306,7 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
   private static let maxRecentFailures = 20
 
   private let lock = NSLock()
+  private let ledgerInitLock = NSLock()
   private var registeredPhotoObserver = false
   private var registeredBackgroundTask = false
   private var work: Task<Bool, Never>?
@@ -282,8 +326,20 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     Int64(Date().timeIntervalSince1970 * 1000)
   }
 
+  private static func isStorageFull(_ error: any Error) -> Bool {
+    if let cocoa = error as? CocoaError, cocoa.code == .fileWriteOutOfSpace { return true }
+    let ns = error as NSError
+    if ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError { return true }
+    if ns.domain == NSPOSIXErrorDomain && ns.code == Int(POSIXErrorCode.ENOSPC.rawValue) { return true }
+    if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+      return isStorageFull(underlying)
+    }
+    return false
+  }
+
   private static func classifyError(_ error: any Error) -> String {
     if let err = error as? BackupError { return err.reason }
+    if isStorageFull(error) { return FailureReason.storageFull }
     if let urlError = error as? URLError {
       switch urlError.code {
       case .userAuthenticationRequired, .userCancelledAuthentication:
@@ -295,12 +351,32 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
         return FailureReason.network
       }
     }
-    if let cocoa = error as? CocoaError {
-      if cocoa.code == .fileReadTooLarge { return FailureReason.tooLarge }
+    let ns = error as NSError
+    if ns.domain == PHPhotosErrorDomain {
+      if ns.code == PHPhotosError.networkAccessRequired.rawValue {
+        return FailureReason.network
+      }
+      if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+        let nested = classifyError(underlying)
+        if nested == FailureReason.network || nested == FailureReason.storageFull {
+          return nested
+        }
+      }
       return FailureReason.readError
     }
-    if (error as NSError).domain == PHPhotosErrorDomain {
+    if let cocoa = error as? CocoaError {
+      if cocoa.code == .fileReadTooLarge { return FailureReason.tooLarge }
+      if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+        let nested = classifyError(underlying)
+        if nested == FailureReason.network || nested == FailureReason.storageFull {
+          return nested
+        }
+      }
       return FailureReason.readError
+    }
+    if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+      let nested = classifyError(underlying)
+      if nested != FailureReason.unknown { return nested }
     }
     return FailureReason.unknown
   }
@@ -322,12 +398,14 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     if let existing = lock.withLock({ cachedLedger?.scope == scope ? cachedLedger?.ledger : nil }) {
       return existing
     }
-    let created = try BackupLedger(scope: scope)
-    return lock.withLock {
-      if let existing = cachedLedger, existing.scope == scope {
-        return existing.ledger
+    // Serialize initial open + ALTER TABLE migration so concurrent scan()/status() calls
+    // cannot race on first upgrade.
+    return try ledgerInitLock.withLock {
+      if let existing = lock.withLock({ cachedLedger?.scope == scope ? cachedLedger?.ledger : nil }) {
+        return existing
       }
-      cachedLedger = (scope, created)
+      let created = try BackupLedger(scope: scope)
+      lock.withLock { cachedLedger = (scope, created) }
       return created
     }
   }
@@ -608,9 +686,10 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     let permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     guard permission == .authorized || permission == .limited else { return false }
     try await gate(config)
-    // Remove any orphaned staging files from an interrupted prior run.
-    try? FileManager.default.removeItem(at: Self.staging)
-    try FileManager.default.createDirectory(at: Self.staging, withIntermediateDirectories: true)
+    // Isolate each pass in its own staging subdirectory so a cancelled pass
+    // cannot delete files staged by a newly overlapping pass.
+    let passStaging = Self.staging.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: passStaging, withIntermediateDirectories: true)
     let ledger = try openLedger(for: config.scope)
     var confirmed = try ledger.loadConfirmed()
     var seenInPass = Set<String>()
@@ -629,7 +708,7 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
         try? FileManager.default.removeItem(at: entry.stagedFile)
       }
       page.removeAll()
-      try? FileManager.default.removeItem(at: Self.staging)
+      try? FileManager.default.removeItem(at: passStaging)
       if !pendingFailures.isEmpty {
         try? ledger.recordBatch(pendingFailures)
         pendingFailures.removeAll()
@@ -648,12 +727,18 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
         for entry in currentPage {
           try? FileManager.default.removeItem(at: entry.stagedFile)
         }
+        // Best-effort commit only while unwinding after cancellation/errors;
+        // normal completion commits via `try` below and clears `batchWrites`.
         if !batchWrites.isEmpty {
           try? ledger.recordBatch(batchWrites)
         }
       }
 
-      guard !currentPage.isEmpty else { return }
+      guard !currentPage.isEmpty else {
+        try ledger.recordBatch(batchWrites)
+        batchWrites.removeAll()
+        return
+      }
       try await gate(config)
       lock.withLock { if !Task.isCancelled { pending = currentPage.count } }
       var existing: Set<String>
@@ -721,6 +806,8 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
         try Task.checkCancellation()
         lock.withLock { if !Task.isCancelled { pending -= 1 } }
       }
+      try ledger.recordBatch(batchWrites)
+      batchWrites.removeAll()
     }
 
     // PHFetchResult is lazy. Walk every selected collection, retaining only
@@ -738,10 +825,10 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
         if confirmed[id] == modified { continue }
         try await gate(config)
         let resource = Self.primaryResource(for: asset)
-        let label = Self.sanitizeLabel(resource?.originalFilename ?? id)
+        let label = Self.sanitizeLabel(resource?.originalFilename ?? "")
         do {
           guard let resource else { throw BackupError(reason: FailureReason.readError) }
-          let staged = try await readAndStage(resource)
+          let staged = try await readAndStage(resource, in: passStaging)
           page.append(Candidate(
             id: id,
             collection: collection,
@@ -774,6 +861,8 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
       }
     }
     try await flush()
+    try Task.checkCancellation()
+    try ledger.pruneStaleFailures(retaining: seenInPass)
     if !failed {
       clearLastError(scope: config.scope)
     }
@@ -800,9 +889,9 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
 
   // Single-pass PhotoKit read: computes BLAKE3 while streaming bytes into a
   // bounded staging file with completeUntilFirstUserAuthentication protection.
-  private func readAndStage(_ resource: PHAssetResource) async throws -> StagedRead {
-    try FileManager.default.createDirectory(at: Self.staging, withIntermediateDirectories: true)
-    let file = Self.staging.appendingPathComponent(UUID().uuidString)
+  private func readAndStage(_ resource: PHAssetResource, in stagingDir: URL) async throws -> StagedRead {
+    try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+    let file = stagingDir.appendingPathComponent(UUID().uuidString)
     guard FileManager.default.createFile(
       atPath: file.path,
       contents: nil,
@@ -934,7 +1023,6 @@ final class CameraBackup: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sen
     var post = request(url, config, token)
     post.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
     post.setValue(entry.digest, forHTTPHeaderField: "X-Suzaku-Blake3")
-    post.setValue(String(entry.sizeBytes), forHTTPHeaderField: "Content-Length")
     let data = try receipt(await session.upload(for: post, fromFile: entry.stagedFile))
     guard let id = data["id"] as? String, !id.isEmpty else {
       throw BackupError(reason: FailureReason.serverRejected)

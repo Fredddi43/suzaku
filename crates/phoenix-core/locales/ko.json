@@ -1597,5 +1597,6 @@
   "backup.reason_library_changed": "데스크톱 라이브러리가 변경되었습니다. 다시 연결해 재개하세요",
   "backup.reason_network": "네트워크를 통해 데스크톱에 연결할 수 없습니다",
   "backup.reason_server_rejected": "데스크톱에서 업로드를 거부했습니다",
-  "backup.reason_unknown": "업로드 실패"
+  "backup.reason_unknown": "업로드 실패",
+  "backup.reason_storage_full": "기기의 저장 공간이 부족합니다"
 }

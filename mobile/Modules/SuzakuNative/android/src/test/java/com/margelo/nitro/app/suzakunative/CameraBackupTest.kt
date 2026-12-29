@@ -121,12 +121,12 @@ class CameraBackupTest {
     override fun getType(uri: Uri) = "image/jpeg"
   }
 
-  @Test fun verifiedPhotosDoNotStarveOlderPhotosOrVideosAndBatchUpTo256() {
+  @Test fun verifiedPhotosDoNotStarveOlderPhotosOrVideosAndBatchUpTo256Within1GiBCap() {
     val provider = Robolectric.setupContentProvider(Media::class.java, MediaStore.AUTHORITY)
     provider.images = 600
     provider.videos = 130
-    // 5 MiB per item exceeds the old 64 MiB byte cap after 13 items, verifying byte-cap removal.
-    provider.itemSize = 5L * 1024 * 1024
+    // 3 MiB per photo (~660 MiB for 220 items) exceeds the old 64 MiB cap while staying under 1 GiB.
+    provider.itemSize = 3L * 1024 * 1024
     val ids = mutableListOf<String>()
     val pageSizes = mutableListOf<Int>()
     CameraBackup.scanPages(setOf("123"), context, { !it.isVideo && it.id.substringAfter(':').toInt() < 510 }) {
@@ -139,12 +139,20 @@ class CameraBackupTest {
     assertTrue("image:599" in ids)
     assertTrue("video:129" in ids)
 
-    // 300 unconfirmed items should flush as [256, 44] matching MAX_CHECK_HASHES_BATCH = 256.
+    // 300 normal photos (3 MiB each) still flush as [256, 44] matching MAX_CHECK_HASHES_BATCH = 256.
     provider.images = 300
     provider.videos = 0
     pageSizes.clear()
     CameraBackup.scanPages(setOf("123"), context, { false }) { pageSizes.add(it.size) }
     assertEquals(listOf(256, 44), pageSizes)
+
+    // Large videos (600 MiB each) flush at ~1 GiB (every 2 items) so WorkManager makes durable progress.
+    provider.images = 0
+    provider.videos = 5
+    provider.itemSize = 600L * 1024 * 1024
+    pageSizes.clear()
+    CameraBackup.scanPages(setOf("123"), context, { false }) { pageSizes.add(it.size) }
+    assertEquals(listOf(2, 2, 1), pageSizes)
   }
 
   @Test fun ledgerUsesWalModeCoveringIndexMigratesLegacySchemaAndPersistsDiagnostics() {
@@ -274,6 +282,106 @@ class CameraBackupTest {
           assertEquals("abc", request.body.readUtf8())
         }
       }
+    }
+  }
+
+  @Test fun permissionStatusPersistsDeniedStateAcrossChecksUntilGranted() {
+    CameraBackup.markPermissionRequested(context, false)
+    assertEquals("not_determined", CameraBackup.currentPermissionStatus(context))
+    CameraBackup.markPermissionRequested(context, true)
+    assertEquals("denied", CameraBackup.currentPermissionStatus(context))
+    shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(
+      android.Manifest.permission.READ_MEDIA_IMAGES,
+      android.Manifest.permission.READ_MEDIA_VIDEO,
+    )
+    assertEquals("authorized", CameraBackup.currentPermissionStatus(context))
+  }
+
+  @Test fun missingPermissionOrConfigReturnsTrueForWorkerAndFalseForManualPass() {
+    assertTrue(CameraBackup.configure("", ""))
+    // Unconfigured: background worker (scope=null) returns true (no retry); manual pass returns false.
+    assertTrue(CameraBackup.runPass(scope = null))
+    assertFalse(CameraBackup.runPass(scope = "manual-scope"))
+
+    // Configured without granted Photos permission: same split.
+    val raw = config("https://example.test").replace("original", "no-perm-scope")
+    assertTrue(CameraBackup.configure(raw, "fixture"))
+    CameraBackup.markPermissionRequested(context, true)
+    assertEquals("denied", CameraBackup.currentPermissionStatus(context))
+    assertTrue(CameraBackup.runPass(scope = null, readToken = { "fixture" }))
+    assertFalse(CameraBackup.runPass(scope = "no-perm-scope", readToken = { "fixture" }))
+  }
+
+  @Test fun staleFailedRowsPruneAfterFullUncancelledScanButNotAfterAbortedScan() {
+    val provider = Robolectric.setupContentProvider(Media::class.java, MediaStore.AUTHORITY)
+    provider.images = 2
+    provider.videos = 0
+    shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(android.Manifest.permission.READ_MEDIA_IMAGES)
+    shadowOf(context.contentResolver).registerInputStreamSupplier(CameraBackup.assetUri("image:0")!!) { "aaa".byteInputStream() }
+    shadowOf(context.contentResolver).registerInputStreamSupplier(CameraBackup.assetUri("image:1")!!) { "bbb".byteInputStream() }
+
+    MockWebServer().use { server ->
+      val base = server.url("").toString().trimEnd('/')
+      val raw = config(base).replace("original", "prune-scope")
+      assertTrue(CameraBackup.configure(raw, "fixture"))
+      val check = """{"status":"success","data":{"backupLibraryId":"$library","existing":[]}}"""
+
+      // Fail both image:0 and image:1 so both are recorded as failed.
+      server.enqueue(MockResponse().setBody(check))
+      server.enqueue(MockResponse().setResponseCode(500))
+      server.enqueue(MockResponse().setResponseCode(500))
+      assertFalse(CameraBackup.runPass("prune-scope", { "fixture" }))
+      assertEquals(2, JSONObject(CameraBackup.status("prune-scope")).getInt("failed"))
+
+      // Simulate image:1 being deleted from the device (only image:0 remains).
+      provider.images = 1
+
+      // First run aborts early (workerStopped=true) -> stale image:1 must NOT be pruned.
+      assertFalse(CameraBackup.runPass("prune-scope", { "fixture" }, workerStopped = { true }))
+      assertEquals(2, JSONObject(CameraBackup.status("prune-scope")).getInt("failed"))
+
+      // Full uncancelled scan succeeds for image:0 -> stale image:1 is pruned and failed drops to 0.
+      server.enqueue(MockResponse().setBody(check))
+      server.enqueue(MockResponse().setBody("""{"status":"success","data":{"id":"rec-0"}}"""))
+      assertTrue(CameraBackup.runPass("prune-scope", { "fixture" }))
+      val status = JSONObject(CameraBackup.status("prune-scope"))
+      assertEquals(1, status.getInt("backedUp"))
+      assertEquals(0, status.optInt("failed", 0))
+      assertFalse(status.has("recentFailures"))
+    }
+  }
+
+  @Test fun mediaReadFailureDuringUploadClassifiesAsReadErrorNotNetwork() {
+    val provider = Robolectric.setupContentProvider(Media::class.java, MediaStore.AUTHORITY)
+    provider.images = 1
+    provider.videos = 0
+    shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(android.Manifest.permission.READ_MEDIA_IMAGES)
+    val uri = CameraBackup.assetUri("image:0")!!
+    var opens = 0
+    shadowOf(context.contentResolver).registerInputStreamSupplier(uri) {
+      opens += 1
+      if (opens == 1) {
+        // First open succeeds for hashing.
+        "abc".byteInputStream()
+      } else {
+        // Second open fails mid-read during upload.
+        object : java.io.InputStream() {
+          override fun read(): Int = throw java.io.IOException("MediaStore read failure")
+          override fun read(b: ByteArray, off: Int, len: Int): Int = throw java.io.IOException("MediaStore read failure")
+        }
+      }
+    }
+    MockWebServer().use { server ->
+      val base = server.url("").toString().trimEnd('/')
+      val raw = config(base).replace("original", "read-err-scope")
+      assertTrue(CameraBackup.configure(raw, "fixture"))
+      val check = """{"status":"success","data":{"backupLibraryId":"$library","existing":[]}}"""
+      server.enqueue(MockResponse().setBody(check))
+      assertFalse(CameraBackup.runPass("read-err-scope", { "fixture" }))
+      val status = JSONObject(CameraBackup.status("read-err-scope"))
+      assertEquals(1, status.getInt("failed"))
+      assertEquals(1, status.getJSONObject("failureReasons").getInt(CameraBackup.FailureReason.READ_ERROR))
+      assertEquals(CameraBackup.FailureReason.READ_ERROR, status.getJSONObject("lastError").getString("reason"))
     }
   }
 

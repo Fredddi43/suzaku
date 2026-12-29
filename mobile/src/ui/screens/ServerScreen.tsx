@@ -697,6 +697,7 @@ export function ServerBody({ toast, show, queuePage, openQueue, initialPair }: {
 function failureReasonKey(reason: CameraBackupFailureReason): TranslationKey {
   switch (reason) {
     case "too_large": return "backup.reason_too_large";
+    case "storage_full": return "backup.reason_storage_full";
     case "read_error": return "backup.reason_read_error";
     case "auth": return "backup.reason_auth";
     case "library_changed": return "backup.reason_library_changed";
@@ -732,11 +733,13 @@ function CameraBackupSection({
   const [lastError, setLastError] = useState<CameraBackupLastError | null>(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const monitorRef = useRef<ReturnType<typeof startCameraBackupStatusMonitor> | null>(null);
+  const manualRunsInFlightRef = useRef(0);
+  const runSeqRef = useRef(0);
 
   const applyStatus = useCallback((status: CameraBackupStatus) => {
     setSummary(status.summary);
     setPausedReason(status.pausedReason);
-    setScanning(status.running);
+    setScanning(status.running || manualRunsInFlightRef.current > 0);
     setFailureReasons(status.failureReasons);
     setRecentFailures(status.recentFailures);
     setLastError(status.lastError);
@@ -763,6 +766,7 @@ function CameraBackupSection({
       show(t("backup.pair_required"));
       return false;
     }
+    runSeqRef.current += 1;
     setConfig(next);
     return true;
   };
@@ -773,13 +777,17 @@ function CameraBackupSection({
       monitorRef.current = null;
       return;
     }
-    const monitor = startCameraBackupStatusMonitor(destination.scope, applyStatus);
+    const monitor = startCameraBackupStatusMonitor(destination.scope, applyStatus, {
+      isActive: () => manualRunsInFlightRef.current > 0,
+    });
     monitorRef.current = monitor;
     return () => {
       monitor.stop();
       if (monitorRef.current === monitor) monitorRef.current = null;
     };
   }, [destination, config, applyStatus]);
+
+  useEffect(() => () => { runSeqRef.current += 1; }, [destination]);
 
   useEffect(() => {
     if (!paired || (!config.enabled && permission !== "limited" && permission !== "denied")) return;
@@ -804,35 +812,57 @@ function CameraBackupSection({
     if (!opened) show(t("backup.open_settings_failed"));
   };
 
-  const runPass = async (manual = false) => {
-    if (!destination || !store.isCurrentSession()) return;
+  const runPass = async (manual = false, effectiveConfig: CameraBackupConfig = config) => {
+    if (!destination || !store.isCurrentSession() || !effectiveConfig.enabled || effectiveConfig.albumIds.length === 0) return;
+    let perm = await refreshPermissionAndAlbums(false);
+    if (perm === "not_determined" && manual) {
+      perm = await refreshPermissionAndAlbums(true);
+    }
+    if (perm !== "authorized" && perm !== "limited") {
+      if (manual) show(t("backup.permission_denied"));
+      return;
+    }
+    if (!store.isCurrentSession()) return;
+    const runId = ++runSeqRef.current;
+    const runScope = destination.scope;
+    manualRunsInFlightRef.current += 1;
     setScanning(true);
     monitorRef.current?.markActive();
+    let ok = false;
+    let threw = false;
     try {
-      const ok = await runCameraBackup(destination.scope);
-      const status = (await monitorRef.current?.refresh()) ?? await readCameraBackupStatus(destination.scope);
-      applyStatus(status);
-      if (!manual) return;
-      if (status.pausedReason === "wifi") {
-        show(t("backup.paused_wifi"));
-      } else if (status.pausedReason === "charging") {
-        show(t("backup.paused_charging"));
-      } else if (ok && status.summary.failed === 0) {
-        show(t("backup.run_complete"));
-      } else if (status.summary.failed > 0) {
-        setDiagnosticsOpen(true);
-        show(t("backup.run_failed_count", { count: formatCount(status.summary.failed) }));
-      } else if (status.lastError) {
-        setDiagnosticsOpen(true);
-        show(t(failureReasonKey(status.lastError.reason)));
-      } else {
-        show(t("backup.run_failed"));
-      }
+      ok = await runCameraBackup(runScope);
     } catch {
-      const status = await readCameraBackupStatus(destination.scope).catch(() => null);
-      if (status) applyStatus(status);
-      else setScanning(false);
-      if (manual) show(t("backup.run_failed"));
+      threw = true;
+    } finally {
+      manualRunsInFlightRef.current = Math.max(0, manualRunsInFlightRef.current - 1);
+    }
+    const status = await (monitorRef.current?.refresh() ?? readCameraBackupStatus(runScope)).catch(() => null);
+    if (status) applyStatus(status);
+    else setScanning(false);
+    // Skip stale toasts if the user changed settings, disabled backup, or switched libraries mid-run.
+    if (!manual || runSeqRef.current !== runId || !store.isCurrentSession()) return;
+    if (threw || !status) {
+      show(t("backup.run_failed"));
+      return;
+    }
+    if (status.pausedReason === "wifi") {
+      show(t("backup.paused_wifi"));
+    } else if (status.pausedReason === "charging") {
+      show(t("backup.paused_charging"));
+    } else if (ok && status.summary.failed === 0) {
+      show(t("backup.run_complete"));
+    } else if (!ok && status.running) {
+      // Another pass (e.g. background WorkManager/BGProcessing) already owns the scanner lock.
+      return;
+    } else if (status.summary.failed > 0) {
+      setDiagnosticsOpen(true);
+      show(t("backup.run_failed_count", { count: formatCount(status.summary.failed) }));
+    } else if (status.lastError) {
+      setDiagnosticsOpen(true);
+      show(t(failureReasonKey(status.lastError.reason)));
+    } else {
+      show(t("backup.run_failed"));
     }
   };
 
@@ -858,11 +888,12 @@ function CameraBackupSection({
       show(t("backup.permission_denied"));
       return;
     }
-    if (!store.isCurrentSession() || !persist({ ...config, enabled: true })) return;
-    if (config.albumIds.length === 0) {
+    const nextConfig = { ...config, enabled: true };
+    if (!store.isCurrentSession() || !persist(nextConfig)) return;
+    if (nextConfig.albumIds.length === 0) {
       setAlbumsOpen(true);
     } else {
-      void runPass(false);
+      void runPass(false, nextConfig);
     }
   };
 
@@ -872,7 +903,8 @@ function CameraBackupSection({
     const nextIds = exists
       ? config.albumIds.filter((id) => id !== albumId)
       : [...config.albumIds, albumId];
-    if (persist({ ...config, albumIds: nextIds }) && nextIds.length > 0) void runPass(false);
+    const nextConfig = { ...config, albumIds: nextIds };
+    if (persist(nextConfig) && nextIds.length > 0) void runPass(false, nextConfig);
   };
 
   const folderOptions = useMemo(() => {

@@ -1597,5 +1597,6 @@
   "backup.reason_library_changed": "デスクトップのライブラリが変更されました。再接続して再開してください",
   "backup.reason_network": "ネットワーク経由でデスクトップに接続できませんでした",
   "backup.reason_server_rejected": "デスクトップがアップロードを拒否しました",
-  "backup.reason_unknown": "アップロードに失敗しました"
+  "backup.reason_unknown": "アップロードに失敗しました",
+  "backup.reason_storage_full": "デバイスの空き容量が不足しています"
 }

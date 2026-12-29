@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.exifinterface.media.ExifInterface
 import androidx.work.Constraints
@@ -45,6 +46,7 @@ import org.json.JSONObject
 internal object TransferPolicy {
   // At a cold start the user preference has not reached the bridge yet. Work carries the
   // policy it was scheduled with. Once the app is open the current preference takes priority.
+  @VisibleForTesting
   @Volatile internal var selected: Boolean? = null
   var wifiOnly: Boolean
     get() = selected ?: false

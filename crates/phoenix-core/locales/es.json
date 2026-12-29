@@ -1597,5 +1597,6 @@
   "backup.reason_library_changed": "La biblioteca del escritorio cambió; vuelve a conectar para continuar",
   "backup.reason_network": "No se pudo conectar con el escritorio en la red",
   "backup.reason_server_rejected": "El escritorio rechazó la subida",
-  "backup.reason_unknown": "Error al subir"
+  "backup.reason_unknown": "Error al subir",
+  "backup.reason_storage_full": "No hay suficiente espacio libre en el dispositivo"
 }

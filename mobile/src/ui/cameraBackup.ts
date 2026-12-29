@@ -21,6 +21,7 @@ export type CameraBackupPauseReason = "wifi" | "charging" | null;
 
 export type CameraBackupFailureReason =
   | "too_large"
+  | "storage_full"
   | "read_error"
   | "auth"
   | "library_changed"
@@ -69,6 +70,7 @@ export interface BackupDestination {
 
 const VALID_FAILURE_REASONS = new Set<CameraBackupFailureReason>([
   "too_large",
+  "storage_full",
   "read_error",
   "auth",
   "library_changed",
@@ -185,7 +187,13 @@ export function loadCameraBackupConfig(destination: BackupDestination | null, kv
       ? normalizeBackupTags(parsed.tags.filter((v): v is string => typeof v === "string"))
       : [];
     const folderId = typeof parsed.folderId === "string" && parsed.folderId.trim() ? parsed.folderId.trim() : null;
-    const wifiOnly = typeof parsed.wifiOnly === "boolean" ? parsed.wifiOnly : fallbackWifi;
+    const hasExplicitWifi = typeof parsed.wifiOnly === "boolean";
+    const wifiOnly = hasExplicitWifi ? (parsed.wifiOnly as boolean) : fallbackWifi;
+    if (!hasExplicitWifi) {
+      // Seed legacy configs once from cache/wifi and persist so future global Wi-Fi toggles
+      // do not silently mutate camera backup.
+      kv.set(configKey(destination.serverUrl), JSON.stringify({ ...parsed, wifiOnly }));
+    }
     return {
       enabled: parsed.enabled === true,
       albumIds,
@@ -301,10 +309,12 @@ export function startCameraBackupStatusMonitor(
     readonly intervalMs?: number;
     readonly readStatus?: (scope: string) => Promise<CameraBackupStatus>;
     readonly timers?: CameraBackupPollTimers;
+    readonly isActive?: () => boolean;
   },
 ) {
   const intervalMs = options?.intervalMs ?? 3000;
   const readStatus = options?.readStatus ?? readCameraBackupStatus;
+  const isActive = options?.isActive;
   const timers: CameraBackupPollTimers = options?.timers ?? {
     setInterval: (fn, ms) => globalThis.setInterval(fn, ms),
     clearInterval: (id) => globalThis.clearInterval(id),
@@ -335,7 +345,7 @@ export function startCameraBackupStatusMonitor(
       const status = await readStatus(scope);
       if (stopped) return null;
       onStatus(status);
-      if (status.running) ensureTimer();
+      if (status.running || isActive?.()) ensureTimer();
       else stopTimer();
       return status;
     } finally {
@@ -352,6 +362,7 @@ export function startCameraBackupStatusMonitor(
     stopTimer();
   };
 
+  if (isActive?.()) ensureTimer();
   void refresh();
   return { refresh, markActive, stop };
 }

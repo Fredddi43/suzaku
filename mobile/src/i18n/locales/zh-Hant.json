@@ -1597,5 +1597,6 @@
   "backup.reason_library_changed": "桌面資料庫已變更，請重新連線以繼續",
   "backup.reason_network": "無法透過網路連線至桌面端",
   "backup.reason_server_rejected": "桌面端拒絕了上傳",
-  "backup.reason_unknown": "上傳失敗"
+  "backup.reason_unknown": "上傳失敗",
+  "backup.reason_storage_full": "裝置可用儲存空間不足"
 }

@@ -1597,5 +1597,6 @@
   "backup.reason_library_changed": "La bibliothèque du bureau a changé ; reconnectez-vous pour reprendre",
   "backup.reason_network": "Impossible de joindre le bureau sur le réseau",
   "backup.reason_server_rejected": "Le bureau a refusé l’envoi",
-  "backup.reason_unknown": "Échec de l’envoi"
+  "backup.reason_unknown": "Échec de l’envoi",
+  "backup.reason_storage_full": "Espace de stockage insuffisant sur l’appareil"
 }
