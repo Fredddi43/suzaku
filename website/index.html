@@ -7,6 +7,44 @@
   <title>Suzaku — Fast Local-First Media Organizer, Viewer &amp; Visual Library in Rust</title>
   <meta name="description" content="Named after Suzaku (朱雀, Japanese for the Vermilion Bird / Phoenix), Suzaku is a fast, local-first media organizer, viewer, and visual library built in Rust for large libraries (1M+ files) and better local-first AI capabilities. Non-destructive Eagle .library adoption, PureRef-style moodboards, browser clipper (Chrome, Firefox, Edge &amp; Safari), and native iOS &amp; Android apps.">
   <link rel="canonical" href="https://fredddi43.github.io/suzaku/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Suzaku">
+  <meta property="og:title" content="Suzaku — Fast Local-First Media Organizer, Viewer &amp; Visual Library in Rust">
+  <meta property="og:description" content="Fast, local-first media organizer, viewer, and visual library built in Rust for 1.5M+ files with local AI, on-device OCR, hierarchical tags, GPS EXIF search, PureRef-style moodboards, Eagle .library adoption, browser clipper, and native iOS &amp; Android apps.">
+  <meta property="og:url" content="https://fredddi43.github.io/suzaku/">
+  <meta property="og:image" content="https://fredddi43.github.io/suzaku/assets/screenshots/desktop-studio-dark.webp">
+  <meta property="og:image:alt" content="Suzaku Desktop Dark Grid showing a justified media library, folder sidebar, filter strip, and Info Inspector">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Suzaku — Fast Local-First Media Organizer, Viewer &amp; Visual Library in Rust">
+  <meta name="twitter:description" content="Local-first media organizer &amp; viewer in Rust for 1.5M+ files. Eagle .library adoption, moodboards, local AI/OCR, browser clipper, and native iOS &amp; Android apps.">
+  <meta name="twitter:image" content="https://fredddi43.github.io/suzaku/assets/screenshots/desktop-studio-dark.webp">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Suzaku",
+    "applicationCategory": "MultimediaApplication",
+    "operatingSystem": "Windows, macOS, Linux, iOS, Android",
+    "url": "https://fredddi43.github.io/suzaku/",
+    "image": "https://fredddi43.github.io/suzaku/assets/screenshots/desktop-studio-dark.webp",
+    "description": "Fast, local-first media organizer, viewer, and visual library built in Rust for large libraries (1.5M+ files) with local AI, on-device OCR, hierarchical tags, GPS EXIF search, PureRef-style moodboards, non-destructive Eagle .library adoption, browser clipper, and native iOS & Android apps.",
+    "license": "https://www.gnu.org/licenses/agpl-3.0.en.html",
+    "offers": [
+      {
+        "@type": "Offer",
+        "name": "Desktop (Windows, macOS, Linux), Android, Browser Clipper & Source",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
+      {
+        "@type": "Offer",
+        "name": "iOS & iPadOS App Store (includes Safari Clipper)",
+        "price": "3.99",
+        "priceCurrency": "USD"
+      }
+    ]
+  }
+  </script>
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" media="(prefers-color-scheme: light)">
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-dark-32.png" media="(prefers-color-scheme: dark)">
   <link rel="icon" type="image/png" sizes="192x192" href="./assets/favicon-192.png">
@@ -275,8 +313,8 @@
             <dd><strong>1.5M+</strong> files indexed smoothly</dd>
           </div>
           <div class="metric-card">
-            <dt>Query Speed</dt>
-            <dd><strong>&lt;12 ms</strong> roaring-bitmap filter</dd>
+            <dt>Search Engine</dt>
+            <dd><strong>Roaring-bitmap</strong> in-RAM index</dd>
           </div>
           <div class="metric-card">
             <dt>File Ownership</dt>
@@ -584,7 +622,7 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
             <article class="conviction-card">
               <span class="conviction-num">02 / NATIVE SPEED</span>
               <h3>Rust + GPU instead of Electron lag</h3>
-              <p>Roaring-bitmap query planning and GPU-accelerated grids keep 1.5M+ file libraries fluid at 120 fps on a fraction of Electron’s RAM.</p>
+              <p>Roaring-bitmap query planning and GPU-accelerated grids keep 1.5M+ file libraries fluid and responsive without Electron’s Chromium overhead.</p>
             </article>
             <article class="conviction-card">
               <span class="conviction-num">03 / ZERO MIGRATION TAX</span>
@@ -624,14 +662,14 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
                 <tbody>
                   <tr>
                     <th scope="row">Core Engine &amp; Footprint</th>
-                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Native Rust + GPU (~68 MB idle)</span></td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> Native Rust + GPU (Metal / DX12 / Vulkan)</span></td>
                     <td data-label="Eagle">Electron (Chromium + Node RAM)</td>
                     <td data-label="PureRef">Native C++ (canvas only)</td>
                     <td data-label="Lightroom / Bridge">Heavy desktop suite / catalog</td>
                   </tr>
                   <tr>
                     <th scope="row">1M+ Asset Scale</th>
-                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> &lt;12 ms roaring-bitmap search</span></td>
+                    <td class="col-suzaku" data-label="Suzaku"><span class="cmp-check"><span class="cmp-yes" aria-hidden="true">✓</span> SQLite WAL + in-RAM roaring bitmaps (1.5M+ tested)</span></td>
                     <td data-label="Eagle">Slows noticeably at huge libraries</td>
                     <td data-label="PureRef">Per-board file limit</td>
                     <td data-label="Lightroom / Bridge">Slows on large mixed-format libraries</td>
@@ -773,15 +811,16 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
               </div>
               <h3>1.5M+ File Rust + GPU Engine &amp; Instant Search DSL</h3>
               <p>
-                SQLite WAL storage paired with in-memory roaring bitmaps and perceptual OKLab color indexing.
-                Combine natural query syntax like <code>star&gt;=5 ext:psd,raw tag:kyoto -tag:draft</code> with visual color swatches
-                and receive exact results in under 12 milliseconds while scrolling at 120 fps.
+                SQLite WAL storage paired with in-memory roaring bitmaps, hierarchical parent-child tags, on-device OCR
+                (Apple Vision, Windows OCR &amp; Linux Tesseract), GPS EXIF indexing, and perceptual OKLab color search.
+                Combine query syntax like <code>rating:&gt;=5 ext:psd ext:dng tag:kyoto -tag:draft has:gps bbox:35,135,36,136</code>
+                with visual color swatches over an in-RAM roaring-bitmap index and SQLite WAL.
               </p>
               <div class="bento-tags">
                 <span>Rust Edition 2024</span>
-                <span>Roaring Bitmaps</span>
-                <span>OKLab ΔE Color</span>
-                <span>SQLite WAL + Undo Log</span>
+                <span>Hierarchical Tags</span>
+                <span>On-Device OCR</span>
+                <span>GPS EXIF &amp; OKLab</span>
               </div>
             </div>
           </article>
@@ -793,12 +832,13 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
               </div>
               <h3>PureRef-Style Moodboards</h3>
               <p>
-                Arrange references freely on an infinite zoomable canvas across both Desktop and Mobile.
-                Toggle grayscale value checks, flip horizontally, lock hero plates, and auto-pack grids cleanly.
+                Arrange references and standalone sticky notes freely on an infinite zoomable canvas across Desktop and Mobile.
+                Adjust per-card opacity, toggle grayscale or flip, float Always-on-Top with click-through overlay, and export to PNG or PDF.
               </p>
               <div class="bento-tags">
-                <span>Desktop + Mobile</span>
-                <span>Grayscale &amp; Flip</span>
+                <span>Sticky Notes &amp; Opacity</span>
+                <span>Click-Through Overlay</span>
+                <span>PNG / PDF Export</span>
               </div>
             </div>
           </article>
@@ -828,7 +868,7 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
               </div>
               <h3>Broad Creative Formats — Stills, RAW, Layered, 3D, Fonts &amp; Bookmarks</h3>
               <p>
-                One unified library for every discipline: camera RAW (CR3, NEF, ARW, DNG), modern stills (HEIC, AVIF, WebP, JXL),
+                One unified library for every discipline: camera RAW (CR3, NEF, ARW, DNG), modern stills (HEIC, AVIF, WebP),
                 layered Photoshop PSDs, interactive 3D models (GLB, GLTF, OBJ, FBX, STL), type specimens (TTF, OTF, WOFF2),
                 multi-page PDFs, crisp SVGs, and rich Web Bookmarks.
               </p>
@@ -1070,8 +1110,8 @@ winget install --manifest .\suzaku-winget --scope machine --silent</code></pre>
                 <p>Pin entire folders or moodboards for offline sketching, client reviews, and travel reference.</p>
               </article>
               <article class="mobile-feat-card">
-                <h3>Two-Way Library Sync</h3>
-                <p>Star, favorite, tag, and capture field photos on mobile and see them reflected back on desktop.</p>
+                <h3>Two-Way Sync &amp; Camera Backup</h3>
+                <p>Star, favorite, and tag offline, or opt into automatic Camera Backup with album selection, Wi-Fi/charging gates, and library verification.</p>
               </article>
             </div>
 

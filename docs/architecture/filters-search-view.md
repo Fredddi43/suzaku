@@ -10,7 +10,7 @@ lives. Everything described here is built.
 
 | Predicate | Field |
 |---|---|
-| search scope | `scope` (name, folder name, folder description, extension, tags, URL, notes) |
+| search scope | `scope` (name, folder name, folder description, extension, tags, URL, notes, OCR text) |
 | date added / modified | `added`, `modified` (`[from, to)` windows in **local** days, see *Dates* below) |
 | file size, width, height, duration | `size_bytes`, `width`, `height`, `duration_ms` (`Span`, both ends optional) |
 | ratio | `ratio` (panorama preset or a custom `width ÷ height` window) |
@@ -18,6 +18,7 @@ lives. Everything described here is built.
 | custom colour | `custom_color` (hex + tolerance → OKLab palette bins) |
 | folders | `folders` (a folder and its subfolders) |
 | URL / note | `has_url`, `url_text`, `has_note`, `note_text` |
+| camera EXIF & GPS | `exif` (camera/lens text, ISO/aperture/focal-length/exposure spans, `has_gps` / `has:gps`, `gps_bbox` / `bbox:minLat,minLon,maxLat,maxLon`) |
 | image search | `similar` (ranked ids, best first) |
 
 Both evaluators exist and are tested against each other
@@ -69,15 +70,22 @@ active the app re-runs the query when the local day changes. A custom range is a
 
 ## Search scope
 
-`SearchScope` (persisted as `prefs.search_scope`, edited in the dropdown on the search box).
-The default is exactly the behaviour before scopes existed (name, tags, URL, notes), so an
-untouched scope takes the old code path. The extension scope reads `.jpg` as `jpg` on both back ends, and a lone `.` names no extension. The scope is enforced in four places: the FTS5 column
-filter (`{name url} : "…"`), the in-RAM tag-name union, the in-RAM name and folder / extension
-matching, and the SQL `LIKE` fallback. Under three characters the trigram index cannot answer
-for URL and notes, so those fields only match from three characters. The Eagle-style "Annotation"
-and "Notes" are one field here (`items.annotation`). The notes scope (and the note keyword
-filter) also matches item comment text (`item_comments`, trigram FTS from three characters,
+`SearchScope` (persisted as `prefs.search_scope`, edited in the dropdown on the search box) selects
+which fields free text searches: `name`, `folder_name`, `folder_description`, `extension`, `tags`,
+`url`, `notes`, and `ocr_text`. The default enables `name`, `tags`, `url`, `notes`, and `ocr_text`
+(locally extracted image text from schema v23/v24 `item_ocr`, with Apple Vision on macOS, Windows
+OCR on Windows, and Tesseract on Linux). The extension scope reads `.jpg` as `jpg` on both back
+ends, and a lone `.` names no extension. The scope is enforced across the FTS5 column filter
+(`{name url} : "…"`), the in-RAM tag-name union, the in-RAM name and folder / extension matching,
+the `item_ocr` index, and the SQL `LIKE` fallback. Under three characters the trigram index cannot
+answer for URL and notes, so those fields only match from three characters. The Eagle-style
+"Annotation" and "Notes" are one field here (`items.annotation`). The notes scope (and the note
+keyword filter) also matches item comment text (`item_comments`, trigram FTS from three characters,
 `LIKE` below that); see [item comments](../design/item-comments.md).
+
+Query syntax also supports indexed GPS EXIF predicates from `item_exif` (`gps_lat`, `gps_lon`,
+`gps_alt_m`, schema v25): `has:gps`, `-has:gps`, and WGS-84 bounding boxes
+`bbox:minLat,minLon,maxLat,maxLon` (intersections tighten when repeated).
 
 ## Filter strip
 
@@ -90,10 +98,13 @@ chips (`pinned_active_chips`).
 - **Tags**: include (click), exclude (right-click or the `−` button), Any / All matching, search
   over the tag vocabulary (≤ 60 ranked rows; the per-tag counts are taken once, off the UI
   thread, when the picker opens, never per keystroke), and the `Untagged`
-  switch. The one tag filter state is `state.filter.tags`; `tag_filter_*` methods on
-  `DesktopState` edit it (the Quick Switcher uses the same methods). A Smart Folder saves the
-  whole tag filter — included tags, excluded tags, Any / All and `Untagged` — and applying it
-  restores all of it. Eagle's "Equals" mode is not built.
+  switch. Schema v26 adds **hierarchical parent-child tags** (`tags.parent_id`), manageable via
+  drag-and-drop in the sidebar tag tree or `POST /api/tag/parent`; standard `tag:<name>` / `#<name>`
+  and `-tag:<name>` filters expand recursively to include/exclude descendant tags, while
+  `exact_tag:<name>` / `-exact_tag:<name>` match direct assignments only. The one tag filter state
+  is `state.filter.tags`; `tag_filter_*` methods on `DesktopState` edit it (the Quick Switcher uses
+  the same methods). A Smart Folder saves the whole tag filter — included tags, excluded tags,
+  Any / All and `Untagged` — and applying it restores all of it. Eagle's "Equals" mode is not built.
 - **Color**: nine hues, a 16-colour palette, a custom hex colour and a tolerance stepper.
 - **Folder**: search-first picker (top-level folders when empty), several folders allowed.
 - **Shape**: portrait / landscape / square, panorama, ratio presets and a custom ratio.

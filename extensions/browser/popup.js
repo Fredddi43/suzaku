@@ -28,6 +28,7 @@ import {
   SHORTCUT_ACTIONS,
   clampScrollDelay,
   eventToShortcut,
+  filterFoldersForPicker,
   isLocalCorsServerUrl,
   normalizeServerUrl,
   resolveSelectedFolderId,
@@ -70,6 +71,7 @@ const els = {
   batchBackBtn: document.getElementById("batch-back-btn"),
   batchRescanBtn: document.getElementById("batch-rescan-btn"),
   batchSizeFilter: document.getElementById("batch-size-filter"),
+  batchFolderFilter: document.getElementById("batch-folder-filter"),
   batchFolderSelect: document.getElementById("batch-folder-select"),
   batchNewFolderBtn: document.getElementById("batch-new-folder-btn"),
   batchNewFolderRow: document.getElementById("batch-new-folder-row"),
@@ -80,6 +82,7 @@ const els = {
   batchFeedback: document.getElementById("batch-feedback"),
   batchGrid: document.getElementById("batch-grid"),
   batchSummary: document.getElementById("batch-summary"),
+  batchCancelBtn: document.getElementById("batch-cancel-btn"),
   batchSubmitBtn: document.getElementById("batch-submit-btn"),
   selectAllBtn: document.getElementById("select-all-btn"),
   selectNoneBtn: document.getElementById("select-none-btn"),
@@ -109,6 +112,7 @@ const els = {
   toggleTokenBtn: document.getElementById("toggle-token-btn"),
   saveRemoteBtn: document.getElementById("save-remote-btn"),
   prefsConnFeedback: document.getElementById("prefs-conn-feedback"),
+  prefFolderFilter: document.getElementById("pref-folder-filter"),
   prefFolderSelect: document.getElementById("pref-folder-select"),
   prefNewFolderBtn: document.getElementById("pref-new-folder-btn"),
   prefNewFolderRow: document.getElementById("pref-new-folder-row"),
@@ -139,6 +143,11 @@ const state = {
   batchFilter: "all",
   batchMinEdge: 0,
   batchBusy: false,
+  batchCancelling: false,
+  activeBatchId: null,
+  batchProgress: null,
+  batchFolderQuery: "",
+  prefFolderQuery: "",
   recordingShortcutAction: null,
 };
 
@@ -353,18 +362,33 @@ function applyConnectionModeUI(mode) {
   els.connRemoteForm.hidden = mode !== "remote";
 }
 
-function populateFolderSelect(selectEl, folders, selectedId) {
+function populateFolderSelect(selectEl, folders, selectedId, query = "") {
+  const { folders: filtered, totalMatches, truncated } = filterFoldersForPicker(
+    folders,
+    query,
+    selectedId,
+  );
   selectEl.replaceChildren();
   const rootOpt = document.createElement("option");
   rootOpt.value = "";
   rootOpt.textContent = t(state.lang, "batch.folderRoot");
   selectEl.appendChild(rootOpt);
-  for (const folder of folders) {
+  for (const folder of filtered) {
     const opt = document.createElement("option");
     opt.value = folder.id;
     opt.textContent = folder.label || folder.name;
     if (folder.isLocked) opt.disabled = true;
     selectEl.appendChild(opt);
+  }
+  if (truncated) {
+    const hintOpt = document.createElement("option");
+    hintOpt.value = "";
+    hintOpt.disabled = true;
+    hintOpt.textContent = t(state.lang, "folder.truncatedHint", {
+      shown: filtered.length,
+      total: totalMatches,
+    });
+    selectEl.appendChild(hintOpt);
   }
   selectEl.value = selectedId || "";
 }
@@ -379,9 +403,19 @@ function syncFolderSelects(folders) {
     state.settings.folderId = "";
     void saveSettings({ folderId: "" });
   }
-  populateFolderSelect(els.prefFolderSelect, state.folders, selectedFolderId);
+  populateFolderSelect(
+    els.prefFolderSelect,
+    state.folders,
+    selectedFolderId,
+    state.prefFolderQuery,
+  );
   const currentBatchFolder = els.batchFolderSelect.value || selectedFolderId;
-  populateFolderSelect(els.batchFolderSelect, state.folders, currentBatchFolder);
+  populateFolderSelect(
+    els.batchFolderSelect,
+    state.folders,
+    currentBatchFolder,
+    state.batchFolderQuery,
+  );
 }
 
 function setStatus(kind, message) {
@@ -438,8 +472,9 @@ async function handleSaveUrl() {
       type: "suzaku:save-bookmark",
       payload: {
         url: tab.url,
-        name: tab.title || "",
+        tabTitle: tab.title || "",
         windowId: tab.windowId,
+        tabId: tab.id,
       },
     });
     if (res && res.ok) {
@@ -447,7 +482,7 @@ async function handleSaveUrl() {
         showLocalizedFeedback(els.mainFeedback, "warn", "feedback.bookmarkDuplicate");
       } else {
         showLocalizedFeedback(els.mainFeedback, "ok", "feedback.bookmarkSaved", {
-          title: tab.title || tab.url,
+          title: res.title || tab.title || tab.url,
         });
       }
     } else {
@@ -512,10 +547,28 @@ function updateBatchCounters() {
         selected: counts.visibleSelected,
         total: counts.total,
       });
-  els.batchSubmitBtn.textContent = state.batchBusy
-    ? t(state.lang, "batch.saving")
-    : t(state.lang, "batch.saveSelected", { count: counts.visibleSelected });
+  if (state.batchBusy) {
+    if (state.batchCancelling) {
+      els.batchSubmitBtn.textContent = t(state.lang, "batch.cancelling");
+    } else if (state.batchProgress && state.batchProgress.total > 0) {
+      els.batchSubmitBtn.textContent = t(state.lang, "batch.savingProgress", {
+        uploaded: state.batchProgress.uploaded,
+        total: state.batchProgress.total,
+      });
+    } else {
+      els.batchSubmitBtn.textContent = t(state.lang, "batch.saving");
+    }
+  } else {
+    els.batchSubmitBtn.textContent = t(state.lang, "batch.saveSelected", {
+      count: counts.visibleSelected,
+    });
+  }
   els.batchSubmitBtn.disabled = state.batchBusy || counts.visibleSelected === 0;
+  els.batchCancelBtn.hidden = !state.batchBusy;
+  els.batchCancelBtn.disabled = !state.batchBusy || state.batchCancelling;
+  els.batchCancelBtn.textContent = state.batchCancelling
+    ? t(state.lang, "batch.cancelling")
+    : t(state.lang, "modal.cancel");
 }
 
 function renderBatchGrid() {
@@ -605,7 +658,9 @@ async function openBatchView(opener = null) {
   clearFeedback(els.mainFeedback);
   clearFeedback(els.batchFeedback);
   els.batchTagsInput.value = state.settings.defaultTags || "";
-  populateFolderSelect(els.batchFolderSelect, state.folders, state.settings.folderId);
+  state.batchFolderQuery = "";
+  els.batchFolderFilter.value = "";
+  populateFolderSelect(els.batchFolderSelect, state.folders, state.settings.folderId, "");
   showView("batch", { opener });
   await scanActiveTabForBatch();
 }
@@ -627,7 +682,8 @@ async function scanActiveTabForBatch() {
       func: scanDocumentMedia,
     });
     const scanResult = executions?.[0]?.result;
-    const normalized = normalizeScannedMedia(scanResult?.items ?? [], scanResult?.pageUrl || tab.url);
+    const baseUrl = scanResult?.baseUrl || scanResult?.pageUrl || tab.url;
+    const normalized = normalizeScannedMedia(scanResult?.items ?? [], baseUrl);
 
     state.batchTabId = tab.id;
     state.batchPageUrl = scanResult?.pageUrl || tab.url;
@@ -660,7 +716,11 @@ async function handleBatchSubmit() {
   const chosen = getUploadableBatchItems(state.batchItems, currentBatchFilter());
   if (chosen.length === 0) return;
 
+  const batchId = `popup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   state.batchBusy = true;
+  state.batchCancelling = false;
+  state.activeBatchId = batchId;
+  state.batchProgress = { fetched: 0, uploaded: 0, total: chosen.length };
   for (const item of chosen) {
     item.resultStatus = null;
     item.resultError = null;
@@ -672,6 +732,7 @@ async function handleBatchSubmit() {
       type: "suzaku:batch-save",
       tabId: state.batchTabId,
       payload: {
+        batchId,
         items: chosen,
         folderId: els.batchFolderSelect.value || undefined,
         tags: els.batchTagsInput.value,
@@ -679,9 +740,45 @@ async function handleBatchSubmit() {
       },
     });
     if (!res || !res.ok) {
-      showDynamicFeedback(els.batchFeedback, "error", (lang) =>
-        localizeErrorResponse(lang, res, "batch.errSaveFailed"),
-      );
+      if (res?.code === "ABORTED") {
+        const partial = res.outcome;
+        if (partial && Array.isArray(partial.results)) {
+          for (const entry of partial.results) {
+            if (!entry) continue;
+            const target = chosen[entry.index];
+            if (!target) continue;
+            if (entry.status === "success") {
+              target.resultStatus = entry.data?.duplicate ? "duplicate" : "success";
+              target.resultError = null;
+              target.selected = false;
+            } else if (entry.status === "error") {
+              target.resultStatus = "error";
+              target.resultError = entry.error || t(state.lang, "batch.resultError");
+            }
+          }
+        }
+        const savedCount = partial?.succeeded ?? res.params?.succeeded ?? 0;
+        const failedCount = partial?.failed ?? res.params?.failed ?? 0;
+        const totalCount = partial?.total ?? res.params?.total ?? chosen.length;
+        if (failedCount > 0) {
+          showLocalizedFeedback(els.batchFeedback, "warn", "batch.statusCancelledPartial", {
+            succeeded: savedCount,
+            failed: failedCount,
+            total: totalCount,
+          });
+        } else if (savedCount > 0) {
+          showLocalizedFeedback(els.batchFeedback, "warn", "batch.statusCancelledSaved", {
+            succeeded: savedCount,
+            total: totalCount,
+          });
+        } else {
+          showLocalizedFeedback(els.batchFeedback, "warn", "batch.statusCancelled");
+        }
+      } else {
+        showDynamicFeedback(els.batchFeedback, "error", (lang) =>
+          localizeErrorResponse(lang, res, "batch.errSaveFailed"),
+        );
+      }
       return;
     }
     const outcome = res.outcome;
@@ -714,7 +811,24 @@ async function handleBatchSubmit() {
     showLocalizedFeedback(els.batchFeedback, "error", "batch.errSaveFailed");
   } finally {
     state.batchBusy = false;
+    state.batchCancelling = false;
+    state.activeBatchId = null;
+    state.batchProgress = null;
     renderBatchGrid();
+  }
+}
+
+async function handleBatchCancel() {
+  if (!state.batchBusy || !state.activeBatchId || state.batchCancelling) return;
+  state.batchCancelling = true;
+  updateBatchCounters();
+  try {
+    await sendRuntimeMessage({
+      type: "suzaku:cancel-batch-save",
+      batchId: state.activeBatchId,
+    });
+  } catch {
+    // Ignore cancel transport failures; main batch request will settle.
   }
 }
 
@@ -731,12 +845,19 @@ async function createInlineFolder(inputEl, rowEl, selectEl, feedbackEl, parentId
     parent: parentId || undefined,
   });
   if (res && res.ok) {
-    syncFolderSelects(res.folders || []);
     const createdId = String(res.folder.id);
-    selectEl.value = createdId;
     if (selectEl === els.prefFolderSelect) {
+      state.prefFolderQuery = "";
+      els.prefFolderFilter.value = "";
+      state.settings.folderId = createdId;
       await updatePreference({ folderId: createdId });
+    } else if (selectEl === els.batchFolderSelect) {
+      state.batchFolderQuery = "";
+      els.batchFolderFilter.value = "";
     }
+    syncFolderSelects(res.folders || []);
+    populateFolderSelect(selectEl, state.folders, createdId, "");
+    selectEl.value = createdId;
     inputEl.value = "";
     rowEl.hidden = true;
     showLocalizedFeedback(feedbackEl, "ok", "batch.folderCreated", { name: res.folder.name });
@@ -1018,6 +1139,22 @@ async function init() {
     renderBatchGrid();
   });
   els.batchSubmitBtn.addEventListener("click", () => void handleBatchSubmit());
+  els.batchCancelBtn.addEventListener("click", () => void handleBatchCancel());
+  els.batchFolderFilter.addEventListener("input", () => {
+    state.batchFolderQuery = els.batchFolderFilter.value;
+    populateFolderSelect(
+      els.batchFolderSelect,
+      state.folders,
+      els.batchFolderSelect.value,
+      state.batchFolderQuery,
+    );
+  });
+  els.batchFolderFilter.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "Enter") {
+      event.preventDefault();
+      els.batchFolderSelect.focus();
+    }
+  });
   els.batchNewFolderBtn.addEventListener("click", () => {
     els.batchNewFolderRow.hidden = !els.batchNewFolderRow.hidden;
     if (!els.batchNewFolderRow.hidden) els.batchNewFolderInput.focus();
@@ -1077,6 +1214,21 @@ async function init() {
     renderAccessCodeVisibility();
   });
 
+  els.prefFolderFilter.addEventListener("input", () => {
+    state.prefFolderQuery = els.prefFolderFilter.value;
+    populateFolderSelect(
+      els.prefFolderSelect,
+      state.folders,
+      els.prefFolderSelect.value,
+      state.prefFolderQuery,
+    );
+  });
+  els.prefFolderFilter.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "Enter") {
+      event.preventDefault();
+      els.prefFolderSelect.focus();
+    }
+  });
   els.prefFolderSelect.addEventListener("change", () => {
     void updatePreference({ folderId: els.prefFolderSelect.value });
   });
@@ -1124,6 +1276,25 @@ async function init() {
   });
 
   els.downloadDebugBtn.addEventListener("click", () => void handleDownloadDebugReport());
+
+  if (ext.runtime?.onMessage) {
+    ext.runtime.onMessage.addListener((message) => {
+      if (
+        message &&
+        message.type === "suzaku:batch-progress" &&
+        state.batchBusy &&
+        message.batchId &&
+        message.batchId === state.activeBatchId
+      ) {
+        state.batchProgress = {
+          fetched: message.fetched ?? 0,
+          uploaded: message.uploaded ?? 0,
+          total: message.total ?? 0,
+        };
+        updateBatchCounters();
+      }
+    });
+  }
 
   await refreshConnection();
 }

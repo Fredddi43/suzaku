@@ -48,7 +48,7 @@ struct ContentView: View {
                     .font(.headline)
                 instructionRow(
                     number: "1",
-                    text: "Open Safari Extensions Settings and enable Suzaku Clipper."
+                    text: "Open Safari Extensions Settings, enable Suzaku Clipper, and choose \"Always Allow on Every Website\" so clipping works on any tab without repeated prompts."
                 )
                 instructionRow(
                     number: "2",

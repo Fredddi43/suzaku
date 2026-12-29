@@ -24,7 +24,7 @@ def select(paths: list[str] | None) -> dict[str, str | bool]:
     return dict(
         rust=bool(cargo_args),
         cargo_args=cargo_args,
-        mobile=any(p.startswith("mobile/") for p in paths),
+        mobile=any(p.startswith(("mobile/", "fastlane/")) for p in paths),
         android=any(p.startswith(("mobile/android/", "mobile/Modules/", "mobile/patches/", "mobile/scripts/",
                                   "mobile/ios/NitroUI/study-", "scripts/ci_gradle_prefetch.gradle",
                                   "scripts/build_android_release.sh")) or

@@ -77,3 +77,26 @@ test("startAreaCapture provides keyboard, single-pointer two-click, and toolbar 
   assert.match(contentSource, /liveStatus\.setAttribute\("role",\s*"status"\)/);
   assert.match(contentSource, /liveStatus\.setAttribute\("aria-live",\s*"polite"\)/);
 });
+
+test("content.js guards canvas capture size/data:, uses chunked yielding fixed/sticky scan, and cleans up modal batch state (H2, L5, L6, N2)", () => {
+  const encodeFn = contentSource.match(/function encodeCanvasWithFormat[\s\S]*?\n  \}/);
+  assert.ok(encodeFn, "expected encodeCanvasWithFormat in content.js");
+  assert.match(encodeFn[0], /MAX_CANVAS_DATA_URL_LEN/);
+  assert.match(encodeFn[0], /startsWith\("data:image\/"\)/);
+  assert.match(encodeFn[0], /image\/jpeg/);
+
+  const fixedFn = contentSource.match(/async function findFixedOrStickyElements[\s\S]*?\n  \}/);
+  assert.ok(fixedFn, "expected async findFixedOrStickyElements in content.js");
+  assert.match(fixedFn[0], /setTimeout\(r,\s*0\)/);
+  assert.match(fixedFn[0], /el\.shadowRoot/);
+  assert.match(fixedFn[0], /style\.position === "fixed" \|\| style\.position === "sticky"/);
+
+  // L5: closing in-page batch modal aborts active batch and guards progress cleanup by batchId.
+  assert.match(contentSource, /onClose:\s*\(\)\s*=>\s*\{[\s\S]*?suzaku:cancel-batch-save/);
+  assert.match(contentSource, /activeInPageBatchProgress\?\.batchId === myBatchId/);
+
+  // N2: single-save modal must not reference batchSaving or activeBatchId.
+  const saveModalFn = contentSource.match(/async function openAskWhereToSaveModal[\s\S]*?\n  \}\n\n  \/\/ ---------- In-Page Batch Save Modal/);
+  assert.ok(saveModalFn, "expected openAskWhereToSaveModal in content.js");
+  assert.doesNotMatch(saveModalFn[0], /batchSaving|activeBatchId/);
+});

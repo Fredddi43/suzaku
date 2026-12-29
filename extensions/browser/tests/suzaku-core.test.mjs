@@ -14,6 +14,7 @@ import {
   chunkBatchItems,
   clampScrollDelay,
   eventToShortcut,
+  filterFoldersForPicker,
   flattenFolderTree,
   inferItemName,
   isLoopbackServerUrl,
@@ -478,6 +479,29 @@ test("resolveSelectedFolderId keeps unlocked folders and clears stale or locked 
     selectedFolderId: "",
     shouldClear: true,
   });
+});
+
+test("filterFoldersForPicker filters by query, lifts 40-item cap on matches, and preserves selected folder", () => {
+  const many = Array.from({ length: 120 }, (_, i) => ({
+    id: `f-${i}`,
+    name: i < 80 ? `Concept ${i}` : `Other ${i}`,
+    label: i < 80 ? `Concept ${i}` : `Other ${i}`,
+    isLocked: i === 5,
+  }));
+
+  // Filtered query returns all 80 matches (well above the old 40-item cap).
+  const filtered = filterFoldersForPicker(many, "concept", "");
+  assert.equal(filtered.folders.length, 80);
+  assert.equal(filtered.truncated, false);
+
+  // Unfiltered list respects cap but still keeps an out-of-slice selected folder reachable.
+  const capped = filterFoldersForPicker(many, "", "f-115", { maxUnfiltered: 20 });
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.folders[0].id, "f-115");
+
+  // includeLocked: false excludes locked folders.
+  const unlockedOnly = filterFoldersForPicker(many, "concept", "", { includeLocked: false });
+  assert.equal(unlockedOnly.folders.some((f) => f.id === "f-5"), false);
 });
 
 test("redactSecret removes bearer token occurrences and Authorization Bearer headers", () => {

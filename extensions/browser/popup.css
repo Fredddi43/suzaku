@@ -799,6 +799,16 @@ button {
   gap: 5px;
 }
 
+.batch-folder-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.folder-filter-input {
+  font-size: 11.5px;
+}
+
 .batch-meta-row .input-field {
   flex: 1;
 }
@@ -950,6 +960,12 @@ button {
   gap: 8px;
   padding-top: 6px;
   border-top: 1px solid var(--border);
+}
+
+.batch-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .batch-summary {

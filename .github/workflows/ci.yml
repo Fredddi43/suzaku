@@ -117,6 +117,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/mobile-tools
+      - name: Restore Bun cache
+        id: bun-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
       - name: Lint, typecheck and test
         working-directory: mobile
         run: |
@@ -124,6 +132,12 @@ jobs:
           bun run lint
           bun run typecheck
           node --test tests/*.test.mjs
+      - name: Save Bun cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bun-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('mobile/bun.lock') }}
 
   android:
     name: Android
@@ -136,6 +150,24 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/mobile-tools
+      - name: Restore Bun cache
+        id: bun-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('mobile/android/**/*.gradle*', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/Modules/**/build.gradle*') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
       - uses: ./.github/actions/android-sdk
       - name: Test and assemble the debug APK
         working-directory: mobile
@@ -144,6 +176,20 @@ jobs:
           cd android
           ./gradlew --no-daemon -PnitroUIAbis=arm64-v8a testDebugUnitTest :app:assembleDebug
           test -s app/build/outputs/apk/debug/app-debug.apk
+      - name: Save Bun cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bun-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('mobile/bun.lock') }}
+      - name: Save Gradle cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('mobile/android/**/*.gradle*', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/Modules/**/build.gradle*') }}
 
   web:
     name: Website, registry and extensions

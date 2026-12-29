@@ -30,10 +30,12 @@ Install optional plugins from **Settings → Plugins → Plugin Store** (source:
 - **Suzaku Autotagger (`wd3-auto-tagger`):** Local WD v3 ONNX auto-tagging for batch tagging and suggested tags in the inspector, with SHA-256 verified on-demand model/runtime downloads.
 - **ComfyUI Prompt Extractor (`comfyui-prompt-extractor`):** Extracts generation prompts and parameters from PNG/WebP metadata.
 
-## 5. Fast Filtering, Color & Similarity Search
+## 5. Fast Filtering, Hierarchical Tags, OCR, GPS & Similarity Search
 
-- **Search scopes:** Search across names, tags, folders, extensions, URLs, notes, and item comments (with FTS5 and trigram matching).
-- **Multi-facet filter bar:** Combine `Color` (OKLab palette bins + custom hex with tolerance), `Tags` (include/exclude, Any/All), `Folder`, `Shape` / aspect ratio, `Rating`, `Types`, `Unseen`, `Favorites`, dates (relative presets or custom ranges), dimensions, file size, and duration.
+- **Search scopes & on-device OCR:** Search across names, tags, folders, extensions, URLs, notes, item comments, and locally extracted image text (OCR via Apple Vision on macOS, Windows OCR on Windows, and multilingual Tesseract on Linux) with FTS5 and trigram matching. Toggle **Image text (OCR)** and other fields in the search-box scope menu.
+- **Hierarchical parent-child tags:** Organize tags into parent-child trees in the sidebar (drag-and-drop reparenting or API). Filtering by a parent tag (`tag:<name>` / `#<name>`) matches its descendants recursively; use `exact_tag:<name>` (or `-exact_tag:<name>`) when you want direct assignments only.
+- **GPS EXIF & geographic search:** Indexed photo GPS coordinates support `has:gps`, `-has:gps`, and WGS-84 bounding-box queries (`bbox:minLat,minLon,maxLat,maxLon`) in both the search bar and Smart Folders.
+- **Multi-facet filter bar:** Combine `Color` (OKLab palette bins + custom hex with tolerance), `Tags` (include/exclude, Any/All, hierarchical expansion), `Folder`, `Shape` / aspect ratio, `Rating`, `Types`, `Unseen`, `Favorites`, dates (relative presets or custom ranges), dimensions, file size, and duration.
 - **Visual similarity & deduplication:** Right-click any image to find visually similar items (ranked by palette, perceptual hash, and mean-color grid) or open **Duplicates** for exact BLAKE3 and perceptual matches.
 
 For implementation details, see [AI providers and local models](../architecture/ai-providers.md) and [Filters, search scope, and image search](../architecture/filters-search-view.md).
