@@ -7217,6 +7217,13 @@ impl DesktopState {
         self.actions.owner = old.actions.owner;
         self.actions.library_epoch = old.actions.library_epoch + 1;
         self.apply_loaded_prefs(old.prefs.clone());
+        if old.click_through || crate::window_pin::is_click_through() {
+            let res = crate::window_pin::apply_click_through(false);
+            if matches!(res, crate::window_pin::OverlayApplyResult::Failed(_)) {
+                self.click_through = true;
+            }
+            self.sync_tray_menu();
+        }
         // The first asynchronous library open and subsequent switches both replace this
         // state. Keep the process-wide update schedule, download and cancellation control.
         self.updates = old.updates;
@@ -7300,6 +7307,7 @@ impl DesktopState {
         // Catch up on whatever Eagle changed while this library was not open.
         self.auto_sync_eagle_on_launch();
         if self.waker.is_some() {
+            self.refresh_ai_disk();
             self.refresh_live_query();
         }
     }
@@ -9803,6 +9811,7 @@ impl DesktopState {
             if let Some((avail, languages)) = probed {
                 crate::library::OcrBackfillStatus {
                     enabled: self.prefs.ai_models.ocr.enabled,
+                    probed: true,
                     available: avail.is_available(),
                     engine_label: avail.label().to_string(),
                     setup_hint: avail.setup_hint().map(ToString::to_string),
@@ -9812,6 +9821,7 @@ impl DesktopState {
             } else {
                 crate::library::OcrBackfillStatus {
                     enabled: self.prefs.ai_models.ocr.enabled,
+                    probed: false,
                     ..Default::default()
                 }
             }
@@ -9979,7 +9989,11 @@ impl DesktopState {
             let engine = NativeOcrEngine::new();
             engine.set_language_preferences(&self.prefs.ai_models.ocr.languages, locale);
             let avail = engine.availability();
-            let info = engine.language_info();
+            let info = if avail.is_available() {
+                engine.language_info()
+            } else {
+                None
+            };
             self.ai_rt.lock().ocr_probe = Some((avail, info));
         }
     }

@@ -71,7 +71,7 @@ pub fn parse_url(url: &str) -> Result<(String, u16, String), String> {
 
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
-    if getrandom::getrandom(&mut out).is_err() {
+    if getrandom::fill(&mut out).is_err() {
         // Masking needs no secrecy; fall back to the clock rather than failing the connection.
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

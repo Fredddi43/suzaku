@@ -394,14 +394,18 @@ fn unpack(path: &Path, name: &str, staging: &Path) -> io::Result<()> {
     let mut zip = zip::ZipArchive::new(File::open(path)?)?;
     for index in 0..zip.len() {
         let file = zip.by_index(index)?;
-        for binary in BINARIES {
-            if file.name() == format!("{prefix}/{binary}") {
-                if !file.is_file() || file.is_symlink() {
-                    return Err(io::Error::other(INVALID));
-                }
-                stage_file(file, &staging.join(binary))?;
-                break;
+        let matched = {
+            let entry_name = file.name()?;
+            BINARIES
+                .iter()
+                .copied()
+                .find(|binary| entry_name.as_ref() == format!("{prefix}/{binary}"))
+        };
+        if let Some(binary) = matched {
+            if !file.is_file() || file.is_symlink() {
+                return Err(io::Error::other(INVALID));
             }
+            stage_file(file, &staging.join(binary))?;
         }
     }
     validate_installed(staging)

@@ -686,7 +686,7 @@ async fn run_daemon(
 /// Mints a 256-bit hex bearer token from the OS CSPRNG (`getrandom` on Unix and Windows).
 fn generate_rpc_token() -> anyhow::Result<String> {
     let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes)
+    getrandom::fill(&mut bytes)
         .map_err(|err| anyhow::anyhow!("OS CSPRNG failed while generating rpc token: {err}"))?;
     Ok(hex_encode(&bytes))
 }
@@ -1214,7 +1214,7 @@ fn bonjour_suffix(directory: &Path) -> Option<String> {
         Err(_) => return None,
     }
     let mut nonce = [0u8; 8];
-    getrandom::getrandom(&mut nonce).ok()?;
+    getrandom::fill(&mut nonce).ok()?;
     let value = format!("{:016x}", u64::from_le_bytes(nonce))[..12].to_owned();
     phoenix_core::atomic_fs::write(
         &id,

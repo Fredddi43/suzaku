@@ -35,7 +35,6 @@ phoenix-protocol.workspace = true
 phoenix-watch.workspace = true
 phoenix-wasm.workspace = true
 phoenix-proc.workspace = true
-postcard.workspace = true
 qrcode.workspace = true
 rayon.workspace = true
 reqwest.workspace = true

@@ -508,7 +508,11 @@ impl DesktopState {
                 let engine = NativeOcrEngine::new();
                 engine.set_language_preferences(&ocr_langs, ui_locale);
                 let avail = engine.availability();
-                let langs = engine.language_info();
+                let langs = if avail.is_available() {
+                    engine.language_info()
+                } else {
+                    None
+                };
                 Some((avail, langs))
             };
             let mut shared = rt.lock();
@@ -2930,5 +2934,184 @@ mod tests {
         );
         s.edit_ai_provider("openai");
         assert_eq!(s.ai_ui.pending_delete, None);
+    }
+
+    #[test]
+    fn install_library_defers_ocr_probe_in_headless_and_triggers_off_thread_probe_with_waker() {
+        use phoenix_ai::ocr::{OcrAvailability, OcrEngine, OcrError, OcrLanguageInfo};
+        use std::sync::atomic::AtomicUsize;
+
+        struct InstallProbeEngine {
+            avail_calls: AtomicUsize,
+            lang_calls: AtomicUsize,
+        }
+
+        impl OcrEngine for InstallProbeEngine {
+            fn engine_id(&self) -> &str {
+                "install-probe-mock"
+            }
+            fn availability(&self) -> OcrAvailability {
+                self.avail_calls.fetch_add(1, Ordering::SeqCst);
+                OcrAvailability::Available {
+                    engine_id: "install-probe-mock".into(),
+                    label: "Install Probe Mock".into(),
+                }
+            }
+            fn extract_text(&self, _path: &Path) -> Result<String, OcrError> {
+                Ok(String::new())
+            }
+            fn language_info(&self) -> Option<OcrLanguageInfo> {
+                self.lang_calls.fetch_add(1, Ordering::SeqCst);
+                Some(OcrLanguageInfo {
+                    installed: vec!["eng".into()],
+                    active: vec!["eng".into()],
+                    missing: Vec::new(),
+                    auto_mode: true,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("phoenix.db");
+        let _db = phoenix_db::PhoenixDb::open(&db_path).expect("create db");
+
+        // 1. Headless mode (waker == None): install_library performs ZERO synchronous OCR probes.
+        let lib_headless = Arc::new(crate::library::LiveLibrary::open(&db_path).expect("open"));
+        let engine_headless = Arc::new(InstallProbeEngine {
+            avail_calls: AtomicUsize::new(0),
+            lang_calls: AtomicUsize::new(0),
+        });
+        lib_headless
+            .set_ocr_engine_unprobed_for_test(Arc::clone(&engine_headless) as Arc<dyn OcrEngine>);
+        let boot_headless = lib_headless.bootstrap().expect("boot");
+
+        let mut s_headless = DesktopState::default();
+        assert!(s_headless.waker.is_none());
+        s_headless.install_library(Arc::clone(&lib_headless), boot_headless);
+        assert_eq!(
+            engine_headless.avail_calls.load(Ordering::SeqCst),
+            0,
+            "headless install_library must not synchronously probe OCR"
+        );
+        assert_eq!(engine_headless.lang_calls.load(Ordering::SeqCst), 0);
+        assert!(!s_headless.ai_disk_known());
+        assert!(
+            !lib_headless.ocr_status().probed,
+            "headless install_library leaves OCR status unprobed"
+        );
+
+        // 2. Interactive mode (waker == Some): install_library triggers off-thread refresh_ai_disk
+        //    AFTER restoring waker and ai_rt, even when OCR is disabled and library is read-only.
+        let lib_live = Arc::new(crate::library::LiveLibrary::open(&db_path).expect("open live"));
+        let engine_live = Arc::new(InstallProbeEngine {
+            avail_calls: AtomicUsize::new(0),
+            lang_calls: AtomicUsize::new(0),
+        });
+        lib_live.set_ocr_engine_unprobed_for_test(Arc::clone(&engine_live) as Arc<dyn OcrEngine>);
+        lib_live.set_ocr_paused(true);
+        assert!(!lib_live.ocr_status().probed);
+        let boot_live = lib_live.bootstrap().expect("boot live");
+
+        let mut s_live = DesktopState::default();
+        s_live.prefs.ai_models.ocr.enabled = false;
+        s_live.prefs.read_only_mode = true;
+        let shared_rt = s_live.ai_rt.clone();
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_cb = Arc::clone(&woke);
+        s_live.waker = Some(Arc::new(move || {
+            woke_cb.store(true, Ordering::SeqCst);
+        }));
+
+        s_live.install_library(Arc::clone(&lib_live), boot_live);
+
+        // Wait for the background disk/OCR probe to finish and wake the UI.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !s_live.ai_disk_known() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            s_live.ai_disk_known(),
+            "install_library with waker must populate restored ai_rt.disk off-thread"
+        );
+        assert!(
+            shared_rt.lock().disk.known,
+            "probe must write into the preserved old.ai_rt instance"
+        );
+        assert_eq!(engine_live.avail_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(engine_live.lang_calls.load(Ordering::SeqCst), 1);
+        let status = lib_live.ocr_status();
+        assert!(
+            status.probed,
+            "OCR status becomes probed after async refresh"
+        );
+        assert!(status.available);
+        assert_eq!(status.engine_label, "Install Probe Mock");
+        assert!(
+            status.paused,
+            "initial background probe must preserve paused OCR queue state"
+        );
+        assert!(woke.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn install_library_clears_click_through_and_keeps_armed_if_native_disable_fails() {
+        let _guard = crate::window_pin::lock_overlay_state_for_test();
+        crate::window_pin::init(false, crate::window_pin::DEFAULT_OPACITY);
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
+        crate::tray_app::set_tray_live_for_test(Some(true));
+        crate::tray_app::set_tray_host_live_for_test(Some(true));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("phoenix.db");
+        let _db = phoenix_db::PhoenixDb::open(&db_path).expect("create db");
+
+        // 1. Successful native disable on library switch clears both state and native click-through
+        //    and restores native pin to DESIRED (false).
+        let mut s = DesktopState::default();
+        assert!(s.set_click_through(true));
+        assert!(s.click_through);
+        assert!(crate::window_pin::is_click_through());
+        assert!(crate::window_pin::native_pin_state_for_test());
+
+        let lib1 = Arc::new(crate::library::LiveLibrary::open(&db_path).expect("open 1"));
+        let boot1 = lib1.bootstrap().expect("boot 1");
+        s.install_library(lib1, boot1);
+        assert!(!s.click_through);
+        assert!(
+            !crate::window_pin::is_click_through(),
+            "install_library must clear native window_pin::CLICK_THROUGH"
+        );
+        assert!(
+            !crate::window_pin::native_pin_state_for_test(),
+            "install_library must restore native pin to DESIRED (false)"
+        );
+
+        // 2. If native disable fails during library switch, state.click_through stays true so
+        //    the tray escape hatch and persistent pill remain armed for retry.
+        assert!(s.set_click_through(true));
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Failed("x11 sync".into()),
+        ));
+        let lib2 = Arc::new(crate::library::LiveLibrary::open(&db_path).expect("open 2"));
+        let boot2 = lib2.bootstrap().expect("boot 2");
+        s.install_library(lib2, boot2);
+        assert!(
+            s.click_through,
+            "failed native disable during install_library must keep state.click_through armed"
+        );
+        assert!(crate::window_pin::is_click_through());
+
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
+        assert!(s.set_click_through(false));
+        assert!(!s.click_through);
+        assert!(!crate::window_pin::is_click_through());
+
+        crate::tray_app::set_tray_host_live_for_test(None);
+        crate::tray_app::set_tray_live_for_test(None);
+        crate::window_pin::set_apply_override_for_test(None);
     }
 }

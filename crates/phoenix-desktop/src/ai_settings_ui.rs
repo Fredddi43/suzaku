@@ -1331,7 +1331,9 @@ pub fn ocr_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
         || status.in_flight > 0
         || status.indexed < status.total_eligible;
 
-    let progress_text = if !status.available {
+    let progress_text = if !status.probed {
+        "Engine: Checking…".to_string()
+    } else if !status.available {
         format!("Engine: {}", status.engine_label)
     } else if status.total_eligible == 0 {
         format!("Engine: {} · No still images to index", status.engine_label)
@@ -1359,6 +1361,8 @@ pub fn ocr_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
 
     let progress_control = if state.is_read_only() {
         badge("Read-only", theme)
+    } else if !status.probed {
+        badge("Checking…", theme).key("set-ai-ocr-checking")
     } else if !status.available {
         badge("Unavailable", theme)
     } else if !status.enabled {

@@ -1556,6 +1556,8 @@ fn ocr_section(
         "No text".to_string()
     } else if state.is_read_only() {
         "Read-only".to_string()
+    } else if !status.probed {
+        "Checking…".to_string()
     } else if !status.available {
         "Unavailable".to_string()
     } else if !status.enabled || status.paused {
@@ -1651,6 +1653,7 @@ fn ocr_section(
         let show_settings_link = !running
             && !indexed
             && !state.is_read_only()
+            && status.probed
             && (!status.available || !status.enabled || status.paused);
         let empty_msg = if running {
             "Extracting text on this device…"
@@ -1658,6 +1661,8 @@ fn ocr_section(
             "No visible text detected in this image."
         } else if state.is_read_only() {
             "Text recognition requires a writable library."
+        } else if !status.probed {
+            "Checking local OCR engine…"
         } else if !status.available {
             "Local OCR engine unavailable on this system."
         } else if !status.enabled || status.paused {
@@ -7850,6 +7855,7 @@ mod tests {
         state.inspector_ocr_collapsed = false;
         state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
             enabled: true,
+            probed: true,
             available: true,
             engine_label: "Test OCR".to_string(),
             ..Default::default()
@@ -7891,8 +7897,7 @@ mod tests {
             expanded_rect[3]
         );
 
-        // Unavailable engine disables Re-run OCR even when text exists, and when unindexed
-        // exposes Open OCR Settings pointing directly to Settings → AI Models → Local.
+        // Unprobed engine shows a neutral Checking… state rather than Unavailable or settings CTA.
         rt.state.inspector_extra = Some(crate::state::InspectorExtraMeta {
             ocr_text: None,
             ocr_indexed: false,
@@ -7900,6 +7905,39 @@ mod tests {
         });
         rt.state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
             enabled: true,
+            probed: false,
+            available: false,
+            ..Default::default()
+        });
+        rt.invalidate();
+        rt.frame(1.0);
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("inspector-ocr-status"))
+                .and_then(|e| e.text)
+                .as_deref(),
+            Some("Checking…"),
+            "unprobed OCR status badge must say Checking…, not Unavailable"
+        );
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("inspector-ocr-empty"))
+                .and_then(|e| e.text)
+                .as_deref(),
+            Some("Checking local OCR engine…")
+        );
+        assert!(
+            rt.find("inspector-ocr-open-settings").is_none(),
+            "unprobed state must not prematurely prompt Open OCR Settings"
+        );
+
+        // Unavailable engine disables Re-run OCR even when text exists, and when unindexed
+        // exposes Open OCR Settings pointing directly to Settings → AI Models → Local.
+        rt.state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
+            enabled: true,
+            probed: true,
             available: false,
             engine_label: "No local OCR engine detected".to_string(),
             setup_hint: Some("Install Tesseract".to_string()),
@@ -7930,6 +7968,7 @@ mod tests {
         rt.state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
             enabled: true,
             paused: true,
+            probed: true,
             available: true,
             engine_label: "Test OCR".to_string(),
             ..Default::default()

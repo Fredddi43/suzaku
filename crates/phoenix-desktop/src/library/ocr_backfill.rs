@@ -46,6 +46,8 @@ pub struct OcrBackfillStatus {
     pub enabled: bool,
     pub paused: bool,
     pub running: bool,
+    /// `true` once the host OCR engine environment has been probed at least once.
+    pub probed: bool,
     pub available: bool,
     pub engine_label: String,
     pub setup_hint: Option<String>,
@@ -65,6 +67,7 @@ impl Default for OcrBackfillStatus {
             enabled: true,
             paused: false,
             running: false,
+            probed: false,
             available: false,
             engine_label: String::new(),
             setup_hint: None,
@@ -85,7 +88,7 @@ pub(crate) struct OcrBackfillState {
     pub(crate) queue: BackfillQueue,
     pub(crate) enabled: bool,
     pub(crate) engine: Arc<dyn OcrEngine>,
-    cached_availability: OcrAvailability,
+    cached_availability: Option<OcrAvailability>,
     cached_languages: Option<OcrLanguageInfo>,
     pub(crate) counts: OcrProgressCounts,
     generation: u64,
@@ -95,11 +98,10 @@ pub(crate) struct OcrBackfillState {
     flush_requested: bool,
 }
 
-impl Default for OcrBackfillState {
-    fn default() -> Self {
-        let engine: Arc<dyn OcrEngine> = Arc::new(NativeOcrEngine::new());
-        let cached_availability = engine.availability();
-        let cached_languages = engine.language_info();
+impl OcrBackfillState {
+    /// Builds an unprobed OCR state around `engine` without running any availability or
+    /// language-pack probes.
+    fn from_engine(engine: Arc<dyn OcrEngine>) -> Self {
         Self {
             queue: BackfillQueue::new(SchedulerConfig {
                 max_concurrency: OCR_COMMIT_BATCH,
@@ -109,8 +111,8 @@ impl Default for OcrBackfillState {
             }),
             enabled: true,
             engine,
-            cached_availability,
-            cached_languages,
+            cached_availability: None,
+            cached_languages: None,
             counts: OcrProgressCounts::default(),
             generation: 0,
             running: false,
@@ -118,6 +120,12 @@ impl Default for OcrBackfillState {
             wake_requested: false,
             flush_requested: false,
         }
+    }
+}
+
+impl Default for OcrBackfillState {
+    fn default() -> Self {
+        Self::from_engine(Arc::new(NativeOcrEngine::new()))
     }
 }
 
@@ -165,11 +173,24 @@ impl LiveLibrary {
     #[cfg(test)]
     pub(crate) fn set_ocr_engine_for_test(&self, engine: Arc<dyn OcrEngine>) {
         let avail = engine.availability();
-        let langs = engine.language_info();
+        let langs = if avail.is_available() {
+            engine.language_info()
+        } else {
+            None
+        };
         let mut state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
         state.engine = engine;
-        state.cached_availability = avail;
+        state.cached_availability = Some(avail);
         state.cached_languages = langs;
+    }
+
+    /// Replaces the OCR engine without probing it, leaving `cached_availability` as `None`.
+    #[cfg(test)]
+    pub(crate) fn set_ocr_engine_unprobed_for_test(&self, engine: Arc<dyn OcrEngine>) {
+        let mut state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.engine = engine;
+        state.cached_availability = None;
+        state.cached_languages = None;
     }
 
     /// Re-probes the host OCR engine availability and installed language packs off the UI lock
@@ -181,12 +202,19 @@ impl LiveLibrary {
             Arc::clone(&state.engine)
         };
         let avail = engine.availability();
-        let langs = engine.language_info();
+        let langs = if avail.is_available() {
+            engine.language_info()
+        } else {
+            None
+        };
         let mut state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
-        let was_available = state.cached_availability.is_available();
-        state.cached_availability = avail.clone();
+        let was_unavailable = state
+            .cached_availability
+            .as_ref()
+            .is_some_and(|prev| !prev.is_available());
+        state.cached_availability = Some(avail.clone());
         state.cached_languages = langs;
-        let became_available = !was_available && avail.is_available();
+        let became_available = was_unavailable && avail.is_available();
         let should_wake = if became_available && state.enabled && !self.is_read_only() {
             state.queue.resume();
             state.scan_requested = true;
@@ -235,7 +263,11 @@ impl LiveLibrary {
             return 0;
         }
         let mut state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.cached_availability.is_available() {
+        if !state
+            .cached_availability
+            .as_ref()
+            .is_some_and(OcrAvailability::is_available)
+        {
             return 0;
         }
         let retried = state.queue.retry_dead_letter();
@@ -314,15 +346,24 @@ impl LiveLibrary {
     /// and counts so UI render frames never spawn subprocesses or run SQLite queries).
     pub fn ocr_status(&self) -> OcrBackfillStatus {
         let state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
-        let avail = &state.cached_availability;
+        let probed = state.cached_availability.is_some();
+        let (available, engine_label, setup_hint) = match &state.cached_availability {
+            Some(avail) => (
+                avail.is_available(),
+                avail.label().to_string(),
+                avail.setup_hint().map(ToString::to_string),
+            ),
+            None => (false, String::new(), None),
+        };
         let snap = state.queue.progress_snapshot();
         OcrBackfillStatus {
             enabled: state.enabled,
             paused: state.queue.config().paused,
             running: state.running,
-            available: avail.is_available(),
-            engine_label: avail.label().to_string(),
-            setup_hint: avail.setup_hint().map(ToString::to_string),
+            probed,
+            available,
+            engine_label,
+            setup_hint,
             languages: state.cached_languages.clone(),
             total_eligible: state.counts.total_eligible,
             indexed: state.counts.indexed,
@@ -2159,5 +2200,140 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    struct ProbeCountingOcrEngine {
+        available: std::sync::atomic::AtomicBool,
+        availability_calls: AtomicUsize,
+        language_info_calls: AtomicUsize,
+    }
+
+    impl ProbeCountingOcrEngine {
+        fn new(available: bool) -> Self {
+            Self {
+                available: std::sync::atomic::AtomicBool::new(available),
+                availability_calls: AtomicUsize::new(0),
+                language_info_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl OcrEngine for ProbeCountingOcrEngine {
+        fn engine_id(&self) -> &str {
+            "counting-mock"
+        }
+
+        fn availability(&self) -> OcrAvailability {
+            self.availability_calls.fetch_add(1, Ordering::SeqCst);
+            if self.available.load(Ordering::SeqCst) {
+                OcrAvailability::Available {
+                    engine_id: "counting-mock".to_string(),
+                    label: "Counting Mock OCR".to_string(),
+                }
+            } else {
+                OcrAvailability::Unavailable {
+                    reason: "No mock OCR".to_string(),
+                    setup_hint: "Install mock OCR".to_string(),
+                }
+            }
+        }
+
+        fn extract_text(&self, _path: &Path) -> std::result::Result<String, OcrError> {
+            Ok(String::new())
+        }
+
+        fn language_info(&self) -> Option<OcrLanguageInfo> {
+            self.language_info_calls.fetch_add(1, Ordering::SeqCst);
+            Some(OcrLanguageInfo {
+                installed: vec!["eng".to_string()],
+                active: vec!["eng".to_string()],
+                missing: Vec::new(),
+                auto_mode: true,
+            })
+        }
+    }
+
+    #[test]
+    fn default_ocr_state_is_unprobed_and_makes_zero_engine_probes() {
+        let default_state = OcrBackfillState::default();
+        assert!(
+            default_state.cached_availability.is_none(),
+            "OcrBackfillState::default() must start with cached_availability == None"
+        );
+        assert!(default_state.cached_languages.is_none());
+
+        let engine = Arc::new(ProbeCountingOcrEngine::new(true));
+        let state = OcrBackfillState::from_engine(Arc::clone(&engine) as Arc<dyn OcrEngine>);
+        assert!(state.cached_availability.is_none());
+        assert!(state.cached_languages.is_none());
+        assert_eq!(engine.availability_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.language_info_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn refresh_ocr_environment_skips_language_info_when_unavailable_and_preserves_pause_on_initial_probe()
+     {
+        let (lib, dir) = make_ocr_fixture("lazy-probe-transition", &[]);
+        // Freshly opened library starts unprobed.
+        assert!(lib.ocr_state.lock().unwrap().cached_availability.is_none());
+        let initial_status = lib.ocr_status();
+        assert!(!initial_status.probed);
+        assert!(!initial_status.available);
+
+        // 1. Initial probe when available (None -> Available) MUST NOT unpause a paused queue.
+        let engine = Arc::new(ProbeCountingOcrEngine::new(true));
+        lib.set_ocr_engine_unprobed_for_test(Arc::clone(&engine) as Arc<dyn OcrEngine>);
+        lib.set_ocr_paused(true);
+        assert!(!lib.ocr_status().probed);
+        assert!(lib.ocr_status().paused);
+
+        let (avail, should_wake) = lib.refresh_ocr_environment_with_transition();
+        assert!(avail.is_available());
+        assert!(lib.ocr_status().probed);
+        assert!(
+            !should_wake,
+            "None -> Available initial probe must not report became_available"
+        );
+        assert!(
+            lib.ocr_status().paused,
+            "None -> Available initial probe must not unpause a paused queue"
+        );
+        assert_eq!(engine.availability_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.language_info_calls.load(Ordering::SeqCst), 1);
+        assert!(lib.ocr_status().languages.is_some());
+
+        // 2. When unavailable, language_info() MUST NOT be called.
+        let unavail_engine = Arc::new(ProbeCountingOcrEngine::new(false));
+        lib.set_ocr_engine_unprobed_for_test(Arc::clone(&unavail_engine) as Arc<dyn OcrEngine>);
+        lib.set_ocr_paused(true);
+
+        let (avail, should_wake) = lib.refresh_ocr_environment_with_transition();
+        assert!(!avail.is_available());
+        assert!(!should_wake);
+        assert_eq!(unavail_engine.availability_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            unavail_engine.language_info_calls.load(Ordering::SeqCst),
+            0,
+            "unavailable probe must skip language_info()"
+        );
+        assert!(lib.ocr_status().languages.is_none());
+
+        // 3. Subsequent Unavailable -> Available transition DOES wake and resume the queue.
+        unavail_engine.available.store(true, Ordering::SeqCst);
+        let (avail, should_wake) = lib.refresh_ocr_environment_with_transition();
+        assert!(avail.is_available());
+        assert!(
+            should_wake,
+            "Some(Unavailable) -> Some(Available) must wake OCR worker"
+        );
+        assert!(
+            !lib.ocr_status().paused,
+            "Some(Unavailable) -> Some(Available) resumes the queue"
+        );
+        assert_eq!(unavail_engine.availability_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(unavail_engine.language_info_calls.load(Ordering::SeqCst), 1);
+        assert!(lib.ocr_status().languages.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

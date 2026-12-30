@@ -54,7 +54,7 @@ fn stored_cost_in_bounds(p: &Params, min_m: u32, min_t: u32) -> bool {
 /// Hashes `password` with a fresh random salt. Returns the `$argon2id$…` PHC string.
 pub fn hash_password(password: &str, params: Params) -> Result<String, String> {
     let mut salt_bytes = [0u8; 16];
-    getrandom::getrandom(&mut salt_bytes).map_err(|e| format!("no system randomness: {e}"))?;
+    getrandom::fill(&mut salt_bytes).map_err(|e| format!("no system randomness: {e}"))?;
     let salt = SaltString::encode_b64(&salt_bytes).map_err(|e| e.to_string())?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     argon2

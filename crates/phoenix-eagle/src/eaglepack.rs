@@ -471,7 +471,10 @@ pub fn extract_eaglepack_with_limits(
             .by_index(i)
             .map_err(|e| PhoenixError::InvalidInput(format!("corrupt archive entry: {e}")))?;
 
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|e| PhoenixError::InvalidInput(format!("corrupt archive entry name: {e}")))?
+            .into_owned();
         let rel_path = validate_zip_entry_path(&raw_name)?;
 
         // Also cross-check zip crate's own enclosed_name().

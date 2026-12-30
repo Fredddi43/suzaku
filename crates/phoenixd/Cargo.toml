@@ -33,7 +33,7 @@ fs2 = "0.4"
 flate2 = "1"
 socket2 = "0.6"
 if-addrs = "0.16"
-getrandom = "0.2"
+getrandom.workspace = true
 image.workspace = true
 mdns-sd = { version = "0.23", default-features = false }
 tempfile.workspace = true

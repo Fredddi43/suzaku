@@ -1292,11 +1292,27 @@ fn ai_settings_ocr_card_shows_progress_failures_up_to_date_and_reindex_confirm()
     state.open_settings(SettingsTab::AiModels);
     state.set_ai_section(crate::ai_settings::AiSection::Local);
 
-    // Active run with failures: progress bar, Pause button, failure count, Retry failed, Re-index.
+    // Unprobed state shows "Engine: Checking…" + "Checking…" badge instead of "Unavailable".
     state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
+        enabled: true,
+        probed: false,
+        available: false,
+        ..Default::default()
+    });
+    let mut rt = runtime(state);
+    assert!(
+        live(&rt, "set-ai-ocr-checking"),
+        "unprobed OCR card shows Checking… badge"
+    );
+    assert!(shows_text(&rt, "Engine: Checking…"));
+    assert!(!shows_text(&rt, "Unavailable"));
+
+    // Active run with failures: progress bar, Pause button, failure count, Retry failed, Re-index.
+    rt.state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
         enabled: true,
         paused: false,
         running: true,
+        probed: true,
         available: true,
         engine_label: "Test OCR".to_string(),
         setup_hint: None,
@@ -1309,7 +1325,8 @@ fn ai_settings_ocr_card_shows_progress_failures_up_to_date_and_reindex_confirm()
         completed: 6,
         failed: 2,
     });
-    let mut rt = runtime(state);
+    rt.invalidate();
+    rt.frame(0.0);
 
     assert!(live(&rt, "set-ai-ocr-progress"), "progress bar renders");
     assert!(live(&rt, "set-ai-ocr-failed"), "failure count renders");
@@ -1344,6 +1361,7 @@ fn ai_settings_ocr_card_shows_progress_failures_up_to_date_and_reindex_confirm()
         enabled: true,
         paused: false,
         running: false,
+        probed: true,
         available: true,
         engine_label: "Test OCR".to_string(),
         setup_hint: None,
@@ -1379,6 +1397,7 @@ fn ai_settings_ocr_card_linux_language_picker_toggles_and_warns_missing() {
     state.prefs.ai_models.ocr.languages = vec!["eng".into(), "deu".into()];
     state.ocr_status_override = Some(crate::library::OcrBackfillStatus {
         enabled: true,
+        probed: true,
         available: true,
         engine_label: "Tesseract OCR (eng)".to_string(),
         languages: Some(phoenix_ai::ocr::OcrLanguageInfo {

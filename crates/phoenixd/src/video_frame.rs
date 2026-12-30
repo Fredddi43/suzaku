@@ -608,7 +608,7 @@ pub(crate) fn format_capture_stem(video_name: &str, fallback_id: &str, position_
 
 fn new_eagle_id() -> Result<String, ApiError> {
     let mut bytes = [0u8; 5];
-    getrandom::getrandom(&mut bytes)
+    getrandom::fill(&mut bytes)
         .map_err(|error| ApiError::internal(format!("CSPRNG failed: {error}")))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

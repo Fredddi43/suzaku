@@ -73,9 +73,6 @@ mod image_search;
 mod inspector;
 #[cfg(test)]
 mod integration_tests;
-/// W3-03 daemon HTTP client — exercised by its integration tests until wired into the live UI.
-#[cfg(test)]
-mod ipc_client;
 mod item_store;
 mod library;
 mod library_launch;
@@ -214,11 +211,15 @@ fn window_content(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             .w_full()
             .h_full()
             .child(viewer_el);
+        let (window_w, _) = cx.window_size();
+        if state.click_through {
+            layer = layer.child(click_through_pill(&theme, 0.0, window_w, 54.0));
+        }
         if let Some(toast) = state.status_toast.as_deref() {
-            let (window_w, _) = cx.window_size();
             let can_undo = state.status_toast_offers_undo();
             let can_reveal = state.toast_reveal_target().is_some();
             let has_filter_link = state.status_toast_filter.is_some();
+            let toast_top_y = if state.click_through { 92.0 } else { 54.0 };
             layer = layer.child(status_toast(
                 toast,
                 can_undo,
@@ -227,14 +228,15 @@ fn window_content(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
                 &theme,
                 0.0,
                 window_w,
-                54.0,
+                toast_top_y,
             ));
         }
         // The `?` shortcut sheet (and any dialog) also opens over the Viewer.
         if state.dialog.is_some() {
             layer = layer.child(dialogs::dialog_view(state, &theme, cx));
         }
-        if let Some(chip) = actions_ui::busy_chip(state, &theme, 0.0, cx.window_size().0, 92.0) {
+        let busy_top_y = if state.click_through { 130.0 } else { 92.0 };
+        if let Some(chip) = actions_ui::busy_chip(state, &theme, 0.0, window_w, busy_top_y) {
             layer = layer.child(chip);
         }
         if state.quick_switcher.open {
@@ -497,18 +499,24 @@ fn window_content(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     if state.drop_hover {
         root = root.child(drop_overlay(&theme));
     }
+    let base_top_y = if state.filter_bar_open || header::filters_active(state) {
+        88.0
+    } else {
+        52.0
+    };
+    let (panel_left, panel_w) = main_panel_span(state, window_w);
+    if state.click_through {
+        root = root.child(click_through_pill(&theme, panel_left, panel_w, base_top_y));
+    }
     if let Some(toast) = state.status_toast.as_deref() {
         let can_undo = state.status_toast_offers_undo();
         let can_reveal = state.toast_reveal_target().is_some();
         let has_filter_link = state.status_toast_filter.is_some();
-        let top_y = if state.viewer_open {
-            54.0
-        } else if state.filter_bar_open || header::filters_active(state) {
-            88.0
+        let top_y = if state.click_through {
+            base_top_y + 38.0
         } else {
-            52.0
+            base_top_y
         };
-        let (panel_left, panel_w) = main_panel_span(state, window_w);
         root = root.child(status_toast(
             toast,
             can_undo,
@@ -521,11 +529,10 @@ fn window_content(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         ));
     }
     if state.actions.running || state.board.is_exporting() {
-        let (panel_left, panel_w) = main_panel_span(state, window_w);
-        let top_y = if state.filter_bar_open || header::filters_active(state) {
-            126.0
+        let top_y = if state.click_through {
+            base_top_y + 76.0
         } else {
-            90.0
+            base_top_y + 38.0
         };
         if let Some(chip) = actions_ui::busy_chip(state, &theme, panel_left, panel_w, top_y) {
             root = root.child(chip);
@@ -881,6 +888,53 @@ fn render_dock_column(
         stack = stack.child(child);
     }
     stack
+}
+
+/// Plain-language persistent exit cue shown whenever Click-Through Overlay is active.
+const CLICK_THROUGH_EXIT_CUE: &str = "Click-Through On · Click Suzaku tray icon to exit";
+
+/// Persistent, non-interactive Liquid Glass exit cue rendered below the header bar whenever
+/// Click-Through Overlay is active. Completely independent of `status_toast` so it stays visible
+/// past toast auto-dismissal and is never overwritten by subsequent notices.
+fn click_through_pill(theme: &PhoenixTheme, left_x: f32, span_w: f32, top_y: f32) -> El {
+    let pill = row()
+        .key("click-through-pill")
+        .role("status")
+        .label(CLICK_THROUGH_EXIT_CUE)
+        .max_w((span_w - 24.0).max(0.0))
+        .h(32.0)
+        .px(14.0)
+        .gap(ui::GAP_INLINE)
+        .center_y()
+        .radius(16.0)
+        .fill(theme.glass_bg)
+        .backdrop_blur(22.0)
+        .border_gradient(
+            1.0,
+            theme.accent.alpha(if theme.dark { 0.45 } else { 0.35 }),
+            theme.border,
+        )
+        .shadow(8.0, 24.0, panel_shadow(theme))
+        .child(icon(&assets::CURSOR_ARROW, 13.0).color(theme.accent))
+        .child(
+            text(CLICK_THROUGH_EXIT_CUE)
+                .key("click-through-pill-text")
+                .min_w(0.0)
+                .shrink()
+                .truncate()
+                .font(TYPE_META)
+                .color(theme.text_primary),
+        );
+
+    row()
+        .key("click-through-pill-layer")
+        .absolute(left_x, top_y)
+        .w(span_w.max(0.0))
+        .h(32.0)
+        .justify_center()
+        .items_center()
+        .raise()
+        .child(pill)
 }
 
 /// Actionable Liquid Glass status toast pinned cleanly at TOP-CENTER below the header bar (zero
@@ -4369,12 +4423,17 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     if window_pin::take_reconcile_wake() {
         tx.wake_after(std::time::Duration::from_millis(80));
     }
+    let click_through_before = state.click_through;
+    let toast_before = state.status_toast.clone();
     if let Some(wait) = tray_app::poll_click_through_tray_host(state, now_s) {
         tx.wake_after(wait);
     }
     if state.click_through && !window_pin::is_click_through() {
         state.click_through = false;
+        window_pin::sync_always_on_top();
     }
+    let click_through_changed =
+        state.click_through != click_through_before || state.status_toast != toast_before;
     state.sync_tray_menu();
     // Transient toasts and the zoom badge dismiss themselves; keep waking until they have.
     let toast_ticked = state.tick_status_toast(now_s);
@@ -4398,6 +4457,7 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
         || actions_resumed
         || ai_import
         || installed
+        || click_through_changed
         || toast_ticked
         || drained
         || aux

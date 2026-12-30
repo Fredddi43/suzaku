@@ -1540,25 +1540,18 @@ impl DesktopState {
             crate::tray_app::TrayHostAvailability::Available => {}
             crate::tray_app::TrayHostAvailability::Pending => {
                 self.click_through = false;
-                self.status_toast = Some("Checking system tray host…".to_string());
+                self.status_toast = Some("Checking system tray…".to_string());
                 return false;
             }
             crate::tray_app::TrayHostAvailability::Unavailable => {
                 self.click_through = false;
-                self.status_toast = Some(
-                    "Click-Through Overlay requires a visible system tray host (StatusNotifier) so you can exit safely"
-                        .to_string(),
-                );
+                self.status_toast =
+                    Some(crate::tray_app::TRAY_UNAVAILABLE_FOR_CLICK_THROUGH.to_string());
                 return false;
             }
         }
         match crate::window_pin::apply_click_through(true) {
             crate::window_pin::OverlayApplyResult::Applied => {
-                if !self.prefs.always_on_top {
-                    self.prefs.always_on_top = true;
-                    self.save_prefs();
-                    crate::window_pin::apply(true);
-                }
                 self.click_through = true;
                 crate::tray_app::begin_click_through_session(self.waker.clone());
                 self.sync_tray_menu();
@@ -1891,6 +1884,7 @@ mod tests {
 
     #[test]
     fn always_on_top_is_a_persisted_toggle_with_a_visible_state() {
+        let _guard = crate::window_pin::lock_overlay_state_for_test();
         let mut state = DesktopState::default();
         assert!(!state.prefs.always_on_top);
         let mut rt = Runtime::new(
@@ -1969,6 +1963,8 @@ mod tests {
 
     #[test]
     fn click_through_requires_live_tray_and_resets_on_unpin_or_password_lock() {
+        let _guard = crate::window_pin::lock_overlay_state_for_test();
+        crate::window_pin::init(false, crate::window_pin::DEFAULT_OPACITY);
         crate::window_pin::set_apply_override_for_test(None);
         crate::window_pin::set_overlay_supported_for_test(None);
         crate::tray_app::set_tray_live_for_test(Some(false));
@@ -1987,18 +1983,18 @@ mod tests {
                 .is_some_and(|t| t.contains("system tray"))
         );
 
-        // Live tray icon, but missing Linux StatusNotifier host: refused (H2).
+        // Live tray icon, but missing Linux tray host: refused with plain-language copy.
         crate::tray_app::set_tray_live_for_test(Some(true));
         crate::tray_app::set_tray_host_live_for_test(Some(false));
         assert!(
             !state.set_click_through(true),
-            "refused when no StatusNotifier host is registered"
+            "refused when no visible system tray host is registered"
         );
+        let msg = state.status_toast.as_deref().unwrap_or("");
+        assert_eq!(msg, crate::tray_app::TRAY_UNAVAILABLE_FOR_CLICK_THROUGH);
         assert!(
-            state
-                .status_toast
-                .as_deref()
-                .is_some_and(|t| t.contains("tray host"))
+            !msg.contains("StatusNotifier") && !msg.contains("D-Bus"),
+            "tray error must use plain language without internal jargon: {msg}"
         );
 
         // Live tray + host, but no live native window (PendingWindow): refused (L1).
@@ -2027,13 +2023,23 @@ mod tests {
         );
         state.viewer_fullscreen = false;
 
-        // With live window, live tray, live host, unlocked, non-fullscreen: succeeds.
+        // With live window, live tray, live host, unlocked, non-fullscreen: succeeds, pins
+        // natively without mutating prefs.always_on_top or calling save_prefs().
+        let _ = DesktopState::take_save_prefs_count_for_test();
+        assert!(!state.prefs.always_on_top);
         assert!(state.set_click_through(true));
         assert!(state.click_through);
         assert!(
-            state.prefs.always_on_top,
-            "pins window when click-through turns on"
+            !state.prefs.always_on_top,
+            "enabling click-through must NOT mutate saved always_on_top"
         );
+        assert_eq!(
+            DesktopState::take_save_prefs_count_for_test(),
+            0,
+            "enabling click-through must NOT call save_prefs"
+        );
+        assert!(crate::window_pin::effective_always_on_top());
+        assert!(crate::window_pin::native_pin_state_for_test());
         assert!(
             state
                 .status_toast
@@ -2041,7 +2047,31 @@ mod tests {
                 .is_some_and(|t| t.contains("system tray"))
         );
 
-        // Failed disable keeps click_through armed so the escape hatch stays clickable (H1).
+        // Exiting click-through when prefs.always_on_top == false unpins the native window.
+        assert!(state.set_click_through(false));
+        assert!(!state.click_through);
+        assert!(!state.prefs.always_on_top);
+        assert!(!crate::window_pin::effective_always_on_top());
+        assert!(!crate::window_pin::native_pin_state_for_test());
+
+        // Engaging password lock clears click-through AND unpins when prefs.always_on_top == false.
+        assert!(state.set_click_through(true));
+        assert!(crate::window_pin::native_pin_state_for_test());
+        state.engage_lock_for_tests();
+        assert!(!state.click_through);
+        assert!(!crate::window_pin::is_click_through());
+        assert!(!crate::window_pin::native_pin_state_for_test());
+        assert!(
+            !state.set_click_through(true),
+            "cannot enable click-through while locked"
+        );
+
+        // With explicit Always on Top enabled, failed disable keeps both armed; turning Always
+        // on Top off disables click-through and unpins once native disable succeeds.
+        state.lock.locked = false;
+        state.set_always_on_top(true);
+        assert!(state.prefs.always_on_top);
+        assert!(state.set_click_through(true));
         crate::window_pin::set_apply_override_for_test(Some(
             crate::window_pin::OverlayApplyResult::Failed("native error".into()),
         ));
@@ -2060,20 +2090,22 @@ mod tests {
         state.set_always_on_top(false);
         assert!(!state.click_through);
         assert!(!crate::window_pin::is_click_through());
+        assert!(!crate::window_pin::native_pin_state_for_test());
 
-        // Engaging password lock automatically disables click-through.
+        // Locking while prefs.always_on_top == true clears click-through but keeps native pin on.
+        state.set_always_on_top(true);
         assert!(state.set_click_through(true));
-        assert!(state.click_through);
         state.engage_lock_for_tests();
         assert!(!state.click_through);
         assert!(!crate::window_pin::is_click_through());
         assert!(
-            !state.set_click_through(true),
-            "cannot enable click-through while locked"
+            crate::window_pin::native_pin_state_for_test(),
+            "saved always_on_top == true remains pinned after lock clears click-through"
         );
 
         // Unsupported platform (e.g. Wayland) reports gracefully without enabling click-through.
         state.lock.locked = false;
+        state.set_always_on_top(false);
         crate::window_pin::set_apply_override_for_test(Some(
             crate::window_pin::OverlayApplyResult::Unsupported("Wayland unsupported"),
         ));
@@ -2149,6 +2181,149 @@ mod tests {
             "unsupported platform shows 100% instead of misleading saved opacity (L2)"
         );
         crate::window_pin::set_overlay_supported_for_test(None);
+        crate::window_pin::set_apply_override_for_test(None);
+    }
+
+    #[test]
+    fn click_through_pill_persists_past_toast_expiry_in_library_moodboard_and_viewer() {
+        let _guard = crate::window_pin::lock_overlay_state_for_test();
+        crate::window_pin::init(false, crate::window_pin::DEFAULT_OPACITY);
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
+        crate::tray_app::set_tray_live_for_test(Some(true));
+        crate::tray_app::set_tray_host_live_for_test(Some(true));
+
+        let mut state = crate::demo_state(true, ActiveView::AllItems);
+        assert!(state.set_click_through(true));
+        assert!(state.click_through);
+        assert!(!state.prefs.always_on_top);
+        assert!(crate::window_pin::native_pin_state_for_test());
+
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // 1. Visible in library view alongside status_toast and busy_chip with zero vertical overlap.
+        rt.update(|s, _| {
+            s.actions.running = true;
+            s.actions.run_label = "Tagging 4 items…".to_string();
+        });
+        rt.frame(0.0);
+        let pill_rect = rt
+            .presented("click-through-pill")
+            .expect("persistent pill in library view")
+            .0;
+        let toast_rect = rt.presented("status-toast").expect("status toast").0;
+        let busy_rect = rt.presented("actions-busy").expect("busy chip").0;
+        assert!(
+            pill_rect[1] + pill_rect[3] <= toast_rect[1],
+            "pill {pill_rect:?} must not overlap status_toast {toast_rect:?}"
+        );
+        assert!(
+            toast_rect[1] + toast_rect[3] <= busy_rect[1],
+            "status_toast {toast_rect:?} must not overlap busy_chip {busy_rect:?}"
+        );
+
+        // 2. Pill stays visible well past toast expiry (> 10s) and after another toast overwrites status_toast.
+        rt.update(|s, tx| {
+            let _ = crate::on_poll(s, 10.0, tx);
+            let _ = crate::on_poll(s, 25.0, tx);
+        });
+        assert!(
+            rt.state.status_toast.is_none(),
+            "initial status_toast expired"
+        );
+        rt.frame(0.0);
+        rt.frame(1.0);
+        assert!(
+            rt.presented("click-through-pill").is_some(),
+            "persistent pill remains visible after toast expires"
+        );
+        assert!(rt.presented("status-toast").is_none());
+
+        rt.update(|s, _| {
+            s.status_toast = Some("Copied link".to_string());
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.presented("click-through-pill").is_some(),
+            "persistent pill survives unrelated status_toast overwrite"
+        );
+        assert!(rt.presented("status-toast").is_some());
+
+        // 3. Visible in Moodboard view (ActiveView::Board).
+        rt.update(|s, _| {
+            s.active_view = ActiveView::Board;
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.presented("click-through-pill").is_some(),
+            "persistent pill shown in moodboard view"
+        );
+
+        // 4. Visible in Viewer view without overlapping status_toast or busy_chip.
+        rt.update(|s, _| {
+            s.viewer_open = true;
+        });
+        rt.frame(0.0);
+        let v_pill = rt
+            .presented("click-through-pill")
+            .expect("persistent pill in viewer")
+            .0;
+        let v_toast = rt.presented("status-toast").expect("viewer toast").0;
+        let v_busy = rt.presented("actions-busy").expect("viewer busy chip").0;
+        assert!(
+            v_pill[1] + v_pill[3] <= v_toast[1],
+            "viewer pill {v_pill:?} must not overlap status_toast {v_toast:?}"
+        );
+        assert!(
+            v_toast[1] + v_toast[3] <= v_busy[1],
+            "viewer toast {v_toast:?} must not overlap busy_chip {v_busy:?}"
+        );
+
+        // 5. Native reset reconciliation in on_poll returns true so Rune repaints, clears
+        //    state.click_through, removes pill, and restores native pin to DESIRED (false).
+        crate::window_pin::simulate_window_recreate_for_test();
+        let mut reconciled_dirty = false;
+        rt.update(|s, tx| {
+            reconciled_dirty = crate::on_poll(s, 26.0, tx);
+        });
+        assert!(
+            reconciled_dirty,
+            "on_poll must return true when native click-through reset reconciles state"
+        );
+        assert!(!rt.state.click_through);
+        assert!(!crate::window_pin::native_pin_state_for_test());
+        rt.frame(0.0);
+        rt.frame(1.0);
+        assert!(
+            rt.presented("click-through-pill").is_none(),
+            "pill disappears once click-through is turned off"
+        );
+
+        // 6. Async tray disappearance handled inside on_poll also returns true so Rune repaints.
+        rt.update(|s, _| {
+            assert!(s.set_click_through(true));
+        });
+        rt.frame(0.0);
+        assert!(rt.presented("click-through-pill").is_some());
+        crate::tray_app::set_tray_host_live_for_test(Some(false));
+        let mut tray_lost_dirty = false;
+        rt.update(|s, tx| {
+            tray_lost_dirty = crate::on_poll(s, 27.0, tx);
+        });
+        assert!(
+            tray_lost_dirty,
+            "on_poll must return true when tray polling disables click-through / updates toast"
+        );
+        assert!(!rt.state.click_through);
+        assert!(!crate::window_pin::native_pin_state_for_test());
+        rt.frame(0.0);
+        rt.frame(1.0);
+        assert!(rt.presented("click-through-pill").is_none());
+
+        crate::tray_app::set_tray_host_live_for_test(None);
+        crate::tray_app::set_tray_live_for_test(None);
         crate::window_pin::set_apply_override_for_test(None);
     }
 }
