@@ -31,14 +31,7 @@ impl Install {
         general: f32,
         character: f32,
     ) -> std::result::Result<PackTagger<Backend>, String> {
-        let library = self.platform.library.verify(&self.runtime)?;
-        if !library.is_absolute() {
-            return Err("The ONNX runtime needs an absolute path".into());
-        }
-        ort::init_from(&library)
-            .map_err(|e| format!("Could not load ONNX Runtime. {e}"))?
-            .with_name("suzaku-wd3")
-            .commit();
+        super::runtime::init_ort_verified(&self.runtime, self.platform, "suzaku-wd3")?;
         let model_path = self.model.join(MODEL.name);
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
         let session = (|| -> ort::Result<Session> {

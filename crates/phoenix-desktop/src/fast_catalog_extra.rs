@@ -128,6 +128,16 @@ impl FastCatalog {
             }
             *matched &= &bm;
         }
+        // Semantic visual-meaning results: only the ranked ids (preserving cosine order).
+        if let Some(semantic) = &extra.semantic {
+            let mut bm = RoaringBitmap::new();
+            for &id in semantic.ids.iter() {
+                if let Some(slot) = self.slot_of(id) {
+                    bm.insert(slot);
+                }
+            }
+            *matched &= &bm;
+        }
         // Range predicates last: they scan only what the cheap predicates left.
         let needs_scan = extra.added.is_some()
             || extra.modified.is_some()

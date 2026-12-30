@@ -386,9 +386,11 @@ impl LiveLibrary {
         });
         if trashed_at.is_some() {
             self.invalidate_folder_covers_for_items(ids);
+            self.remove_siglip2_embeddings(ids);
         } else {
             // Restoring an item may reinstate an earlier-ID or pinned cover for its folder.
             self.invalidate_all_folder_covers();
+            self.enqueue_siglip2_items(ids, phoenix_ai::scheduler::BackfillPriority::CurrentFolder);
         }
         Ok(())
     }
@@ -1178,6 +1180,7 @@ impl LiveLibrary {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.prune_non_active_siglip2_embeddings();
 
         let uploads = self.uploads_dir();
         let guard = UploadsGuard::new(&uploads, self.library_root.as_deref());

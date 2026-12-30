@@ -252,7 +252,56 @@ pub fn header_view(state: &DesktopState, theme: &PhoenixTheme, cx: &mut Cx<Deskt
         // active-filters ribbon with one-click × removal pills + Clear all.
         chrome = chrome.child(active_filters_ribbon(state, theme));
     }
+    if state.extra.scope.visual_meaning
+        && let Some(note) = &state.semantic_note
+    {
+        chrome = chrome.child(semantic_hint_banner(state, note, theme));
+    }
     chrome
+}
+
+/// Clean non-blocking hint strip shown below the search bar when `Visual meaning` is enabled
+/// but SigLIP2 is not yet installed or has not indexed images yet.
+fn semantic_hint_banner(state: &DesktopState, note: &str, theme: &PhoenixTheme) -> El {
+    let mut bar = row()
+        .key("header-semantic-hint")
+        .w_full()
+        .px(12.0)
+        .py(5.0)
+        .gap(ui::GAP_INLINE)
+        .center_y()
+        .fill(theme.surface_elevated)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .child(
+            text(note.to_string())
+                .font(TYPE_MICRO)
+                .color(theme.text_secondary)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    if !state.siglip2_ready() {
+        bar = bar.child(
+            el().key("header-semantic-open-settings")
+                .h(22.0)
+                .px(8.0)
+                .radius(5.0)
+                .center()
+                .role("button")
+                .label("Open AI Settings")
+                .focusable(true)
+                .fill(theme.ctl)
+                .hover_fill(theme.ctl_strong)
+                .border(1.0, theme.border)
+                .on_press(|s: &mut DesktopState| s.open_siglip2_settings())
+                .child(
+                    text("AI Settings")
+                        .font(TYPE_MICRO_SEMIBOLD)
+                        .color(theme.accent),
+                ),
+        );
+    }
+    bar
 }
 
 /// The width the docked main panel actually has: the window minus the sidebar, resize handles,
@@ -1243,6 +1292,29 @@ fn search_field(
             theme,
             width < SEARCH_SCOPE_MIN_WIDTH,
         ))
+        .children((state.extra.scope.visual_meaning && wide).then(|| {
+            el().key("header-visual-meaning-pill")
+                .h(18.0)
+                .px(6.0)
+                .radius(4.0)
+                .center()
+                .role("button")
+                .label("Visual meaning search active")
+                .help("Click to turn off Visual meaning search")
+                .focusable(true)
+                .fill(theme.accent.alpha(0.14))
+                .hover_fill(theme.accent.alpha(0.22))
+                .on_press(|s: &mut DesktopState| s.toggle_visual_meaning())
+                .child(
+                    text(if state.semantic_busy {
+                        "Visual…"
+                    } else {
+                        "Visual"
+                    })
+                    .font(TYPE_MICRO_SEMIBOLD)
+                    .color(theme.accent),
+                )
+        }))
         .child(
             text_input(&state.search_edit, SEARCH_TEXT)
                 .key("header-search-input")
@@ -2737,6 +2809,7 @@ fn unsorted_active_chip(theme: &PhoenixTheme) -> El {
 
 /// Re-runs the live query after any filter, sort or search change.
 fn refilter(state: &mut DesktopState) {
+    state.trigger_semantic_search();
     state.refresh_live_query();
 }
 

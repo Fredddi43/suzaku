@@ -46,7 +46,7 @@ mod change_sets;
 #[cfg(test)]
 pub(crate) use change_sets::change_set_fingerprint;
 pub mod eagle_sync;
-mod exif_backfill;
+pub(crate) mod exif_backfill;
 mod funscript_links;
 mod item_edits;
 mod manage;
@@ -409,7 +409,7 @@ pub struct LiveLibrary {
     /// Another pass was asked for while one was running.
     exif_backfill_again: AtomicBool,
     /// Password-protected folders open this session, whose items may be indexed.
-    exif_unlocked_folders: Mutex<HashSet<FolderId>>,
+    pub(crate) exif_unlocked_folders: Mutex<HashSet<FolderId>>,
     /// Pending callbacks registered via `spawn_exif_backfill_notifying` while a backfill pass is
     /// already in flight; drained and invoked once that pass finishes with new EXIF rows.
     #[allow(clippy::type_complexity)]
@@ -421,6 +421,8 @@ pub struct LiveLibrary {
     exif_read_only_rows: Mutex<HashMap<u32, phoenix_db::exif::ItemExifRow>>,
     /// Priority-scheduled OCR backfill queue, engine, and cached progress counts.
     ocr_state: Mutex<ocr_backfill::OcrBackfillState>,
+    /// Priority-scheduled SigLIP2 embedding index, backfill queue, and sidecar persistence state.
+    pub(crate) siglip2_state: Mutex<crate::siglip2::backfill::Siglip2BackfillState>,
     /// Cached `FolderId -> (ItemId, resolved cover PathBuf)` persisted in
     /// `<data_dir>/folder_covers.idx`. Storing `ItemId` lets us validate against `FastCatalog`
     /// and invalidate cleanly when items are trashed, moved, deleted, or missing on disk.
@@ -530,7 +532,7 @@ pub(crate) fn open_read_only_for_test(lib: &LiveLibrary) -> rusqlite::Connection
     open_read_only(&lib.db_path).expect("read-only conn")
 }
 
-fn open_read_only(path: &Path) -> phoenix_core::Result<rusqlite::Connection> {
+pub(crate) fn open_read_only(path: &Path) -> phoenix_core::Result<rusqlite::Connection> {
     let conn = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1181,6 +1183,7 @@ impl LiveLibrary {
             exif_failed: Mutex::new(HashMap::new()),
             exif_read_only_rows: Mutex::new(HashMap::new()),
             ocr_state: ocr_backfill::new_ocr_state(),
+            siglip2_state: crate::siglip2::backfill::new_siglip2_state(),
             resolved_folder_covers: Mutex::new(initial_folder_covers),
             folder_names: Mutex::new(HashMap::new()),
             catalog: Arc::new(RwLock::new(None)),
@@ -3182,7 +3185,7 @@ impl LiveLibrary {
             &mut wheres,
             &mut bind_vals,
         );
-        if !q.is_empty() {
+        if !q.is_empty() && extra.semantic.is_none() {
             Self::push_text_sql(q, &extra.scope, &mut wheres, &mut bind_vals);
         }
 
@@ -3197,7 +3200,7 @@ impl LiveLibrary {
             SortDir::Asc => "ASC",
             SortDir::Desc => "DESC",
         };
-        let order_sql = if let Some(similar) = &extra.similar {
+        let order_sql = if let Some(similar) = extra.similar.as_ref().or(extra.semantic.as_ref()) {
             // Image-search results: best match first.
             let whens: String = similar
                 .ids
@@ -3496,6 +3499,14 @@ impl LiveLibrary {
                 wheres.push(format!("i.id IN ({})", ids.join(", ")));
             }
         }
+        if let Some(semantic) = &extra.semantic {
+            let ids: Vec<String> = semantic.ids.iter().map(u32::to_string).collect();
+            if ids.is_empty() {
+                wheres.push("0".to_string());
+            } else {
+                wheres.push(format!("i.id IN ({})", ids.join(", ")));
+            }
+        }
     }
 
     /// SQL `WHERE` clause for the search box's free text restricted to `scope` (mirrors
@@ -3738,6 +3749,7 @@ impl LiveLibrary {
         let q = free_text.trim();
         let can_use_catalog = !crate::fast_catalog::needs_sql_manual_order(query);
         let fts_ids = if can_use_catalog
+            && query.extra.semantic.is_none()
             && ((q.chars().count() >= 3 && query.extra.scope.uses_fts())
                 || (!q.is_empty() && query.extra.scope.ocr_text))
             && self.with_fresh_catalog(|_| ()).is_some()
@@ -3815,6 +3827,7 @@ impl LiveLibrary {
         let q = free_text.trim();
         let can_use_catalog = !crate::fast_catalog::needs_sql_manual_order(query);
         let fts_ids = if can_use_catalog
+            && query.extra.semantic.is_none()
             && ((q.chars().count() >= 3 && query.extra.scope.uses_fts())
                 || (!q.is_empty() && query.extra.scope.ocr_text))
             && self.with_fresh_catalog(|_| ()).is_some()
@@ -3853,6 +3866,7 @@ impl LiveLibrary {
         let q = free_text.trim();
         let can_use_catalog = !crate::fast_catalog::needs_sql_manual_order(query);
         let fts_ids = if can_use_catalog
+            && query.extra.semantic.is_none()
             && ((q.chars().count() >= 3 && query.extra.scope.uses_fts())
                 || (!q.is_empty() && query.extra.scope.ocr_text))
             && self.with_fresh_catalog(|_| ()).is_some()
@@ -7002,7 +7016,7 @@ pub struct SmartFolderNotes {
     pub dropped_rules: usize,
 }
 
-fn storage_err(e: impl std::fmt::Display) -> phoenix_core::PhoenixError {
+pub(crate) fn storage_err(e: impl std::fmt::Display) -> phoenix_core::PhoenixError {
     phoenix_core::PhoenixError::Storage(e.to_string())
 }
 

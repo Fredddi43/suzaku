@@ -63,9 +63,13 @@ impl DesktopState {
         if self.extra.scope == scope {
             return;
         }
+        let visual_changed = self.extra.scope.visual_meaning != scope.visual_meaning;
         self.extra.scope = scope;
         self.prefs.search_scope = scope;
         self.save_prefs();
+        if visual_changed {
+            self.trigger_semantic_search();
+        }
         if !self.search_query.trim().is_empty() {
             self.refresh_live_query();
         }
@@ -75,6 +79,13 @@ impl DesktopState {
     pub fn toggle_scope_field(&mut self, field: ScopeField) {
         let mut scope = self.extra.scope;
         scope.toggle(field);
+        self.set_search_scope(scope);
+    }
+
+    /// Toggles natural-language `Visual meaning` (on-device SigLIP2) search mode.
+    pub fn toggle_visual_meaning(&mut self) {
+        let mut scope = self.extra.scope;
+        scope.visual_meaning = !scope.visual_meaning;
         self.set_search_scope(scope);
     }
 
@@ -337,7 +348,8 @@ pub fn scope_button(state: &DesktopState, theme: &PhoenixTheme, compact: bool) -
     }
 }
 
-/// The scope checklist: which fields the search text is matched against.
+/// The scope checklist: which fields the search text is matched against, plus the on-device
+/// `Visual meaning` semantic search mode toggle.
 pub fn scope_popover(state: &DesktopState, theme: &PhoenixTheme) -> El {
     let scope = state.extra.scope;
     let mut panel = menu_panel(
@@ -347,7 +359,43 @@ pub fn scope_popover(state: &DesktopState, theme: &PhoenixTheme) -> El {
         Align::Start,
         theme,
     )
-    .child(title("Search in", theme));
+    .child(title("Search mode", theme))
+    .child(
+        check_row(
+            "scope-visual-meaning".to_string(),
+            "Visual meaning",
+            scope.visual_meaning,
+            "checkbox",
+            theme,
+        )
+        .on_press(|s: &mut DesktopState| s.toggle_visual_meaning()),
+    );
+    if scope.visual_meaning && !state.siglip2_ready() {
+        panel = panel.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .px(6.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(theme.ctl)
+                .child(
+                    text("Requires the on-device SigLIP2 model.")
+                        .font(TYPE_MICRO)
+                        .color(theme.text_secondary)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    small_button("scope-visual-setup", "Set up in AI Settings", theme, false)
+                        .on_press(|s: &mut DesktopState| {
+                            s.close_header_menu();
+                            s.open_siglip2_settings();
+                        }),
+                ),
+        );
+    }
+    panel = panel.child(divider(theme)).child(title("Search in", theme));
     for field in ScopeField::ALL {
         let on = scope.get(field);
         panel = panel.child(
@@ -386,6 +434,7 @@ pub fn scope_popover(state: &DesktopState, theme: &PhoenixTheme) -> El {
                                 url: true,
                                 notes: true,
                                 ocr_text: true,
+                                visual_meaning: s.extra.scope.visual_meaning,
                             })
                         },
                     ),

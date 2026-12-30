@@ -2238,6 +2238,16 @@ pub struct DesktopState {
     pub filter_ui: crate::filter_ui::FilterUi,
     /// Token of the newest image search (older finished searches are dropped).
     pub image_search_token: u64,
+    /// Generation guard for off-thread SigLIP2 `Visual meaning` text encoding.
+    pub semantic_query_generation: u64,
+    /// Natural-language text of the active/in-flight `Visual meaning` query.
+    pub semantic_query_text: String,
+    /// `true` while an off-thread SigLIP2 text-encoding job is running.
+    pub semantic_busy: bool,
+    /// Non-blocking status/setup hint displayed when `Visual meaning` needs setup or has no index.
+    pub semantic_note: Option<String>,
+    /// Inline confirmation toggle for clearing the SigLIP2 embedding index in AI Settings.
+    pub siglip2_clear_confirm: bool,
     /// Notes under tiles (View → Annotation), fetched in batches off the UI thread.
     pub annotations: Arc<crate::annotation_cache::AnnotationCache>,
     pub duplicate_groups: Vec<DuplicateGroup>,
@@ -4124,6 +4134,11 @@ impl Default for DesktopState {
             extra: crate::filters::ExtraQuery::default(),
             filter_ui: crate::filter_ui::FilterUi::new(),
             image_search_token: 0,
+            semantic_query_generation: 0,
+            semantic_query_text: String::new(),
+            semantic_busy: false,
+            semantic_note: None,
+            siglip2_clear_confirm: false,
             annotations: Arc::default(),
             duplicate_groups: Vec::new(),
             smart_folder_editor_open: false,
@@ -4292,6 +4307,7 @@ impl DesktopState {
         self.multi_selection.insert(id);
         self.selected_item = Some(id);
         self.sync_selected_detail();
+        self.enqueue_siglip2_viewport_and_folder();
     }
 
     /// Adds or removes `id` from the multi-selection (Ctrl/Cmd+click, Space).
@@ -4308,6 +4324,7 @@ impl DesktopState {
             self.selected_item = self.multi_selection.iter().copied().min();
         }
         self.sync_selected_detail();
+        self.enqueue_siglip2_viewport_and_folder();
     }
 
     /// Multi-selects every item between `from` and `to` inclusive (Shift+click / Shift+arrows).
@@ -4331,6 +4348,7 @@ impl DesktopState {
         self.multi_selection = self.store.ids_in(lo, hi).collect();
         self.selected_item = Some(to);
         self.sync_selected_detail();
+        self.enqueue_siglip2_viewport_and_folder();
     }
 
     /// Selects every item of the current list (Ctrl+A) straight from the snapshot: no chunk
@@ -4346,6 +4364,7 @@ impl DesktopState {
             self.selected_item = self.store.first_id();
         }
         self.sync_selected_detail();
+        self.enqueue_siglip2_viewport_and_folder();
     }
 
     /// Replaces the item list with `items`, all resident (demo libraries and unit tests).
@@ -5263,6 +5282,7 @@ impl DesktopState {
         let valid_unlocked = self.valid_unlocked_folders();
         if lib.set_exif_unlocked_folders(&valid_unlocked) {
             self.spawn_ocr_backfill_if_allowed();
+            self.spawn_siglip2_backfill_if_allowed();
         }
         // A new view is being requested: decodes queued for the old one are stale.
         assets::bump_decode_generation();
@@ -5569,6 +5589,7 @@ impl DesktopState {
             self.multi_selection.clear();
         }
         self.sync_selected_detail();
+        self.enqueue_siglip2_viewport_and_folder();
     }
 
     /// Independent of the current filters. Poll while the catalogue is cold:
@@ -5767,6 +5788,30 @@ impl DesktopState {
         self.extra = snap.extra;
         self.active_color_filter = snap.active_color_filter;
         self.orientation_filter = snap.orientation_filter;
+        // Drop any in-flight semantic text encode from the view we just left and sync the
+        // semantic query state to the restored navigation snapshot.
+        let next_gen = self
+            .ai_rt
+            .lock()
+            .siglip2
+            .semantic_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        self.semantic_query_generation = next_gen;
+        self.semantic_busy = false;
+        self.semantic_note = None;
+        self.semantic_query_text =
+            if self.extra.scope.visual_meaning && self.extra.semantic.is_some() {
+                self.semantic_free_text()
+            } else {
+                String::new()
+            };
+        if self.extra.scope.visual_meaning
+            && self.extra.semantic.is_none()
+            && !self.semantic_free_text().is_empty()
+        {
+            self.trigger_semantic_search();
+        }
         self.reset_scroll();
         if self.active_view == ActiveView::Duplicates {
             self.reload_duplicates();
@@ -6330,6 +6375,10 @@ impl DesktopState {
             // so pending moodboard edits are not trapped in memory.
             return;
         }
+        if enabling && let Some(lib) = &self.live_library {
+            // Flush any dirty SigLIP2 embeddings BEFORE locking writes.
+            let _ = lib.flush_siglip2_index();
+        }
         self.prefs.read_only_mode = enabling;
         if let Some(lib) = &self.live_library {
             lib.set_read_only_mode(self.prefs.read_only_mode);
@@ -6350,6 +6399,7 @@ impl DesktopState {
                 LiveLibrary::spawn_exif_backfill(lib);
             }
             self.spawn_ocr_backfill_if_allowed();
+            self.spawn_siglip2_backfill_if_allowed();
         }
         self.status_toast_filter = None;
         self.status_toast = Some(if self.prefs.read_only_mode {
@@ -6547,6 +6597,7 @@ impl DesktopState {
             .any(|d| d.added > 0 || d.updated > 0 || d.structure_changed)
         {
             self.spawn_ocr_backfill_if_allowed();
+            self.spawn_siglip2_backfill_if_allowed();
         }
         // Eagle may have edited notes: the tiles' cached ones are stale.
         self.annotations.clear();
@@ -7203,11 +7254,23 @@ impl DesktopState {
         self.reset_viewer_model3d_state();
         // Queued decodes and in-flight queries belong to the old library.
         assets::bump_decode_generation();
-        // Interrupts the old library's in-flight query (its generation no longer matches).
+        // Interrupts the old library's in-flight query (its generation no longer matches),
+        // pauses & flushes its SigLIP2 embedding sidecar, and invalidates stale semantic searches.
         self.query_generation.fetch_add(1, Ordering::SeqCst);
         if let Some(old_lib) = &self.live_library {
             old_lib.interrupt_running_query();
+            old_lib.set_siglip2_paused(true);
+            let _ = old_lib.flush_siglip2_index();
         }
+        let next_semantic_gen = {
+            let mut shared = self.ai_rt.lock();
+            shared.siglip2.pending_semantic.clear();
+            shared
+                .siglip2
+                .semantic_generation
+                .fetch_add(1, Ordering::SeqCst)
+                + 1
+        };
         let fresh = DesktopState::from_library(lib, boot);
         let old = std::mem::replace(self, fresh);
         // The Actions of the new state continue the old state's identity with the next epoch:
@@ -7265,6 +7328,7 @@ impl DesktopState {
         // Downloads, the local server and key store belong to the app, not the library.
         self.ai_rt = old.ai_rt;
         self.ai_ui = old.ai_ui;
+        self.semantic_query_generation = next_semantic_gen;
         self.assistant_rt = old.assistant_rt;
         // UI-thread caches (sidebar rows, dialog pickers, tag browser) key on these counters:
         // move them past the old library's values so no cached row from it survives.
@@ -8723,6 +8787,8 @@ impl DesktopState {
         self.search_edit = TextEdit::new(&preset.search_query);
         self.orientation_filter = preset.orientation;
         self.active_color_filter = preset.color;
+        self.cancel_semantic_search();
+        self.trigger_semantic_search();
         self.refresh_live_query();
         self.status_toast = Some(if missing.is_empty() {
             format!("Smart Folder: {}", preset.name)
@@ -8746,6 +8812,7 @@ impl DesktopState {
         self.cancel_image_search();
         self.filter_ui.image_prev_view = None;
         self.extra.clear_predicates();
+        self.cancel_semantic_search();
         self.untagged_only = false;
         self.unsorted_only = false;
         self.active_tag_group = None;
@@ -9636,11 +9703,18 @@ impl DesktopState {
             && self.ai_ui.section == crate::ai_settings::AiSection::Local
         {
             self.refresh_ai_disk();
+            self.refresh_siglip2();
         }
     }
 
     /// Opens Settings directly on AI Models → Local (where Image Text OCR controls live).
     pub fn open_ocr_settings(&mut self) {
+        self.ai_ui.section = crate::ai_settings::AiSection::Local;
+        self.open_settings(SettingsTab::AiModels);
+    }
+
+    /// Opens Settings directly on AI Models → Local (where Visual Search / SigLIP2 lives).
+    pub fn open_siglip2_settings(&mut self) {
         self.ai_ui.section = crate::ai_settings::AiSection::Local;
         self.open_settings(SettingsTab::AiModels);
     }
@@ -9751,6 +9825,156 @@ impl DesktopState {
             }
         }
         self.spawn_ocr_backfill_if_allowed();
+        self.spawn_siglip2_backfill_if_allowed();
+    }
+
+    /// Starts background SigLIP2 embedding backfill when the library is writable and SigLIP2 is ready.
+    pub fn spawn_siglip2_backfill_if_allowed(&self) {
+        if !cfg!(test)
+            && !self.is_read_only()
+            && self.siglip2_ready()
+            && let Some(lib) = &self.live_library
+        {
+            let ai_rt = self.ai_rt.clone();
+            let install = self.siglip2_install();
+            let notify_rt = self.ai_rt.clone();
+            let waker = self.waker.clone();
+            LiveLibrary::spawn_siglip2_backfill(
+                lib,
+                true,
+                move || Self::load_or_get_siglip2_engine(&ai_rt, install.clone()),
+                move || {
+                    notify_rt.lock().siglip2.backfill_dirty = true;
+                    if let Some(w) = &waker {
+                        w();
+                    }
+                },
+            );
+        }
+    }
+
+    /// Promotes visible viewport items (`ViewportNow`) and active folder items (`CurrentFolder`)
+    /// ahead of background-idle items in the SigLIP2 embedding queue.
+    pub fn enqueue_siglip2_viewport_and_folder(&self) {
+        if self.is_read_only() || !self.siglip2_ready() {
+            return;
+        }
+        let Some(lib) = &self.live_library else {
+            return;
+        };
+        let snap = self.store.snapshot();
+        if snap.ids.is_empty() {
+            return;
+        }
+        let viewport_ids: Vec<ItemId> = snap.ids.iter().take(48).copied().map(ItemId).collect();
+        if !viewport_ids.is_empty() {
+            lib.enqueue_siglip2_items(
+                &viewport_ids,
+                phoenix_ai::scheduler::BackfillPriority::ViewportNow,
+            );
+        }
+        if self.active_folder.is_some() && snap.ids.len() > 48 {
+            let folder_ids: Vec<ItemId> = snap
+                .ids
+                .iter()
+                .skip(48)
+                .take(256)
+                .copied()
+                .map(ItemId)
+                .collect();
+            if !folder_ids.is_empty() {
+                lib.enqueue_siglip2_items(
+                    &folder_ids,
+                    phoenix_ai::scheduler::BackfillPriority::CurrentFolder,
+                );
+            }
+        }
+        self.spawn_siglip2_backfill_if_allowed();
+    }
+
+    /// Current SigLIP2 indexing snapshot for AI Settings UI.
+    pub fn siglip2_backfill_status(&self) -> crate::siglip2::backfill::Siglip2BackfillStatus {
+        self.live_library
+            .as_ref()
+            .map(|lib| lib.siglip2_status())
+            .unwrap_or_default()
+    }
+
+    /// Pauses or resumes background SigLIP2 embedding indexing.
+    pub fn toggle_siglip2_paused(&mut self) {
+        let Some(lib) = &self.live_library else {
+            return;
+        };
+        let paused = !lib.siglip2_status().paused;
+        lib.set_siglip2_paused(paused);
+        if !paused {
+            self.spawn_siglip2_backfill_if_allowed();
+        }
+    }
+
+    /// Clears the library's SigLIP2 embedding index off the UI thread (blocked in Read-Only Mode).
+    pub fn confirm_clear_siglip2_index(&mut self) {
+        self.siglip2_clear_confirm = false;
+        if self.is_locked() || self.reject_if_read_only("clear the visual search index") {
+            return;
+        }
+        let Some(lib) = self.live_library.clone() else {
+            return;
+        };
+        self.cancel_semantic_search();
+        let ai_rt = self.ai_rt.clone();
+        let waker = self.waker.clone();
+        let job = move || {
+            let _ = lib.clear_siglip2_index();
+            let mut shared = ai_rt.lock();
+            shared.siglip2.backfill_dirty = true;
+            shared.siglip2.backfill_restart_requested = true;
+            drop(shared);
+            if let Some(w) = waker {
+                w();
+            }
+        };
+        if self.waker.is_none() {
+            job();
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("siglip2-clear-index".into())
+                .spawn(job);
+        }
+    }
+
+    /// Recomputes SigLIP2 eligible and visible-indexed counts for the currently unlocked folder
+    /// set (inline in tests, off-thread in the desktop UI).
+    pub fn refresh_siglip2_counts_async(&self) {
+        let Some(lib) = self.live_library.clone() else {
+            return;
+        };
+        let ai_rt = self.ai_rt.clone();
+        let waker = self.waker.clone();
+        let job = move || {
+            let _ = lib.refresh_siglip2_counts();
+            ai_rt.lock().siglip2.backfill_dirty = true;
+            if let Some(w) = waker {
+                w();
+            }
+        };
+        if self.waker.is_none() {
+            job();
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("siglip2-counts".into())
+                .spawn(job);
+        }
+    }
+
+    /// Flushes any unflushed SigLIP2 embeddings to the per-library sidecar on window close / exit.
+    /// Strict no-op when Read-Only Mode is active or no embeddings are dirty.
+    pub fn flush_siglip2_index_on_close(&self) {
+        if let Some(lib) = &self.live_library
+            && !self.is_read_only()
+        {
+            let _ = lib.flush_siglip2_index();
+        }
     }
 
     /// Starts background OCR backfill when the library is writable and automatic OCR is enabled.
@@ -10289,6 +10513,7 @@ impl DesktopState {
                 }
                 self.search_query.clear();
                 self.search_edit = TextEdit::default();
+                self.cancel_semantic_search();
                 self.search_autocomplete_open = false;
                 self.search_ac_index = 0;
                 self.refresh_live_query();
@@ -10296,6 +10521,7 @@ impl DesktopState {
             SearchSuggestionKind::Folder { id, .. } => {
                 self.search_query.clear();
                 self.search_edit = TextEdit::default();
+                self.cancel_semantic_search();
                 self.search_autocomplete_open = false;
                 self.search_ac_index = 0;
                 self.open_folder_generic(*id);
@@ -10305,6 +10531,7 @@ impl DesktopState {
                     self.untagged_only = true;
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
@@ -10312,6 +10539,7 @@ impl DesktopState {
                     self.filter.favourite_only = true;
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
@@ -10319,6 +10547,7 @@ impl DesktopState {
                     self.filter.unseen_only = true;
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
@@ -10326,6 +10555,7 @@ impl DesktopState {
                     self.filter.min_rating = Some(4);
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
@@ -10333,6 +10563,7 @@ impl DesktopState {
                     self.filter.min_rating = Some(5);
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
@@ -10342,6 +10573,7 @@ impl DesktopState {
                     }
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
@@ -10351,12 +10583,14 @@ impl DesktopState {
                     }
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
                 prefix => {
                     self.search_query = prefix.to_string();
                     self.search_edit = TextEdit::new(prefix);
+                    self.trigger_semantic_search();
                     self.search_autocomplete_open = true;
                     self.search_ac_index = 0;
                 }

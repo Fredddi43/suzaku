@@ -989,7 +989,7 @@ impl FastCatalog {
             .and_then(|d| d.text.as_deref())
             .unwrap_or("")
             .trim();
-        if !q.is_empty() {
+        if !q.is_empty() && query.extra.semantic.is_none() {
             self.apply_text(&mut matched, q, &query.extra.scope, fts_item_ids);
         }
 
@@ -1415,8 +1415,9 @@ impl FastCatalog {
         query: &LiveQuery,
         fts_item_ids: Option<&[u32]>,
     ) -> Arc<QuerySnapshot> {
-        let cacheable =
-            fts_item_ids.is_none() && search_free_text(&query.search).trim().chars().count() < 3;
+        let cacheable = fts_item_ids.is_none()
+            && query.extra.semantic.is_none()
+            && search_free_text(&query.search).trim().chars().count() < 3;
         if cacheable && let Some(hit) = self.cached_snapshot(query) {
             hit.ensure_lookup();
             return hit;
@@ -1445,8 +1446,13 @@ impl FastCatalog {
             return QuerySnapshot::empty();
         }
         let (sort_key, sort_dir) = effective_sort(query);
-        let ordered_slots = match &query.extra.similar {
-            // An image search shows its results best match first, whatever the toolbar sort says.
+        let ordered_slots = match query
+            .extra
+            .similar
+            .as_ref()
+            .or(query.extra.semantic.as_ref())
+        {
+            // An image search or Visual meaning query shows its results best match first, whatever the toolbar sort says.
             Some(similar) => self.similar_slots(matched, &similar.ids, None),
             None => self.order_slots(matched, sort_key, sort_dir, None),
         };
@@ -1608,7 +1614,12 @@ impl FastCatalog {
             return Vec::new();
         }
         let (sort_key, sort_dir) = effective_sort(query);
-        let slots = match &query.extra.similar {
+        let slots = match query
+            .extra
+            .similar
+            .as_ref()
+            .or(query.extra.semantic.as_ref())
+        {
             Some(similar) => self.similar_slots(&matched, &similar.ids, Some(limit)),
             None => self.order_slots(&matched, sort_key, sort_dir, Some(limit)),
         };

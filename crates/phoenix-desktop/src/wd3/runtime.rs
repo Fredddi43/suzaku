@@ -2,16 +2,90 @@
 //! v1.23.2 release. Pin the extracted library separately so a forged download marker
 //! or a damaged install cannot make the dynamic loader accept a different binary.
 
-use super::Artifact;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use phoenix_ai::local_models::{DownloadControl, DownloadOutcome, verified_marker};
+
+use super::{Artifact, NOTICES, ORT_BASE, extract_runtime_archive, regular_file};
+
+/// Serializes concurrent ONNX Runtime downloads/extractions (e.g. WD3 and SigLIP2 setup started
+/// simultaneously) so both never race on the shared `.part` archive.
+static RUNTIME_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Runtime {
-    pub archive: Artifact,
-    pub library: Artifact,
+pub(crate) struct Runtime {
+    pub(crate) archive: Artifact,
+    pub(crate) library: Artifact,
 }
 
-pub(super) fn current() -> Option<Runtime> {
+pub(crate) fn current() -> Option<Runtime> {
     for_platform(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Shared ONNX Runtime installation folder under Suzaku's data directory so WD3 and SigLIP2
+/// reuse the same verified runtime binary without downloading it twice.
+pub(crate) fn runtime_dir(data: &Path, platform: Runtime) -> Option<PathBuf> {
+    Some(
+        data.join("onnxruntime")
+            .join(Path::new(platform.archive.name).file_stem()?),
+    )
+}
+
+/// Cheap presence check for the shared ONNX Runtime library and its required notice files.
+pub(crate) fn is_present(runtime_dir: &Path, platform: Runtime) -> bool {
+    let lib = platform.library;
+    regular_file(&runtime_dir.join(lib.name), lib.bytes)
+        && NOTICES.iter().all(|n| runtime_dir.join(n).is_file())
+}
+
+/// Downloads and extracts the pinned ONNX Runtime into `runtime_dir` only if the verified
+/// native library or license notices are missing or damaged.
+pub(crate) fn ensure_runtime(
+    runtime_dir: &Path,
+    platform: Runtime,
+    control: &DownloadControl,
+) -> Result<DownloadOutcome, String> {
+    let _guard = RUNTIME_INSTALL_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if platform.library.verify(runtime_dir).is_ok()
+        && NOTICES.iter().all(|n| runtime_dir.join(n).is_file())
+    {
+        return Ok(DownloadOutcome::Completed(
+            runtime_dir.join(platform.library.name),
+        ));
+    }
+    let archive = match platform.archive.fetch(ORT_BASE, runtime_dir, control)? {
+        DownloadOutcome::Completed(p) => p,
+        other => return Ok(other),
+    };
+    extract_runtime_archive(runtime_dir, platform, &archive)?;
+    let _ = fs::remove_file(&archive);
+    let _ = fs::remove_file(verified_marker(&archive));
+    Ok(DownloadOutcome::Completed(
+        runtime_dir.join(platform.library.name),
+    ))
+}
+
+/// Re-hashes the native ONNX Runtime shared library and initializes `ort` from that verified
+/// absolute path. Safe to call from both WD3 and SigLIP2 in the same process.
+pub(crate) fn init_ort_verified(
+    runtime_dir: &Path,
+    platform: Runtime,
+    env_name: &str,
+) -> Result<(), String> {
+    let library = platform.library.verify(runtime_dir)?;
+    if !library.is_absolute() {
+        return Err("The ONNX runtime needs an absolute path".into());
+    }
+    ort::init_from(&library)
+        .map_err(|e| format!("Could not load ONNX Runtime. {e}"))?
+        .with_name(env_name)
+        .commit();
+    Ok(())
 }
 
 fn for_platform(os: &str, arch: &str) -> Option<Runtime> {

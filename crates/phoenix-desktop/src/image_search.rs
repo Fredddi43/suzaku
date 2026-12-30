@@ -1,12 +1,12 @@
 //! Image search: pick a file, drop one on the popover, paste one from the clipboard (or start
 //! from a library item) and show the library items that look most like it, best match first.
 //!
-//! What "looks like" means here, honestly: the library stores no image embeddings and no
-//! thumbhashes (the `thumbhash` column is never filled). Images do get a stored perceptual hash
-//! (`items.phash`, written on ingest and by the background backfill in
-//! `library::phash_backfill`, used by the Duplicate Finder's Similar mode), but older items may
-//! not have one yet, so this ranking does not rely on it and is built from what every item does
-//! have:
+//! What "looks like" means here: when `"Find similar"` starts from a library item that has an
+//! on-device SigLIP2 embedding stored in `InMemoryEmbeddingIndex`, it ranks conceptually similar
+//! (active, unlocked) items by cosine similarity first. When searching from an external file,
+//! clipboard paste, or an item without a stored SigLIP2 embedding yet, it falls back seamlessly
+//! to a three-stage visual pipeline built from what every item has (palette bins, OKLab palette
+//! distance, and thumbnail perceptual hash + 8 × 8 mean-colour grid):
 //!
 //! 1. **Candidates** (in RAM): every item whose stored palette shares one of the query's
 //!    dominant colour bins is scored by how close its bins sit to each query colour (an exact
@@ -208,6 +208,23 @@ fn run_search_cancellable(
     source: &ImageSource,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<Result<Vec<u32>, String>> {
+    // When "Find similar" is triggered on a library item that already has a stored SigLIP2
+    // embedding, rank conceptually similar images by cosine similarity (excluding trashed and
+    // locked-folder items). Otherwise fall back seamlessly to palette / pHash / 8x8 color-grid.
+    if let ImageSource::Item(item_id) = source {
+        if cancelled() {
+            return None;
+        }
+        match lib.find_similar_by_siglip2(*item_id, 240) {
+            Ok(crate::siglip2::backfill::SemanticSimilarOutcome::Matches(ids)) => {
+                return (!cancelled()).then_some(Ok(ids));
+            }
+            Ok(crate::siglip2::backfill::SemanticSimilarOutcome::Blocked) => {
+                return (!cancelled()).then_some(Ok(Vec::new()));
+            }
+            Ok(crate::siglip2::backfill::SemanticSimilarOutcome::NoEmbedding) | Err(_) => {}
+        }
+    }
     let prepared = decode_source(lib, source).and_then(|(img, exclude)| {
         Descriptor::from_image(&img)
             .map(|desc| (desc, exclude))

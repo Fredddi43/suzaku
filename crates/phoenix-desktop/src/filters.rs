@@ -100,6 +100,10 @@ pub struct SearchScope {
     pub url: bool,
     pub notes: bool,
     pub ocr_text: bool,
+    /// When enabled, natural-language queries in the search bar are encoded with on-device
+    /// SigLIP2 and ranked by semantic cosine similarity instead of literal keyword matching.
+    #[serde(default)]
+    pub visual_meaning: bool,
 }
 
 impl Default for SearchScope {
@@ -113,6 +117,7 @@ impl Default for SearchScope {
             url: true,
             notes: true,
             ocr_text: true,
+            visual_meaning: false,
         }
     }
 }
@@ -205,8 +210,11 @@ impl SearchScope {
         }
     }
 
-    /// Short label for the dropdown trigger tooltip (`All fields`, `Name, Tags`, …).
+    /// Short label for the dropdown trigger tooltip (`Visual meaning`, `All fields`, `Name, Tags`, …).
     pub fn summary(&self) -> String {
+        if self.visual_meaning {
+            return "Visual meaning".to_string();
+        }
         if self.count() == ScopeField::ALL.len() {
             return "All fields".to_string();
         }
@@ -1096,6 +1104,9 @@ pub struct ExtraQuery {
     pub exif: ExifFilter,
     #[serde(skip)]
     pub similar: Option<SimilarSet>,
+    /// Ranked natural-language visual search hits from on-device SigLIP2 (`Visual meaning`).
+    #[serde(skip)]
+    pub semantic: Option<SimilarSet>,
     /// Resolved URL / note keyword hits (library internal, see [`FtsHits`]).
     #[serde(skip)]
     pub hits: FtsHits,
@@ -1122,6 +1133,7 @@ impl ExtraQuery {
             || !self.note_text.is_empty()
             || !self.exif.is_empty()
             || self.similar.is_some()
+            || self.semantic.is_some()
     }
 
     /// Whether this query needs a column scan or an FTS lookup, which must never run on the UI
