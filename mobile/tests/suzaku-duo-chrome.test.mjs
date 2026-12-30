@@ -626,7 +626,7 @@ test("1.5M library counts reconcile cleanly, sheets/menus toggle closed on re-pr
   assert.match(gridSrc, /sameRow\(before\.data, after\.data\)/);
   assert.match(gridDiffSrc, /function sameGridItem/);
   assert.match(gridDiffSrc, /a\.createdAt === b\.createdAt/);
-  const patchSrc = file("../patches/nitro-ui-renderer@0.7.0.patch");
+  const patchSrc = file("../patches/nitro-ui-renderer@0.8.0.patch");
   assert.match(patchSrc, /verticalScrollIndicatorInsets/);
   assert.match(patchSrc, /automaticallyAdjustsScrollIndicatorInsets = false/);
 });
