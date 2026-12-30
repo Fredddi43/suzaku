@@ -22,9 +22,16 @@ import {
   schema,
   searchCatalog,
   sidebarCountsSql,
+  subtreeTagCountsSql,
   updateCatalog,
   type Statement,
 } from "./catalog.ts";
+import {
+  hasTagHierarchy,
+  normalizeTagParents,
+  tagHierarchyIndex,
+  type TagParentsMap,
+} from "./tagHierarchy.ts";
 import {
   collectionQueryKey,
   compileCollectionQuery,
@@ -339,7 +346,13 @@ export class OfflineLibrary {
   // change the sync revision still invalidate. Memory only; never caches a failed read.
   private writes = 0;
   private readonly reads = new Map<string, Promise<string[] | null>>();
-  private parsedTags?: { rows: string[]; assigned: Map<string, { name: string; count: number }> };
+  private parsedTags?: {
+    rows: string[];
+    subtreeRows: string[] | null;
+    tagParents: TagParentsMap;
+    assigned: Map<string, { name: string; count: number }>;
+  };
+  private cachedTagParents?: TagParentsMap;
   private async write(statements: Statement[], rebuild = false) {
     this.writes++;
     this.reads.clear();
@@ -686,9 +699,13 @@ export class OfflineLibrary {
     this.retryIndex();
     if (this.fallback || !this.indexed || !await this.indexed || options.matches && !options.constraints) return null;
     if (!current()) return [];
-    const scope = options.includeSubfolders && options.folderId
-      ? folderSubtreeIds(this.folders, options.folderId) : undefined;
-    const ids = await searchCatalog(options,limit,offset,trash,scope,stmt=>disk.catalog(this.serverUrl,[stmt]))
+    const effectiveOptions: BrowseOptions =
+      options.tagParents !== undefined || !hasTagHierarchy(this.tagParents)
+        ? options
+        : { ...options, tagParents: this.tagParents };
+    const scope = effectiveOptions.includeSubfolders && effectiveOptions.folderId
+      ? folderSubtreeIds(this.folders, effectiveOptions.folderId) : undefined;
+    const ids = await searchCatalog(effectiveOptions,limit,offset,trash,scope,stmt=>disk.catalog(this.serverUrl,[stmt]))
       .catch(() => { this.failed(); return null; });
     const bodies = ids && await this.load(ids).catch(() => null);
     if (!ids || !bodies) return null;
@@ -699,7 +716,7 @@ export class OfflineLibrary {
       const stored = bodies.get(id);
       if (!stored) continue;
       const item = edits.get(id)?.reduce(applyItemUpdate, stored) ?? stored;
-      if (trash ? item.trashed : matchesBrowse(item, options, scope)) found.push(item);
+      if (trash ? item.trashed : matchesBrowse(item, effectiveOptions, scope)) found.push(item);
     }
     return found;
   }
@@ -716,7 +733,10 @@ export class OfflineLibrary {
   }
 
   /** Single scalar JSON query for sidebar counts (or local scan fallback when unindexed). */
-  async readCounts(tagGroups: readonly import("./protocol.ts").TagGroup[] = this.tagGroups): Promise<SidebarCounts> {
+  async readCounts(
+    tagGroups: readonly import("./protocol.ts").TagGroup[] = this.tagGroups,
+    tagParents: TagParentsMap = this.tagParents,
+  ): Promise<SidebarCounts> {
     this.retryIndex();
     if (!this.fallback && this.indexed && await this.indexed) {
       const rows = await this.cachedRead(sidebarCountsSql).catch(() => null);
@@ -724,14 +744,15 @@ export class OfflineLibrary {
         try {
           const parsed = JSON.parse(rows[0]) as Record<string, number>;
           const all = Math.max(0, Number(parsed.all) || 0);
-          const groupTagCount = new Set(tagGroups.flatMap((g) => g.tags.map((t) => t.toLowerCase()))).size;
+          const knownNames = new Set(tagGroups.flatMap((g) => g.tags.map((t) => t.toLowerCase())));
+          for (const name of tagHierarchyIndex(tagParents).allNames) knownNames.add(name.toLowerCase());
           const assignedTags = Math.max(0, Number(parsed.tags) || 0);
           return {
             all,
             recent: Math.min(all, SIDEBAR_RECENT_CAP),
             unsorted: Math.max(0, Number(parsed.unsorted) || 0),
             favorites: Math.max(0, Number(parsed.favorites) || 0),
-            tags: Math.max(assignedTags, groupTagCount),
+            tags: Math.max(assignedTags, knownNames.size),
             untagged: Math.max(0, Number(parsed.untagged) || 0),
             duplicates: Math.max(0, Number(parsed.duplicates) || 0),
             trash: Math.max(0, Number(parsed.trash) || 0),
@@ -748,26 +769,37 @@ export class OfflineLibrary {
       if (item.trashed) trashed.push(item);
       else active.push(item);
     }
-    return sidebarCountsFromItems(active, trashed, tagGroups);
+    return sidebarCountsFromItems(active, trashed, tagGroups, tagParents);
   }
 
   /**
-   * Paged grouped tag summaries merging `tagGroups` with SQLite assigned tag counts.
-   * Uses `json_array(tag, count)` column-0 scalar returns.
+   * Paged grouped tag summaries merging `tagGroups`, `tagParents`, and SQLite assigned/subtree
+   * tag counts. Uses `json_array(tag, count)` column-0 scalar returns with deduplicated parent
+   * subtree rollups when a tag hierarchy is present.
    */
   async readTagPage(
     term = "",
     offset = 0,
     limit = 200,
     tagGroups: readonly import("./protocol.ts").TagGroup[] = this.tagGroups,
+    tagParents: TagParentsMap = this.tagParents,
   ): Promise<{ readonly entries: readonly TagSummaryEntry[]; readonly nextCursor: string | null }> {
     this.retryIndex();
     if (!this.fallback && this.indexed && await this.indexed) {
       // Every assigned tag in one scan, reused for every page and filter keystroke until the next write.
-      const rows = await this.cachedRead(assignedTagsSql).catch(() => null);
+      const subtreeStmt = subtreeTagCountsSql(tagParents);
+      const [rows, subtreeRows] = await Promise.all([
+        this.cachedRead(assignedTagsSql).catch(() => null),
+        subtreeStmt ? this.cachedRead(subtreeStmt).catch(() => null) : Promise.resolve(null),
+      ]);
       if (rows) {
         // The memoized read returns the same array until the next write; parse it once.
-        let assigned = this.parsedTags?.rows === rows ? this.parsedTags.assigned : undefined;
+        let assigned =
+          this.parsedTags?.rows === rows &&
+          this.parsedTags.subtreeRows === subtreeRows &&
+          this.parsedTags.tagParents === tagParents
+            ? this.parsedTags.assigned
+            : undefined;
         if (!assigned) {
           assigned = new Map<string, { name: string; count: number }>();
           for (const raw of rows) {
@@ -778,9 +810,23 @@ export class OfflineLibrary {
               }
             } catch { /* skip malformed row */ }
           }
-          this.parsedTags = { rows, assigned };
+          if (subtreeRows) {
+            const hierarchy = tagHierarchyIndex(tagParents);
+            for (const raw of subtreeRows) {
+              try {
+                const [tag, count] = JSON.parse(raw) as [string, number];
+                if (typeof tag === "string" && tag) {
+                  const lower = tag.toLowerCase();
+                  const existing = assigned.get(lower);
+                  const displayName = hierarchy.canonicalName.get(lower) ?? existing?.name ?? tag;
+                  assigned.set(lower, { name: displayName, count: Number(count) || 0 });
+                }
+              } catch { /* skip malformed row */ }
+            }
+          }
+          this.parsedTags = { rows, subtreeRows, tagParents, assigned };
         }
-        const merged = mergeTagSummaries(assigned, tagGroups, term);
+        const merged = mergeTagSummaries(assigned, tagGroups, term, tagParents);
         const page = merged.slice(offset, offset + limit);
         return {
           entries: page,
@@ -795,7 +841,7 @@ export class OfflineLibrary {
       const item = edits.get(stored.id)?.reduce(applyItemUpdate, stored) ?? stored;
       if (!item.trashed) items.push(item);
     }
-    const merged = tagSummariesFromItems(items, tagGroups, term);
+    const merged = tagSummariesFromItems(items, tagGroups, term, tagParents);
     const page = merged.slice(offset, offset + limit);
     return {
       entries: page,
@@ -902,9 +948,10 @@ export class OfflineLibrary {
     current: () => boolean,
     presets: readonly SmartFolderPreset[] = [],
     skipCount = offset > 0,
+    tagParents: TagParentsMap = this.tagParents,
   ): Promise<CollectionPage> {
     const key = collectionQueryKey(this.serverUrl, query);
-    const compiled = compileCollectionQuery(query, this.folders, presets);
+    const compiled = compileCollectionQuery(query, this.folders, presets, Date.now(), tagParents);
     if (!compiled.supported) {
       return {
         key,
@@ -1020,6 +1067,29 @@ export class OfflineLibrary {
   }
   get tagGroups() { return this.records.read<import("./protocol.ts").TagGroup[]>("tagGroups", []); }
   setTagGroups(groups: readonly import("./protocol.ts").TagGroup[]) { this.records.write("tagGroups", groups); }
+  get tagParents(): TagParentsMap {
+    this.cachedTagParents ??= normalizeTagParents(this.records.read<Record<string, string>>("tagParents", {}));
+    return this.cachedTagParents;
+  }
+  setTagParents(parents: TagParentsMap) {
+    const normalized = normalizeTagParents(parents);
+    const prev = this.cachedTagParents;
+    if (prev) {
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(normalized);
+      if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === normalized[k])) {
+        return;
+      }
+    }
+    this.cachedTagParents = normalized;
+    this.parsedTags = undefined;
+    this.records.write("tagParents", normalized);
+  }
+  clearTagParents() {
+    this.cachedTagParents = {};
+    this.parsedTags = undefined;
+    this.records.remove("tagParents");
+  }
   private protectedIdsCache: ReadonlySet<string> | null = null;
   private protectedIds(): ReadonlySet<string> {
     this.protectedIdsCache ??= protectedFolderSubtreeIds(this.folders);
@@ -1588,9 +1658,13 @@ export class OfflineLibrary {
   private *scan(options: BrowseOptions, limit: number, ceiling = MAX_RESULT_ITEMS): Generator<void, PhoenixItem[]> {
     const cap = Number.isFinite(limit) ? Math.max(0, Math.min(Math.floor(limit), ceiling)) : ceiling;
     if (!cap) return [];
+    const effectiveOptions: BrowseOptions =
+      options.tagParents !== undefined || !hasTagHierarchy(this.tagParents)
+        ? options
+        : { ...options, tagParents: this.tagParents };
     let results: PhoenixItem[] = [];
-    const scope = options.folderId && options.includeSubfolders ? folderSubtreeIds(this.folders, options.folderId) : undefined;
-    const compare = (a: PhoenixItem, b: PhoenixItem) => compareItems(a, b, options.sort ?? "newest") || a.id.localeCompare(b.id);
+    const scope = effectiveOptions.folderId && effectiveOptions.includeSubfolders ? folderSubtreeIds(this.folders, effectiveOptions.folderId) : undefined;
+    const compare = (a: PhoenixItem, b: PhoenixItem) => compareItems(a, b, effectiveOptions.sort ?? "newest") || a.id.localeCompare(b.id);
     const edits = new Map<string, ItemUpdate[]>();
     for (const entry of this.queue) {
       if (entry.type !== "edit" || entry.error) continue;
@@ -1603,7 +1677,7 @@ export class OfflineLibrary {
       if (++visited % PAGE === 0) yield;
       if (!stored) continue;
       const item = edits.get(stored.id)?.reduce(applyItemUpdate, stored) ?? stored;
-      if (!item.trashed && matchesBrowse(item, options, scope)) results.push(item);
+      if (!item.trashed && matchesBrowse(item, effectiveOptions, scope)) results.push(item);
       if (results.length >= cap + PAGE) results = results.sort(compare).slice(0, cap);
     }
     return results.sort(compare).slice(0, cap);
@@ -2426,4 +2500,12 @@ export async function loadFolderPage(index: OfflineLibrary, client: PageClient |
     return { items: page.map(i => edits.get(i.id)?.reduce(applyItemUpdate, i) ?? i), hasMore, fromIndex: false };
   }
   return index.folderPage(folderId,options,current);
+}
+
+/** Removes persisted `tagParents` and `tagGroups` for a forgotten or replaced desktop library. */
+export function purgePersistedTagMetadata(serverUrl: string, kv: KeyValueStore = storage): void {
+  if (!serverUrl) return;
+  const prefix = `suzaku/1/${encodeURIComponent(serverUrl)}/`;
+  kv.remove(`${prefix}tagParents`);
+  kv.remove(`${prefix}tagGroups`);
 }

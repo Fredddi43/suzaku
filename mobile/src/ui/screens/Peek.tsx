@@ -1,5 +1,5 @@
 import {ScrollView,ScrollViewContent,View} from "nitro-ui-renderer";
-import {useT} from "../../i18n/index.ts";
+import {tr,useT} from "../../i18n/index.ts";
 import {Label,Tap,Thumb,useTheme,useViewportHeight} from "../kit.tsx";
 import {usePhoenix} from "../store.tsx";
 import {presentShareSheet} from "../nativeBridge.ts";
@@ -8,7 +8,7 @@ import {useChromePrefs} from "../chrome/ChromeContext.tsx";
 import {GlassSurface} from "../chrome/ChromeGlass.tsx";
 import {SvgIcon,type IconName} from "../icons.tsx";
 
-export function Peek({item,close,add,width}:{item:PhoenixItem;close:()=>void;add:()=>void;width:number}){
+export function Peek({item,close,add,width,onNotice}:{item:PhoenixItem;close:()=>void;add:()=>void;width:number;onNotice?:(text:string)=>void}){
   const store=usePhoenix();
   const t=useT();
   const prefs=useChromePrefs();
@@ -17,8 +17,13 @@ export function Peek({item,close,add,width}:{item:PhoenixItem;close:()=>void;add
   const height=Math.min(254,Math.max(84,viewportH-500));
   const folder=store.folders.find(f=>item.folders.includes(f.id));
   const share=async()=>{
-    const src=await store.mediaSource(item.id,"original");
-    if(src)await presentShareSheet(src.url,src.bearerToken,item.name);
+    const res=await store.shareMediaSource(item);
+    if(!res.ok){
+      onNotice?.(res.detail || tr(res.errorKey));
+      return;
+    }
+    const ok=await presentShareSheet(res.source.url,res.source.bearerToken,item.name);
+    if(!ok) onNotice?.(tr("viewerui.sharing_unavailable"));
   };
   const actions:[IconName,string,()=>void][]=[
     ["grid",t("info.select_item"),()=>store.toggleSelectItem(item.id)],

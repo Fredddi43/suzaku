@@ -8714,6 +8714,38 @@ async fn original_remove_location_parses_strictly_and_rejects_apng() {
         .await
         .expect("apng raw");
     assert_eq!(apng_raw.status(), StatusCode::OK);
+
+    // HEAD /api/item/original?removeLocation=1 validates without rendering: 200 for still JPEG,
+    // 400 for APNG (fail-closed), and empty response body.
+    let jpg_head = client
+        .head(rpc_url(
+            addr,
+            "/api/item/original?id=STRICTJPG01&removeLocation=1",
+        ))
+        .bearer_auth(PHONE)
+        .send()
+        .await
+        .expect("jpg head noloc");
+    assert_eq!(jpg_head.status(), StatusCode::OK);
+    assert!(
+        jpg_head
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|e| e.ends_with("-noloc\""))
+    );
+    assert!(jpg_head.bytes().await.expect("empty body").is_empty());
+
+    let apng_head = client
+        .head(rpc_url(
+            addr,
+            "/api/item/original?id=STRICTAPNG2&removeLocation=1",
+        ))
+        .bearer_auth(PHONE)
+        .send()
+        .await
+        .expect("apng head noloc");
+    assert_eq!(apng_head.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -8879,4 +8911,55 @@ async fn locked_item_reads_return_uniform_not_found_matching_missing_items() {
             .unwrap()
             .replace("99999", "X")
     );
+}
+
+#[tokio::test]
+async fn item_list_dsl_shape_panoramic_excludes_standard_landscape_and_matches_two_to_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_data_dir(dir.path().to_path_buf());
+    {
+        let db = state.lock_db().unwrap();
+        for (id, name, w, h) in [
+            (1u32, "hd_16_9", 1920u32, 1080u32),
+            (2, "photo_4_3", 1200, 900),
+            (3, "square", 1000, 1000),
+            (4, "portrait", 900, 2000),
+            (5, "pano_exact", 2000, 1000),
+            (6, "pano_wide", 3840, 1200),
+        ] {
+            db.conn()
+                .execute(
+                    "INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, width, height, created_at_ms, modified_at_ms)
+                     VALUES (?1, ?2, ?3, 'jpg', 'image', 100, ?4, ?5, ?1, ?1)",
+                    rusqlite::params![id, format!("HTTPPANO{id:04}"), name, w, h],
+                )
+                .unwrap();
+        }
+    }
+    let addr = spawn_router(lan_router(state, None)).await;
+
+    for dsl in ["shape:panoramic", "shape:panorama", "shape:pano"] {
+        let (status, body) =
+            get_authed_json(addr, &format!("/api/item/list?dsl={dsl}"), PHONE).await;
+        assert_eq!(status, StatusCode::OK, "{dsl}");
+        let mut names: Vec<String> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["pano_exact".to_string(), "pano_wide".to_string()],
+            "HTTP /api/item/list must filter {dsl} strictly at >= 2:1"
+        );
+    }
+
+    let (status, landscape) =
+        get_authed_json(addr, "/api/item/list?dsl=shape:landscape", PHONE).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(landscape["data"].as_array().unwrap().len(), 4);
 }

@@ -19,6 +19,7 @@ import type {
   StudioPreferences,
   ThemeChoice,
 } from "./studioContracts.ts";
+import { tagHierarchyIndex, type TagParentsMap } from "./tagHierarchy.ts";
 
 export type FilterId = "all" | "images" | "videos" | "topRated" | "favourites" | "unseen" | "untagged" | "rated4";
 export type SortId = "manual" | "newest" | "name" | "rating" | "size" | "oldest" | "random";
@@ -185,6 +186,8 @@ export interface BrowseOptions {
   readonly colorFamily?: ColorFamily | null;
   readonly tags?: readonly string[];
   readonly tagFilter?: TagFilter;
+  /** Compact child -> parent tag graph for recursive tag matching. */
+  readonly tagParents?: TagParentsMap;
   /** File extensions (lower-case, no dot); an item matches when its extension is listed. */
   readonly formats?: readonly string[];
   readonly minRating?: number;
@@ -475,6 +478,7 @@ export const DEFAULT_STUDIO_PREFS: StudioPreferences = {
   videoLoop: true,
   videoRate: 1,
   viewerSwipeRtl: false,
+  stripLocationOnShare: false,
   wideSidebarCollapsed: false,
 };
 
@@ -524,6 +528,7 @@ export function parseStudioPrefs(read: (key: string) => string | undefined): Stu
           videoLoop: typeof p.videoLoop === "boolean" ? p.videoLoop : d.videoLoop,
           videoRate: clampVideoRate(p.videoRate),
           viewerSwipeRtl: typeof p.viewerSwipeRtl === "boolean" ? p.viewerSwipeRtl : d.viewerSwipeRtl,
+          stripLocationOnShare: typeof p.stripLocationOnShare === "boolean" ? p.stripLocationOnShare : d.stripLocationOnShare,
           wideSidebarCollapsed: typeof p.wideSidebarCollapsed === "boolean" ? p.wideSidebarCollapsed : d.wideSidebarCollapsed,
         };
       }
@@ -572,6 +577,7 @@ export function serializeStudioPrefs(prefs: StudioPreferences): string {
     videoLoop: !!prefs.videoLoop,
     videoRate: clampVideoRate(prefs.videoRate),
     viewerSwipeRtl: !!prefs.viewerSwipeRtl,
+    stripLocationOnShare: !!prefs.stripLocationOnShare,
     wideSidebarCollapsed: !!prefs.wideSidebarCollapsed,
   });
 }
@@ -587,24 +593,48 @@ export interface TagFilter {
   readonly rule: TagMatchRule;
   /** Additional tags that must ALL match (AND) even when `rule === "or"`, preserving exact characters (e.g. quotes). */
   readonly required?: readonly string[];
+  /** Tags that must match directly without descendant expansion (`exact_tag:`). */
+  readonly exactInclude?: readonly string[];
+  /** Tags that must not match directly (`-exact_tag:`, descendants allowed). */
+  readonly exactExclude?: readonly string[];
 }
 export const EMPTY_TAG_FILTER: TagFilter = { include: [], exclude: [], rule: "and" };
 
 export function tagFilterActive(filter: TagFilter): boolean {
-  return filter.include.length > 0 || filter.exclude.length > 0 || (filter.required?.length ?? 0) > 0;
+  return (
+    filter.include.length > 0 ||
+    filter.exclude.length > 0 ||
+    (filter.required?.length ?? 0) > 0 ||
+    (filter.exactInclude?.length ?? 0) > 0 ||
+    (filter.exactExclude?.length ?? 0) > 0
+  );
 }
 
 /**
  * Included tags must match all (`and`) or any (`or`) of the item's tags; any `required` tags must
- * all match; excluded tags must match none of them. Comparison is case-insensitive.
+ * all match; excluded tags must match none of them. Comparison is case-insensitive and expands
+ * parent tags recursively via `tagParents` unless specified in `exactInclude` / `exactExclude`.
  */
-export function matchesTagFilter(item: PhoenixItem, filter: TagFilter): boolean {
+export function matchesTagFilter(
+  item: PhoenixItem,
+  filter: TagFilter,
+  tagParents?: TagParentsMap,
+): boolean {
   const own = new Set(item.tags.map((tag) => tag.toLowerCase()));
-  const has = (tag: string) => own.has(tag.toLowerCase());
-  if (filter.exclude.some(has)) return false;
-  if (filter.required && !filter.required.every(has)) return false;
+  const hierarchy = tagHierarchyIndex(tagParents);
+  const hasExact = (tag: string) => own.has(tag.toLowerCase());
+  const hasRecursive = (tag: string) => {
+    for (const candidate of hierarchy.descendants(tag)) {
+      if (own.has(candidate)) return true;
+    }
+    return false;
+  };
+  if (filter.exclude.some(hasRecursive)) return false;
+  if (filter.exactExclude && filter.exactExclude.some(hasExact)) return false;
+  if (filter.exactInclude && !filter.exactInclude.every(hasExact)) return false;
+  if (filter.required && !filter.required.every(hasRecursive)) return false;
   if (filter.include.length === 0) return true;
-  return filter.rule === "or" ? filter.include.some(has) : filter.include.every(has);
+  return filter.rule === "or" ? filter.include.some(hasRecursive) : filter.include.every(hasRecursive);
 }
 
 /** Cycles a tag through off → include → exclude → off. Case-insensitive; returns a new filter. */
@@ -646,16 +676,34 @@ export function formatCounts(items: readonly PhoenixItem[]): { readonly ext: str
   return [...counts.entries()].map(([ext, count]) => ({ ext, count })).sort((a, b) => b.count - a.count || naturalCompare(a.ext, b.ext));
 }
 
-/** Tags with item counts over `items`, most used first (the favourites marker is not a tag). */
-export function tagCounts(items: readonly PhoenixItem[]): { readonly tag: string; readonly count: number }[] {
+/** Tags with deduplicated subtree item counts over `items`, most used first (the favourites marker is not a tag). */
+export function tagCounts(
+  items: readonly PhoenixItem[],
+  tagParents?: TagParentsMap,
+): { readonly tag: string; readonly count: number }[] {
+  const hierarchy = tagHierarchyIndex(tagParents);
   const counts = new Map<string, { tag: string; count: number }>();
   for (const item of items) {
+    const seenForItem = new Set<string>();
     for (const tag of item.tags) {
       if (tag === FAVOURITE_TAG) continue;
       const key = tag.toLowerCase();
-      const entry = counts.get(key);
-      if (entry === undefined) counts.set(key, { tag, count: 1 });
-      else entry.count += 1;
+      if (!key || key === FAVOURITE_TAG) continue;
+      if (!seenForItem.has(key)) {
+        seenForItem.add(key);
+        const entry = counts.get(key);
+        if (entry === undefined) counts.set(key, { tag: hierarchy.canonicalName.get(key) ?? tag, count: 1 });
+        else entry.count += 1;
+      }
+      if (!hierarchy.empty) {
+        for (const anc of hierarchy.ancestors(key)) {
+          if (anc === FAVOURITE_TAG || seenForItem.has(anc)) continue;
+          seenForItem.add(anc);
+          const entry = counts.get(anc);
+          if (entry === undefined) counts.set(anc, { tag: hierarchy.canonicalName.get(anc) ?? anc, count: 1 });
+          else entry.count += 1;
+        }
+      }
     }
   }
   return [...counts.values()].sort((a, b) => b.count - a.count || naturalCompare(a.tag, b.tag));
@@ -730,11 +778,15 @@ export function matchesBrowse(item: PhoenixItem, opts: BrowseOptions, folderIds?
     if (opts.dateFromMs !== undefined && time < opts.dateFromMs) return false;
     if (opts.dateToMs !== undefined && time > opts.dateToMs) return false;
   }
+  const tagHierarchy = opts.tags?.length ? tagHierarchyIndex(opts.tagParents) : undefined;
   return (!opts.kind || item.kind === opts.kind) &&
     (opts.minRating === undefined || item.star >= opts.minRating) &&
     (opts.favourite === undefined || isFavourite(item) === opts.favourite) &&
-    (!opts.tags || opts.tags.every(tag => item.tags.some(t => t.toLowerCase() === tag.toLowerCase()))) &&
-    (!opts.tagFilter || matchesTagFilter(item, opts.tagFilter)) &&
+    (!opts.tags || opts.tags.every(tag => {
+      const descendants = tagHierarchy!.descendants(tag);
+      return item.tags.some(t => descendants.has(t.toLowerCase()));
+    })) &&
+    (!opts.tagFilter || matchesTagFilter(item, opts.tagFilter, opts.tagParents)) &&
     (!opts.formats || opts.formats.length === 0 || opts.formats.includes(item.ext.toLowerCase())) &&
     (!opts.colorFamily || item.palettes.some(p => colorFamilyFor(p.color) === opts.colorFamily)) &&
     (!opts.query || matchesQuery(item, opts.query)) &&

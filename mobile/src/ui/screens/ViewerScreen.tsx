@@ -168,6 +168,13 @@ export function ViewerScreen() {
     setLocalSwipeRtl(next);
     saveVideoPreferences({ viewerSwipeRtl: next }, store as StudioStore);
   };
+  const [localStripLocation, setLocalStripLocation] = useState(() => videoPreferences(store as StudioStore).stripLocationOnShare);
+  const stripLocationOnShare = (store as StudioStore).studioPrefs?.stripLocationOnShare ?? localStripLocation;
+  const toggleStripLocationOnShare = () => {
+    const next = !stripLocationOnShare;
+    setLocalStripLocation(next);
+    saveVideoPreferences({ stripLocationOnShare: next }, store as StudioStore);
+  };
   const canShowStrip = count > 1 && frame.height >= 600;
   const strip = canShowStrip && showFilmstrip(count, frame.width, frame.height, stripChoice);
   // Above the darkroom dock and optional filmstrip.
@@ -718,9 +725,14 @@ export function ViewerScreen() {
   const share = async () => {
     owner?.session.hold("menu",true);
     try {
-      const source = await mediaSource();
-      if (source === null || item === undefined) return;
-      const ok = await presentShareSheet(source.url, source.bearerToken, item.name);
+      if (item === undefined) return;
+      const resolution = await store.shareMediaSource(item, stripLocationOnShare);
+      if (!navigation.isFocused() || currentPage.current.params.ids[currentPage.current.index] !== item.id) return;
+      if (!resolution.ok) {
+        show(resolution.detail || tr(resolution.errorKey));
+        return;
+      }
+      const ok = await presentShareSheet(resolution.source.url, resolution.source.bearerToken, item.name);
       if (!ok) show(tr("viewerui.sharing_unavailable"));
     } finally { if (liveOwner.current === owner) owner?.session.hold("menu",false); }
   };
@@ -899,6 +911,7 @@ export function ViewerScreen() {
         }]),
         { label: t(item.kind === "video" ? "viewerui.save_video_to_photos" : "viewer.save_to_photos"), icon: "plus", onPress: () => void save() },
         {label:t("viewerui.share_menu"), icon:"share", onPress:() => void share()},
+        { label: t("viewerui.strip_gps_on_share"), icon: "lock" as const, active: stripLocationOnShare, onPress: toggleStripLocationOnShare },
         ...(canEdit && frame.safeWidth < 340 ? [{label:t("viewer.edit"),icon:"crop" as const,onPress:editImage}] : []),
         ...(!owner ? [{label:t("viewerui.zoom_to",{zoom:nextZoomStep(zoom)}),icon:"search" as const,onPress:cycleZoom}] : []),
         ...(count > 1 && frame.height >= 600 ? [{label:t(strip?"viewerui.hide_filmstrip":"viewerui.show_filmstrip"),onPress:toggleStrip}] : []),

@@ -88,7 +88,8 @@ the colour palette and perceptual hash (clearing both for non-previewable items 
 `phash` for videos). It bumps `modified_at_ms` and returns `id`, `palettes`, `width`, `height`,
 `customThumbnailRemoved`, `thumbnailRegenerated`, `thumbnailPath` (or `null`), and
 `modifiedAtMs`. It requires a bearer token (desktop primary or paired mobile; browser extension
-origins get `403`), obeys Read-Only Mode (`423`), and enforces locked-folder access (`403`).
+origins get `403`), obeys Read-Only Mode (`423`), and enforces locked-folder access (returning a
+uniform `404` when locked so locked item IDs are indistinguishable from absent IDs).
 
 Photoshop `.psd` items are classified as `kind: "image"` with MIME type
 `image/vnd.adobe.photoshop` on `/api/item/original` and true PSD header dimensions stored on
@@ -112,7 +113,8 @@ MCP: `suzaku_refresh_item` (`item_id`, optional `thumbnail`).
   (max 320 px edge, capped at 4 MiB) for timeline scrubbing using `ffmpeg` with explicit argv (no
   shell), bounded concurrency (2 permits; answers `503` with `Retry-After` if saturated), and
   request-drop cancellation. Requires a bearer token (desktop primary or paired mobile; browser
-  extension origins are rejected with `403`) and enforces locked-folder access (`403` when locked).
+  extension origins are rejected with `403`) and enforces locked-folder access (returning uniform
+  `404` when locked so locked item IDs are indistinguishable from absent IDs).
   `atMs` is quantized to 1-second buckets clamped to `[0, durationMs]`. Non-protected previews are
   cached strictly in memory (`ScrubPreviewCache`, 32 MiB / 512 entries) and returned with
   `Cache-Control: private, max-age=3600`, `ETag`, and `304 Not Modified` support; password-protected
@@ -120,7 +122,7 @@ MCP: `suzaku_refresh_item` (`item_id`, optional `thumbnail`).
   `Cache-Control: no-store`.
 - **`POST /api/item/captureFrame`:** Accepts `{ id, positionMs, mode: "thumbnail" | "newItem" }`.
   Requires a bearer token (desktop or paired mobile; browser extensions get `403`), obeys Read-Only
-  Mode (`423`), and enforces locked-folder access (`403`). Extracts a full-resolution PNG frame
+  Mode (`423`), and enforces locked-folder access (returning uniform `404` when locked). Extracts a full-resolution PNG frame
   (capped at 32 MiB, bounded concurrency and request-drop cancellation):
   - `mode: "thumbnail"` applies the frame through the custom thumbnail pipeline into Suzaku's own
     `<data_dir>/uploads/<id>.info/` directory (never modifying adopted Eagle libraries or overwriting
@@ -168,12 +170,15 @@ MCP: `suzaku_refresh_item` (`item_id`, optional `thumbnail`).
   Group changes touch no item; clients read the groups again from `/api/library/info` or
   `GET /api/tag/groups`.
 - None of these is in the op log, so the API has no undo for them (`undoable: false`).
-- The writes need the local per-run token; a paired phone gets `403`. Creating, regrouping and
+- Rename, merge, and tag-group writes need the local per-run token; a paired phone gets `403`.
+  `POST /api/tag/parent` is also allowed for authenticated paired phones (affecting only tags
+  visible to the caller's session) while Read-Only Mode is off. Creating, regrouping and
   deleting single tags stays with `POST /api/tag`, `/api/tag/group` and `/api/tag/delete`
   (see `docs/design/tag-write-path.md`); those routes obey Read-Only Mode too.
 - MCP: `suzaku_rename_tag` (`tag`, `new_name`), `suzaku_merge_tags` (`source`, `target`),
-  `suzaku_create_tag_group` (`name`, `color`, `tags`), `suzaku_update_tag_group` (`group` and
-  any of `name`, `color`, `add_tags`, `remove_tags`) and `suzaku_delete_tag_group` (`group`).
+  `suzaku_set_tag_parent` (`tag`, `parent`), `suzaku_create_tag_group` (`name`, `color`, `tags`),
+  `suzaku_update_tag_group` (`group` and any of `name`, `color`, `add_tags`, `remove_tags`) and
+  `suzaku_delete_tag_group` (`group`).
 
 ## Smart Folders
 
@@ -204,7 +209,7 @@ MCP: `suzaku_refresh_item` (`item_id`, optional `thumbnail`).
 
 ## Item info camera EXIF
 
-`GET /api/item/info?id=<id>` includes an optional `exif` object when extracted camera EXIF metadata is present in `item_exif` (verifying `(file_mtime_ns, file_size)` against the stored original on disk when present, or falling back to a bounded disk probe when missing/stale): `make`, `model`, `camera`, `lensModel`, `iso`, `aperture`, `apertureLabel`, `focalLengthMm`, `focalLength35mm`, `focalLengthLabel`, `exposureSecs`, `exposureLabel`, `takenAt`, `gpsLatitude`, `gpsLongitude`, and `gpsAltitudeM` (empty fields are omitted, and `exif` is omitted when the item has no camera or GPS EXIF). Locked-folder checks (`403`) execute before reading `item_exif` or touching disk.
+`GET /api/item/info?id=<id>` includes an optional `exif` object when extracted camera EXIF metadata is present in `item_exif` (verifying `(file_mtime_ns, file_size)` against the stored original on disk when present, or falling back to a bounded disk probe when missing/stale): `make`, `model`, `camera`, `lensModel`, `iso`, `aperture`, `apertureLabel`, `focalLengthMm`, `focalLength35mm`, `focalLengthLabel`, `exposureSecs`, `exposureLabel`, `takenAt`, `gpsLatitude`, `gpsLongitude`, and `gpsAltitudeM` (empty fields are omitted, and `exif` is omitted when the item has no camera or GPS EXIF). Locked-folder checks execute before reading `item_exif` or touching disk and return a uniform `404` (as do `GET /api/item/comments` and media routes such as `/api/item/original`, `/api/item/thumbnail`, `/api/item/scrubPreview`, and `/api/item/pdf-page`) so locked items do not act as a 403-vs-404 existence oracle.
 
 ## Browser extension capture access
 

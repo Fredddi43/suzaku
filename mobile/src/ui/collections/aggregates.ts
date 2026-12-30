@@ -6,6 +6,7 @@ import { tr } from "../../i18n/core.ts";
 import { isFavourite, naturalCompare } from "../logic.ts";
 import { FAVOURITE_TAG, lockedFolderSubtreeIds, type PhoenixFolder, type PhoenixItem, type TagGroup } from "../protocol.ts";
 import type { DuplicateCluster, SidebarCounts, TagSummaryEntry } from "../studioContracts.ts";
+import { tagHierarchyIndex, type TagParentsMap } from "../tagHierarchy.ts";
 
 /** Desktop sidebar Recent badge cap (`min(active, 5000)` -> "5,000+"). */
 export const SIDEBAR_RECENT_CAP = 5_000;
@@ -21,6 +22,7 @@ export function sidebarCountsFromItems(
   activeItems: readonly PhoenixItem[],
   trashedItems: readonly PhoenixItem[] = [],
   tagGroups: readonly TagGroup[] = [],
+  tagParents?: TagParentsMap,
 ): SidebarCounts {
   let all = 0;
   let unsorted = 0;
@@ -35,6 +37,10 @@ export function sidebarCountsFromItems(
       const key = tag.toLowerCase();
       if (key && key !== FAVOURITE_TAG) distinctTags.add(key);
     }
+  }
+  for (const name of tagHierarchyIndex(tagParents).allNames) {
+    const key = name.toLowerCase();
+    if (key && key !== FAVOURITE_TAG) distinctTags.add(key);
   }
 
   for (const item of activeItems) {
@@ -97,20 +103,60 @@ export function reconcileSidebarCounts(
 }
 
 /**
- * Merges `libraryStats.tagGroups` with indexed assigned tag counts by folded lowercase name.
- * - Preserves display spelling from tag groups (or assigned tag when ungrouped).
- * - Retains group members even with zero assignments.
- * - Appends ungrouped assigned tags with `group: null, color: null`.
- * - Filters by `term` matching either tag name or group name.
+ * Merges `libraryStats.tagGroups`, `tagParents`, and indexed tag counts by folded lowercase name.
+ * - Preserves display spelling from tag groups (or hierarchy / assigned tag when ungrouped).
+ * - Retains group members and parent container tags even with zero direct assignments.
+ * - Appends ungrouped assigned & container tags with `group: null, color: null`.
+ * - Annotates `parent` and `hasChildren` when a tag hierarchy is present.
+ * - Filters by `term` matching either tag name or group name (keeping ancestor context when a
+ *   descendant matches so nested trees stay navigable).
  */
 export function mergeTagSummaries(
   assignedCounts: ReadonlyMap<string, { readonly name: string; readonly count: number }>,
   tagGroups: readonly TagGroup[] = [],
   term = "",
+  tagParents?: TagParentsMap,
 ): TagSummaryEntry[] {
   const needle = term.trim().toLowerCase();
+  const hierarchy = tagHierarchyIndex(tagParents);
   const entries: TagSummaryEntry[] = [];
   const placed = new Set<string>();
+
+  // When searching with a hierarchy, also match a parent tag if any of its descendants match.
+  const ancestorMatchesNeedle = new Set<string>();
+  if (needle !== "" && !hierarchy.empty) {
+    const check = (rawTag: string, groupMatches = false) => {
+      const lower = rawTag.toLowerCase();
+      if (groupMatches || lower.includes(needle)) {
+        for (const anc of hierarchy.ancestors(lower)) ancestorMatchesNeedle.add(anc);
+      }
+    };
+    for (const group of tagGroups) {
+      const groupMatches = group.name.toLowerCase().includes(needle);
+      for (const rawTag of group.tags) check(rawTag, groupMatches);
+    }
+    for (const [lower] of assignedCounts.entries()) check(lower);
+    for (const name of hierarchy.allNames) check(name);
+  }
+
+  const annotate = (
+    name: string,
+    group: string | null,
+    color: string | null,
+    count: number,
+  ): TagSummaryEntry => {
+    if (hierarchy.empty) return { name, group, color, count };
+    const parent = hierarchy.parentOf(name);
+    const hasChildren = hierarchy.hasChildren(name);
+    return {
+      name,
+      group,
+      color,
+      count,
+      ...(parent !== null ? { parent } : {}),
+      ...(hasChildren ? { hasChildren: true } : {}),
+    };
+  };
 
   for (const group of tagGroups) {
     const groupMatches = needle !== "" && group.name.toLowerCase().includes(needle);
@@ -118,50 +164,65 @@ export function mergeTagSummaries(
       const lower = rawTag.toLowerCase();
       if (!lower || lower === FAVOURITE_TAG || placed.has(lower)) continue;
       placed.add(lower);
-      if (needle !== "" && !groupMatches && !lower.includes(needle)) continue;
+      if (needle !== "" && !groupMatches && !lower.includes(needle) && !ancestorMatchesNeedle.has(lower)) continue;
       const assigned = assignedCounts.get(lower);
-      entries.push({
-        name: rawTag,
-        group: group.name,
-        color: group.color,
-        count: assigned?.count ?? 0,
-      });
+      entries.push(annotate(rawTag, group.name, group.color, assigned?.count ?? 0));
     }
   }
 
   const ungrouped: TagSummaryEntry[] = [];
   for (const [lower, info] of assignedCounts.entries()) {
     if (!lower || lower === FAVOURITE_TAG || placed.has(lower)) continue;
-    if (needle !== "" && !lower.includes(needle)) continue;
-    ungrouped.push({
-      name: info.name,
-      group: null,
-      color: null,
-      count: info.count,
-    });
+    placed.add(lower);
+    if (needle !== "" && !lower.includes(needle) && !ancestorMatchesNeedle.has(lower)) continue;
+    const displayName = hierarchy.canonicalName.get(lower) ?? info.name;
+    ungrouped.push(annotate(displayName, null, null, info.count));
+  }
+  for (const name of hierarchy.allNames) {
+    const lower = name.toLowerCase();
+    if (!lower || lower === FAVOURITE_TAG || placed.has(lower)) continue;
+    placed.add(lower);
+    if (needle !== "" && !lower.includes(needle) && !ancestorMatchesNeedle.has(lower)) continue;
+    const assigned = assignedCounts.get(lower);
+    ungrouped.push(annotate(name, null, null, assigned?.count ?? 0));
   }
   ungrouped.sort((a, b) => b.count - a.count || naturalCompare(a.name, b.name));
   return [...entries, ...ungrouped];
 }
 
-/** Builds grouped `TagSummaryEntry[]` directly from items + tagGroups (demo / fallback). */
+/** Builds grouped `TagSummaryEntry[]` directly from items + tagGroups + tagParents (demo / fallback) with deduplicated subtree counts. */
 export function tagSummariesFromItems(
   items: readonly PhoenixItem[],
   tagGroups: readonly TagGroup[] = [],
   term = "",
+  tagParents?: TagParentsMap,
 ): TagSummaryEntry[] {
+  const hierarchy = tagHierarchyIndex(tagParents);
   const counts = new Map<string, { name: string; count: number }>();
   for (const item of items) {
     if (item.trashed) continue;
+    const seenForItem = new Set<string>();
     for (const tag of item.tags) {
       const lower = tag.toLowerCase();
       if (!lower || lower === FAVOURITE_TAG) continue;
-      const existing = counts.get(lower);
-      if (existing) existing.count += 1;
-      else counts.set(lower, { name: tag, count: 1 });
+      if (!seenForItem.has(lower)) {
+        seenForItem.add(lower);
+        const existing = counts.get(lower);
+        if (existing) existing.count += 1;
+        else counts.set(lower, { name: hierarchy.canonicalName.get(lower) ?? tag, count: 1 });
+      }
+      if (!hierarchy.empty) {
+        for (const anc of hierarchy.ancestors(lower)) {
+          if (anc === FAVOURITE_TAG || seenForItem.has(anc)) continue;
+          seenForItem.add(anc);
+          const existing = counts.get(anc);
+          if (existing) existing.count += 1;
+          else counts.set(anc, { name: hierarchy.canonicalName.get(anc) ?? anc, count: 1 });
+        }
+      }
     }
   }
-  return mergeTagSummaries(counts, tagGroups, term);
+  return mergeTagSummaries(counts, tagGroups, term, tagParents);
 }
 
 /** Exact BLAKE3 duplicate clusters only (never matches by filename, size or visual similarity). */

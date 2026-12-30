@@ -1603,5 +1603,20 @@
   "backup.reason_network": "Impossible de joindre le bureau sur le réseau",
   "backup.reason_server_rejected": "Le bureau a refusé l’envoi",
   "backup.reason_unknown": "Échec de l’envoi",
-  "backup.reason_storage_full": "Espace de stockage insuffisant sur l’appareil"
+  "backup.reason_storage_full": "Espace de stockage insuffisant sur l’appareil",
+  "tagsui.move_tag": "Déplacer sous un mot-clé…",
+  "tagsui.move_to_root": "Déplacer au premier niveau",
+  "tagsui.choose_parent_tag": "Mot-clé parent pour {tag}",
+  "tagsui.tag_moved": "{tag} déplacé sous {parent}",
+  "tagsui.tag_moved_to_root": "{tag} déplacé au premier niveau",
+  "tagsui.reparent_requires_desktop": "Associez un ordinateur pour organiser les mots-clés.",
+  "tagsui.reparent_offline": "Connectez-vous à votre ordinateur pour déplacer des mots-clés.",
+  "tagsui.reparent_failed": "Impossible de déplacer le mot-clé.",
+  "tagsui.expand_tag": "Déplier {tag}",
+  "tagsui.collapse_tag": "Replier {tag}",
+  "settings.strip_gps_on_share": "Supprimer le GPS lors du partage",
+  "viewerui.strip_gps_on_share": "Supprimer le GPS lors du partage",
+  "viewerui.strip_location_unsupported": "La suppression de la localisation n'est pas prise en charge pour ce format d'image.",
+  "viewerui.strip_location_offline": "Connectez-vous à votre ordinateur pour supprimer le GPS avant de partager.",
+  "viewerui.strip_location_update_desktop": "Mettez à jour Suzaku Desktop pour supprimer le GPS lors du partage."
 }

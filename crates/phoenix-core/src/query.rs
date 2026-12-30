@@ -83,7 +83,7 @@ pub struct Query {
 /// | `rating:N` | at least `N` stars (same as `>=N`) |
 /// | `is:fav` / `is:favorite` / `is:favourite`, `is:unseen`, `is:untagged`, `is:unsorted` | flags |
 /// | `fav:true\|false`, `unseen:true\|false` | flags (CLI spelling) |
-/// | `shape:portrait|landscape|square` | compare nonzero dimensions |
+/// | `shape:portrait|landscape|square|panoramic` (`panorama`, `pano`) | compare nonzero dimensions (`panoramic`: `width / height >= 2.0`) |
 /// | `after:YYYY-MM-DD`, `before:YYYY-MM-DD` | local midnight, inclusive start, exclusive end |
 /// | `last:Nd` | rolling N × 24 hours |
 /// | `has:gps`, `-has:gps` | item has (or lacks) indexed GPS coordinates |
@@ -119,6 +119,10 @@ pub struct ParsedQuery {
     /// Folder name the matches must live in.
     pub folder: Option<String>,
     pub shape: Option<Shape>,
+    /// True when `shape:panoramic` (or alias `panorama` / `pano`) was parsed (`width / height >= 2.0`).
+    /// Also narrows [`Self::shape`] to [`Shape::Landscape`] so consumers matching on `Shape` alone
+    /// still pre-filter to landscape items.
+    pub panoramic: bool,
     pub after_ms: Option<i64>,
     pub last_days: Option<i64>,
     pub before_ms: Option<i64>,
@@ -191,6 +195,14 @@ impl GeoBbox {
     }
 }
 
+/// Minimum width-to-height ratio for `shape:panoramic` (matches desktop `PANORAMA_MIN_RATIO` and mobile `>= 2.0`).
+pub const PANORAMIC_MIN_RATIO: f64 = 2.0;
+
+/// Returns `true` when `width × height` is non-zero and at least 2:1 (`width / height >= 2.0`).
+pub fn is_panoramic(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && u64::from(width) >= u64::from(height) * 2
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Shape {
@@ -227,6 +239,7 @@ enum Term {
     Unsorted,
     Folder(String),
     Shape(Shape),
+    Panoramic,
     After(i64),
     Last(i64),
     Before(i64),
@@ -309,7 +322,14 @@ impl ParsedQuery {
             Term::Unseen(on) => self.unseen_only = on,
             Term::Untagged => self.untagged_only = true,
             Term::Unsorted => self.unsorted_only = true,
-            Term::Shape(shape) => self.shape = Some(shape),
+            Term::Shape(shape) => {
+                self.shape = Some(shape);
+                self.panoramic = false;
+            }
+            Term::Panoramic => {
+                self.shape = Some(Shape::Landscape);
+                self.panoramic = true;
+            }
             Term::Last(days) => self.last_days = Some(self.last_days.map_or(days, |d| d.min(days))),
             Term::After(ms) => self.after_ms = Some(self.after_ms.map_or(ms, |v| v.max(ms))),
             Term::Before(ms) => self.before_ms = Some(self.before_ms.map_or(ms, |v| v.min(ms))),
@@ -360,11 +380,21 @@ impl ParsedQuery {
         self.max_rating.is_some()
             || self.unsorted_only
             || self.shape.is_some()
+            || self.panoramic
             || self.after_ms.is_some()
             || self.last_days.is_some()
             || self.before_ms.is_some()
             || self.has_gps.is_some()
             || self.gps_bbox.is_some()
+    }
+
+    /// Whether an item of `width × height` pixels satisfies this query's `shape:` filter
+    /// (including `shape:panoramic` / `panorama` / `pano` at `width / height >= 2.0`).
+    pub fn shape_matches(&self, width: u32, height: u32) -> bool {
+        if self.panoramic {
+            return is_panoramic(width, height);
+        }
+        self.shape.is_none_or(|shape| shape.matches(width, height))
     }
 
     /// The stored extensions an `ext:` filter matches, lowercase: each requested extension
@@ -632,12 +662,13 @@ fn parse_term(token: &str, whole_input: &str) -> Result<Option<Term>> {
             other => return Err(invalid(format!("unknown {raw_key}: flag: {other}"))),
         },
         "bbox" => Term::GpsBbox(parse_bbox(value)?),
-        "shape" => Term::Shape(match value.to_ascii_lowercase().as_str() {
-            "portrait" => Shape::Portrait,
-            "landscape" => Shape::Landscape,
-            "square" => Shape::Square,
+        "shape" => match value.to_ascii_lowercase().as_str() {
+            "portrait" => Term::Shape(Shape::Portrait),
+            "landscape" => Term::Shape(Shape::Landscape),
+            "square" => Term::Shape(Shape::Square),
+            "panoramic" | "panorama" | "pano" => Term::Panoramic,
             _ => return Err(invalid("invalid shape")),
-        }),
+        },
         "last" => {
             let value = value.to_ascii_lowercase();
             let days = value
@@ -1151,5 +1182,45 @@ mod tests {
             expand_tag_descendants(TagId(10), &cyclic),
             vec![TagId(10), TagId(11)]
         );
+    }
+
+    #[test]
+    fn shape_panoramic_and_aliases_match_two_to_one_or_wider() {
+        for token in [
+            "shape:panoramic",
+            "shape:panorama",
+            "shape:pano",
+            "SHAPE:PANORAMIC",
+        ] {
+            let q = ParsedQuery::parse(token).expect(token);
+            assert!(q.panoramic, "{token}");
+            assert_eq!(q.shape, Some(Shape::Landscape), "{token}");
+            assert!(q.has_operators(), "{token}");
+            assert!(q.needs_post_filter(), "{token}");
+            assert!(q.shape_matches(2000, 1000), "exact 2:1");
+            assert!(q.shape_matches(3000, 1000), "wider than 2:1");
+            assert!(!q.shape_matches(1999, 1000), "just below 2:1");
+            assert!(!q.shape_matches(1920, 1080), "16:9 is not panoramic");
+            assert!(!q.shape_matches(1000, 1000), "square is not panoramic");
+            assert!(
+                !q.shape_matches(1000, 2500),
+                "tall portrait is not panoramic"
+            );
+            assert!(!q.shape_matches(0, 1000), "zero width");
+            assert!(!q.shape_matches(2000, 0), "zero height");
+        }
+
+        // Later shape overrides earlier panoramic, and vice versa.
+        let overridden = ParsedQuery::parse("shape:panoramic shape:portrait").unwrap();
+        assert!(!overridden.panoramic);
+        assert_eq!(overridden.shape, Some(Shape::Portrait));
+        assert!(overridden.shape_matches(100, 200));
+        assert!(!overridden.shape_matches(400, 100));
+
+        let restored = ParsedQuery::parse("shape:portrait shape:pano").unwrap();
+        assert!(restored.panoramic);
+        assert_eq!(restored.shape, Some(Shape::Landscape));
+        assert!(restored.shape_matches(400, 200));
+        assert!(!restored.shape_matches(100, 200));
     }
 }

@@ -6,7 +6,9 @@ import { errorText, failureText, localizedError, sameText, showText, type Messag
 import {reconcileHistory,changes,batchProgress} from "./batch.ts";
 import {intent} from "./listDelta.ts";
 import { desktopQuery } from "./search.ts";
-import { recoverTransfers } from "./offline.ts";
+import { purgePersistedTagMetadata, recoverTransfers } from "./offline.ts";
+import { resolveShareMediaSource, type ShareSourceResolution } from "./sharePrivacy.ts";
+import { withUpdatedTagParent } from "./tagHierarchy.ts";
 import {
   READ_ONLY_MESSAGE,
   announceReadOnly,
@@ -249,6 +251,8 @@ export interface PhoenixActions {
   readPage(query: CollectionQuery, cursor?: string | null, limit?: number): Promise<CollectionPage>;
   readCounts(): Promise<SidebarCounts>;
   readTagPage(term?: string, cursor?: string | null, limit?: number): Promise<{ readonly entries: readonly TagSummaryEntry[]; readonly nextCursor: string | null }>;
+  /** Sets or clears a tag's parent on the desktop (`POST /api/tag/parent`), guarded by Read-Only Mode. */
+  setTagParent(tag: string, parent: string | null): Promise<{ readonly ok: boolean; readonly message?: string; readonly readOnly?: boolean }>;
   readDuplicatePage(cursor?: string | null, limit?: number): Promise<{ readonly clusters: readonly DuplicateCluster[]; readonly nextCursor: string | null }>;
   registerSequence(sequence: ViewerSequence, meta?: { readonly query?: CollectionQuery; readonly previousCursor?: string | null; readonly nextCursor?: string | null }): ViewerSequence;
   extendSequence(key: string, direction: "next" | "previous"): Promise<ViewerSequence | null>;
@@ -329,6 +333,7 @@ export interface PhoenixActions {
   searchIndex(options?: BrowseOptions, limit?: number, current?: () => boolean): Promise<PhoenixItem[]>;
   originalLoader(id: string): ImageLoader | undefined;
   mediaSource(id: string, kind?: "original" | "thumbnail"): Promise<{url: string; bearerToken: string} | null>;
+  shareMediaSource(item: Pick<PhoenixItem, "id" | "kind" | "ext">, stripLocation?: boolean): Promise<ShareSourceResolution>;
   searchOffline(options?: BrowseOptions, limit?: number): PhoenixItem[];
 
   readonly hasDesktop: boolean;
@@ -467,6 +472,8 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
   const [folders, setFolders] = useState<readonly PhoenixFolder[]>(demoMode ? DEMO_FOLDERS : []);
   const [stats, setStats] = useState(demoMode ? demoStats : emptyStats);
   const [studioPrefs, setStudioPrefsState] = useState<StudioPreferences>(initial.studio);
+  const studioPrefsRef = useRef(studioPrefs);
+  studioPrefsRef.current = studioPrefs;
   const [sortSpec, setSortSpecState] = useState<CollectionSort>(initial.sortSpec);
   const [profiles, setProfiles] = useState<DesktopProfileSummary[]>(() => loadProfiles());
   const [backupDestination, setBackupDestination] = useState<BackupDestination | null>(null);
@@ -1121,6 +1128,9 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
     session.history = !!snap.stats.batchStatusVersion;
     session.index.setSummary(snap.stats);
     session.index.setTagGroups(snap.stats.tagGroups ?? []);
+    if (snap.stats.tagParents !== undefined) {
+      session.index.setTagParents(snap.stats.tagParents);
+    }
     const committedFolders = session.index.setFolders(snap.folders);
     setFolders(committedFolders);
     void session.index.pruneProtectedPins().then(pruned => {
@@ -1146,6 +1156,9 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       stopCameraBackup();
       setBackupDestination(null);
       purgeCachedBoards(url);
+      session.index.clearTagParents();
+      session.index.setTagGroups([]);
+      setStats((prev) => ({ ...prev, tagParents: {}, tagGroups: [], tagGroupCount: 0 }));
       boardsRef.current = [];
       setBoards([]);
       setLibraryFingerprintChanged({ previous: fpCheck.previous, current: snap.stats.libraryFingerprint });
@@ -1332,7 +1345,16 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       const snap = session.index.snapshot();
       publish(snap.items); setFolders(snap.folders); setLastSyncedAt(snap.lastSyncedAt);
       const tagGroups = session.index.tagGroups;
-      setStats({ ...emptyStats, totalItems: session.index.count, ...session.index.summary, tagGroups, tagGroupCount: tagGroups.length, folderCount: snap.folders.length });
+      const tagParents = session.index.tagParents;
+      setStats({
+        ...emptyStats,
+        totalItems: session.index.count,
+        ...session.index.summary,
+        tagGroups,
+        ...(Object.keys(tagParents).length > 0 ? { tagParents } : {}),
+        tagGroupCount: tagGroups.length,
+        folderCount: snap.folders.length,
+      });
       void scanTrash(session);
     }
     const attemptStartedAt = Date.now();
@@ -2258,7 +2280,7 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         const liveStats = statsRef.current;
         if (!s || demoRef.current) {
           const key = collectionQueryKey("sample", query);
-          const compiled = compileCollectionQuery(query, foldersRef.current, presets);
+          const compiled = compileCollectionQuery(query, foldersRef.current, presets, Date.now(), liveStats.tagParents);
           if (!compiled.supported) {
             return { key, items: [], previousCursor: null, nextCursor: null, total: 0, source: "demo", loading: false, error: compiled.unsupportedReason };
           }
@@ -2280,7 +2302,8 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
           };
         }
         const current = () => active.current === s;
-        const compiled = compileCollectionQuery(query, foldersRef.current, presets);
+        const tagParents = liveStats.tagParents ?? s.index.tagParents;
+        const compiled = compileCollectionQuery(query, foldersRef.current, presets, Date.now(), tagParents);
         if (!compiled.supported) {
           return { key: collectionQueryKey(s.client.baseUrl, query), items: [], previousCursor: null, nextCursor: null, total: 0, source: "index", loading: false, error: compiled.unsupportedReason };
         }
@@ -2442,15 +2465,15 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
             // Fall back to cached index with visible partial scope on failure.
           }
         }
-        return s.index.readCollectionPage(query, offset, limit, current, presets);
+        return s.index.readCollectionPage(query, offset, limit, current, presets, offset > 0, tagParents);
       },
       readCounts: async (): Promise<SidebarCounts> => {
         const s = active.current;
         const liveStats = statsRef.current;
         if (!s || demoRef.current) {
-          return sidebarCountsFromItems(currentItems.current, trashRef.current, liveStats.tagGroups ?? []);
+          return sidebarCountsFromItems(currentItems.current, trashRef.current, liveStats.tagGroups ?? [], liveStats.tagParents);
         }
-        const local = await s.index.readCounts(liveStats.tagGroups ?? s.index.tagGroups);
+        const local = await s.index.readCounts(liveStats.tagGroups ?? s.index.tagGroups, liveStats.tagParents ?? s.index.tagParents);
         return reconcileSidebarCounts(local, liveStats, !s.index.initialSyncComplete || s.index.indexRebuilding);
       },
       readTagPage: async (term = "", cursor = null, limit = 200) => {
@@ -2458,11 +2481,55 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         const s = active.current;
         const liveStats = statsRef.current;
         if (!s || demoRef.current) {
-          const all = tagSummariesFromItems(currentItems.current, liveStats.tagGroups ?? [], term);
+          const all = tagSummariesFromItems(currentItems.current, liveStats.tagGroups ?? [], term, liveStats.tagParents);
           const page = all.slice(offset, offset + limit);
           return { entries: page, nextCursor: offset + page.length < all.length ? String(offset + page.length) : null };
         }
-        return s.index.readTagPage(term, offset, limit, liveStats.tagGroups ?? s.index.tagGroups);
+        return s.index.readTagPage(
+          term,
+          offset,
+          limit,
+          liveStats.tagGroups ?? s.index.tagGroups,
+          liveStats.tagParents ?? s.index.tagParents,
+        );
+      },
+      setTagParent: async (tag, parent) => {
+        const s = active.current;
+        if (!s || demoRef.current) {
+          return { ok: false, message: tr("tagsui.reparent_requires_desktop") };
+        }
+        if (!s.online) {
+          return { ok: false, message: tr("tagsui.reparent_offline") };
+        }
+        if (readOnlyRef.current) {
+          return { ok: false, readOnly: true, message: READ_ONLY_MESSAGE };
+        }
+        try {
+          await runReadOnlyGuardedWrite(
+            {
+              isReadOnly: () => readOnlyRef.current,
+              latchReadOnly: () => { if (active.current === s) setReadOnlyLatched(true); },
+            },
+            () => s.client.setTagParent(tag, parent),
+          );
+          if (active.current !== s) return { ok: false };
+          const nextParents = withUpdatedTagParent(
+            statsRef.current.tagParents ?? s.index.tagParents,
+            tag,
+            parent,
+          );
+          s.index.setTagParents(nextParents);
+          setStats((prev) => ({ ...prev, tagParents: nextParents }));
+          bumpEdits((n) => n + 1);
+          return { ok: true };
+        } catch (error) {
+          if (isReadOnlyError(error)) {
+            if (active.current === s) setReadOnlyLatched(true);
+            return { ok: false, readOnly: true, message: READ_ONLY_MESSAGE };
+          }
+          if (error instanceof NetworkError) failure(s, error);
+          return { ok: false, message: error instanceof Error ? error.message : tr("tagsui.reparent_failed") };
+        }
       },
       readDuplicatePage: async (cursor = null, limit = 50) => {
         const offset = cursor ? Math.max(0, Number(cursor) || 0) : 0;
@@ -2551,6 +2618,7 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
           onForgetBackup: forgetCameraBackup,
           onClearActiveBackup: () => setBackupDestination(null),
           onPurgeBoards: purgeCachedBoards,
+          onPurgeTagMetadata: purgePersistedTagMetadata,
           onProfilesUpdated: setProfiles,
           onDisconnectActive: (fallbackUrl, demo) => {
             paired.current = null;
@@ -2714,14 +2782,18 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       },
       searchOffline: (options = {}, limit = MAX_RESULT_ITEMS) => {
         const s = active.current;
-        if (s) return s.index.search(options, limit);
-        const scope = options.folderId && options.includeSubfolders ?
-          itemsInFolder(currentItems.current, foldersRef.current, options.folderId, true) : currentItems.current;
-        return browseItems(scope, { ...options, folderId: options.includeSubfolders ? null : options.folderId }).slice(0, limit);
+        const tagParents = options.tagParents ?? statsRef.current.tagParents ?? s?.index.tagParents;
+        const withHierarchy = tagParents ? { ...options, tagParents } : options;
+        if (s) return s.index.search(withHierarchy, limit);
+        const scope = withHierarchy.folderId && withHierarchy.includeSubfolders ?
+          itemsInFolder(currentItems.current, foldersRef.current, withHierarchy.folderId, true) : currentItems.current;
+        return browseItems(scope, { ...withHierarchy, folderId: withHierarchy.includeSubfolders ? null : withHierarchy.folderId }).slice(0, limit);
       },
       searchIndex: async (options = {}, limit = MAX_RESULT_ITEMS, current = () => true) => {
         const s = active.current;
-        return s ? s.index.searchAsync(options, limit, () => active.current === s && current()) : api.searchOffline(options, limit);
+        const tagParents = options.tagParents ?? statsRef.current.tagParents ?? s?.index.tagParents;
+        const withHierarchy = tagParents ? { ...options, tagParents } : options;
+        return s ? s.index.searchAsync(withHierarchy, limit, () => active.current === s && current()) : api.searchOffline(withHierarchy, limit);
       },
       updateItem: edit,
       // Desktop crop and rotation update the sparse edit table independently of
@@ -2996,6 +3068,21 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
               bearerToken: s.client.token,
             };
       },
+      shareMediaSource: async (item, stripLocation) => {
+        const s = active.current;
+        const effectiveStrip = stripLocation ?? studioPrefsRef.current.stripLocationOnShare;
+        return resolveShareMediaSource({
+          item,
+          stripLocation: effectiveStrip,
+          demoMode: demoRef.current,
+          online: Boolean(s?.online),
+          serverSupportsRemoveLocation: Boolean(statsRef.current.removeLocation),
+          baseUrl: s?.client.baseUrl ?? null,
+          bearerToken: s?.client.token ?? "",
+          readDefaultSource: () => api.mediaSource(item.id, "original"),
+          probeRemoveLocation: s ? (id) => s.client.probeOriginalRemoveLocation(id) : undefined,
+        });
+      },
       pinFolderOffline: async (folderId, callback) => {
         const s = active.current;
         if (!s) throw localizedError("error.pair_to_download_folder");
@@ -3018,16 +3105,27 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         const s = active.current;
         if (!s) throw localizedError("error.pair_to_unlock_folder");
         await s.client.unlockFolder(folderId, password);
-        const nextFolders = await s.client.folders();
+        const refreshed = await s.client.fetchDirectory().catch(async () => ({
+          stats: null as LibraryStats | null,
+          folders: await s.client.folders(),
+        }));
         if (active.current !== s) return;
-        const committed = s.index.setFolders(nextFolders);
+        const committed = s.index.setFolders(refreshed.folders);
         setFolders(committed);
+        if (refreshed.stats) {
+          s.index.setSummary(refreshed.stats);
+          s.index.setTagGroups(refreshed.stats.tagGroups ?? []);
+          if (refreshed.stats.tagParents !== undefined) {
+            s.index.setTagParents(refreshed.stats.tagParents);
+          }
+          setStats(refreshed.stats);
+        }
         bumpFolderLocks(n => n + 1);
       },
       lockFolder: async folderId => {
         const s = active.current;
         if (!s) throw localizedError("error.pair_to_lock_folder");
-        const purgeLocalLocked = (committed: readonly PhoenixFolder[]) => {
+        const purgeLocalLocked = (committed: readonly PhoenixFolder[], stripTags: boolean) => {
           const lockedIds = lockedFolderSubtreeIds(committed);
           const removedIds: string[] = drainRelockedTrackedItems(seenProtectedItemsRef.current, lockedIds);
           for (const [id, item] of ephemeralProtectedItemsRef.current) {
@@ -3045,14 +3143,19 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
           if (removedIds.length > 0) void deleteCachedThumbnails(s.client.baseUrl, removedIds);
           purgeCachedBoards(activeLibraryKeyRef.current);
           setBoards((prev) => stripLockedItemsFromBoards(prev, (id) => isBoardItemCurrentlyLocked(id, lockedIds, resolveKnownItem, seenProtectedItemsRef.current)));
+          if (stripTags) {
+            s.index.clearTagParents();
+            s.index.setTagGroups([]);
+            setStats((prev) => ({ ...prev, tagParents: {}, tagGroups: [], tagGroupCount: 0 }));
+          }
           exifCacheRef.current?.invalidate();
           ocrTextCacheRef.current.clear();
           sequencesRef.current?.clear();
           clearImageLoaders();
           bumpFolderLocks(n => n + 1);
         };
-        // Purge locked items locally BEFORE awaiting network lock/refresh so flaky networks never
-        // leave protected items visible or cached locally.
+        // Purge locked items and vault-only tag names locally BEFORE awaiting network lock/refresh
+        // so flaky networks never leave protected items or vault tag names visible or cached locally.
         const lockingSubtree = folderSubtreeIds(foldersRef.current, folderId);
         const locallyLocked = foldersRef.current.map(f =>
           lockingSubtree.has(f.id)
@@ -3061,14 +3164,23 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         );
         const localCommitted = s.index.setFolders(locallyLocked);
         setFolders(localCommitted);
-        purgeLocalLocked(localCommitted);
+        purgeLocalLocked(localCommitted, true);
 
         await s.client.lockFolder(folderId);
-        const nextFolders = await s.client.folders();
+        const refreshed = await s.client.fetchDirectory().catch(async () => ({
+          stats: null as LibraryStats | null,
+          folders: await s.client.folders(),
+        }));
         if (active.current !== s) return;
-        const committed = s.index.setFolders(nextFolders);
+        const committed = s.index.setFolders(refreshed.folders);
         setFolders(committed);
-        purgeLocalLocked(committed);
+        if (refreshed.stats) {
+          s.index.setSummary(refreshed.stats);
+          s.index.setTagGroups(refreshed.stats.tagGroups ?? []);
+          s.index.setTagParents(refreshed.stats.tagParents ?? {});
+          setStats(refreshed.stats);
+        }
+        purgeLocalLocked(committed, !refreshed.stats);
       },
       loadBoards: async () => (await refreshBoardsInternal()).boards,
       prepareBoardsForEdit: async () =>

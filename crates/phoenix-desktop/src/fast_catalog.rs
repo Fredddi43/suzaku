@@ -1097,7 +1097,17 @@ impl FastCatalog {
     /// Narrows `matched` by every structured operator of a parsed search string. Unknown
     /// `tag:` / `folder:` names match nothing; unknown `-tag:` names exclude nothing.
     fn apply_dsl(&self, matched: &mut RoaringBitmap, dsl: &ParsedQuery) {
-        if let Some(shape) = dsl.shape {
+        if dsl.panoramic {
+            *matched &= &self.by_orientation[1];
+            *matched = RoaringBitmap::from_sorted_iter(matched.iter().filter(|&slot| {
+                let (w, h) = self.big_dims.get(&slot).copied().unwrap_or_else(|| {
+                    let (dw, dh) = self.dims[slot as usize];
+                    (u32::from(dw), u32::from(dh))
+                });
+                phoenix_core::query::is_panoramic(w, h)
+            }))
+            .unwrap_or_default();
+        } else if let Some(shape) = dsl.shape {
             use phoenix_core::query::Shape;
             let index = match shape {
                 Shape::Portrait => 0,
@@ -3988,5 +3998,76 @@ mod tests {
         deep.rebuild_recursive_tags(&tag_links);
         assert!(deep.by_tag_recursive[&TagId(1)].contains(8));
         assert!(deep.by_tag_recursive[&TagId(DEPTH)].contains(8));
+    }
+
+    #[test]
+    fn shape_panoramic_parity_between_sql_fallback_and_fast_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("panoramic.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).unwrap();
+            let conn = db.conn();
+            for (id, name, w, h) in [
+                (1u32, "wide_16_9", 1920u32, 1080u32),
+                (2, "classic_4_3", 1200, 900),
+                (3, "square", 1000, 1000),
+                (4, "portrait", 1000, 2500),
+                (5, "exact_2_1", 2000, 1000),
+                (6, "ultra_wide", 3840, 1200),
+                (7, "big_pano", 80_000, 30_000),
+                (8, "big_not_pano", 70_000, 40_000),
+            ] {
+                conn.execute(
+                    "INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, width, height, created_at_ms, modified_at_ms)
+                     VALUES (?1, ?2, ?3, 'jpg', 'image', 100, ?4, ?5, ?1, ?1)",
+                    rusqlite::params![id, format!("PANO{id:08}"), name, w, h],
+                )
+                .unwrap();
+            }
+        }
+
+        let lib = crate::library::LiveLibrary::open(&db_path).unwrap();
+        let warm_catalog = |lib: &crate::library::LiveLibrary| {
+            lib.spawn_catalog_build();
+            let started = std::time::Instant::now();
+            while !lib.is_catalog_ready() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(15));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let assert_parity = |search: &str, expected: &[u32]| {
+            let query = LiveQuery {
+                search: search.to_string(),
+                ..LiveQuery::default()
+            };
+            lib.drop_catalog();
+            let mut sql_ids: Vec<u32> = lib
+                .query_first_page(&query, 50, None)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|i| i.id.0)
+                .collect();
+            sql_ids.sort_unstable();
+            assert_eq!(sql_ids, expected, "SQL fallback mismatch for `{search}`");
+
+            warm_catalog(&lib);
+            let mut cat_ids: Vec<u32> = lib
+                .query_first_page(&query, 50, None)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|i| i.id.0)
+                .collect();
+            cat_ids.sort_unstable();
+            assert_eq!(cat_ids, expected, "FastCatalog mismatch for `{search}`");
+        };
+
+        for expr in ["shape:panoramic", "shape:panorama", "shape:pano"] {
+            assert_parity(expr, &[5, 6, 7]);
+        }
+        assert_parity("shape:landscape", &[1, 2, 5, 6, 7, 8]);
+        assert_parity("shape:panoramic shape:portrait", &[4]);
+        assert_parity("shape:portrait shape:pano", &[5, 6, 7]);
     }
 }

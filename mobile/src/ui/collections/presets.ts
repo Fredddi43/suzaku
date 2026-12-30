@@ -68,9 +68,17 @@ function legacySavedKey(libraryKey: string): string {
 export function queryFromSaved(saved: Saved): CollectionQuery {
   const compiled = compileSearch(saved.query, [], Date.now(), saved.extra ?? {});
   const c = compiled.options.constraints!;
+  const exactInclude = c.exactInclude ?? [];
+  const exactExclude = c.exactExclude ?? [];
   const tagFilter: TagFilter | undefined =
-    c.include.length > 0 || c.exclude.length > 0
-      ? { include: c.include, exclude: c.exclude, rule: saved.any ? "or" : "and" }
+    c.include.length > 0 || c.exclude.length > 0 || exactInclude.length > 0 || exactExclude.length > 0
+      ? {
+          include: c.include,
+          exclude: c.exclude,
+          rule: saved.any ? "or" : "and",
+          ...(exactInclude.length > 0 ? { exactInclude } : {}),
+          ...(exactExclude.length > 0 ? { exactExclude } : {}),
+        }
       : undefined;
   let rating: RatingFilter | undefined;
   if (c.min > 0 && c.min === c.max) {
@@ -221,6 +229,8 @@ export function serializeDesktopSmartFolder(
       ...query.tagFilter.include,
       ...query.tagFilter.exclude,
       ...(query.tagFilter.required ?? []),
+      ...(query.tagFilter.exactInclude ?? []),
+      ...(query.tagFilter.exactExclude ?? []),
     ].some((t) => t.includes('"'))
   ) {
     return { ok: false, reason: tr("smartui.reason_tag_quotes") };
@@ -281,6 +291,14 @@ export function serializeDesktopSmartFolder(
   }
 
   if (query.searchText?.trim()) searchParts.push(query.searchText.trim());
+  for (const t of query.tagFilter?.exactInclude ?? []) {
+    const val = /\s/.test(t) ? '"' + t.replaceAll('"', "") + '"' : t;
+    searchParts.push(`exact_tag:${val}`);
+  }
+  for (const t of query.tagFilter?.exactExclude ?? []) {
+    const val = /\s/.test(t) ? '"' + t.replaceAll('"', "") + '"' : t;
+    searchParts.push(`-exact_tag:${val}`);
+  }
   const searchQuery = searchParts.join(" ");
 
   if (searchQuery && query.searchFields?.length) {

@@ -30,8 +30,11 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use phoenix_core::ItemId;
-use phoenix_db::funscript::{FunscriptLink, LibraryScript, LinkTarget, MAX_OFFSET_MS};
+use phoenix_core::{FolderId, ItemId};
+use phoenix_db::funscript::{
+    FunscriptLink, LibraryScript, LinkTarget, MAX_OFFSET_MS,
+    funscripts_in_video_folders_excluding_folders, search_library_funscripts_excluding_folders,
+};
 use phoenix_media::funscript::{Funscript, Source};
 
 use crate::library::LiveLibrary;
@@ -163,6 +166,32 @@ struct LibEnv {
     lib: Arc<LiveLibrary>,
     item: ItemId,
     video: Option<PathBuf>,
+    locked_folders: Vec<FolderId>,
+}
+
+fn folder_scripts_excluding_locked(
+    db_path: &std::path::Path,
+    item: ItemId,
+    locked_folders: &[FolderId],
+) -> Vec<LibraryScript> {
+    let Ok(db) = phoenix_db::PhoenixDb::open_reader(db_path) else {
+        return Vec::new();
+    };
+    funscripts_in_video_folders_excluding_folders(db.conn(), item, locked_folders)
+        .unwrap_or_default()
+}
+
+fn search_picker_scripts_excluding_locked(
+    db_path: &std::path::Path,
+    needle: &str,
+    limit: usize,
+    locked_folders: &[FolderId],
+) -> Vec<LibraryScript> {
+    let Ok(db) = phoenix_db::PhoenixDb::open_reader(db_path) else {
+        return Vec::new();
+    };
+    search_library_funscripts_excluding_folders(db.conn(), needle, limit, locked_folders)
+        .unwrap_or_default()
 }
 
 impl matching::Env for LibEnv {
@@ -179,9 +208,7 @@ impl matching::Env for LibEnv {
     }
 
     fn folder_scripts(&self) -> Vec<LibraryScript> {
-        self.lib
-            .funscripts_in_folders(self.item)
-            .unwrap_or_default()
+        folder_scripts_excluding_locked(&self.lib.db_path, self.item, &self.locked_folders)
     }
 
     fn library_path(&self, id: ItemId) -> Option<PathBuf> {
@@ -196,12 +223,18 @@ fn start_resolve(state: &DesktopState, item: ItemId, generation: u64) {
     };
     let video = state.viewer_original_path(item);
     let wake = state.waker.clone();
+    let locked_folders = state.locked_folder_ids_set();
     let stems = matching::video_stems(
         state.store.get_by_id(item).map(|i| i.name.as_str()),
         video.as_deref(),
     );
     std::thread::spawn(move || {
-        let env = LibEnv { lib, item, video };
+        let env = LibEnv {
+            lib,
+            item,
+            video,
+            locked_folders,
+        };
         let found = matching::lookup(&env, &stems);
         push(Event::Resolved(item, generation, Box::new(found)), wake);
     });
@@ -431,18 +464,11 @@ pub fn toggle_picker(state: &DesktopState) {
     let Some(lib) = state.live_library.clone() else {
         return;
     };
-    let locked_folders: std::collections::HashSet<phoenix_core::FolderId> =
-        state.locked_folder_ids_set().into_iter().collect();
+    let locked_folders = state.locked_folder_ids_set();
     let wake = state.waker.clone();
     std::thread::spawn(move || {
-        let mut list = lib.search_funscripts("", PICKER_LIMIT).unwrap_or_default();
-        if !locked_folders.is_empty() && !list.is_empty() {
-            let ids: Vec<ItemId> = list.iter().map(|s| s.id).collect();
-            match lib.locked_item_ids_among(&ids, &locked_folders) {
-                Ok(locked) => list.retain(|s| !locked.contains(&s.id)),
-                Err(_) => list.clear(),
-            }
-        }
+        let list =
+            search_picker_scripts_excluding_locked(&lib.db_path, "", PICKER_LIMIT, &locked_folders);
         push(Event::Picker(list), wake);
     });
 }
@@ -588,5 +614,55 @@ mod tests {
         assert!(enabled(&state));
         crate::plugins::set_plugin_enabled(&mut state, PLUGIN_ID, false);
         assert!(!enabled(&state));
+    }
+
+    #[test]
+    fn desktop_funscript_queries_exclude_locked_folders_before_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("funscript-locks.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).unwrap();
+            let conn = db.conn();
+            conn.execute_batch(
+                "INSERT INTO folders (id, name, sort_order, modified_at_ms) VALUES (1, 'Shared', 0, 1);
+                 INSERT INTO folders (id, name, sort_order, modified_at_ms) VALUES (2, 'Vault', 1, 1);
+                 INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+                   VALUES (1, 'VID0000000001', 'clip', 'mp4', 'video', 1, 1);
+                 INSERT INTO item_folders (item_id, folder_id, position) VALUES (1, 1, 0);
+                 INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+                   VALUES (2, 'FS00000000002', 'clip', 'funscript', 'other', 1, 1);
+                 INSERT INTO item_folders (item_id, folder_id, position) VALUES (2, 1, 1);",
+            )
+            .unwrap();
+            // Insert 205 newer locked funscripts so both LIMIT 40 (picker) and LIMIT 200
+            // (same-folder resolver) would drop item 2 if filtering happened after LIMIT.
+            for id in 3..=207u32 {
+                conn.execute(
+                    "INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+                     VALUES (?1, ?2, ?3, 'funscript', 'other', ?1, ?1)",
+                    rusqlite::params![id, format!("FSLOCK{id:07}"), format!("locked_{id}")],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO item_folders (item_id, folder_id, position) VALUES (?1, 1, ?1)",
+                    [id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO item_folders (item_id, folder_id, position) VALUES (?1, 2, ?1)",
+                    [id],
+                )
+                .unwrap();
+            }
+        }
+
+        let picker =
+            search_picker_scripts_excluding_locked(&db_path, "", PICKER_LIMIT, &[FolderId(2)]);
+        assert_eq!(picker.len(), 1);
+        assert_eq!(picker[0].id, ItemId(2));
+
+        let in_folder = folder_scripts_excluding_locked(&db_path, ItemId(1), &[FolderId(2)]);
+        assert_eq!(in_folder.len(), 1);
+        assert_eq!(in_folder[0].id, ItemId(2));
     }
 }

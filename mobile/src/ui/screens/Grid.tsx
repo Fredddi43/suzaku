@@ -23,7 +23,7 @@ import {
 } from "../gridLayout.ts";
 import { dateMapSignature, rowItems, sameRow, selectedRowIds, type CardFlags, type RowData } from "../gridDiff.ts";
 import { computePrefetchItemIds, GridPrefetcher, indexWallRowOffsets, type ScrollDirection } from "../gridPrefetch.ts";
-import { GlassButton, Label, LiquidGlassBar, Tap, Thumb, css, darkroomPalette, formatDuration, useGestures, useTheme, useUndoToast, useViewportHeight, useViewportWidth } from "../kit.tsx";
+import { GlassButton, Label, LiquidGlassBar, Tap, Thumb, css, darkroomPalette, formatDuration, useGestures, useTheme, useToast, useUndoToast, useViewportHeight, useViewportWidth } from "../kit.tsx";
 import { SvgIcon, type IconName } from "../icons.tsx";
 import { AnimatedPresence, isReduceMotion, runSpring } from "../motion.tsx";
 import { dismissKeyboard, triggerHaptic } from "../nativeBridge.ts";
@@ -695,6 +695,9 @@ export function ItemGrid({ batchScope, onBatch, archive, items, paged = false, h
   const onScrollYRef = useRef(onScrollY);
   onScrollYRef.current = onScrollY;
   const undo = useUndoToast(selectionMode ? 150 : 84);
+  const { toast: noticeToast, show: showNotice } = useToast();
+  const showNoticeRef = useRef(showNotice);
+  showNoticeRef.current = showNotice;
   const onTrashed = (moved: readonly string[]) => {
     undo.show(tr("grid.moved_to_trash", { count: formatCount(moved.length) }), () => storeRef.current.restoreItems(moved));
   };
@@ -891,10 +894,14 @@ export function ItemGrid({ batchScope, onBatch, archive, items, paged = false, h
       else if(name==="Add to folder"){storeRef.current.selectAllVisible([cell.id]);requestFolder(n=>n+1);}
       else if(name==="Clear rating")storeRef.current.setRating(cell.id,0);
       else if(name==="1 star" || name.endsWith(" stars"))storeRef.current.setRating(cell.id,Number(name[0]));
-      else if(name==="Share")void storeRef.current.mediaSource(cell.id).then(async src=>{
-        if(src)await presentShareSheet(src.url,src.bearerToken,cell.name);
-        else setPeek(cell);
-      }).catch(()=>setPeek(cell));
+      else if(name==="Share")void storeRef.current.shareMediaSource(cell).then(async res=>{
+        if(res.ok){
+          const ok = await presentShareSheet(res.source.url,res.source.bearerToken,cell.name);
+          if(!ok) showNoticeRef.current(tr("viewerui.sharing_unavailable"));
+        } else {
+          showNoticeRef.current(res.detail || tr(res.errorKey));
+        }
+      }).catch(()=>showNoticeRef.current(tr("viewerui.sharing_unavailable")));
       else setPeek(cell);
     },
     sweep:(index,dx,start)=>{
@@ -990,8 +997,9 @@ export function ItemGrid({ batchScope, onBatch, archive, items, paged = false, h
           }
         }}
       />
-      {peek ? <Peek item={peek} width={width} close={()=>setPeek(null)} add={()=>{store.selectAllVisible([peek.id]);requestFolder(n=>n+1);}}/>:null}
+      {peek ? <Peek item={peek} width={width} onNotice={showNotice} close={()=>setPeek(null)} add={()=>{store.selectAllVisible([peek.id]);requestFolder(n=>n+1);}}/>:null}
       <SelectionBar batchScope={batchScope} onBatch={onBatch} folderRequest={folderRequest} ids={ids} show={selectionMode} trash={trash} onTrashed={onTrashed} />
+      {noticeToast}
       {undo.toast}
     </View>
   );

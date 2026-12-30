@@ -22,8 +22,8 @@ use axum::{
 };
 use phoenix_core::{Item, ItemId, now_ms};
 use phoenix_db::funscript::{
-    FunscriptLink, LibraryScript, LinkTarget, clear_target, funscripts_in_video_folders, get_link,
-    set_settings, set_target,
+    FunscriptLink, LibraryScript, LinkTarget, clear_target,
+    funscripts_in_video_folders_excluding_folders, get_link, set_settings, set_target,
 };
 use phoenix_db::items::ItemRepository;
 use phoenix_media::funscript::{self, Funscript, MAIN_AXIS, MAX_FUNSCRIPT_BYTES, Source, parse};
@@ -285,16 +285,12 @@ fn load_context(
         .ok_or_else(|| ApiError::not_found(format!("item {raw} not found")))?;
     crate::api::ensure_item_unlocked(state, &db, session_id, item.id)?;
     let link = get_link(db.conn(), item.id).map_err(storage)?;
-    let mut scripts = funscripts_in_video_folders(db.conn(), item.id).map_err(storage)?;
-    if !scripts.is_empty() {
-        let script_ids: Vec<ItemId> = scripts.iter().map(|s| s.id).collect();
-        let locked = state
-            .locked_item_ids_among(&db, session_id, &script_ids)
+    let locked_folders = state
+        .locked_folder_ids_for(&db, session_id)
+        .map_err(storage)?;
+    let scripts =
+        funscripts_in_video_folders_excluding_folders(db.conn(), item.id, &locked_folders)
             .map_err(storage)?;
-        if !locked.is_empty() {
-            scripts.retain(|script| !locked.contains(&script.id));
-        }
-    }
     Ok((item, link, scripts))
 }
 
@@ -649,5 +645,51 @@ mod tests {
             })
         });
         assert!(result.unwrap().is_none());
+    }
+
+    #[test]
+    fn load_context_excludes_locked_folder_funscripts_before_sql_limit() {
+        let state = DaemonState::open_in_memory().unwrap();
+        {
+            let db = read_db(&state).unwrap();
+            let conn = db.conn();
+            // Folder 1: public shared folder; Folder 2: password-locked vault folder.
+            conn.execute_batch(
+                "INSERT INTO folders (id, name, sort_order, modified_at_ms) VALUES (1, 'Shared', 0, 1);
+                 INSERT INTO folders (id, name, sort_order, modified_at_ms, eagle_extra_json)
+                   VALUES (2, 'Vault', 1, 1, '{\"password\":\"secret\"}');
+                 INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+                   VALUES (1, 'VID0000000001', 'clip', 'mp4', 'video', 1, 1);
+                 INSERT INTO item_folders (item_id, folder_id, position) VALUES (1, 1, 0);
+                 INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+                   VALUES (2, 'FS00000000002', 'clip', 'funscript', 'other', 1, 1);
+                 INSERT INTO item_folders (item_id, folder_id, position) VALUES (2, 1, 1);",
+            )
+            .unwrap();
+            // Insert 205 newer funscripts in both Shared and Vault: without pre-LIMIT SQL
+            // exclusion, these 205 locked rows would crowd out the older unlocked item 2.
+            for id in 3..=207u32 {
+                conn.execute(
+                    "INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+                     VALUES (?1, ?2, ?3, 'funscript', 'other', ?1, ?1)",
+                    rusqlite::params![id, format!("FSLOCK{id:07}"), format!("locked_{id}")],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO item_folders (item_id, folder_id, position) VALUES (?1, 1, ?1)",
+                    [id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO item_folders (item_id, folder_id, position) VALUES (?1, 2, ?1)",
+                    [id],
+                )
+                .unwrap();
+            }
+        }
+        let (_item, _link, scripts) = load_context(&state, "VID0000000001").unwrap();
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].id, ItemId(2));
+        assert_eq!(scripts[0].name, "clip");
     }
 }

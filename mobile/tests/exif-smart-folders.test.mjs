@@ -536,7 +536,7 @@ test("queryFromSaved preserves GPS operators and compileCollectionQuery fails cl
   }
 });
 
-test("exact_tag and -exact_tag operators route as serverOnly, preserve quotes in queryFromSaved, and fail closed", () => {
+test("exact_tag and -exact_tag operators evaluate locally, preserve quoted names, and work in Smart Folders", () => {
   const taggedItem = normalizeItem({
     id: "EXACT_1",
     name: "rim-shot",
@@ -555,30 +555,31 @@ test("exact_tag and -exact_tag operators route as serverOnly, preserve quotes in
   assert.ok(taggedItem);
 
   const quoted = compileSearch('exact_tag:"rim light" studio', []);
-  assert.equal(quoted.serverOnly, true);
+  assert.equal(quoted.serverOnly, false);
   assert.equal(quoted.keyword, "studio");
-  assert.deepEqual(quoted.serverOnlyTerms, ['exact_tag:"rim light"']);
+  assert.deepEqual(quoted.options.constraints?.exactInclude, ["rim light"]);
 
   const negated = compileSearch("-exact_tag:foo", []);
-  assert.equal(negated.serverOnly, true);
+  assert.equal(negated.serverOnly, false);
   assert.equal(negated.keyword, "");
-  assert.deepEqual(negated.serverOnlyTerms, ["-exact_tag:foo"]);
+  assert.deepEqual(negated.options.constraints?.exactExclude, ["foo"]);
+  assert.equal(negated.options.matches(taggedItem), false);
 
   // Empty value stays plain text, not serverOnly.
   const emptyExact = compileSearch("exact_tag:", []);
   assert.equal(emptyExact.serverOnly, false);
 
-  // queryFromSaved preserves quotes verbatim and compileCollectionQuery fails closed.
+  // queryFromSaved preserves exact tags in tagFilter and compileCollectionQuery evaluates them locally.
   const convertedQuoted = queryFromSaved({
     id: "saved-exact-quoted",
     name: "Exact Rim Light",
-    query: 'studio exact_tag:"rim light"',
+    query: 'exact_tag:"rim light"',
     any: false,
   });
-  assert.equal(convertedQuoted.searchText, 'studio exact_tag:"rim light"');
+  assert.deepEqual(convertedQuoted.tagFilter?.exactInclude, ["rim light"]);
   const compiledQuoted = compileCollectionQuery(convertedQuoted, FOLDERS);
-  assert.equal(compiledQuoted.supported, false);
-  assert.equal(compiledQuoted.matches(taggedItem), false);
+  assert.equal(compiledQuoted.supported, true);
+  assert.equal(compiledQuoted.matches(taggedItem), true);
 
   const convertedNegated = queryFromSaved({
     id: "saved-exact-neg",
@@ -586,13 +587,13 @@ test("exact_tag and -exact_tag operators route as serverOnly, preserve quotes in
     query: "-exact_tag:foo",
     any: false,
   });
-  assert.equal(convertedNegated.searchText, "-exact_tag:foo");
+  assert.deepEqual(convertedNegated.tagFilter?.exactExclude, ["foo"]);
   const compiledNegated = compileCollectionQuery(convertedNegated, FOLDERS);
-  assert.equal(compiledNegated.supported, false);
+  assert.equal(compiledNegated.supported, true);
   assert.equal(compiledNegated.matches(taggedItem), false);
 
   // Desktop SmartFolderPreset with exact_tags / exact_excluded_tags or exact_tag: in search_query
-  // must be rejected by smartFolder() ("Open on desktop") rather than broadening.
+  // is now supported locally on mobile without widening.
   for (const extraFields of [
     { search_query: 'exact_tag:"rim light"' },
     { search_query: "-exact_tag:foo" },
@@ -605,10 +606,9 @@ test("exact_tag and -exact_tag operators route as serverOnly, preserve quotes in
       extra: {},
       ...extraFields,
     });
-    assert.equal(smartFolder(raw), undefined);
+    assert.ok(smartFolder(raw));
     const parsed = parseDesktopSmartFolder(raw, FOLDERS);
     assert.ok(parsed);
-    assert.equal(parsed.supported, false);
-    assert.equal(parsed.unsupportedReason, "Open on desktop");
+    assert.equal(parsed.supported, true);
   }
 });

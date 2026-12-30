@@ -1603,5 +1603,20 @@
   "backup.reason_network": "ネットワーク経由でデスクトップに接続できませんでした",
   "backup.reason_server_rejected": "デスクトップがアップロードを拒否しました",
   "backup.reason_unknown": "アップロードに失敗しました",
-  "backup.reason_storage_full": "デバイスの空き容量が不足しています"
+  "backup.reason_storage_full": "デバイスの空き容量が不足しています",
+  "tagsui.move_tag": "タグの下へ移動…",
+  "tagsui.move_to_root": "最上位へ移動",
+  "tagsui.choose_parent_tag": "{tag} の親タグ",
+  "tagsui.tag_moved": "{tag} を {parent} の下へ移動しました",
+  "tagsui.tag_moved_to_root": "{tag} を最上位へ移動しました",
+  "tagsui.reparent_requires_desktop": "タグを整理するにはデスクトップとペアリングしてください。",
+  "tagsui.reparent_offline": "タグを移動するにはデスクトップに接続してください。",
+  "tagsui.reparent_failed": "タグを移動できませんでした。",
+  "tagsui.expand_tag": "{tag} を展開",
+  "tagsui.collapse_tag": "{tag} を折りたたむ",
+  "settings.strip_gps_on_share": "共有時にGPSを削除",
+  "viewerui.strip_gps_on_share": "共有時にGPSを削除",
+  "viewerui.strip_location_unsupported": "この画像形式では位置情報の削除に対応していません。",
+  "viewerui.strip_location_offline": "共有前にGPSを削除するにはデスクトップに接続してください。",
+  "viewerui.strip_location_update_desktop": "共有時にGPSを削除するにはSuzaku Desktopを更新してください。"
 }

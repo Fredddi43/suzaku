@@ -147,6 +147,7 @@ export async function forgetDesktopProfile(options: {
   readonly onForgetBackup: (serverUrl: string) => void;
   readonly onClearActiveBackup: () => void;
   readonly onPurgeBoards: (serverUrl: string) => void;
+  readonly onPurgeTagMetadata?: (serverUrl: string) => void;
   readonly onProfilesUpdated: (next: DesktopProfileSummary[]) => void;
   readonly onDisconnectActive: (fallbackUrl: string | null, demo: boolean) => void;
   readonly onApplySettings: (settings: ConnectionSettings) => void;
@@ -175,6 +176,7 @@ export async function forgetDesktopProfile(options: {
   const next = await options.removeStoredProfile(options.profileId);
   if (removed?.serverUrl) {
     options.onPurgeBoards(removed.serverUrl);
+    options.onPurgeTagMetadata?.(removed.serverUrl);
   }
   options.onProfilesUpdated(next);
 

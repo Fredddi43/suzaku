@@ -466,10 +466,10 @@ function InspectorForm({itemId,width,docked,onClose:close,onDismiss,onNavigate,d
     if (!draftTags || !addingTag) return [];
     const existing = new Set(draftTags.map((t) => t.toLowerCase()));
     const q = tagDraft.trim().toLowerCase();
-    return tagCounts(store.items)
+    return tagCounts(store.items, store.libraryStats.tagParents)
       .filter((entry) => !existing.has(entry.tag.toLowerCase()) && (q === "" || entry.tag.toLowerCase().includes(q)))
       .slice(0, 6);
-  }, [draftTags, addingTag, tagDraft, store.items]);
+  }, [draftTags, addingTag, tagDraft, store.items, store.libraryStats.tagParents]);
 
   const panelEdge = usePanelScrollEdge();
   const scrollEdge = usePanelScrollViewEdge([

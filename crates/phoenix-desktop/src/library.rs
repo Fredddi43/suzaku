@@ -3600,7 +3600,12 @@ impl LiveLibrary {
             bind_vals.push(v);
             bind_vals.len()
         }
-        if let Some(shape) = dsl.shape {
+        if dsl.panoramic {
+            wheres.push(
+                "i.width > 0 AND i.height > 0 AND CAST(i.width AS INTEGER) >= CAST(i.height AS INTEGER) * 2"
+                    .to_string(),
+            );
+        } else if let Some(shape) = dsl.shape {
             use phoenix_core::query::Shape;
             let op = match shape {
                 Shape::Portrait => "<",

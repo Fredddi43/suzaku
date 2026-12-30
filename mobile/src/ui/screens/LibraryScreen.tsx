@@ -55,7 +55,10 @@ export function LibraryScreen() {
     () => (trash ? [] : browseItems(items, { filter, sort, sortSpec: store.sortSpec, orientation, colorFamily })),
     [items, filter, sort, store.sortSpec, orientation, colorFamily, trash],
   );
-  const visible = useMemo(() => (trash ? trashedItems : browseItems(scope, { ...filters.options, sort, sortSpec: store.sortSpec })), [trash, trashedItems, scope, filters.options, sort, store.sortSpec]);
+  const visible = useMemo(
+    () => (trash ? trashedItems : browseItems(scope, { ...filters.options, sort, sortSpec: store.sortSpec, tagParents: store.libraryStats.tagParents })),
+    [trash, trashedItems, scope, filters.options, sort, store.sortSpec, store.libraryStats.tagParents],
+  );
   const open = useCallback(
     (index: number) => navigation.push("Viewer", { ids: visible.map((item) => item.id), index }),
     [navigation, visible],

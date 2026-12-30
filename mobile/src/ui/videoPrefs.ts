@@ -2,7 +2,7 @@ import { storage, type KeyValueStore } from "./storage.ts";
 import type { StudioPreferences } from "./studioContracts.ts";
 
 export const VIDEO_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
-export type VideoPreferences = Pick<StudioPreferences, "videoAutoplay" | "videoMuted" | "videoLoop" | "videoRate" | "filmstripOpen" | "viewerSwipeRtl" | "scheme">;
+export type VideoPreferences = Pick<StudioPreferences, "videoAutoplay" | "videoMuted" | "videoLoop" | "videoRate" | "filmstripOpen" | "viewerSwipeRtl" | "stripLocationOnShare" | "scheme">;
 export interface StudioStore {
   readonly studioPrefs?: StudioPreferences;
   setStudioPrefs?(patch: Partial<StudioPreferences>): void;
@@ -17,6 +17,7 @@ export function videoPreferences(store: StudioStore = {}, kv: KeyValueStore = st
     videoLoop: p.videoLoop !== false, videoRate: p.videoRate && VIDEO_RATES.includes(p.videoRate) ? p.videoRate : 1,
     filmstripOpen: typeof p.filmstripOpen === "boolean" ? p.filmstripOpen : undefined,
     viewerSwipeRtl: p.viewerSwipeRtl === true,
+    stripLocationOnShare: p.stripLocationOnShare === true,
     scheme: p.scheme === "light" || p.scheme === "dark" ? p.scheme : "system",
   };
 }

@@ -1603,5 +1603,20 @@
   "backup.reason_network": "Could not reach desktop over the network",
   "backup.reason_server_rejected": "Desktop rejected the upload",
   "backup.reason_unknown": "Upload failed",
-  "backup.reason_storage_full": "Not enough free storage on device"
+  "backup.reason_storage_full": "Not enough free storage on device",
+  "tagsui.move_tag": "Move under tag…",
+  "tagsui.move_to_root": "Move to top level",
+  "tagsui.choose_parent_tag": "Parent tag for {tag}",
+  "tagsui.tag_moved": "Moved {tag} under {parent}",
+  "tagsui.tag_moved_to_root": "Moved {tag} to top level",
+  "tagsui.reparent_requires_desktop": "Pair a desktop to organize tags.",
+  "tagsui.reparent_offline": "Connect to your desktop to move tags.",
+  "tagsui.reparent_failed": "Could not move tag.",
+  "tagsui.expand_tag": "Expand {tag}",
+  "tagsui.collapse_tag": "Collapse {tag}",
+  "settings.strip_gps_on_share": "Strip GPS on share",
+  "viewerui.strip_gps_on_share": "Strip GPS on share",
+  "viewerui.strip_location_unsupported": "Location stripping is not supported for this image format.",
+  "viewerui.strip_location_offline": "Connect to your desktop to strip GPS before sharing.",
+  "viewerui.strip_location_update_desktop": "Update Suzaku Desktop to strip GPS on share."
 }

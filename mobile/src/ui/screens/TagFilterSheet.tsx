@@ -19,6 +19,7 @@ import { usePanelListEdge } from "../chrome/PanelScrollEdge.tsx";
 import type { RootRoutes } from "../routes.ts";
 import { usePhoenix } from "../store.tsx";
 import { storage } from "../storage.ts";
+import { buildTagTreeRows, tagHierarchyIndex } from "../tagHierarchy.ts";
 import { useTagFilterSession, type WallFilters } from "./wallFilters.tsx";
 
 type Tab = "tags" | "formats";
@@ -28,7 +29,15 @@ const ROW_H = 48;
 
 type FilterRows = {
   heading: { readonly text:string; readonly color?:string };
-  tag: { readonly label: string; readonly count: number; readonly state: RowState };
+  tag: {
+    readonly label: string;
+    readonly count: number;
+    readonly state: RowState;
+    readonly depth: number;
+    readonly hasChildren: boolean;
+    readonly collapsed: boolean;
+    readonly externalParent: string | null;
+  };
   format: { readonly ext: string; readonly count: number; readonly selected: boolean };
   empty: { readonly text: string };
 };
@@ -59,10 +68,22 @@ export function TagFilterSheet({ items, filters, onClose, sheetWidth }: TagFilte
   const viewportWidth = useViewportWidth();
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState<Tab>("tags");
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const { tagFilter, formats } = filters;
   const headerDrag = useSheetDragGestures();
 
   const store = usePhoenix();
+  const tagParents = store.libraryStats.tagParents;
+  const toggleCollapse = (tag: string) => {
+    void triggerHaptic("selection");
+    const lower = tag.toLowerCase();
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(lower)) next.delete(lower);
+      else next.add(lower);
+      return next;
+    });
+  };
   const key = "tags/recent/" + (store.demoMode?"sample":store.serverUrl);
   const [recent] = useState<string[]>(()=>{
     try { const saved=JSON.parse(storage.getString(key)??"[]");return Array.isArray(saved)?saved.filter(t=>typeof t==="string"):[]; }
@@ -80,17 +101,24 @@ export function TagFilterSheet({ items, filters, onClose, sheetWidth }: TagFilte
     return map;
   },[store.libraryStats]);
   const tags = useMemo(() => {
-    const all = tagCounts(items);
+    const all = tagCounts(items, tagParents);
     const known = new Set(all.map(t=>t.tag.toLowerCase()));
     for (const group of store.libraryStats.tagGroups ?? []) for (const tag of group.tags) {
       if (!known.has(tag.toLowerCase())) { all.push({tag, count:0}); known.add(tag.toLowerCase()); }
     }
+    for (const name of tagHierarchyIndex(tagParents).allNames) {
+      const lower = name.toLowerCase();
+      if (!known.has(lower)) { all.push({ tag: name, count: 0 }); known.add(lower); }
+    }
     const rank = (tag:string)=>recent.indexOf(tag) === -1 ? 10 : recent.indexOf(tag);
     const group = (tag:string)=>groups.get(tag.toLowerCase())?.name??"~";
     return all.sort((a,b)=>rank(a.tag)-rank(b.tag)||group(a.tag).localeCompare(group(b.tag))||b.count-a.count);
-  }, [items,groups,recent]);
+  }, [items,groups,recent,tagParents,store.libraryStats.tagGroups]);
   const exts = useMemo(() => formatCounts(items), [items]);
-  const matchedCount = useMemo(() => browseItems(items, filters.options).length, [items, filters.options]);
+  const matchedCount = useMemo(
+    () => browseItems(items, tagParents ? { ...filters.options, tagParents } : filters.options).length,
+    [items, filters.options, tagParents],
+  );
   const words = query.toLowerCase().split(/\s+/).filter((word) => word !== "");
   const matches = (label: string) => words.every((word) => label.toLowerCase().includes(word));
 
@@ -130,7 +158,17 @@ export function TagFilterSheet({ items, filters, onClose, sheetWidth }: TagFilte
 
   const rows = useMemo<ListItem<FilterRows>[]>(() => {
     if (tab === "tags") {
-      const filtered = tags.filter((entry) => matches(entry.tag));
+      const filtering = words.length > 0;
+      const hierarchy = tagHierarchyIndex(tagParents);
+      const matchedAncestors = new Set<string>();
+      if (filtering && !hierarchy.empty) {
+        for (const entry of tags) {
+          if (matches(entry.tag)) {
+            for (const anc of hierarchy.ancestors(entry.tag)) matchedAncestors.add(anc);
+          }
+        }
+      }
+      const filtered = tags.filter((entry) => matches(entry.tag) || matchedAncestors.has(entry.tag.toLowerCase()));
       if (filtered.length === 0) {
         return [{ type: "empty", key: "empty", height: 96, data: { text: t(query.trim() === "" ? "tagsui.no_tags_in_view" : "tagsui.no_matching_tags") } }];
       }
@@ -147,7 +185,47 @@ export function TagFilterSheet({ items, filters, onClose, sheetWidth }: TagFilte
         const group=section.startsWith("group:")?groups.get(entries[0]!.tag.toLowerCase()):undefined;
         const text=group?.name??t(section==="recent"?"tagsui.recent_tags":"tagsui.other_tags");
         lines.push({type:"heading", key:"h:"+section, height:44, data:{text, color:group?.color}});
-        for(const entry of entries) lines.push({type:"tag",key:"t:"+entry.tag,height:ROW_H,data:{label:entry.tag,count:entry.count,state:stateOf(entry.tag)}});
+        if (section === "recent") {
+          for(const entry of entries) {
+            lines.push({
+              type:"tag",
+              key:"t:"+entry.tag,
+              height:ROW_H,
+              data:{
+                label:entry.tag,
+                count:entry.count,
+                state:stateOf(entry.tag),
+                depth:0,
+                hasChildren:false,
+                collapsed:false,
+                externalParent:hierarchy.parentOf(entry.tag),
+              },
+            });
+          }
+        } else {
+          const treeRows = buildTagTreeRows(
+            entries.map((entry) => ({ ...entry, name: entry.tag })),
+            tagParents,
+            collapsed,
+            filtering,
+          );
+          for (const node of treeRows) {
+            lines.push({
+              type:"tag",
+              key:"t:"+node.entry.tag,
+              height:ROW_H,
+              data:{
+                label:node.entry.tag,
+                count:node.entry.count,
+                state:stateOf(node.entry.tag),
+                depth:node.depth,
+                hasChildren:node.hasChildren,
+                collapsed:node.collapsed,
+                externalParent:node.externalParent,
+              },
+            });
+          }
+        }
       }
       return lines;
     }
@@ -162,12 +240,19 @@ export function TagFilterSheet({ items, filters, onClose, sheetWidth }: TagFilte
       data: { ext: entry.ext, count: entry.count, selected: formats.includes(entry.ext) },
     }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, tags, exts, query, tagFilter, formats, t]);
+  }, [tab, tags, exts, query, tagFilter, formats, tagParents, collapsed, t]);
 
   const [source] = useState(() => {
     const created = new ListDataSource<FilterRows>({
       isContentEqualByType: {
-        tag: (a, b) => a.data.label === b.data.label && a.data.count === b.data.count && a.data.state === b.data.state,
+        tag: (a, b) =>
+          a.data.label === b.data.label &&
+          a.data.count === b.data.count &&
+          a.data.state === b.data.state &&
+          a.data.depth === b.data.depth &&
+          a.data.hasChildren === b.data.hasChildren &&
+          a.data.collapsed === b.data.collapsed &&
+          a.data.externalParent === b.data.externalParent,
         format: (a, b) => a.data.ext === b.data.ext && a.data.count === b.data.count && a.data.selected === b.data.selected,
         heading:(a,b)=>a.data.text===b.data.text && a.data.color===b.data.color,
         empty: (a, b) => a.data.text === b.data.text,
@@ -184,14 +269,24 @@ export function TagFilterSheet({ items, filters, onClose, sheetWidth }: TagFilte
       <Label role="body" weight={600} oneLine color={palette.text}>{item.data.text}</Label>
     </View>,
     tag: ({ item }) => {
-      const { label, count, state } = item.data;
+      const { label, count, state, depth, hasChildren, collapsed: isCollapsed, externalParent } = item.data;
       const group = groups.get(label.toLowerCase());
       const included = state === "include";
       const excluded = state === "exclude";
       const tint = excluded ? palette.text2 : palette.accent;
+      const indent = Math.min(depth, 5) * 18;
       return (
         <View layout={{ height: ROW_H, paddingHorizontal: 16 }}>
-          <View layout={{ flex: 1, flexDirection: "row", alignItems: "center" }}>
+          <View layout={{ flex: 1, flexDirection: "row", alignItems: "center", paddingLeft: indent }}>
+            {hasChildren ? (
+              <Tap
+                label={t(isCollapsed ? "tagsui.expand_tag" : "tagsui.collapse_tag", { tag: label })}
+                onTap={() => toggleCollapse(label)}
+                layout={{ width: 32, height: 44, marginRight: 2, justifyContent: "center", alignItems: "center" }}
+              >
+                <SvgIcon name={isCollapsed ? "chevron-right" : "chevron-down"} color={palette.text3} size={14} />
+              </Tap>
+            ) : null}
             <Tap
               label={[label, group?.name, count, included ? t("tagsui.included") : excluded ? t("tagsui.excluded") : undefined].filter((part) => part !== undefined).join(", ")}
               onTap={() => state==="off"?toggleInclude(label):toggleExclude(label)}
@@ -210,20 +305,20 @@ export function TagFilterSheet({ items, filters, onClose, sheetWidth }: TagFilte
                 {excluded ? <SvgIcon name="minus" color={palette.bg} size={14} /> : null}
               </View>
               <View layout={{ flex: 1, marginRight: 8 }}>
-                <Label role="body" weight={state === "off" ? 400 : 600} oneLine color={state === "off" ? palette.text : tint}>
+                <Label role="body" weight={state === "off" ? (hasChildren ? 600 : 400) : 600} oneLine color={state === "off" ? palette.text : tint}>
                   {label}
                 </Label>
                 {group && recent.includes(label) ? <View layout={{flexDirection:"row",alignItems:"center"}}>
                   <View layout={{width:7,height:7,marginRight:5}} style={{cornerRadius:4,background:group.color}}/>
                   <Label role="micro" oneLine color={palette.text2}>{group.name}</Label>
-                </View>:null}
+                </View> : externalParent ? <Label role="micro" oneLine color={palette.text3}>{`${externalParent} ›`}</Label> : null}
               </View>
               <Label role="meta" oneLine color={palette.text3}>
                 {formatCount(count)}
               </Label>
             </Tap>
           </View>
-          <View layout={{ height: 1, marginLeft: 36 }} style={{ background: css(palette.hair) }} />
+          <View layout={{ height: 1, marginLeft: 36 + indent }} style={{ background: css(palette.hair) }} />
         </View>
       );
     },
