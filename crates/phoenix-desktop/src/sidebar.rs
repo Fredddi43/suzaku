@@ -176,7 +176,7 @@ pub fn flatten_visible_folder_rows_sorted(
         kids.sort_by_cached_key(|&i| folder_sort_key(&folders[i], sort));
     }
 
-    flatten_filtered(folders, &by_id, &children, &roots, &filter)
+    flatten_filtered(folders, &by_id, &children, &roots, &filter, sort)
 }
 
 fn flatten_expanded(
@@ -219,6 +219,7 @@ fn flatten_filtered(
     children: &HashMap<FolderId, Vec<usize>>,
     roots: &[usize],
     filter: &str,
+    sort: FolderTreeSort,
 ) -> Vec<VisibleFolderRow> {
     let n = folders.len();
     let mut matches = vec![false; n];
@@ -290,6 +291,40 @@ fn flatten_filtered(
                     stack.push((folders[k].id, depth + 1));
                 }
             }
+        }
+    }
+
+    // Surface any matching folders trapped in disconnected 2+ node corrupt parent cycles at
+    // depth 0, matching the unfiltered `flatten_expanded` fallback.
+    if order.len() < n {
+        let raw_parent: HashMap<FolderId, Option<FolderId>> =
+            folders.iter().map(|f| (f.id, f.parent_id)).collect();
+        let reachable: HashSet<FolderId> = order.iter().map(|&i| folders[i].id).collect();
+        let mut cyclic = crate::tree_walk::collect_cyclic_orphans(&raw_parent, &reachable);
+        cyclic.sort_by_cached_key(|id| {
+            by_id
+                .get(id)
+                .map(|&slot| folder_sort_key(&folders[slot], sort))
+        });
+        for id in cyclic {
+            let Some(&slot) = by_id.get(&id) else {
+                continue;
+            };
+            if !matches[slot] || !visited.insert(id) {
+                continue;
+            }
+            let f = &folders[slot];
+            let has_children = children.get(&id).is_some_and(|k| !k.is_empty());
+            rows.push(VisibleFolderRow {
+                folder_id: id,
+                depth: 0,
+                expanded: false,
+                has_children,
+                name: f.name.clone(),
+                item_count: f.item_count,
+                unseen_count: f.unseen_count,
+                pinned: f.pinned,
+            });
         }
     }
     rows
@@ -7652,6 +7687,24 @@ mod tests {
         assert_eq!(
             filtered.iter().map(|r| r.folder_id.0).collect::<Vec<_>>(),
             vec![5]
+        );
+
+        // Filtered walk surfaces matching folders in disconnected 2-node cycles at depth 0.
+        let filtered_cycle = flatten_visible_folder_rows(&folders, &HashSet::new(), "cycle");
+        assert_eq!(
+            filtered_cycle
+                .iter()
+                .map(|r| (r.folder_id.0, r.depth))
+                .collect::<Vec<_>>(),
+            vec![(3, 0), (4, 0)]
+        );
+        let filtered_single = flatten_visible_folder_rows(&folders, &HashSet::new(), "cycleb");
+        assert_eq!(
+            filtered_single
+                .iter()
+                .map(|r| (r.folder_id.0, r.depth))
+                .collect::<Vec<_>>(),
+            vec![(4, 0)]
         );
     }
 }

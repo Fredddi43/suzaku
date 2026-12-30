@@ -62,7 +62,10 @@ impl DesktopState {
         self.smart_folder_editor_open = true;
     }
 
-    fn load_smart_folder_draft(&mut self, preset: SmartFolderPreset) {
+    fn load_smart_folder_draft(&mut self, mut preset: SmartFolderPreset) {
+        if !preset.exact_tags.is_empty() {
+            preset.tags_any = false;
+        }
         self.smart_folder_clear_confirm = false;
         self.smart_folder_draft_name = preset.name.clone();
         self.smart_folder_draft_edit = TextEdit::new(&preset.name);
@@ -337,6 +340,9 @@ impl DesktopState {
         self.commit_smart_folder_draft_tag();
         self.commit_smart_folder_draft_exclude_tag();
         self.commit_smart_folder_draft_ext();
+        if !self.smart_folder_draft.exact_tags.is_empty() {
+            self.smart_folder_draft.tags_any = false;
+        }
         self.smart_folder_draft.extra.exif = self.smart_folder_exif_edits.to_filter();
 
         if let Some(edit_id) = self.smart_folder_editing_id.clone() {
@@ -470,7 +476,11 @@ fn preset_summary_lines(preset: &SmartFolderPreset) -> Vec<String> {
         lines.push("Favorites only".to_string());
     }
     if !preset.tags.is_empty() {
-        let mode = if preset.tags_any { "ANY" } else { "ALL" };
+        let mode = if preset.tags_any && preset.exact_tags.is_empty() {
+            "ANY"
+        } else {
+            "ALL"
+        };
         let tags: Vec<String> = preset.tags.iter().map(|t| format!("#{t}")).collect();
         lines.push(format!("Tags ({mode}): {}", tags.join(", ")));
     }
@@ -2221,5 +2231,87 @@ mod tests {
         ] {
             assert!(rt.presented(key).is_some(), "expected {key} to mount");
         }
+    }
+
+    #[test]
+    fn legacy_smart_folder_with_any_and_exact_tags_normalizes_and_formats_plain_language() {
+        let mut s = DesktopState::default();
+        s.tag_catalog.insert(
+            phoenix_core::TagId(1),
+            crate::state::TagDisplayInfo {
+                name: "Studio".to_string(),
+                group: String::new(),
+            },
+        );
+        s.tag_catalog.insert(
+            phoenix_core::TagId(2),
+            crate::state::TagDisplayInfo {
+                name: "Rim".to_string(),
+                group: String::new(),
+            },
+        );
+        s.tag_catalog.insert(
+            phoenix_core::TagId(3),
+            crate::state::TagDisplayInfo {
+                name: "Lighting".to_string(),
+                group: String::new(),
+            },
+        );
+        s.tag_catalog.insert(
+            phoenix_core::TagId(4),
+            crate::state::TagDisplayInfo {
+                name: "Draft".to_string(),
+                group: String::new(),
+            },
+        );
+
+        let mut legacy = SmartFolderPreset::new("sf-legacy", "Legacy Mixed");
+        legacy.tags = vec!["Studio".into(), "Rim".into()];
+        legacy.exact_tags = vec!["Lighting".into()];
+        legacy.exact_excluded_tags = vec!["Draft".into()];
+        legacy.tags_any = true;
+
+        // Even before loading, summary helpers never show `ANY` or `=#` when exact_tags exist.
+        let summary_text = legacy.summary();
+        assert!(
+            !summary_text.contains("=#") && !summary_text.contains("any of"),
+            "unexpected summary: {summary_text}"
+        );
+        assert!(
+            summary_text.contains("#Lighting (exact)"),
+            "missing exact include label: {summary_text}"
+        );
+        assert!(
+            summary_text.contains("−#Draft (exact)"),
+            "missing exact exclude label: {summary_text}"
+        );
+        let lines = preset_summary_lines(&legacy);
+        assert!(
+            lines.iter().any(|l| l == "Tags (ALL): #Studio, #Rim"),
+            "{lines:?}"
+        );
+
+        // Applying the legacy preset normalizes `filter_ui.tag_any` to false.
+        s.smart_folders = vec![legacy];
+        s.apply_smart_folder("sf-legacy");
+        assert!(!s.filter_ui.tag_any);
+
+        // Loading into the editor normalizes `tags_any` to false so removing the exact tag
+        // keeps `Match ALL` instead of silently flipping back to `Match ANY`.
+        s.open_edit_smart_folder("sf-legacy");
+        assert!(!s.smart_folder_draft.tags_any);
+        s.smart_folder_draft.exact_tags.clear();
+        assert!(!s.smart_folder_draft.tags_any);
+
+        // Saving a draft whose exact_tags are non-empty also enforces `tags_any = false`.
+        s.smart_folder_draft.exact_tags = vec!["Lighting".into()];
+        s.smart_folder_draft.tags_any = true;
+        assert!(s.save_smart_folder_draft_preset());
+        let saved = s
+            .smart_folders
+            .iter()
+            .find(|p| p.id == "sf-legacy")
+            .expect("saved");
+        assert!(!saved.tags_any);
     }
 }

@@ -1518,8 +1518,6 @@ fn text_line(theme: &PhoenixTheme, key: String, message: String, strong: bool) -
         .wrap()
 }
 
-/// The Empty Trash confirmation text: the real number of items that are deleted and how many
-/// stay (Eagle's own trash, still in the Eagle library, which Suzaku never empties).
 /// Confirmation copy for deleting tag `id`. Leaf tags keep the concise message, while parent
 /// tags explicitly state how many direct child tags move up instead of being deleted.
 pub(crate) fn delete_tag_message(state: &DesktopState, id: TagId) -> String {
@@ -1561,6 +1559,8 @@ pub(crate) fn delete_tag_message(state: &DesktopState, id: TagId) -> String {
     )
 }
 
+/// The Empty Trash confirmation text: the real number of items that are deleted and how many
+/// stay (Eagle's own trash, still in the Eagle library, which Suzaku never empties).
 fn empty_trash_message(state: &DesktopState) -> String {
     let items = |n: u32| {
         if n == 1 {

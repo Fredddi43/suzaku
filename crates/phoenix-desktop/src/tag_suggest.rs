@@ -323,12 +323,12 @@ impl DesktopState {
         let Some(target) = self.tag_popup.target else {
             return;
         };
+        if self.reject_if_item_edit_blocked("add tags") {
+            return;
+        }
         self.inspector_tag_input.clone_from(&tag.name);
         match target {
             TagFieldTarget::Item(id) => {
-                if self.reject_if_item_edit_blocked("add tags") {
-                    return;
-                }
                 self.apply_item_add_tag(id, &tag.name);
             }
             TagFieldTarget::Batch => crate::inspector::batch_add_tag(self),
@@ -848,5 +848,79 @@ mod tests {
 
         s.invalidate_tags_browser();
         assert_eq!(s.tag_popup.cache_rebuilds, 5);
+    }
+
+    #[test]
+    fn tag_popup_cache_tracks_in_place_tag_adds_selection_clear_and_read_only_pick() {
+        use phoenix_core::{ContentRating, EagleId, Item, MediaKind, Provenance, TagAssignment};
+
+        let mut s = broken_state();
+        s.selected_item = Some(ItemId(1));
+        s.selected_item_detail = Some(Item {
+            id: ItemId(1),
+            eagle_id: EagleId("ITEM00001".into()),
+            name: "sample".into(),
+            ext: "png".into(),
+            kind: MediaKind::Image,
+            size_bytes: 100,
+            width: 100,
+            height: 100,
+            duration_ms: None,
+            created_at_ms: 0,
+            modified_at_ms: 0,
+            rating: 0,
+            content_rating: ContentRating::Unrated,
+            favourite: false,
+            seen: true,
+            trashed_at_ms: None,
+            url: None,
+            annotation: None,
+            blake3_hash: None,
+            phash: None,
+            thumbhash: None,
+            folders: vec![],
+            tags: vec![TagAssignment {
+                tag_id: TagId(103),
+                suggested: true,
+                provenance: Provenance {
+                    source: "ai".into(),
+                    updated_at_ms: 0,
+                    confidence_bps: Some(9000),
+                },
+            }],
+            palettes: vec![],
+            eagle_extra_json: None,
+        });
+
+        s.tag_field_focus(TagFieldTarget::Item(ItemId(1)), true);
+        s.inspector_tag_input = "bro".to_string();
+        s.tag_field_typed();
+        assert!(
+            s.tag_popup_cached_rows().iter().any(|t| t.id == TagId(103)),
+            "suggested tag stays suggestible until confirmed"
+        );
+
+        // 1. Read-Only blocked pick must NOT mutate `inspector_tag_input` or desync cached rows.
+        let pick = s.tag_popup_cached_rows()[0].clone();
+        s.prefs.read_only_mode = true;
+        s.tag_popup_pick(&pick);
+        assert_eq!(s.inspector_tag_input, "bro");
+        assert!(s.tag_popup_visible());
+        assert_eq!(s.tag_popup_cached_rows()[0].id, pick.id);
+        s.prefs.read_only_mode = false;
+
+        // 2. Adding a tag in place via `apply_item_add_tag` (calls `sync_selected_detail_tags`)
+        //    refreshes the cache automatically so the newly confirmed tag is excluded.
+        s.apply_item_add_tag(ItemId(1), "broken: floating");
+        assert!(
+            s.tag_popup_cached_rows().iter().all(|t| t.id != TagId(103)),
+            "confirmed tag must be excluded immediately after sync_selected_detail_tags"
+        );
+
+        // 3. Clearing selection clears `tag_popup` target and cached rows.
+        s.clear_selection();
+        assert_eq!(s.tag_popup.target, None);
+        assert!(!s.tag_popup_visible());
+        assert!(s.tag_popup_cached_rows().is_empty());
     }
 }

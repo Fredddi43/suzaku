@@ -72,6 +72,61 @@ where
     parts.join(" / ")
 }
 
+/// Classifies every unvisited node in `raw_parent` as acyclic or cyclic in strict `O(V)` time
+/// using a single 3-state memo (`0` = on active walk, `1` = acyclic, `2` = cyclic).
+///
+/// Pre-seeds every node in `visited` as acyclic so collapsed descendants of valid roots stop as
+/// soon as they reach an already-visited ancestor instead of re-walking to root. Returns every
+/// unvisited node whose parent chain enters a cycle.
+pub(crate) fn collect_cyclic_orphans<Id>(
+    raw_parent: &HashMap<Id, Option<Id>>,
+    visited: &HashSet<Id>,
+) -> Vec<Id>
+where
+    Id: Copy + Eq + Hash,
+{
+    const VISITING: u8 = 0;
+    const ACYCLIC: u8 = 1;
+    const CYCLIC: u8 = 2;
+
+    let mut state: HashMap<Id, u8> = HashMap::with_capacity(raw_parent.len());
+    for &id in visited {
+        state.insert(id, ACYCLIC);
+    }
+    let mut path: Vec<Id> = Vec::new();
+    let mut orphans: Vec<Id> = Vec::new();
+
+    for &start in raw_parent.keys() {
+        if state.contains_key(&start) {
+            continue;
+        }
+        path.clear();
+        let mut cur = Some(start);
+        let outcome = loop {
+            let Some(node) = cur else {
+                break ACYCLIC;
+            };
+            if let Some(&known) = state.get(&node) {
+                break if known == VISITING { CYCLIC } else { known };
+            }
+            state.insert(node, VISITING);
+            path.push(node);
+            cur = raw_parent
+                .get(&node)
+                .copied()
+                .flatten()
+                .filter(|p| *p != node && raw_parent.contains_key(p));
+        };
+        for &node in &path {
+            state.insert(node, outcome);
+            if outcome == CYCLIC {
+                orphans.push(node);
+            }
+        }
+    }
+    orphans
+}
+
 /// Flattens an expanded parent-pointer forest into visible rows iteratively and cycle-safely.
 ///
 /// - Self-parent links (`parent == id`) and links to missing parents are treated as roots.
@@ -147,26 +202,7 @@ where
     // Defensive fallback: any node stuck in a corrupt parent cycle (walking `parent` loops
     // without reaching a root) surfaces at depth 0 while collapsed valid descendants stay hidden.
     if visited.len() < raw_parent.len() {
-        let is_cyclic = |start: Id| -> bool {
-            let mut cur = Some(start);
-            let mut seen = HashSet::new();
-            while let Some(node) = cur {
-                if !seen.insert(node) {
-                    return true;
-                }
-                cur = raw_parent
-                    .get(&node)
-                    .copied()
-                    .flatten()
-                    .filter(|p| *p != node && raw_parent.contains_key(p));
-            }
-            false
-        };
-        let mut orphans: Vec<Id> = raw_parent
-            .keys()
-            .copied()
-            .filter(|id| !visited.contains(id) && is_cyclic(*id))
-            .collect();
+        let mut orphans = collect_cyclic_orphans(&raw_parent, &visited);
         sort_siblings(&mut orphans);
         for id in orphans {
             if !visited.insert(id) {
@@ -307,5 +343,37 @@ mod tests {
         assert_eq!(flat_chain[0].depth, 0);
         assert_eq!(flat_chain[DEPTH as usize - 1].id, DEPTH);
         assert_eq!(flat_chain[DEPTH as usize - 1].depth, DEPTH - 1);
+    }
+
+    #[test]
+    fn flatten_expanded_tree_collapsed_50k_chain_runs_in_linear_time() {
+        const DEPTH: u32 = 50_000;
+        let mut nodes: Vec<(u32, Option<u32>)> = (1..=DEPTH)
+            .map(|id| (id, (id > 1).then_some(id - 1)))
+            .collect();
+        // Add a 2-node corrupt cycle alongside the collapsed 50k chain.
+        nodes.push((DEPTH + 1, Some(DEPTH + 2)));
+        nodes.push((DEPTH + 2, Some(DEPTH + 1)));
+
+        let started = std::time::Instant::now();
+        let flat = flatten_expanded_tree(nodes, &HashSet::new(), |ids| ids.sort_unstable());
+        let elapsed = started.elapsed();
+
+        let ids_and_depths: Vec<(u32, u32, bool, bool)> = flat
+            .iter()
+            .map(|n| (n.id, n.depth, n.has_children, n.expanded))
+            .collect();
+        assert_eq!(
+            ids_and_depths,
+            vec![
+                (1, 0, true, false),
+                (DEPTH + 1, 0, true, false),
+                (DEPTH + 2, 0, true, false),
+            ]
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "50k collapsed chain must finish in O(V), took {elapsed:?}"
+        );
     }
 }

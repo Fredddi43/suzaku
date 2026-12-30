@@ -1560,6 +1560,9 @@ impl DesktopState {
                 },
             });
         }
+        if self.tag_popup.target.is_some() {
+            self.refresh_tag_popup_cache();
+        }
     }
 
     /// Removes `tag` from one item, recorded.

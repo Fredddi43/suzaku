@@ -767,7 +767,7 @@ impl SmartFolderPreset {
         for e in &self.extensions {
             parts.push(format!(".{e}"));
         }
-        if self.tags_any && self.tags.len() >= 2 {
+        if self.tags_any && self.exact_tags.is_empty() && self.tags.len() >= 2 {
             let names: Vec<String> = self.tags.iter().map(|t| format!("#{t}")).collect();
             parts.push(format!("any of {}", names.join(" ")));
         } else {
@@ -776,13 +776,13 @@ impl SmartFolderPreset {
             }
         }
         for t in &self.exact_tags {
-            parts.push(format!("=#{t}"));
+            parts.push(format!("#{t} (exact)"));
         }
         for t in &self.excluded_tags {
             parts.push(format!("not #{t}"));
         }
         for t in &self.exact_excluded_tags {
-            parts.push(format!("not =#{t}"));
+            parts.push(format!("−#{t} (exact)"));
         }
         if self.tag_untagged && !self.untagged_only {
             parts.push("untagged".into());
@@ -4419,6 +4419,19 @@ impl DesktopState {
         self.store.request_around(index, radius);
     }
 
+    /// Resets or refreshes `tag_popup` whenever `selected_item_detail` is cleared to `None`.
+    pub(crate) fn sync_tag_popup_after_detail_clear(&mut self) {
+        if matches!(
+            self.tag_popup.target,
+            Some(crate::tag_suggest::TagFieldTarget::Item(_))
+        ) && self.selected_item.is_none()
+        {
+            self.tag_popup = crate::tag_suggest::TagFieldPopup::default();
+        } else if self.tag_popup.target.is_some() {
+            self.refresh_tag_popup_cache();
+        }
+    }
+
     /// Synchronizes `selected_item_detail`, `inspector_extra`, and inline inspector editors
     /// whenever `selected_item` changes — working seamlessly in both live SQLite mode and
     /// demo/offline preview mode.
@@ -4435,6 +4448,7 @@ impl DesktopState {
         self.sync_batch_edits_selection();
         let Some(id) = self.selected_item else {
             self.selected_item_detail = None;
+            self.sync_tag_popup_after_detail_clear();
             return;
         };
         let locked_folders = self.locked_folder_ids_set();
@@ -4465,6 +4479,7 @@ impl DesktopState {
                 self.multi_selection.remove(&id);
                 self.selected_item_detail = None;
                 self.inspector_extra = None;
+                self.sync_tag_popup_after_detail_clear();
                 self.detail_generation.fetch_add(1, Ordering::SeqCst);
                 return;
             }
@@ -4616,6 +4631,7 @@ impl DesktopState {
                     self.multi_selection.remove(&id);
                     self.selected_item_detail = None;
                     self.inspector_extra = None;
+                    self.sync_tag_popup_after_detail_clear();
                     return;
                 }
                 _ => {}
@@ -4771,6 +4787,7 @@ impl DesktopState {
                                 self.multi_selection.remove(&id);
                                 self.selected_item_detail = None;
                                 self.inspector_extra = None;
+                                self.sync_tag_popup_after_detail_clear();
                                 changed = true;
                                 continue;
                             }
@@ -4802,6 +4819,7 @@ impl DesktopState {
                             self.multi_selection.remove(&id);
                             self.selected_item_detail = None;
                             self.inspector_extra = None;
+                            self.sync_tag_popup_after_detail_clear();
                             changed = true;
                         }
                         _ => {}
@@ -8680,7 +8698,7 @@ impl DesktopState {
             return;
         };
         let (filter, missing) = self.preset_filter(&preset);
-        self.filter_ui.tag_any = preset.tags_any;
+        self.filter_ui.tag_any = preset.tags_any && preset.exact_tags.is_empty();
         let scope = self.extra.scope;
         self.extra = preset.extra.clone();
         self.extra.scope = scope;
@@ -8811,6 +8829,7 @@ impl DesktopState {
         self.multi_selection.clear();
         self.selected_item = None;
         self.selected_item_detail = None;
+        self.sync_tag_popup_after_detail_clear();
         self.sync_batch_edits_selection();
     }
 
