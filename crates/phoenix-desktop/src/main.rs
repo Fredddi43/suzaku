@@ -116,6 +116,7 @@ mod theme;
 mod tray_app;
 mod undo;
 mod undo_journal;
+mod unique_file;
 mod updates;
 mod video_scrub;
 mod view_options;
@@ -215,10 +216,12 @@ fn window_content(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         if let Some(toast) = state.status_toast.as_deref() {
             let (window_w, _) = cx.window_size();
             let can_undo = state.status_toast_offers_undo();
+            let can_reveal = state.toast_reveal_target().is_some();
             let has_filter_link = state.status_toast_filter.is_some();
             layer = layer.child(status_toast(
                 toast,
                 can_undo,
+                can_reveal,
                 has_filter_link,
                 &theme,
                 0.0,
@@ -495,6 +498,7 @@ fn window_content(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     }
     if let Some(toast) = state.status_toast.as_deref() {
         let can_undo = state.status_toast_offers_undo();
+        let can_reveal = state.toast_reveal_target().is_some();
         let has_filter_link = state.status_toast_filter.is_some();
         let top_y = if state.viewer_open {
             54.0
@@ -507,6 +511,7 @@ fn window_content(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         root = root.child(status_toast(
             toast,
             can_undo,
+            can_reveal,
             has_filter_link,
             &theme,
             panel_left,
@@ -514,7 +519,7 @@ fn window_content(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             top_y,
         ));
     }
-    if state.actions.running {
+    if state.actions.running || state.board.is_exporting() {
         let (panel_left, panel_w) = main_panel_span(state, window_w);
         let top_y = if state.filter_bar_open || header::filters_active(state) {
             126.0
@@ -879,10 +884,13 @@ fn render_dock_column(
 
 /// Actionable Liquid Glass status toast pinned cleanly at TOP-CENTER below the header bar (zero
 /// overlap with the floating Liquid Glass bottom island, filmstrip, or video transport capsule!),
-/// featuring a one-click `Undo` pill whenever an undoable edit is on the stack plus `×` dismiss.
+/// featuring a one-click `Undo` pill whenever an undoable edit is on the stack, a `Reveal` pill
+/// after moodboard export completion, plus `×` dismiss.
+#[allow(clippy::too_many_arguments)]
 fn status_toast(
     message: &str,
     can_undo: bool,
+    can_reveal: bool,
     has_filter_link: bool,
     theme: &PhoenixTheme,
     left_x: f32,
@@ -950,6 +958,31 @@ fn status_toast(
                 })
                 .child(
                     text("Undo")
+                        .font(crate::theme::TYPE_MICRO_SEMIBOLD)
+                        .color(theme.on_accent),
+                ),
+        );
+    }
+    if can_reveal {
+        pill = pill.child(
+            row()
+                .key("status-toast-reveal")
+                .h(22.0)
+                .px(9.0)
+                .center()
+                .radius(11.0)
+                .role("button")
+                .label("Reveal")
+                .help("Reveal exported file in file manager")
+                .focusable(true)
+                .press_scale(0.96)
+                .fill(theme.accent_fill)
+                .hover_brightness(1.08)
+                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.reveal_from_toast(tx);
+                })
+                .child(
+                    text("Reveal")
                         .font(crate::theme::TYPE_MICRO_SEMIBOLD)
                         .color(theme.on_accent),
                 ),

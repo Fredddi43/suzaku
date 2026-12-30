@@ -4,9 +4,10 @@
 //! to `<data_dir>/boards.json` via [`phoenix_core::board`]. Board mutations never modify or
 //! delete library items: removing an item from a board removes only the placement.
 
+use std::cell::{Ref, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,8 +26,9 @@ use rune::{
 
 use crate::assets;
 use crate::board_export::{
-    BoardExportError, BoardExportFormat, BoardExportItem, BoardExportReport, BoardExportSnapshot,
-    export_board_to_path_cancellable, suggested_board_export_filename,
+    BoardExportError, BoardExportFormat, BoardExportItem, BoardExportProgress, BoardExportReport,
+    BoardExportSnapshot, export_board_to_path_cancellable, export_board_to_path_with_progress,
+    suggested_board_export_filename,
 };
 use crate::filter_ui::PIN_TOP;
 use crate::library::BoardItemLookup;
@@ -146,7 +148,7 @@ enum BoardDrag {
         base_anchor: Option<String>,
     },
     MoveItems {
-        items: Vec<(String, f32, f32)>,
+        items: HashMap<String, (f32, f32)>,
         before_snapshot: Vec<BoardItem>,
     },
     ResizeItem {
@@ -156,7 +158,7 @@ enum BoardDrag {
         before_snapshot: Vec<BoardItem>,
     },
     AdjustOpacity {
-        items: Vec<(String, f32)>,
+        items: HashMap<String, f32>,
         before_snapshot: Vec<BoardItem>,
     },
 }
@@ -183,10 +185,35 @@ struct BoardExportOutcome {
 /// Handle to an in-flight offscreen moodboard PNG / PDF export worker.
 #[derive(Clone)]
 struct BoardExportJob {
+    format: BoardExportFormat,
     slot: JobSlot<BoardExportOutcome>,
-    cancel: Arc<AtomicBool>,
+    progress: Arc<BoardExportProgress>,
     #[cfg(test)]
     done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+/// Cache key for the filtered, z-ordered visible card index list on the active moodboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoardVisibleOrderKey {
+    board_id: String,
+    structural_rev: u64,
+    item_len: usize,
+    meta_generation: u64,
+    hydrated_generation: u64,
+    hydrated_board_id: Option<String>,
+    lock_epoch: u64,
+    locked_folders: Vec<FolderId>,
+    live_library_present: bool,
+}
+
+/// Cached filtered, z-ordered visible item indices for `board_canvas_view` so pan/zoom/drag
+/// redraws avoid O(M log M) sorting and lock filtering on every frame.
+#[derive(Debug, Clone, Default)]
+struct BoardVisibleOrderCache {
+    key: Option<BoardVisibleOrderKey>,
+    indices: Vec<usize>,
+    #[cfg(test)]
+    rebuild_count: u64,
 }
 
 /// Cached local library info for one `BoardItem::item_id` so 60fps canvas redraws avoid DB I/O.
@@ -294,6 +321,13 @@ pub struct BoardUiState {
     export_epoch: u64,
     /// In-flight offscreen PNG / PDF board export job, if any.
     export_job: Option<BoardExportJob>,
+    /// Last `BoardExportProgress::version` painted by the UI thread.
+    painted_export_progress: u64,
+    /// Monotonic counter bumped whenever board item membership, order, or `z_index` changes so
+    /// `visible_order_cache` invalidates without invalidating on pan/zoom/move/opacity frames.
+    structural_revision: u64,
+    /// Cached filtered, z-ordered visible item indices for `board_canvas_view`.
+    visible_order_cache: RefCell<BoardVisibleOrderCache>,
     /// Items on disk before the first outstanding card edit, for immediate Undo.
     pending_item_bases: HashMap<String, Vec<BoardItem>>,
     /// Set when `boards.json` failed to load (e.g. corrupt or unsupported future schema) so
@@ -387,6 +421,31 @@ impl BoardUiState {
     /// Returns `true` when any floating board toolbar popover is currently open.
     pub fn has_open_popover(&self) -> bool {
         self.arrange_menu_open || self.opacity_menu_open || self.export_menu_open
+    }
+
+    /// Returns `true` when an offscreen PNG / PDF moodboard export is currently running.
+    pub fn is_exporting(&self) -> bool {
+        self.export_job.is_some()
+    }
+
+    /// Live status line and cancelling state for the global busy chip and export popover.
+    pub fn export_status_chip(&self) -> Option<(String, bool)> {
+        let job = self.export_job.as_ref()?;
+        Some((
+            job.progress.describe(job.format),
+            job.progress.is_cancelled(),
+        ))
+    }
+
+    /// Invalidates the cached visible z-order for canvas redraws.
+    pub(crate) fn bump_structural_revision(&mut self) {
+        self.structural_revision = self.structural_revision.wrapping_add(1);
+    }
+
+    /// Diagnostic count of visible z-order cache rebuilds (tests only).
+    #[cfg(test)]
+    pub(crate) fn visible_order_rebuild_count(&self) -> u64 {
+        self.visible_order_cache.borrow().rebuild_count
     }
 }
 
@@ -874,6 +933,7 @@ impl DesktopState {
     fn reset_board_store_state(&mut self) {
         self.cancel_board_export();
         self.purge_board_item_cache();
+        self.board.bump_structural_revision();
         self.board.autosave_store_epoch = self.board.autosave_store_epoch.wrapping_add(1);
         self.board.autosave_job = None;
         self.board.dirty_since_s = None;
@@ -1279,20 +1339,90 @@ impl DesktopState {
 
     /// Returns `true` when `item` belongs to a folder currently locked in this desktop session.
     /// Standalone sticky notes are never attached to a library folder and are never locked.
+    /// `locked_folders` must be sorted by `FolderId` (as returned by `locked_folder_ids_set`).
     pub fn board_item_is_locked(&self, item: &BoardItem, locked_folders: &[FolderId]) -> bool {
         if locked_folders.is_empty() || item.is_sticky_note() {
             return false;
         }
+        debug_assert!(
+            locked_folders.windows(2).all(|w| w[0].0 <= w[1].0),
+            "locked_folders passed to board_item_is_locked must be sorted"
+        );
         if let Some(meta) = self.board.item_meta_cache.get(&item.item_id) {
-            return meta.folders.iter().any(|f| locked_folders.contains(f));
+            return meta
+                .folders
+                .iter()
+                .any(|f| locked_folders.binary_search_by_key(&f.0, |id| id.0).is_ok());
         }
         if let Ok(num) = item.item_id.parse::<u32>()
             && let Some(summary) = self.store.get_by_id(ItemId(num))
         {
-            return summary.folders.iter().any(|f| locked_folders.contains(f));
+            return summary
+                .folders
+                .iter()
+                .any(|f| locked_folders.binary_search_by_key(&f.0, |id| id.0).is_ok());
         }
         // Fail closed for unresolved items on a live library while locked folders exist.
         self.live_library.is_some()
+    }
+
+    /// Returns a cached slice of visible (non-locked) item indices on `board` sorted stably by
+    /// `(z_index, idx)`, rebuilding only when the active board, structural revision, metadata
+    /// hydration, or locked-folder state changed.
+    fn cached_visible_board_order<'a>(
+        &'a self,
+        board: &Moodboard,
+        locked_folders: &[FolderId],
+    ) -> Ref<'a, [usize]> {
+        let cache_hit = {
+            let cache = self.board.visible_order_cache.borrow();
+            cache.key.as_ref().is_some_and(|k| {
+                k.board_id == board.id
+                    && k.structural_rev == self.board.structural_revision
+                    && k.item_len == board.items.len()
+                    && k.meta_generation == self.board.meta_generation
+                    && k.hydrated_generation == self.board.hydrated_generation
+                    && k.hydrated_board_id == self.board.hydrated_board_id
+                    && k.lock_epoch == self.lock_epoch
+                    && k.locked_folders.as_slice() == locked_folders
+                    && k.live_library_present == self.live_library.is_some()
+            })
+        };
+        if !cache_hit {
+            let mut ordered: Vec<usize> = board
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !self.board_item_is_locked(item, locked_folders))
+                .map(|(idx, _)| idx)
+                .collect();
+            ordered.sort_by(|&a, &b| {
+                board.items[a]
+                    .z_index
+                    .cmp(&board.items[b].z_index)
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut cache = self.board.visible_order_cache.borrow_mut();
+            cache.key = Some(BoardVisibleOrderKey {
+                board_id: board.id.clone(),
+                structural_rev: self.board.structural_revision,
+                item_len: board.items.len(),
+                meta_generation: self.board.meta_generation,
+                hydrated_generation: self.board.hydrated_generation,
+                hydrated_board_id: self.board.hydrated_board_id.clone(),
+                lock_epoch: self.lock_epoch,
+                locked_folders: locked_folders.to_vec(),
+                live_library_present: self.live_library.is_some(),
+            });
+            cache.indices = ordered;
+            #[cfg(test)]
+            {
+                cache.rebuild_count += 1;
+            }
+        }
+        Ref::map(self.board.visible_order_cache.borrow(), |c| {
+            c.indices.as_slice()
+        })
     }
 
     /// Number of currently visible (non-locked) items on a given moodboard.
@@ -1422,8 +1552,8 @@ impl DesktopState {
             }
             BoardDrag::MoveItems { items, .. } => {
                 if let Some(board) = self.active_board_mut() {
-                    for (id, start_x, start_y) in items {
-                        if let Some(it) = board.items.iter_mut().find(|it| it.id == id) {
+                    for it in &mut board.items {
+                        if let Some(&(start_x, start_y)) = items.get(&it.id) {
                             it.x = start_x;
                             it.y = start_y;
                         }
@@ -1446,8 +1576,8 @@ impl DesktopState {
             }
             BoardDrag::AdjustOpacity { items, .. } => {
                 if let Some(board) = self.active_board_mut() {
-                    for (id, start_opacity) in items {
-                        if let Some(it) = board.items.iter_mut().find(|it| it.id == id) {
+                    for it in &mut board.items {
+                        if let Some(&start_opacity) = items.get(&it.id) {
                             it.opacity = start_opacity;
                         }
                     }
@@ -1585,6 +1715,7 @@ impl DesktopState {
         self.board.pending_item_bases.remove(board_id);
         self.board.dirty_board_ids.remove(board_id);
         self.board.dirty_board_epochs.remove(board_id);
+        self.board.bump_structural_revision();
         if self.board.dirty_board_ids.is_empty() {
             self.board.dirty_since_s = None;
         }
@@ -1792,6 +1923,7 @@ impl DesktopState {
 
         let refs_changed = boards_item_refs_changed(&old_boards, &new_boards);
         self.board.boards = new_boards;
+        self.board.bump_structural_revision();
         if let Some(active) = &self.board.active_board_id
             && !self.board.boards.iter().any(|b| b.id == *active)
         {
@@ -2233,6 +2365,7 @@ impl DesktopState {
             self.board.boards.push(board);
         }
 
+        self.board.bump_structural_revision();
         self.refresh_board_visible_counts();
         self.open_board(&id);
         self.status_toast = Some(if added_count == 0 {
@@ -2357,6 +2490,7 @@ impl DesktopState {
         } else {
             self.board.boards[board_idx] = updated_board;
         }
+        self.board.bump_structural_revision();
         self.refresh_board_visible_counts();
         if self.active_view == ActiveView::Board
             && self.board.active_board_id.as_deref() == Some(board_id)
@@ -2397,6 +2531,7 @@ impl DesktopState {
                 }
                 BoardEdit::Delete => {
                     self.board.boards.remove(idx);
+                    self.board.bump_structural_revision();
                 }
             }
             return true;
@@ -2427,6 +2562,7 @@ impl DesktopState {
         match result {
             Ok(boards) => {
                 self.board.boards = boards;
+                self.board.bump_structural_revision();
                 true
             }
             Err(_) if stale => {
@@ -2561,6 +2697,7 @@ impl DesktopState {
             }
             (board.id.clone(), before_items, board.items.clone(), removed)
         };
+        self.board.bump_structural_revision();
         self.board.clear_selection();
         self.board.close_popovers();
         self.refresh_board_visible_counts();
@@ -2950,6 +3087,7 @@ impl DesktopState {
                 board.items.clone(),
             )
         };
+        self.board.bump_structural_revision();
         self.board.select_single(placement_id.clone());
         self.refresh_board_visible_counts();
         self.record_board_items_undo("Add sticky note", board_id, before_items, after_items);
@@ -3029,6 +3167,7 @@ impl DesktopState {
             }
         };
         if removed_sticky {
+            self.board.bump_structural_revision();
             self.board.selected_item_ids.remove(placement_id);
             if self.board.selection_anchor_id.as_deref() == Some(placement_id) {
                 self.board.selection_anchor_id =
@@ -3129,12 +3268,23 @@ impl DesktopState {
         })
     }
 
-    /// Cancels any running offscreen moodboard export job (called on app lock, folder relock, and
-    /// library switch) and bumps `export_epoch` so late completions never surface a toast.
+    /// Cancels any running offscreen moodboard export job silently (called on app lock, folder
+    /// relock, library switch, and board store reset) and bumps `export_epoch` so late completions
+    /// never surface a toast.
     pub fn cancel_board_export(&mut self) {
         self.board.export_epoch = self.board.export_epoch.wrapping_add(1);
+        self.board.painted_export_progress = 0;
         if let Some(job) = self.board.export_job.take() {
-            job.cancel.store(true, Ordering::SeqCst);
+            job.progress.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// User-initiated cancellation of the running moodboard export (from the global busy chip or
+    /// export popover). Keeps the job visible in the "Stopping…" state until the worker exits
+    /// cooperatively and removes any `.part` file, then shows a brief confirmation toast.
+    pub fn request_cancel_board_export(&mut self) {
+        if let Some(job) = &self.board.export_job {
+            job.progress.request_user_cancel();
         }
     }
 
@@ -3144,10 +3294,10 @@ impl DesktopState {
     /// the intended board (or aborts cleanly if that board was deleted or the library changed).
     /// Allowed in read-only mode; excludes locked-folder items and rejects forbidden destinations.
     pub fn begin_export_active_board(&mut self, format: BoardExportFormat, tx: &mut Tx) {
-        self.board.close_popovers();
-        if self.is_locked() {
+        if self.is_locked() || self.board.export_job.is_some() {
             return;
         }
+        self.board.close_popovers();
         let Some((origin_board_id, board_name, has_any_items)) = self
             .active_board()
             .map(|b| (b.id.clone(), b.name.clone(), !b.items.is_empty()))
@@ -3258,28 +3408,29 @@ impl DesktopState {
             let result =
                 export_board_to_path_cancellable(&snapshot, format, &dest, dest_confirmed, None);
             let ok = result.is_ok();
-            self.apply_board_export_outcome(result);
+            self.apply_board_export_outcome(result, false);
             return ok;
         };
 
         self.board.export_epoch = self.board.export_epoch.wrapping_add(1);
         let export_epoch = self.board.export_epoch;
         let slot: JobSlot<BoardExportOutcome> = Arc::new(Mutex::new(None));
-        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = BoardExportProgress::new(Some(waker.clone()));
         #[cfg(test)]
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let job = BoardExportJob {
+            format,
             slot: Arc::clone(&slot),
-            cancel: Arc::clone(&cancel),
+            progress: Arc::clone(&progress),
             #[cfg(test)]
             done: Arc::clone(&done),
         };
+        self.board.painted_export_progress = 0;
         self.board.export_job = Some(job);
-        self.status_toast = Some(format!("Exporting moodboard as {}…", format.label()));
 
         let worker_snapshot = snapshot.clone();
         let worker_dest = dest.clone();
-        let worker_cancel = Arc::clone(&cancel);
+        let worker_progress = Arc::clone(&progress);
         let spawned = std::thread::Builder::new()
             .name("suzaku-board-export".into())
             .spawn(move || {
@@ -3297,12 +3448,13 @@ impl DesktopState {
                 #[cfg(test)]
                 let _signal = DoneSignal(done);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    export_board_to_path_cancellable(
+                    export_board_to_path_with_progress(
                         &worker_snapshot,
                         format,
                         &worker_dest,
                         dest_confirmed,
-                        Some(&worker_cancel),
+                        Some(&worker_progress.cancel),
+                        Some(&worker_progress),
                     )
                 }))
                 .unwrap_or_else(|_| {
@@ -3326,28 +3478,45 @@ impl DesktopState {
             let result =
                 export_board_to_path_cancellable(&snapshot, format, &dest, dest_confirmed, None);
             let ok = result.is_ok();
-            self.apply_board_export_outcome(result);
+            self.apply_board_export_outcome(result, false);
             return ok;
         }
         true
     }
 
-    fn apply_board_export_outcome(&mut self, result: Result<BoardExportReport, BoardExportError>) {
+    fn apply_board_export_outcome(
+        &mut self,
+        result: Result<BoardExportReport, BoardExportError>,
+        user_cancelled: bool,
+    ) {
         if self.is_locked() {
             return;
         }
         match result {
             Ok(report) => {
-                self.status_toast = Some(format!(
-                    "Exported moodboard {} ({} × {}) to {}",
+                let file_name = report
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("moodboard");
+                let msg = format!(
+                    "Exported moodboard {} ({} × {}) — {}",
                     report.format.label(),
                     report.size.0,
                     report.size.1,
-                    report.path.display()
-                ));
+                    file_name
+                );
+                self.toast_with_reveal(msg, report.path);
             }
-            Err(BoardExportError::Cancelled) => {}
+            Err(BoardExportError::Cancelled) => {
+                if user_cancelled {
+                    self.toast_reveal_path = None;
+                    self.status_toast = Some("Export cancelled".to_string());
+                }
+            }
             Err(BoardExportError::Failed(err)) => {
+                self.toast_reveal_path = None;
                 self.status_toast = Some(format!("Could not export moodboard: {err}"));
             }
         }
@@ -3355,20 +3524,33 @@ impl DesktopState {
 
     /// Drains a completed background moodboard PNG / PDF export on the UI thread, ignoring
     /// cancelled or superseded outcomes (e.g. after app lock, folder relock, or library switch).
+    /// Also returns `true` whenever live export progress ticked so Rune repaints the busy chip.
     pub fn drain_board_export(&mut self) -> bool {
+        let mut progress_changed = false;
+        if let Some(job) = &self.board.export_job {
+            let version = job.progress.version.load(Ordering::SeqCst);
+            if version != self.board.painted_export_progress {
+                self.board.painted_export_progress = version;
+                progress_changed = true;
+            }
+        }
         let Some(outcome) = self
             .board
             .export_job
             .as_ref()
             .and_then(|job| job.slot.lock().ok()?.take())
         else {
-            return false;
+            return progress_changed;
         };
-        self.board.export_job = None;
+        let finished_job = self.board.export_job.take();
+        self.board.painted_export_progress = 0;
+        let user_cancelled = finished_job
+            .as_ref()
+            .is_some_and(|job| job.progress.user_cancelled.load(Ordering::Acquire));
         if self.is_locked() || outcome.export_epoch != self.board.export_epoch {
             return false;
         }
-        self.apply_board_export_outcome(outcome.result);
+        self.apply_board_export_outcome(outcome.result, user_cancelled);
         true
     }
 
@@ -3426,6 +3608,7 @@ impl DesktopState {
         }
         let id = board.id.clone();
         let after = board.items.clone();
+        self.board.bump_structural_revision();
         self.record_board_items_undo(
             if front {
                 "Bring to front"
@@ -3752,6 +3935,7 @@ impl DesktopState {
         batch: HashMap<String, BoardItemLookup>,
         queried_refs: &[String],
     ) {
+        self.board.bump_structural_revision();
         let locked = self.locked_folder_ids_set();
         let mut skipped_locked: HashSet<String> = HashSet::new();
         for (item_ref, found) in batch {
@@ -3946,19 +4130,7 @@ pub fn board_canvas_view(
         .clamp(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM);
 
     let locked_folders = state.locked_folder_ids_set();
-    let mut ordered_indices: Vec<usize> = board
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| !state.board_item_is_locked(item, &locked_folders))
-        .map(|(idx, _)| idx)
-        .collect();
-    ordered_indices.sort_by(|&a, &b| {
-        board.items[a]
-            .z_index
-            .cmp(&board.items[b].z_index)
-            .then_with(|| a.cmp(&b))
-    });
+    let ordered_indices = state.cached_visible_board_order(board, &locked_folders);
 
     let mut canvas = el()
         .key("board-canvas")
@@ -4017,6 +4189,7 @@ pub fn board_canvas_view(
             });
             let writable = !s.prefs.read_only_mode && !s.board.load_failed;
             let has_visible = s.visible_board_item_count() > 0;
+            let exporting = s.board.is_exporting();
             let menu = PopupMenu::new()
                 .item(PopupItem::new("add-note", "Add Sticky Note…").enabled(writable))
                 .separator()
@@ -4025,8 +4198,14 @@ pub fn board_canvas_view(
                     PopupItem::new("arrange", "Auto-Arrange Grid").enabled(writable && has_visible),
                 )
                 .separator()
-                .item(PopupItem::new("export-png", "Export Board as PNG…").enabled(has_visible))
-                .item(PopupItem::new("export-pdf", "Export Board as PDF…").enabled(has_visible));
+                .item(
+                    PopupItem::new("export-png", "Export Board as PNG…")
+                        .enabled(has_visible && !exporting),
+                )
+                .item(
+                    PopupItem::new("export-pdf", "Export Board as PDF…")
+                        .enabled(has_visible && !exporting),
+                );
             crate::popup::file_menu(s, tx, menu, press, move |s, picked, tx| match picked {
                 Some("add-note") => {
                     s.open_create_board_note(world_pos);
@@ -4053,13 +4232,11 @@ pub fn board_canvas_view(
     if ordered_indices.is_empty() {
         canvas = canvas.child(empty_board_hint(board, theme));
     } else {
-        for idx in ordered_indices {
+        for &idx in ordered_indices.iter() {
             let item = &board.items[idx];
             let selected = state.board.is_selected(&item.id);
             let dragged = match &state.board.drag {
-                Some(BoardDrag::MoveItems { items, .. }) => {
-                    items.iter().any(|(id, _, _)| id == &item.id)
-                }
+                Some(BoardDrag::MoveItems { items, .. }) => items.contains_key(&item.id),
                 Some(BoardDrag::ResizeItem { item_id, .. }) => item_id == &item.id,
                 _ => false,
             };
@@ -4078,6 +4255,7 @@ pub fn board_canvas_view(
             ));
         }
     }
+    drop(ordered_indices);
 
     if let Some(BoardDrag::Marquee {
         start_sx,
@@ -4372,11 +4550,11 @@ fn render_board_item(
                     let sel_set: HashSet<String> = selected_ids.into_iter().collect();
                     if let Some(board) = s.active_board() {
                         let before_snapshot = board.items.clone();
-                        let items: Vec<(String, f32, f32)> = board
+                        let items: HashMap<String, (f32, f32)> = board
                             .items
                             .iter()
                             .filter(|it| sel_set.contains(&it.id))
-                            .map(|it| (it.id.clone(), it.x, it.y))
+                            .map(|it| (it.id.clone(), (it.x, it.y)))
                             .collect();
                         if !items.is_empty() {
                             s.board.drag = Some(BoardDrag::MoveItems {
@@ -4403,8 +4581,8 @@ fn render_board_item(
                         let z = board.viewport_zoom.max(MIN_VIEWPORT_ZOOM);
                         let dx_world = drag.dx / z;
                         let dy_world = drag.dy / z;
-                        for (id, start_x, start_y) in items.iter() {
-                            if let Some(it) = board.items.iter_mut().find(|it| it.id == *id) {
+                        for it in &mut board.items {
+                            if let Some(&(start_x, start_y)) = items.get(&it.id) {
                                 it.x = (start_x + dx_world).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
                                 it.y = (start_y + dy_world).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
                             }
@@ -4419,9 +4597,8 @@ fn render_board_item(
                     {
                         if drag.cancelled() || s.prefs.read_only_mode {
                             if let Some(board) = s.active_board_mut() {
-                                for (id, start_x, start_y) in items {
-                                    if let Some(it) = board.items.iter_mut().find(|it| it.id == id)
-                                    {
+                                for it in &mut board.items {
+                                    if let Some(&(start_x, start_y)) = items.get(&it.id) {
                                         it.x = start_x;
                                         it.y = start_y;
                                     }
@@ -5096,10 +5273,14 @@ fn floating_board_toolbar(
         .child(toolbar_divider(theme))
         .child(tool_button(
             "board-tool-export",
-            "Export Moodboard (PNG / PDF)",
+            if state.board.is_exporting() {
+                "Exporting Moodboard… (Click for Progress / Cancel)"
+            } else {
+                "Export Moodboard (PNG / PDF)"
+            },
             &assets::EXPORT,
-            state.board.export_menu_open,
-            has_visible,
+            state.board.export_menu_open || state.board.is_exporting(),
+            has_visible || state.board.is_exporting(),
             theme,
             |s| {
                 let next = !s.board.export_menu_open;
@@ -5373,7 +5554,7 @@ fn opacity_popover(
                     let next_op = x_to_opacity(drag.start_x);
                     if let Some(board) = s.active_board_mut() {
                         let before_snapshot = board.items.clone();
-                        let items: Vec<(String, f32)> = board
+                        let items: HashMap<String, f32> = board
                             .items
                             .iter()
                             .filter(|it| sel_set.contains(&it.id))
@@ -5404,8 +5585,8 @@ fn opacity_popover(
                         && let Some(active_id) = active_board_id.as_deref()
                         && let Some(board) = boards.iter_mut().find(|b| b.id == active_id)
                     {
-                        for (id, _) in items.iter() {
-                            if let Some(it) = board.items.iter_mut().find(|it| it.id == *id) {
+                        for it in &mut board.items {
+                            if items.contains_key(&it.id) {
                                 it.opacity = next_op;
                             }
                         }
@@ -5419,9 +5600,8 @@ fn opacity_popover(
                     {
                         if drag.cancelled() {
                             if let Some(board) = s.active_board_mut() {
-                                for (id, start_op) in items {
-                                    if let Some(it) = board.items.iter_mut().find(|it| it.id == id)
-                                    {
+                                for it in &mut board.items {
+                                    if let Some(&start_op) = items.get(&it.id) {
                                         it.opacity = start_op;
                                     }
                                 }
@@ -5610,13 +5790,17 @@ fn export_popover(
         .iter()
         .filter(|it| !state.board_item_is_locked(it, locked_folders))
         .count();
-    let subtitle = if visible_count == 1 {
+    let export_status = state.board.export_status_chip();
+    let exporting = export_status.is_some();
+    let subtitle = if let Some((status_line, _)) = &export_status {
+        status_line.clone()
+    } else if visible_count == 1 {
         "Export 1 visible item".to_string()
     } else {
         format!("Export {visible_count} visible items")
     };
 
-    let panel = col()
+    let mut panel = col()
         .key("board-export-popover")
         .padding(10.0)
         .gap(8.0)
@@ -5637,7 +5821,12 @@ fn export_popover(
             },
         )
         .shadow(10.0, 28.0, rgba(0, 0, 0, 0.36))
-        .child(text(subtitle).font(TYPE_MICRO).color(theme.text_secondary))
+        .child(
+            text(subtitle)
+                .key("board-export-status")
+                .font(TYPE_MICRO)
+                .color(theme.text_secondary),
+        )
         .child(
             row()
                 .gap(6.0)
@@ -5645,7 +5834,7 @@ fn export_popover(
                     "board-export-png",
                     "Export PNG…",
                     "Export Moodboard as PNG",
-                    visible_count > 0,
+                    visible_count > 0 && !exporting,
                     theme,
                     |s, tx| {
                         s.begin_export_active_board(BoardExportFormat::Png, tx);
@@ -5655,13 +5844,33 @@ fn export_popover(
                     "board-export-pdf",
                     "Export PDF…",
                     "Export Moodboard as PDF",
-                    visible_count > 0,
+                    visible_count > 0 && !exporting,
                     theme,
                     |s, tx| {
                         s.begin_export_active_board(BoardExportFormat::Pdf, tx);
                     },
                 )),
         );
+
+    if let Some((_, cancelling)) = export_status {
+        panel = panel.child(tool_text_button(
+            "board-export-cancel",
+            if cancelling {
+                "Stopping…"
+            } else {
+                "Cancel Export"
+            },
+            if cancelling {
+                "Stopping moodboard export"
+            } else {
+                "Cancel the running moodboard export"
+            },
+            false,
+            !cancelling,
+            theme,
+            |s| s.request_cancel_board_export(),
+        ));
+    }
 
     row()
         .key("board-export-popover-wrap")
@@ -8191,7 +8400,7 @@ mod tests {
         let before_snapshot = state.active_board().unwrap().items.clone();
         let active_id = state.active_board().unwrap().id.clone();
         state.board.drag = Some(BoardDrag::MoveItems {
-            items: vec![(id, before_snapshot[0].x, before_snapshot[0].y)],
+            items: HashMap::from([(id, (before_snapshot[0].x, before_snapshot[0].y))]),
             before_snapshot: before_snapshot.clone(),
         });
         state.active_board_mut().unwrap().items[0].x = 777.0;
@@ -9184,7 +9393,7 @@ mod tests {
 
         // H4 + N1: App lock cancels an in-flight export job, suppresses its toast, and clears
         // open board note dialog state.
-        let fake_cancel = Arc::new(AtomicBool::new(false));
+        let fake_progress = BoardExportProgress::new(None);
         let fake_slot: JobSlot<BoardExportOutcome> =
             Arc::new(Mutex::new(Some(BoardExportOutcome {
                 export_epoch: state.board.export_epoch,
@@ -9196,8 +9405,9 @@ mod tests {
                 }),
             })));
         state.board.export_job = Some(BoardExportJob {
+            format: BoardExportFormat::Png,
             slot: fake_slot,
-            cancel: Arc::clone(&fake_cancel),
+            progress: Arc::clone(&fake_progress),
             done: Arc::new((Mutex::new(true), Condvar::new())),
         });
         assert!(state.open_create_board_note(None));
@@ -9206,7 +9416,7 @@ mod tests {
 
         state.engage_lock_for_tests();
         assert!(
-            fake_cancel.load(Ordering::SeqCst),
+            fake_progress.cancel.load(Ordering::SeqCst),
             "app lock must raise board export cancel flag"
         );
         assert!(state.board.export_job.is_none());
@@ -9494,8 +9704,6 @@ mod tests {
 
     #[test]
     fn library_switch_cancels_running_board_export() {
-        use std::sync::atomic::AtomicBool;
-
         let (lib1, dir1) = crate::library::tests::seeded_library("moodboard-switch-cancel-1");
         let (lib2, dir2) = crate::library::tests::seeded_library("moodboard-switch-cancel-2");
         let lib2_db = lib2.db_path.clone();
@@ -9504,23 +9712,24 @@ mod tests {
         let mut state = DesktopState::from_library(Arc::new(lib1), boot1);
 
         // 1. `begin_library_switch` raises the running board export cancel flag immediately.
-        let cancel_begin = Arc::new(AtomicBool::new(false));
+        let progress_begin = BoardExportProgress::new(None);
         let slot_begin: JobSlot<BoardExportOutcome> = Arc::new(Mutex::new(None));
         state.board.export_job = Some(BoardExportJob {
+            format: BoardExportFormat::Png,
             slot: slot_begin,
-            cancel: Arc::clone(&cancel_begin),
+            progress: Arc::clone(&progress_begin),
             done: Arc::new((Mutex::new(false), Condvar::new())),
         });
         state.begin_library_switch(lib2_db);
         assert!(
-            cancel_begin.load(Ordering::SeqCst),
+            progress_begin.cancel.load(Ordering::SeqCst),
             "begin_library_switch must raise the board export cancel flag"
         );
         assert!(state.board.export_job.is_none());
 
         // 2. `install_library` raises the running board export cancel flag before swapping in
         // the new library state and suppresses any completion toast.
-        let cancel_install = Arc::new(AtomicBool::new(false));
+        let progress_install = BoardExportProgress::new(None);
         let slot_install: JobSlot<BoardExportOutcome> =
             Arc::new(Mutex::new(Some(BoardExportOutcome {
                 export_epoch: state.board.export_epoch,
@@ -9532,14 +9741,15 @@ mod tests {
                 }),
             })));
         state.board.export_job = Some(BoardExportJob {
+            format: BoardExportFormat::Png,
             slot: slot_install,
-            cancel: Arc::clone(&cancel_install),
+            progress: Arc::clone(&progress_install),
             done: Arc::new((Mutex::new(true), Condvar::new())),
         });
         state.status_toast = None;
         state.install_library(Arc::new(lib2), boot2);
         assert!(
-            cancel_install.load(Ordering::SeqCst),
+            progress_install.cancel.load(Ordering::SeqCst),
             "install_library must raise the board export cancel flag before replacing state"
         );
         assert!(state.board.export_job.is_none());
@@ -9589,7 +9799,7 @@ mod tests {
         // Start an active pointer drag: per-frame `drain_board_autosave()` MUST defer.
         let snap = state.active_board().unwrap().items.clone();
         state.board.drag = Some(BoardDrag::MoveItems {
-            items: vec![(item_id, snap[0].x, snap[0].y)],
+            items: HashMap::from([(item_id, (snap[0].x, snap[0].y))]),
             before_snapshot: snap,
         });
         assert!(
@@ -9771,5 +9981,390 @@ mod tests {
         state.reset_board_store_state();
         assert_eq!(state.board.autosave_retry_count, 0);
         assert!(state.board.autosave_retry_after_s.is_none());
+    }
+
+    #[test]
+    fn export_progress_cancel_duplicate_guard_and_reveal_toast() {
+        use crate::board_export::BOARD_EXPORT_STAGE_RENDERING;
+        use crate::state::TOAST_UNDO_S;
+        use rune::{Env, Runtime};
+
+        let out_dir = tempfile::tempdir().expect("out dir");
+        let mut state = DesktopState::default();
+        let _board_id = state
+            .create_board(Some("Ref Sheet".into()), &[ItemId(1), ItemId(2)])
+            .expect("board");
+
+        // Install a simulated in-flight export job at 1/2 cards.
+        let progress = BoardExportProgress::new(None);
+        progress.set_stage(BOARD_EXPORT_STAGE_RENDERING, 1, 2);
+        let slot: JobSlot<BoardExportOutcome> = Arc::new(Mutex::new(None));
+        state.board.export_job = Some(BoardExportJob {
+            format: BoardExportFormat::Png,
+            slot: Arc::clone(&slot),
+            progress: Arc::clone(&progress),
+            done: Arc::new((Mutex::new(false), Condvar::new())),
+        });
+        state.board.export_menu_open = true;
+
+        // 1. In the board canvas view: export popover disables PNG/PDF buttons, shows status and
+        // Cancel Export, and clicking PNG does NOT open a second save dialog.
+        let mut rt = Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                let theme = PhoenixTheme::from_state(s);
+                let mut layer = col()
+                    .w_full()
+                    .h_full()
+                    .child(board_canvas_view(s, &theme, cx));
+                if let Some(chip) = crate::actions_ui::busy_chip(s, &theme, 0.0, 1200.0, 90.0) {
+                    layer = layer.child(chip);
+                }
+                layer
+            },
+            (1200.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.presented("board-export-popover").is_some());
+        assert!(rt.presented("board-export-status").is_some());
+        assert!(rt.presented("board-export-cancel").is_some());
+        assert!(rt.presented("board-export-busy").is_some());
+        assert!(rt.presented("board-export-busy-text").is_some());
+        assert!(rt.presented("board-export-busy-cancel").is_some());
+
+        // Clicking disabled PNG button must not queue a duplicate save dialog.
+        let (px, py) = rt.find("board-export-png").expect("png btn");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert!(
+            rt.file_dialog().is_none(),
+            "duplicate save dialog must not open while an export is active"
+        );
+
+        // Also works alongside a running batch action in `busy_chip`.
+        rt.state.actions.running = true;
+        rt.state.actions.run_label = "Tagging".to_string();
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("actions-busy").is_some());
+        assert!(rt.presented("board-export-busy").is_some());
+        rt.state.actions.running = false;
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // 2. Clicking Cancel in the global busy chip marks user cancel ("Stopping…") without
+        // dropping the job prematurely; draining Cancelled then shows "Export cancelled".
+        let (cx_btn, cy_btn) = rt
+            .find("board-export-busy-cancel")
+            .expect("busy cancel btn");
+        rt.pointer_down(cx_btn, cy_btn);
+        rt.pointer_up(cx_btn, cy_btn);
+        rt.frame(0.0);
+        assert!(progress.is_cancelled());
+        assert!(progress.user_cancelled.load(Ordering::Acquire));
+        assert!(rt.state.board.is_exporting());
+        assert_eq!(
+            rt.state.board.export_status_chip(),
+            Some(("Exporting PNG · 1/2 cards".to_string(), true))
+        );
+
+        *slot.lock().unwrap() = Some(BoardExportOutcome {
+            export_epoch: rt.state.board.export_epoch,
+            result: Err(BoardExportError::Cancelled),
+        });
+        assert!(rt.state.drain_board_export());
+        assert!(!rt.state.board.is_exporting());
+        assert_eq!(
+            rt.state.status_toast.as_deref(),
+            Some("Export cancelled"),
+            "user cancellation must surface a brief Export cancelled toast"
+        );
+
+        // 3. Completion outcome formats concise filename + dimensions and attaches Reveal path
+        // with TOAST_UNDO_S (6s) TTL, rendering `status-toast-reveal` in the app shell.
+        let exported_file = out_dir.path().join("Ref Sheet.png");
+        std::fs::write(&exported_file, b"png").expect("write dummy file");
+        let mut s = rt.state;
+        s.apply_board_export_outcome(
+            Ok(BoardExportReport {
+                format: BoardExportFormat::Png,
+                path: exported_file.clone(),
+                size: (1920, 1080),
+                item_count: 2,
+            }),
+            false,
+        );
+        let toast = s.status_toast.clone().expect("completion toast");
+        assert!(toast.contains("Exported moodboard PNG"), "toast: {toast}");
+        assert!(toast.contains("1920 × 1080"), "toast: {toast}");
+        assert!(toast.contains("Ref Sheet.png"), "toast: {toast}");
+        assert!(
+            !toast.contains(&out_dir.path().display().to_string()),
+            "toast should show concise filename without raw parent directory clutter: {toast}"
+        );
+        assert_eq!(s.toast_reveal_target(), Some(&exported_file));
+
+        // Stays visible past TOAST_NORMAL_S (2s) and expires at TOAST_UNDO_S (6s).
+        s.tick_status_toast(10.0);
+        assert!(!s.tick_status_toast(13.5));
+        assert!(s.status_toast.is_some());
+        assert_eq!(s.toast_reveal_target(), Some(&exported_file));
+
+        // Render full app view to verify `status-toast-reveal` pill is presented.
+        let mut app_rt = Runtime::new(
+            s,
+            |st: &DesktopState, cx: &mut Cx<DesktopState>| crate::view(st, cx),
+            (1200.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        app_rt.frame(0.0);
+        app_rt.frame(1.0 / 60.0);
+        assert!(
+            app_rt.presented("status-toast-reveal").is_some(),
+            "completion toast must present a 1-click Reveal pill"
+        );
+
+        // Expiry clears both toast and reveal target.
+        assert!(app_rt.state.tick_status_toast(10.0 + TOAST_UNDO_S + 0.1));
+        assert!(app_rt.state.status_toast.is_none());
+        assert!(app_rt.state.toast_reveal_target().is_none());
+
+        // App lock and library switch clear pending reveal target cleanly.
+        app_rt.state.toast_with_reveal(
+            "Exported moodboard PNG (100 × 100) — a.png".into(),
+            exported_file.clone(),
+        );
+        assert_eq!(app_rt.state.toast_reveal_target(), Some(&exported_file));
+        app_rt.state.engage_lock_for_tests();
+        assert!(app_rt.state.toast_reveal_target().is_none());
+        assert!(app_rt.state.status_toast.is_none());
+    }
+
+    #[test]
+    fn board_drag_map_binary_search_lock_and_z_order_cache() {
+        use phoenix_core::Folder;
+        use rune::{Env, Runtime};
+
+        let mut state = crate::demo_state(true, ActiveView::Board);
+        let board_id = state
+            .create_board(Some("Dense 500".into()), &[])
+            .expect("board");
+
+        let (item0_id, item0_folder) = (1u32..=200)
+            .find_map(|id| {
+                state
+                    .store
+                    .get_by_id(ItemId(id))
+                    .and_then(|s| s.folders.first().copied().map(|f| (s.id, f)))
+            })
+            .expect("demo store has at least one item in a folder");
+
+        // Build a 499-item board (leaving 1 slot below MAX_ITEMS_PER_BOARD for the add-note check)
+        // with descending z_index values to test sorting + cache + O(1) drag on 200 selected cards.
+        {
+            let board = state.active_board_mut().unwrap();
+            for i in 0..499usize {
+                let mut it = BoardItem {
+                    id: format!("bi-{i}"),
+                    item_id: BOARD_NOTE_ITEM_ID.to_string(),
+                    x: (i % 25) as f32 * 140.0,
+                    y: (i / 25) as f32 * 120.0,
+                    width: 120.0,
+                    height: 90.0,
+                    z_index: (499 - i) as i32,
+                    flip_h: false,
+                    grayscale: false,
+                    rotation_deg: 0.0,
+                    opacity: 0.5 + (i % 5) as f32 * 0.1,
+                    note: Some(format!("Card {i}")),
+                };
+                if i == 0 {
+                    // Attach item 0 to a demo library item so we can test binary-search folder locking.
+                    it.item_id = item0_id.0.to_string();
+                    it.note = None;
+                }
+                board.items.push(it);
+            }
+        }
+        state.board.bump_structural_revision();
+
+        // 1. Binary-search lock check against a sorted `locked_folders` slice (both `store` and
+        // `item_meta_cache` lookup paths).
+        let item0 = state.active_board().unwrap().items[0].clone();
+        let sorted_locks = vec![
+            FolderId(item0_folder.0.saturating_sub(10)),
+            item0_folder,
+            FolderId(item0_folder.0 + 10),
+        ];
+        assert!(state.board_item_is_locked(&item0, &sorted_locks));
+        assert!(!state.board_item_is_locked(
+            &item0,
+            &[
+                FolderId(item0_folder.0.saturating_sub(10)),
+                FolderId(item0_folder.0 + 10),
+            ]
+        ));
+        state.board.item_meta_cache.insert(
+            item0.item_id.clone(),
+            ResolvedBoardItem {
+                local_id: Some(item0_id),
+                name: "Cached".into(),
+                ext: "png".into(),
+                natural_w: 100,
+                natural_h: 100,
+                folders: vec![item0_folder],
+                media_path: None,
+                swatch: None,
+            },
+        );
+        assert!(state.board_item_is_locked(&item0, &sorted_locks));
+        state.board.item_meta_cache.remove(&item0.item_id);
+        let sticky_item = state.active_board().unwrap().items[1].clone();
+        assert!(!state.board_item_is_locked(&sticky_item, &sorted_locks));
+
+        // 2. O(1) map-backed MoveItems & AdjustOpacity drag + cancel on 200 selected cards.
+        let before_items = state.active_board().unwrap().items.clone();
+        let move_map: HashMap<String, (f32, f32)> = before_items[..200]
+            .iter()
+            .map(|it| (it.id.clone(), (it.x, it.y)))
+            .collect();
+        state.board.drag = Some(BoardDrag::MoveItems {
+            items: move_map,
+            before_snapshot: before_items.clone(),
+        });
+        for it in &mut state.active_board_mut().unwrap().items[..200] {
+            it.x += 45.0;
+            it.y -= 30.0;
+        }
+        assert!(state.cancel_active_board_drag());
+        assert_eq!(state.active_board().unwrap().items, before_items);
+
+        let opacity_map: HashMap<String, f32> = before_items[..200]
+            .iter()
+            .map(|it| (it.id.clone(), it.opacity))
+            .collect();
+        state.board.drag = Some(BoardDrag::AdjustOpacity {
+            items: opacity_map,
+            before_snapshot: before_items.clone(),
+        });
+        for it in &mut state.active_board_mut().unwrap().items[..200] {
+            it.opacity = 0.25;
+        }
+        assert!(state.cancel_active_board_drag());
+        assert_eq!(state.active_board().unwrap().items, before_items);
+
+        // 3. Z-order cache stays hot across pan, zoom, drag, and selection frames, and rebuilds on
+        // structural/z-order, metadata, or lock changes.
+        thread_local! {
+            static VIEW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        VIEW_CALLS.with(|c| c.set(0));
+        let mut rt = Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                VIEW_CALLS.with(|c| c.set(c.get() + 1));
+                let theme = PhoenixTheme::from_state(s);
+                board_canvas_view(s, &theme, cx)
+            },
+            (1200.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(VIEW_CALLS.with(std::cell::Cell::get), 1);
+        assert_eq!(
+            rt.state.board.visible_order_rebuild_count(),
+            1,
+            "first frame populates visible z-order cache once"
+        );
+
+        // Pan, zoom, select, and redraw 3 times -> view runs every time with ZERO cache rebuilds!
+        rt.state.active_board_mut().unwrap().viewport_x += 120.0;
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.state.active_board_mut().unwrap().viewport_y -= 60.0;
+        rt.state.zoom_active_board_by(1.25, None);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        rt.state.board.select_single("bi-10".into());
+        rt.invalidate();
+        rt.frame(2.0 / 60.0);
+        assert_eq!(
+            VIEW_CALLS.with(std::cell::Cell::get),
+            4,
+            "board_canvas_view must have executed on every invalidated frame"
+        );
+        assert_eq!(
+            rt.state.board.visible_order_rebuild_count(),
+            1,
+            "pan/zoom/selection redraws must reuse cached z-order without re-sorting"
+        );
+
+        // Reordering z-index invalidates cache and rebuilds once.
+        assert!(rt.state.bring_selected_board_items_to_front());
+        rt.invalidate();
+        rt.frame(0.0);
+        assert_eq!(rt.state.board.visible_order_rebuild_count(), 2);
+
+        // Adding a sticky note invalidates cache and rebuilds once.
+        assert!(
+            rt.state
+                .add_sticky_note_to_active_board("New", None)
+                .is_some()
+        );
+        rt.invalidate();
+        rt.frame(0.0);
+        assert_eq!(rt.state.board.visible_order_rebuild_count(), 3);
+
+        // Metadata generation bump invalidates cache.
+        rt.state.invalidate_board_item_metadata_only();
+        rt.invalidate();
+        rt.frame(0.0);
+        assert_eq!(rt.state.board.visible_order_rebuild_count(), 4);
+
+        // Locking item 0's folder invalidates cache and hides item 0.
+        if let Some(folder) = rt.state.folders.iter_mut().find(|f| f.id == item0_folder) {
+            folder.eagle_extra_json = Some(r#"{"password":"secret"}"#.into());
+        } else {
+            rt.state.folders.push(Folder {
+                id: item0_folder,
+                eagle_id: None,
+                parent_id: None,
+                name: "Locked".into(),
+                description: None,
+                tags: Vec::new(),
+                modified_at_ms: 0,
+                sort_order: 0,
+                cover_item_id: None,
+                pinned: false,
+                unseen_count: 0,
+                item_count: 1,
+                eagle_extra_json: Some(r#"{"password":"secret"}"#.into()),
+            });
+        }
+        rt.state.touch_folder_tree();
+        rt.state.lock_epoch = rt.state.lock_epoch.wrapping_add(1);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert_eq!(rt.state.board.visible_order_rebuild_count(), 5);
+        assert_eq!(
+            rt.state.board.visible_order_cache.borrow().indices.len(),
+            499, // 499 original + 1 added sticky note - 1 locked item0 = 499
+            "locked item 0 must be excluded from cached visible z-order"
+        );
+        assert!(
+            !rt.state
+                .board
+                .visible_order_cache
+                .borrow()
+                .indices
+                .contains(&0)
+        );
+        let _ = board_id;
     }
 }

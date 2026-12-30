@@ -1957,6 +1957,9 @@ pub struct DesktopState {
     pub toast_undo: Option<(String, ToastUndo)>,
     /// Bumped by every [`DesktopState::toast_with_undo`], so such a toast counts as a fresh edit.
     pub toast_undo_marks: u64,
+    /// The toast text and file path offered by a one-click Reveal pill (e.g. after a moodboard
+    /// export completes). Only honoured while that exact text is on screen.
+    pub toast_reveal_path: Option<(String, PathBuf)>,
     /// Whether the sidebar footer's library-switcher popover is open.
     pub library_switcher_open: bool,
     /// True while dragging the header column-count slider, plus optional clock expiry so `−`/`+`
@@ -3968,6 +3971,7 @@ impl Default for DesktopState {
             status_toast_recorded: 0,
             toast_undo: None,
             toast_undo_marks: 0,
+            toast_reveal_path: None,
             library_switcher_open: false,
             zoom_slider_dragging: false,
             zoom_badge_until_s: None,
@@ -6027,6 +6031,7 @@ impl DesktopState {
         self.status_toast_seen = None;
         self.status_toast_at_s = None;
         self.status_toast_undoable = None;
+        self.toast_reveal_path = None;
         if let Some(link) = self.status_toast_filter.take() {
             match link {
                 ToastFilterLink::Tag(tag_id) => {
@@ -6079,18 +6084,24 @@ impl DesktopState {
             self.status_toast_seen = None;
             self.status_toast_at_s = None;
             self.status_toast_undoable = None;
+            self.toast_reveal_path = None;
             return changed;
         };
+        if self.toast_reveal_target().is_none() {
+            self.toast_reveal_path = None;
+        }
         if self.status_toast_filter.is_some() {
             return changed;
         }
         if self.status_toast_seen.as_deref() != Some(cur) {
-            self.status_toast_undoable = Some(fresh_edit);
+            self.status_toast_undoable = Some(fresh_edit && self.toast_reveal_target().is_none());
             self.status_toast_seen = Some(cur.to_string());
             self.status_toast_at_s = Some(now_s);
             return changed;
         }
-        let ttl = toast_duration_s(cur, self.status_toast_undoable == Some(true));
+        let actionable =
+            self.status_toast_undoable == Some(true) || self.toast_reveal_target().is_some();
+        let ttl = toast_duration_s(cur, actionable);
         if let Some(since) = self.status_toast_at_s
             && now_s - since >= ttl
         {
@@ -6098,6 +6109,7 @@ impl DesktopState {
             self.status_toast_seen = None;
             self.status_toast_at_s = None;
             self.status_toast_undoable = None;
+            self.toast_reveal_path = None;
             self.show_next_pending_notice();
             return true;
         }
@@ -6108,6 +6120,9 @@ impl DesktopState {
     /// the poll has seen a new toast, "an Undo step was recorded since the last poll" stands in,
     /// so the button is there from the first frame.
     pub fn status_toast_offers_undo(&self) -> bool {
+        if self.toast_reveal_target().is_some() {
+            return false;
+        }
         if let Some(target) = self.toast_undo_target() {
             return match target {
                 ToastUndo::AssistantChange(id) => {
@@ -6130,9 +6145,45 @@ impl DesktopState {
     /// Shows `message` with an Undo pill that undoes `target` (not the Ctrl+Z stack).
     pub fn toast_with_undo(&mut self, message: String, target: ToastUndo) {
         self.status_toast_filter = None;
+        self.toast_reveal_path = None;
         self.toast_undo = Some((message.clone(), target));
         self.toast_undo_marks += 1;
         self.status_toast = Some(message);
+    }
+
+    /// Shows `message` with a one-click Reveal pill that reveals `path` in the OS file manager.
+    pub fn toast_with_reveal(&mut self, message: String, path: PathBuf) {
+        self.status_toast_filter = None;
+        self.toast_undo = None;
+        self.status_toast_undoable = Some(false);
+        self.status_toast_seen = None;
+        self.status_toast_at_s = None;
+        self.toast_reveal_path = Some((message.clone(), path));
+        self.status_toast = Some(message);
+    }
+
+    /// The path offered by the toast's Reveal pill, when the matching toast is still on screen.
+    pub fn toast_reveal_target(&self) -> Option<&PathBuf> {
+        let (text, path) = self.toast_reveal_path.as_ref()?;
+        (self.status_toast.as_deref() == Some(text.as_str())).then_some(path)
+    }
+
+    /// Reveals the file attached to the active completion toast using the platform reveal helper.
+    pub fn reveal_from_toast(&mut self, tx: &mut rune::Tx) {
+        if self.is_locked() {
+            self.toast_reveal_path = None;
+            return;
+        }
+        let Some(path) = self.toast_reveal_target().cloned() else {
+            return;
+        };
+        match tx.reveal_path(&path) {
+            Ok(()) => self.dismiss_status_toast(),
+            Err(_) => {
+                self.toast_reveal_path = None;
+                self.status_toast = Some("This file cannot be revealed".to_string());
+            }
+        }
     }
 
     /// The target of the toast on screen, when it was shown by [`Self::toast_with_undo`].
@@ -7105,6 +7156,7 @@ impl DesktopState {
         // notes.
         self.status_toast = None;
         self.status_toast_filter = None;
+        self.toast_reveal_path = None;
         self.library_switcher_open = false;
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
@@ -15253,5 +15305,36 @@ mod tests {
             s.tag_catalog.contains_key(&TagId(7)),
             "in-flight FolderTree must not clobber a newer TagCatalog"
         );
+    }
+
+    #[test]
+    fn reveal_toast_suppresses_undo_clears_on_unrelated_toast_and_resets_ttl() {
+        let mut s = DesktopState::default();
+        let target = PathBuf::from("/tmp/suzaku-board-export.png");
+
+        // (a) Fresh undoable edit + toast_with_reveal in the same poll window offers Reveal, not Undo.
+        s.toast_undo_marks += 1;
+        s.status_toast_undoable = Some(true);
+        s.toast_with_reveal("Exported PNG · 100×100 · board.png".into(), target.clone());
+        assert_eq!(s.toast_reveal_target(), Some(&target));
+        assert!(!s.status_toast_offers_undo());
+        s.tick_status_toast(10.0);
+        assert_eq!(s.toast_reveal_target(), Some(&target));
+        assert!(!s.status_toast_offers_undo());
+
+        // (c) Identical re-export text refreshes the 6s TTL instead of expiring on the first timer.
+        s.tick_status_toast(15.0);
+        assert!(s.status_toast.is_some());
+        s.toast_with_reveal("Exported PNG · 100×100 · board.png".into(), target.clone());
+        s.tick_status_toast(15.5);
+        s.tick_status_toast(18.0);
+        assert_eq!(s.toast_reveal_target(), Some(&target));
+        assert!(s.status_toast.is_some());
+
+        // (b) Overwriting status_toast with an unrelated message clears toast_reveal_path on next tick.
+        s.status_toast = Some("Unrelated status".into());
+        s.tick_status_toast(19.0);
+        assert!(s.toast_reveal_path.is_none());
+        assert!(s.toast_reveal_target().is_none());
     }
 }

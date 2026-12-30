@@ -184,8 +184,9 @@ pub fn capture_shortcut_key(state: &mut DesktopState, event: &KeyEvent) -> bool 
     true
 }
 
-/// The "action running" chip with its Cancel button: shown while a run (or a big Undo / Redo)
-/// is on the worker, so the user can see it work and stop it. `None` when nothing runs.
+/// The global "busy" chip(s) with Cancel buttons: shown while a batch action (or big Undo / Redo)
+/// and/or an offscreen moodboard export is running on a background worker, so the user can monitor
+/// live progress and stop it from any view. `None` when nothing runs.
 pub fn busy_chip(
     state: &DesktopState,
     theme: &PhoenixTheme,
@@ -193,70 +194,134 @@ pub fn busy_chip(
     span_w: f32,
     top_y: f32,
 ) -> Option<El> {
-    if !state.actions.running {
-        return None;
-    }
-    let line = match &state.actions.progress {
-        Some(progress) => progress.describe(&state.actions.run_label),
-        None => state.actions.run_label.clone(),
-    };
-    let cancelling = state
-        .actions
-        .progress
-        .as_ref()
-        .is_some_and(|p| p.cancel.load(std::sync::atomic::Ordering::SeqCst));
-    let pill = row()
-        .key("actions-busy")
-        .role("status")
-        .label(line.clone())
-        .h(32.0)
-        .pl(14.0)
-        .pr(8.0)
-        .gap(ui::GAP_ROW)
-        .center_y()
-        .radius(16.0)
-        .fill(theme.glass_bg)
-        .backdrop_blur(22.0)
-        .border(1.0, theme.border)
-        .child(icon(&ACTIONS_GLYPH, 13.0).color(theme.accent))
-        .child(
-            text(line)
-                .key("actions-busy-text")
-                .font(TYPE_META)
-                .color(theme.text_primary),
-        )
-        .child(
-            el().key("actions-busy-cancel")
-                .h(22.0)
-                .px(9.0)
-                .center()
-                .radius(11.0)
-                .role("button")
-                .label("Cancel the running action")
-                .help("Stop after the current chunk; what was applied stays and can be undone")
-                .focusable(true)
-                .press_scale(0.96)
-                .opacity(if cancelling { 0.5 } else { 1.0 })
-                .fill(theme.ctl_strong)
-                .hover_brightness(1.08)
-                .on_press(|s: &mut DesktopState| s.cancel_running_action())
+    let mut pills: Vec<El> = Vec::new();
+
+    if state.actions.running {
+        let line = match &state.actions.progress {
+            Some(progress) => progress.describe(&state.actions.run_label),
+            None => state.actions.run_label.clone(),
+        };
+        let cancelling = state
+            .actions
+            .progress
+            .as_ref()
+            .is_some_and(|p| p.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        pills.push(
+            row()
+                .key("actions-busy")
+                .role("status")
+                .label(line.clone())
+                .h(32.0)
+                .pl(14.0)
+                .pr(8.0)
+                .gap(ui::GAP_ROW)
+                .center_y()
+                .radius(16.0)
+                .fill(theme.glass_bg)
+                .backdrop_blur(22.0)
+                .border(1.0, theme.border)
+                .child(icon(&ACTIONS_GLYPH, 13.0).color(theme.accent))
                 .child(
-                    text(if cancelling { "Stopping…" } else { "Cancel" })
-                        .font(TYPE_MICRO_CONTROL)
+                    text(line)
+                        .key("actions-busy-text")
+                        .font(TYPE_META)
                         .color(theme.text_primary),
+                )
+                .child(
+                    el().key("actions-busy-cancel")
+                        .h(22.0)
+                        .px(9.0)
+                        .center()
+                        .radius(11.0)
+                        .role("button")
+                        .label("Cancel the running action")
+                        .help("Stop after the current chunk; what was applied stays and can be undone")
+                        .focusable(true)
+                        .press_scale(0.96)
+                        .opacity(if cancelling { 0.5 } else { 1.0 })
+                        .fill(theme.ctl_strong)
+                        .hover_brightness(1.08)
+                        .on_press(|s: &mut DesktopState| s.cancel_running_action())
+                        .child(
+                            text(if cancelling { "Stopping…" } else { "Cancel" })
+                                .font(TYPE_MICRO_CONTROL)
+                                .color(theme.text_primary),
+                        ),
                 ),
         );
-    Some(
-        row()
-            .key("actions-busy-layer")
-            .absolute(left_x, top_y)
-            .w(span_w.max(0.0))
-            .h(32.0)
-            .justify_center()
-            .items_center()
-            .raise()
-            .child(pill),
-    )
+    }
+
+    if let Some((line, cancelling)) = state.board.export_status_chip() {
+        let mut cancel_btn = el()
+            .key("board-export-busy-cancel")
+            .h(22.0)
+            .px(9.0)
+            .center()
+            .radius(11.0)
+            .role("button")
+            .label(if cancelling {
+                "Stopping moodboard export"
+            } else {
+                "Cancel moodboard export"
+            })
+            .help("Stop the running moodboard export without keeping a partial file")
+            .focusable(!cancelling)
+            .opacity(if cancelling { 0.5 } else { 1.0 })
+            .fill(theme.ctl_strong)
+            .child(
+                text(if cancelling { "Stopping…" } else { "Cancel" })
+                    .font(TYPE_MICRO_CONTROL)
+                    .color(theme.text_primary),
+            );
+        if !cancelling {
+            cancel_btn = cancel_btn
+                .press_scale(0.96)
+                .hover_brightness(1.08)
+                .on_press(|s: &mut DesktopState| s.request_cancel_board_export());
+        }
+        pills.push(
+            row()
+                .key("board-export-busy")
+                .role("status")
+                .label(line.clone())
+                .h(32.0)
+                .pl(14.0)
+                .pr(8.0)
+                .gap(ui::GAP_ROW)
+                .center_y()
+                .radius(16.0)
+                .fill(theme.glass_bg)
+                .backdrop_blur(22.0)
+                .border(1.0, theme.border)
+                .child(icon(&assets::EXPORT, 13.0).color(theme.accent))
+                .child(
+                    text(line)
+                        .key("board-export-busy-text")
+                        .font(TYPE_META)
+                        .color(theme.text_primary),
+                )
+                .child(cancel_btn),
+        );
+    }
+
+    if pills.is_empty() {
+        return None;
+    }
+
+    let gap = 6.0;
+    let total_h = pills.len() as f32 * 32.0 + pills.len().saturating_sub(1) as f32 * gap;
+    let mut stack = col()
+        .key("actions-busy-layer")
+        .absolute(left_x, top_y)
+        .w(span_w.max(0.0))
+        .h(total_h)
+        .gap(gap)
+        .items_center()
+        .raise();
+    for pill in pills {
+        stack = stack.child(pill);
+    }
+    Some(stack)
 }
 
 /// The row the arrow keys highlighted, when it is still among the matches.

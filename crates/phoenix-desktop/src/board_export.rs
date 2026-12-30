@@ -8,20 +8,21 @@
 //! cancellation before touching the filesystem, and caps output dimensions to stay memory-safe on
 //! arbitrarily large canvases.
 
-use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use image::codecs::png::PngEncoder;
-use image::imageops::{FilterType, flip_horizontal_in_place, resize};
-use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+use image::imageops::{FilterType, flip_horizontal_in_place};
+use image::{DynamicImage, ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use phoenix_core::FolderId;
 use phoenix_core::board::BoardItem;
+use rayon::prelude::*;
 use rune::TextStyle;
 use rune::text::{FontSmoothing, GlyphQuad, RichLayoutOptions, TextSystem, layout_height};
 
@@ -35,6 +36,9 @@ pub const MAX_EXPORT_PIXELS: u64 = 16_777_216;
 /// Target pixels per canvas world unit when the board fits comfortably within the pixel caps,
 /// keeping photos and typography crisp instead of blurry 1x thumbnails.
 pub const TARGET_EXPORT_SCALE: f32 = 3.0;
+/// Cap parallel board-export image decode workers so large exports scale cleanly across cores
+/// without starving the UI thread or exceeding memory budgets on huge images.
+const MAX_BOARD_EXPORT_DECODE_THREADS: usize = 4;
 /// Outer padding around the board bounding box in world units.
 const EXPORT_MARGIN_WORLD: f32 = 32.0;
 /// Maximum UTF-8 byte length of the sanitized export filename stem (leaves room for extension,
@@ -130,6 +134,87 @@ pub struct ExportCanvasSpec {
     pub scale: f32,
     pub width: u32,
     pub height: u32,
+}
+
+/// Pipeline stages reported through [`BoardExportProgress`].
+pub const BOARD_EXPORT_STAGE_PREPARING: u8 = 0;
+pub const BOARD_EXPORT_STAGE_DECODING: u8 = 1;
+pub const BOARD_EXPORT_STAGE_RENDERING: u8 = 2;
+pub const BOARD_EXPORT_STAGE_ENCODING: u8 = 3;
+pub const BOARD_EXPORT_STAGE_SAVING: u8 = 4;
+
+/// Shared atomic progress & cooperative cancellation state for a running moodboard export.
+/// Follows the same lock-free version + `rune::Waker` pattern as `actions::Progress`.
+pub struct BoardExportProgress {
+    pub cancel: AtomicBool,
+    pub user_cancelled: AtomicBool,
+    pub stage: AtomicU8,
+    pub done: AtomicUsize,
+    pub total: AtomicUsize,
+    pub version: AtomicU64,
+    waker: Option<rune::Waker>,
+}
+
+impl BoardExportProgress {
+    pub fn new(waker: Option<rune::Waker>) -> Arc<Self> {
+        Arc::new(Self {
+            cancel: AtomicBool::new(false),
+            user_cancelled: AtomicBool::new(false),
+            stage: AtomicU8::new(BOARD_EXPORT_STAGE_PREPARING),
+            done: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+            version: AtomicU64::new(1),
+            waker,
+        })
+    }
+
+    pub fn tick(&self) {
+        self.version.fetch_add(1, Ordering::SeqCst);
+        if let Some(waker) = &self.waker {
+            waker();
+        }
+    }
+
+    pub fn set_stage(&self, stage: u8, done: usize, total: usize) {
+        self.done.store(done, Ordering::Release);
+        self.total.store(total, Ordering::Release);
+        self.stage.store(stage, Ordering::Release);
+        self.tick();
+    }
+
+    pub fn advance(&self) {
+        self.done.fetch_add(1, Ordering::AcqRel);
+        self.tick();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    pub fn request_user_cancel(&self) {
+        self.user_cancelled.store(true, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::SeqCst);
+        self.tick();
+    }
+
+    /// Concise live status line for the global busy chip and export popover.
+    pub fn describe(&self, format: BoardExportFormat) -> String {
+        let stage = self.stage.load(Ordering::Acquire);
+        let total = self.total.load(Ordering::Acquire);
+        let done = self.done.load(Ordering::Acquire).min(total);
+        let fmt = format.label();
+        match stage {
+            BOARD_EXPORT_STAGE_DECODING if total > 0 => {
+                format!("Exporting {fmt} · decoding {done}/{total}")
+            }
+            BOARD_EXPORT_STAGE_RENDERING if total > 0 => {
+                format!("Exporting {fmt} · {done}/{total} cards")
+            }
+            BOARD_EXPORT_STAGE_ENCODING => format!("Encoding {fmt}…"),
+            BOARD_EXPORT_STAGE_SAVING => format!("Saving {fmt}…"),
+            _ => format!("Exporting moodboard as {fmt}…"),
+        }
+    }
 }
 
 #[inline]
@@ -325,12 +410,50 @@ fn resolve_unlocked_export_items(
 }
 
 /// Renders all visible, unlocked items in `snapshot` onto an offscreen RGBA canvas buffer,
-/// checking `cancel` cooperatively between cards.
+/// decoding unique card images in parallel on a bounded worker pool and checking `cancel`
+/// cooperatively before file I/O, before resizing, and between compositing steps.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn composite_board_rgba(
     snapshot: &BoardExportSnapshot,
     cancel: Option<&AtomicBool>,
 ) -> Result<(RgbaImage, ExportCanvasSpec, usize), BoardExportError> {
-    let mut items = resolve_unlocked_export_items(snapshot, cancel)?;
+    composite_board_rgba_with_progress(snapshot, cancel, None)
+}
+
+/// [`composite_board_rgba`] with live progress reporting through `progress`.
+pub fn composite_board_rgba_with_progress(
+    snapshot: &BoardExportSnapshot,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&BoardExportProgress>,
+) -> Result<(RgbaImage, ExportCanvasSpec, usize), BoardExportError> {
+    composite_board_rgba_with_decoder(
+        snapshot,
+        cancel,
+        progress,
+        crate::assets::open_board_export_image,
+    )
+}
+
+/// Crate-internal compositor entry point allowing tests to instrument image decode calls while
+/// exercising the real bounded parallel decode + deduplication + sequential compositing pipeline.
+pub(crate) fn composite_board_rgba_with_decoder<F>(
+    snapshot: &BoardExportSnapshot,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&BoardExportProgress>,
+    decode_image: F,
+) -> Result<(RgbaImage, ExportCanvasSpec, usize), BoardExportError>
+where
+    F: Fn(&Path) -> Option<DynamicImage> + Sync,
+{
+    let cancelled_now = || {
+        cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            || progress.is_some_and(|p| p.is_cancelled())
+    };
+    let effective_cancel = cancel.or_else(|| progress.map(|p| &p.cancel));
+    if cancelled_now() {
+        return Err(BoardExportError::Cancelled);
+    }
+    let items = resolve_unlocked_export_items(snapshot, effective_cancel)?;
     if items.is_empty() {
         return Err(BoardExportError::Failed(
             "No visible items to export on this moodboard.".to_string(),
@@ -351,6 +474,145 @@ pub fn composite_board_rgba(
             .then_with(|| a.cmp(&b))
     });
 
+    let card_dims: Vec<(u32, u32)> = items
+        .iter()
+        .map(|entry| {
+            let card_w = (entry.item.width * spec.scale)
+                .round()
+                .clamp(1.0, MAX_EXPORT_EDGE_PX as f32) as u32;
+            let card_h = (entry.item.height * spec.scale)
+                .round()
+                .clamp(1.0, MAX_EXPORT_EDGE_PX as f32) as u32;
+            (card_w, card_h)
+        })
+        .collect();
+
+    // Phase 1: Deduplicate image cards by `media_path` and decode + downscale unique files in
+    // parallel on a bounded `rayon` pool so repeated placements decode from disk only once.
+    let mut unique_targets: HashMap<PathBuf, Vec<(u32, u32)>> = HashMap::new();
+    let mut remaining_uses: HashMap<(PathBuf, u32, u32), usize> = HashMap::new();
+    for &idx in &order {
+        let entry = &items[idx];
+        if entry.item.is_sticky_note() {
+            continue;
+        }
+        if let Some(path) = &entry.media_path {
+            let dims = card_dims[idx];
+            let sizes = unique_targets.entry(path.clone()).or_default();
+            if !sizes.contains(&dims) {
+                sizes.push(dims);
+            }
+            *remaining_uses
+                .entry((path.clone(), dims.0, dims.1))
+                .or_insert(0) += 1;
+        }
+    }
+
+    let mut decoded_map: HashMap<(PathBuf, u32, u32), RgbaImage> = HashMap::new();
+    if !unique_targets.is_empty() {
+        let jobs: Vec<(PathBuf, Vec<(u32, u32)>)> = unique_targets.into_iter().collect();
+        if let Some(prog) = progress {
+            prog.set_stage(BOARD_EXPORT_STAGE_DECODING, 0, jobs.len());
+        }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, MAX_BOARD_EXPORT_DECODE_THREADS);
+        let pool = if jobs.len() > 1 && threads > 1 {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("suzaku-board-decode-{i}"))
+                .build()
+                .ok()
+        } else {
+            None
+        };
+
+        type DecodedCardKey = (PathBuf, u32, u32);
+        type DecodedCardBatch = Vec<(DecodedCardKey, RgbaImage)>;
+
+        let decode_one = |(path, sizes): (PathBuf, Vec<(u32, u32)>)|
+         -> Result<DecodedCardBatch, BoardExportError> {
+            if cancelled_now() {
+                return Err(BoardExportError::Cancelled);
+            }
+            let Some(mut dyn_img) = decode_image(&path) else {
+                if let Some(prog) = progress {
+                    prog.advance();
+                }
+                return Ok(Vec::new());
+            };
+            if cancelled_now() {
+                return Err(BoardExportError::Cancelled);
+            }
+            let mut out = Vec::with_capacity(sizes.len());
+            if sizes.len() == 1 {
+                let (w, h) = sizes[0];
+                let rgba = resize_dynamic_to_rgba(dyn_img, w, h);
+                out.push(((path, w, h), rgba));
+            } else {
+                let max_w = sizes.iter().map(|&(w, _)| w).max().unwrap_or(1);
+                let max_h = sizes.iter().map(|&(_, h)| h).max().unwrap_or(1);
+                // Only pre-downscale to `(master_w, master_h)` when it cuts pixel count by at least
+                // 2x AND avoids double-resampling mismatched aspect ratios.
+                let master_w = dyn_img.width().min(max_w).max(1);
+                let master_h = dyn_img.height().min(max_h).max(1);
+                let src_pixels = u64::from(dyn_img.width()) * u64::from(dyn_img.height());
+                let master_pixels = u64::from(master_w) * u64::from(master_h);
+                let should_pre_downscale = (master_w < dyn_img.width()
+                    || master_h < dyn_img.height())
+                    && master_pixels.saturating_mul(2) <= src_pixels
+                    && (sizes.contains(&(master_w, master_h)) || sizes.len() >= 3);
+                if should_pre_downscale {
+                    dyn_img = dyn_img.resize_exact(master_w, master_h, FilterType::Triangle);
+                }
+                if let Some((&(lw, lh), init_sizes)) = sizes.split_last() {
+                    for &(w, h) in init_sizes {
+                        if cancelled_now() {
+                            return Err(BoardExportError::Cancelled);
+                        }
+                        let rgba = if dyn_img.width() == w && dyn_img.height() == h {
+                            dyn_img.to_rgba8()
+                        } else {
+                            dyn_img
+                                .resize_exact(w, h, FilterType::Triangle)
+                                .into_rgba8()
+                        };
+                        out.push(((path.clone(), w, h), rgba));
+                    }
+                    if cancelled_now() {
+                        return Err(BoardExportError::Cancelled);
+                    }
+                    let rgba = resize_dynamic_to_rgba(dyn_img, lw, lh);
+                    out.push(((path, lw, lh), rgba));
+                }
+            }
+            if let Some(prog) = progress {
+                prog.advance();
+            }
+            Ok(out)
+        };
+
+        let results: Vec<Result<DecodedCardBatch, BoardExportError>> = match (&pool, jobs.len() > 1)
+        {
+            (Some(pool), true) => pool.install(|| jobs.into_par_iter().map(decode_one).collect()),
+            _ => jobs.into_iter().map(decode_one).collect(),
+        };
+        for res in results {
+            for (key, img) in res? {
+                decoded_map.insert(key, img);
+            }
+        }
+        if is_cancelled(effective_cancel) {
+            return Err(BoardExportError::Cancelled);
+        }
+    }
+
+    // Phase 2: Composite cards sequentially in exact z-order on the export worker thread so
+    // `TextSystem` remains single-threaded and visual output is deterministic.
+    if let Some(prog) = progress {
+        prog.set_stage(BOARD_EXPORT_STAGE_RENDERING, 0, items.len());
+    }
     let bg = resolve_canvas_bg(snapshot.background_hex.as_deref(), snapshot.dark_theme);
     let mut canvas = RgbaImage::from_pixel(spec.width, spec.height, bg);
 
@@ -358,19 +620,33 @@ pub fn composite_board_rgba(
     let mut text_sys: Option<TextSystem> = None;
 
     for idx in order {
-        if is_cancelled(cancel) {
+        if is_cancelled(effective_cancel) {
             return Err(BoardExportError::Cancelled);
         }
-        let entry = &mut items[idx];
-        let card_w = (entry.item.width * spec.scale)
-            .round()
-            .clamp(1.0, MAX_EXPORT_EDGE_PX as f32) as u32;
-        let card_h = (entry.item.height * spec.scale)
-            .round()
-            .clamp(1.0, MAX_EXPORT_EDGE_PX as f32) as u32;
+        let entry = &items[idx];
+        let (card_w, card_h) = card_dims[idx];
 
-        let card_img = rasterize_card(entry, card_w, card_h, spec.scale, &mut text_sys);
-        if is_cancelled(cancel) {
+        let decoded = if entry.item.is_sticky_note() {
+            None
+        } else {
+            entry.media_path.as_ref().and_then(|path| {
+                let key = (path.clone(), card_w, card_h);
+                let take_owned = if let Some(rem) = remaining_uses.get_mut(&key) {
+                    *rem = rem.saturating_sub(1);
+                    *rem == 0
+                } else {
+                    true
+                };
+                if take_owned {
+                    decoded_map.remove(&key)
+                } else {
+                    decoded_map.get(&key).cloned()
+                }
+            })
+        };
+
+        let card_img = rasterize_card(entry, decoded, card_w, card_h, spec.scale, &mut text_sys);
+        if is_cancelled(effective_cancel) {
             return Err(BoardExportError::Cancelled);
         }
         let cx = (entry.item.x + entry.item.width * 0.5 - spec.origin_x) * spec.scale;
@@ -383,6 +659,9 @@ pub fn composite_board_rgba(
             entry.item.rotation_deg,
             entry.item.opacity.clamp(0.0, 1.0),
         );
+        if let Some(prog) = progress {
+            prog.advance();
+        }
     }
 
     Ok((canvas, spec, items.len()))
@@ -414,6 +693,7 @@ fn maybe_gray(rgb: (u8, u8, u8), grayscale: bool) -> (u8, u8, u8) {
 
 fn rasterize_card(
     entry: &BoardExportItem,
+    decoded: Option<RgbaImage>,
     w: u32,
     h: u32,
     scale: f32,
@@ -423,11 +703,6 @@ fn rasterize_card(
     if item.is_sticky_note() {
         return rasterize_sticky_note_card(item, w, h, scale, text_sys);
     }
-
-    let decoded = entry
-        .media_path
-        .as_deref()
-        .and_then(|path| decode_and_resize_image(path, w, h));
 
     let mut img = if let Some(mut img) = decoded {
         if item.flip_h {
@@ -455,17 +730,24 @@ fn rasterize_card(
     img
 }
 
-/// Decodes a board card image using the exact same canvas decoder (`assets::open_board_export_image`)
-/// so EXIF orientation, HEIC/AVIF/RAW/PSD/SVG, corrupt Eagle thumbnail fallback, allocation caps,
-/// and panic guards all match desktop rendering.
-fn decode_and_resize_image(path: &Path, w: u32, h: u32) -> Option<RgbaImage> {
-    let dyn_img = crate::assets::open_board_export_image(path)?;
-    let rgba = dyn_img.to_rgba8();
-    if rgba.width() == w && rgba.height() == h {
-        Some(rgba)
+/// Resizes `dyn_img` to exact target card dimensions `(w, h)` BEFORE converting to RGBA8 so
+/// full-resolution non-RGBA images (such as JPEG RGB8) never allocate a full-res 4-channel buffer.
+fn resize_dynamic_to_rgba(dyn_img: DynamicImage, w: u32, h: u32) -> RgbaImage {
+    if dyn_img.width() == w && dyn_img.height() == h {
+        dyn_img.into_rgba8()
     } else {
-        Some(resize(&rgba, w, h, FilterType::Triangle))
+        dyn_img
+            .resize_exact(w, h, FilterType::Triangle)
+            .into_rgba8()
     }
+}
+
+/// Decodes a board card image using the exact same canvas decoder (`assets::open_board_export_image`)
+/// and resizes before converting to RGBA8.
+#[cfg(test)]
+pub(crate) fn decode_and_resize_image(path: &Path, w: u32, h: u32) -> Option<RgbaImage> {
+    let dyn_img = crate::assets::open_board_export_image(path)?;
+    Some(resize_dynamic_to_rgba(dyn_img, w, h))
 }
 
 fn rasterize_fallback_card(
@@ -1163,7 +1445,21 @@ pub fn export_board_to_path_cancellable(
     dest_confirmed: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<BoardExportReport, BoardExportError> {
-    if is_cancelled(cancel) {
+    export_board_to_path_with_progress(snapshot, format, dest, dest_confirmed, cancel, None)
+}
+
+/// [`export_board_to_path_cancellable`] with live stage and per-card progress updates through
+/// `progress`.
+pub fn export_board_to_path_with_progress(
+    snapshot: &BoardExportSnapshot,
+    format: BoardExportFormat,
+    dest: &Path,
+    dest_confirmed: bool,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&BoardExportProgress>,
+) -> Result<BoardExportReport, BoardExportError> {
+    let effective_cancel = cancel.or_else(|| progress.map(|p| &p.cancel));
+    if is_cancelled(effective_cancel) || progress.is_some_and(|p| p.is_cancelled()) {
         return Err(BoardExportError::Cancelled);
     }
 
@@ -1191,9 +1487,13 @@ pub fn export_board_to_path_cancellable(
         return Err(BoardExportError::Failed(reason));
     }
 
-    let (canvas, spec, item_count) = composite_board_rgba(snapshot, cancel)?;
-    if is_cancelled(cancel) {
+    let (canvas, spec, item_count) =
+        composite_board_rgba_with_progress(snapshot, effective_cancel, progress)?;
+    if is_cancelled(effective_cancel) {
         return Err(BoardExportError::Cancelled);
+    }
+    if let Some(prog) = progress {
+        prog.set_stage(BOARD_EXPORT_STAGE_ENCODING, 0, 0);
     }
     let size = (canvas.width(), canvas.height());
     let bytes = match format {
@@ -1202,8 +1502,11 @@ pub fn export_board_to_path_cancellable(
             encode_single_page_pdf(&canvas, spec.scale).map_err(BoardExportError::Failed)?
         }
     };
-    if is_cancelled(cancel) {
+    if is_cancelled(effective_cancel) {
         return Err(BoardExportError::Cancelled);
+    }
+    if let Some(prog) = progress {
+        prog.set_stage(BOARD_EXPORT_STAGE_SAVING, 0, 0);
     }
 
     let dir = target
@@ -1221,9 +1524,9 @@ pub fn export_board_to_path_cancellable(
         .to_string();
 
     let final_path = if exact {
-        let tmp = write_unique(dir, &format!(".{file_name}.part"), &bytes)
+        let tmp = crate::unique_file::write_unique(dir, &format!(".{file_name}.part"), &bytes)
             .map_err(|e| BoardExportError::Failed(format!("write {}: {e}", target.display())))?;
-        if is_cancelled(cancel) {
+        if is_cancelled(effective_cancel) {
             let _ = fs::remove_file(&tmp);
             return Err(BoardExportError::Cancelled);
         }
@@ -1236,12 +1539,12 @@ pub fn export_board_to_path_cancellable(
         }
         target
     } else {
-        if is_cancelled(cancel) {
+        if is_cancelled(effective_cancel) {
             return Err(BoardExportError::Cancelled);
         }
-        let tmp = write_unique(dir, &format!(".{file_name}.part"), &bytes)
+        let tmp = crate::unique_file::write_unique(dir, &format!(".{file_name}.part"), &bytes)
             .map_err(|e| BoardExportError::Failed(format!("write {}: {e}", target.display())))?;
-        if is_cancelled(cancel) {
+        if is_cancelled(effective_cancel) {
             let _ = fs::remove_file(&tmp);
             return Err(BoardExportError::Cancelled);
         }
@@ -1270,75 +1573,319 @@ pub fn export_board_to_path(
     export_board_to_path_cancellable(snapshot, format, dest, dest_confirmed, None)
 }
 
-/// Writes `bytes` to `dir/file_name`, or `dir/stem (2).ext`, `dir/stem (3).ext`, … via
-/// `create_new(true)` so a temp file or unconfirmed fallback export never overwrites an existing
-/// file.
-fn write_unique(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    let (stem, ext) = match file_name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, Some(e)),
-        _ => (file_name, None),
-    };
-    for attempt in 0u32..10_000 {
-        let candidate_name = if attempt == 0 {
-            file_name.to_string()
-        } else if let Some(e) = ext {
-            format!("{stem} ({}).{e}", attempt + 1)
-        } else {
-            format!("{stem} ({})", attempt + 1)
-        };
-        let path = dir.join(&candidate_name);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-                    let _ = fs::remove_file(&path);
-                    return Err(err);
-                }
-                return Ok(path);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "too many files with the same name",
-    ))
-}
-
 /// Atomically publishes an already-synced `.part` file to a unique non-existing path in `dir`.
 fn move_unique(dir: &Path, file_name: &str, tmp: &Path) -> io::Result<PathBuf> {
-    let (stem, ext) = match file_name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, Some(e)),
-        _ => (file_name, None),
-    };
-    for attempt in 0u32..10_000 {
-        let candidate_name = if attempt == 0 {
-            file_name.to_string()
-        } else if let Some(e) = ext {
-            format!("{stem} ({}).{e}", attempt + 1)
-        } else {
-            format!("{stem} ({})", attempt + 1)
-        };
-        let path = dir.join(&candidate_name);
-        match fs::hard_link(tmp, &path) {
-            Ok(()) => {
-                let _ = fs::remove_file(tmp);
-                return Ok(path);
+    crate::unique_file::try_unique_path(dir, file_name, |path| match fs::hard_link(tmp, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp);
+            Ok(path.to_path_buf())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            // Filesystems without hard-link support (e.g. FAT/exFAT): check existence and
+            // rename if free.
+            if path.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ));
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(_) => {
-                // Filesystems without hard-link support (e.g. FAT/exFAT): check existence and
-                // rename if free.
-                if path.exists() {
-                    continue;
-                }
-                fs::rename(tmp, &path)?;
-                return Ok(path);
-            }
+            fs::rename(tmp, path)?;
+            Ok(path.to_path_buf())
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use phoenix_core::board::BOARD_NOTE_ITEM_ID;
+
+    fn write_test_png(path: &Path, w: u32, h: u32, left_rgb: [u8; 3], right_rgb: [u8; 3]) {
+        let mut img = RgbImage::new(w, h);
+        for (x, _, px) in img.enumerate_pixels_mut() {
+            *px = if x < w / 2 {
+                Rgb(left_rgb)
+            } else {
+                Rgb(right_rgb)
+            };
+        }
+        DynamicImage::ImageRgb8(img)
+            .save_with_format(path, ImageFormat::Png)
+            .expect("save test png");
+    }
+
+    fn make_item(
+        id: &str,
+        item_id: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        z_index: i32,
+    ) -> BoardItem {
+        BoardItem {
+            id: id.into(),
+            item_id: item_id.into(),
+            x,
+            y,
+            width,
+            height,
+            z_index,
+            flip_h: false,
+            grayscale: false,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            note: None,
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "too many files with the same name",
-    ))
+
+    #[test]
+    fn decode_and_resize_image_resizes_rgb_before_rgba_with_exact_dimensions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jpg_path = dir.path().join("rgb.jpg");
+        let mut rgb = RgbImage::new(120, 80);
+        for (x, _, px) in rgb.enumerate_pixels_mut() {
+            *px = if x < 60 {
+                Rgb([220, 30, 30])
+            } else {
+                Rgb([30, 40, 220])
+            };
+        }
+        DynamicImage::ImageRgb8(rgb)
+            .save_with_format(&jpg_path, ImageFormat::Jpeg)
+            .expect("save jpeg");
+
+        let resized = decode_and_resize_image(&jpg_path, 36, 24).expect("decode and resize");
+        assert_eq!(resized.dimensions(), (36, 24));
+        let left = resized.get_pixel(6, 12);
+        let right = resized.get_pixel(30, 12);
+        assert!(left[0] > 180 && left[2] < 80, "left pixel: {left:?}");
+        assert!(right[2] > 180 && right[0] < 80, "right pixel: {right:?}");
+        assert_eq!(left[3], 255);
+    }
+
+    #[test]
+    fn parallel_decode_deduplicates_files_matches_serial_and_respects_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared_path = dir.path().join("shared.png");
+        let second_path = dir.path().join("second.png");
+        let third_path = dir.path().join("third.png");
+        write_test_png(&shared_path, 160, 100, [240, 20, 20], [20, 220, 40]);
+        write_test_png(&second_path, 100, 100, [20, 60, 240], [240, 220, 20]);
+        write_test_png(&third_path, 120, 90, [200, 40, 220], [40, 220, 220]);
+
+        // 4 placements reuse `shared_path` (2 identical sizes, 2 different sizes & transforms),
+        // plus 2 distinct files, 1 sticky note, and 1 missing-file fallback card.
+        let mut dup_flip = make_item("dup-flip", "1", 120.0, 0.0, 80.0, 50.0, 2);
+        dup_flip.flip_h = true;
+        dup_flip.note = Some("Flipped caption".into());
+
+        let mut dup_gray_small = make_item("dup-gray", "1", 220.0, 0.0, 40.0, 25.0, 3);
+        dup_gray_small.grayscale = true;
+        dup_gray_small.opacity = 0.7;
+
+        let mut dup_rot = make_item("dup-rot", "1", 280.0, 10.0, 60.0, 40.0, 4);
+        dup_rot.rotation_deg = 15.0;
+
+        let mut note = make_item("sticky", BOARD_NOTE_ITEM_ID, 0.0, 90.0, 140.0, 80.0, 5);
+        note.note = Some("Lighting note".into());
+
+        let snapshot = BoardExportSnapshot {
+            background_hex: Some("#181A20".into()),
+            dark_theme: true,
+            items: vec![
+                BoardExportItem {
+                    item: make_item("dup-orig", "1", 0.0, 0.0, 80.0, 50.0, 1),
+                    media_path: Some(shared_path.clone()),
+                    label: "Shared".into(),
+                    swatch: (40, 40, 40),
+                },
+                BoardExportItem {
+                    item: dup_flip,
+                    media_path: Some(shared_path.clone()),
+                    label: "Shared Flip".into(),
+                    swatch: (40, 40, 40),
+                },
+                BoardExportItem {
+                    item: dup_gray_small,
+                    media_path: Some(shared_path.clone()),
+                    label: "Shared Gray".into(),
+                    swatch: (40, 40, 40),
+                },
+                BoardExportItem {
+                    item: dup_rot,
+                    media_path: Some(shared_path.clone()),
+                    label: "Shared Rot".into(),
+                    swatch: (40, 40, 40),
+                },
+                BoardExportItem {
+                    item: make_item("second", "2", 160.0, 90.0, 70.0, 70.0, 6),
+                    media_path: Some(second_path.clone()),
+                    label: "Second".into(),
+                    swatch: (60, 60, 80),
+                },
+                BoardExportItem {
+                    item: make_item("third", "3", 250.0, 90.0, 70.0, 50.0, 7),
+                    media_path: Some(third_path.clone()),
+                    label: "Third".into(),
+                    swatch: (80, 50, 80),
+                },
+                BoardExportItem {
+                    item: note,
+                    media_path: None,
+                    label: String::new(),
+                    swatch: (254, 243, 199),
+                },
+                BoardExportItem {
+                    item: make_item("fallback", "99", 0.0, 190.0, 90.0, 60.0, 8),
+                    media_path: Some(dir.path().join("missing.png")),
+                    label: "Missing".into(),
+                    swatch: (90, 120, 150),
+                },
+            ],
+            live_library: None,
+            locked_folders: Vec::new(),
+            forbidden_roots: Vec::new(),
+        };
+
+        // 1. Verify each unique file path is decoded exactly once (3 real files + 1 missing = 4).
+        let decode_calls = AtomicUsize::new(0);
+        let shared_calls = AtomicUsize::new(0);
+        let (parallel_img, spec, count) =
+            composite_board_rgba_with_decoder(&snapshot, None, None, |path| {
+                decode_calls.fetch_add(1, Ordering::SeqCst);
+                if path == shared_path {
+                    shared_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                crate::assets::open_board_export_image(path)
+            })
+            .expect("parallel composite");
+
+        assert_eq!(count, snapshot.items.len());
+        assert_eq!(
+            shared_calls.load(Ordering::SeqCst),
+            1,
+            "duplicate placements of the same media_path must decode from disk only once"
+        );
+        assert_eq!(
+            decode_calls.load(Ordering::SeqCst),
+            4,
+            "only unique media_paths should enter the image decoder"
+        );
+
+        // 2. Verify visual equivalence: dup-orig has red on left / green on right, while dup-flip
+        // has green on left / red on right, and dup-gray is grayscale!
+        let orig_left_x = ((0.0 - spec.origin_x + 15.0) * spec.scale) as u32;
+        let orig_right_x = ((0.0 - spec.origin_x + 65.0) * spec.scale) as u32;
+        let row0_y = ((0.0 - spec.origin_y + 20.0) * spec.scale) as u32;
+        let orig_l = parallel_img.get_pixel(orig_left_x, row0_y);
+        let orig_r = parallel_img.get_pixel(orig_right_x, row0_y);
+        assert!(orig_l[0] > 200 && orig_l[1] < 60, "orig left: {orig_l:?}");
+        assert!(orig_r[1] > 180 && orig_r[0] < 60, "orig right: {orig_r:?}");
+
+        let flip_left_x = ((120.0 - spec.origin_x + 15.0) * spec.scale) as u32;
+        let flip_right_x = ((120.0 - spec.origin_x + 65.0) * spec.scale) as u32;
+        let flip_l = parallel_img.get_pixel(flip_left_x, row0_y);
+        let flip_r = parallel_img.get_pixel(flip_right_x, row0_y);
+        assert!(flip_l[1] > 180 && flip_l[0] < 60, "flip left: {flip_l:?}");
+        assert!(flip_r[0] > 200 && flip_r[1] < 60, "flip right: {flip_r:?}");
+
+        let gray_x = ((220.0 - spec.origin_x + 10.0) * spec.scale) as u32;
+        let gray_y = ((0.0 - spec.origin_y + 12.0) * spec.scale) as u32;
+        let gray_px = parallel_img.get_pixel(gray_x, gray_y);
+        assert!(
+            gray_px[0].abs_diff(gray_px[1]) <= 4 && gray_px[1].abs_diff(gray_px[2]) <= 4,
+            "grayscale card must stay near-neutral gray (blended over dark bg), got {gray_px:?}"
+        );
+
+        // 3. Re-running produces deterministic byte-for-byte identical pixels across runs.
+        let (second_run, _, _) = composite_board_rgba(&snapshot, None).expect("second run");
+        assert_eq!(parallel_img.as_raw(), second_run.as_raw());
+
+        // 4. Cooperative cancellation inside parallel decode stops promptly and returns Cancelled.
+        let cancel = AtomicBool::new(false);
+        let cancelled_calls = AtomicUsize::new(0);
+        let cancel_res =
+            composite_board_rgba_with_decoder(&snapshot, Some(&cancel), None, |path| {
+                cancelled_calls.fetch_add(1, Ordering::SeqCst);
+                cancel.store(true, Ordering::SeqCst);
+                crate::assets::open_board_export_image(path)
+            });
+        assert_eq!(cancel_res, Err(BoardExportError::Cancelled));
+    }
+
+    #[test]
+    fn export_progress_reports_stages_cards_and_wakes_ui() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img_path = dir.path().join("card.png");
+        write_test_png(&img_path, 64, 64, [200, 50, 50], [50, 200, 50]);
+
+        let snapshot = BoardExportSnapshot {
+            background_hex: Some("#202028".into()),
+            dark_theme: true,
+            items: vec![
+                BoardExportItem {
+                    item: make_item("c1", "1", 0.0, 0.0, 80.0, 80.0, 1),
+                    media_path: Some(img_path),
+                    label: "Card 1".into(),
+                    swatch: (40, 40, 40),
+                },
+                BoardExportItem {
+                    item: BoardItem {
+                        note: Some("Note".into()),
+                        ..make_item("n1", BOARD_NOTE_ITEM_ID, 100.0, 0.0, 100.0, 80.0, 2)
+                    },
+                    media_path: None,
+                    label: String::new(),
+                    swatch: (254, 243, 199),
+                },
+            ],
+            live_library: None,
+            locked_folders: Vec::new(),
+            forbidden_roots: Vec::new(),
+        };
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let progress = BoardExportProgress::new(Some(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        let out_path = dir.path().join("board.png");
+        let report = export_board_to_path_with_progress(
+            &snapshot,
+            BoardExportFormat::Png,
+            &out_path,
+            true,
+            None,
+            Some(&progress),
+        )
+        .expect("export with progress");
+
+        assert_eq!(report.path, out_path);
+        assert!(out_path.exists());
+        assert_eq!(
+            progress.stage.load(Ordering::Acquire),
+            BOARD_EXPORT_STAGE_SAVING
+        );
+        assert!(
+            wakes.load(Ordering::SeqCst) >= 4,
+            "expected multiple UI wakes across decode/render/encode/save stages"
+        );
+        assert!(progress.version.load(Ordering::SeqCst) > 1);
+        assert_eq!(progress.describe(BoardExportFormat::Png), "Saving PNG…");
+
+        progress.set_stage(BOARD_EXPORT_STAGE_RENDERING, 1, 2);
+        assert_eq!(
+            progress.describe(BoardExportFormat::Png),
+            "Exporting PNG · 1/2 cards"
+        );
+        progress.set_stage(BOARD_EXPORT_STAGE_DECODING, 2, 5);
+        assert_eq!(
+            progress.describe(BoardExportFormat::Pdf),
+            "Exporting PDF · decoding 2/5"
+        );
+    }
 }

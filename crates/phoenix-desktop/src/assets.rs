@@ -2161,11 +2161,10 @@ pub fn open_image_for_edit_with_meta(path: &Path) -> Option<(image::DynamicImage
 
 /// Decodes a board card image for offscreen export using the exact same decoder as the canvas:
 /// applies EXIF orientation, supports HEIC/AVIF/RAW/PSD/SVG/WebP/JPEG/PNG with panic & allocation
-/// guards, and falls back to a sibling original if an Eagle `*_thumbnail.*` sidecar is corrupt.
+/// guards, skips unused ICC/EXIF metadata extraction, and falls back to a sibling original if an
+/// Eagle `*_thumbnail.*` sidecar is corrupt.
 pub(crate) fn open_board_export_image(path: &Path) -> Option<image::DynamicImage> {
-    open_image_for_edit_with_meta(path)
-        .map(|(img, _)| img)
-        .or_else(|| fallback_original_image_for_corrupt_thumb(path))
+    open_image_by_magic(path).or_else(|| fallback_original_image_for_corrupt_thumb(path))
 }
 
 /// Decodes a raster image (JPEG, PNG, WebP, etc.) directly from already-verified in-memory bytes,

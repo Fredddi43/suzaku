@@ -2,7 +2,6 @@
 //! item" and edited items in a Files export. The original is only ever read; every writer here
 //! refuses to touch it.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use phoenix_core::ItemEdit;
@@ -181,36 +180,9 @@ pub fn is_same_file(original: &Path, dest: &Path) -> bool {
 }
 
 /// Writes `bytes` to `dir/file_name`, or `name (2).ext`, `name (3).ext`, … when taken. Never
-/// overwrites (`create_new`).
+/// overwrites (`create_new`), syncs to disk, and cleans up partial files on write failure.
 pub fn write_unique(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    let (stem, ext) = match file_name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
-        _ => (file_name.to_string(), String::new()),
-    };
-    for attempt in 1..10_000 {
-        let candidate = if attempt == 1 {
-            dir.join(file_name)
-        } else {
-            dir.join(format!("{stem} ({attempt}){ext}"))
-        };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut out) => {
-                if let Err(e) = out.write_all(bytes) {
-                    drop(out);
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(e);
-                }
-                return Ok(candidate);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::other("too many files with this name"))
+    crate::unique_file::write_unique(dir, file_name, bytes)
 }
 
 /// Output file name for an edited copy exported into a folder.
