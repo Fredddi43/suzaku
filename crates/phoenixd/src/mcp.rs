@@ -1028,8 +1028,24 @@ fn run_get_item(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
     let item_id = args.required_u32("item_id")?;
     let (ocr_text, ocr_engine, exif) = {
         let db = crate::api::read_db(state).map_err(|err| comment_api_error(TOOL_GET_ITEM, err))?;
-        crate::api::ensure_item_unlocked(state, &db, None, ItemId(item_id))
-            .map_err(|err| comment_api_error(TOOL_GET_ITEM, err))?;
+        crate::api::ensure_item_visible_or_not_found(
+            state,
+            &db,
+            None,
+            ItemId(item_id),
+            &item_id.to_string(),
+        )
+        .map_err(|err| {
+            if err.status == axum::http::StatusCode::NOT_FOUND {
+                tool_error(
+                    TOOL_GET_ITEM,
+                    "not_found",
+                    format!("not found: item {item_id}"),
+                )
+            } else {
+                comment_api_error(TOOL_GET_ITEM, err)
+            }
+        })?;
         let ocr = phoenix_db::ocr::get_item_ocr(db.conn(), ItemId(item_id))
             .map_err(|err| tool_error(TOOL_GET_ITEM, "storage", err.to_string()))?;
         let (ocr_text, ocr_engine) = match ocr {
@@ -2090,21 +2106,43 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
         ));
     }
 
-    // Kinds & Extensions (explicit + DSL)
-    let mut kinds = p.kinds.clone();
-    let mut extensions = p.extensions.clone();
-    if let Some(d) = &p.dsl {
-        for &k in &d.kinds {
-            if !kinds.contains(&k) {
-                kinds.push(k);
+    // Kinds & Extensions (intersect explicit args with parsed DSL filters so contradictory
+    // filters yield an empty result instead of unioning or silently overriding).
+    let kinds = match (p.kinds.is_empty(), p.dsl.as_ref().map(|d| &d.kinds)) {
+        (false, Some(dk)) if !dk.is_empty() => {
+            let intersected: Vec<MediaKind> =
+                p.kinds.iter().copied().filter(|k| dk.contains(k)).collect();
+            if intersected.is_empty() {
+                return empty_window();
             }
+            intersected
         }
-        for ext in d.extension_matches() {
-            if !extensions.contains(&ext) {
-                extensions.push(ext);
+        (false, _) => p.kinds.clone(),
+        (true, Some(dk)) => dk.clone(),
+        (true, None) => Vec::new(),
+    };
+    let dsl_exts = p
+        .dsl
+        .as_ref()
+        .map(ParsedQuery::extension_matches)
+        .unwrap_or_default();
+    let extensions = match (p.extensions.is_empty(), dsl_exts.is_empty()) {
+        (false, false) => {
+            let intersected: Vec<String> = p
+                .extensions
+                .iter()
+                .filter(|ext| dsl_exts.contains(*ext))
+                .cloned()
+                .collect();
+            if intersected.is_empty() {
+                return empty_window();
             }
+            intersected
         }
-    }
+        (false, true) => p.extensions.clone(),
+        (true, false) => dsl_exts,
+        (true, true) => Vec::new(),
+    };
     if !kinds.is_empty() {
         let marks: Vec<String> = (0..kinds.len())
             .map(|i| format!("?{}", args.len() + i + 1))
@@ -2180,10 +2218,27 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
         sql.push_str(&format!(" AND i.created_at_ms < ?{}", args.len()));
     }
 
-    let has_gps = p.has_gps.or_else(|| p.dsl.as_ref().and_then(|d| d.has_gps));
-    let gps_bbox = p
-        .gps_bbox
-        .or_else(|| p.dsl.as_ref().and_then(|d| d.gps_bbox));
+    let has_gps = match (p.has_gps, p.dsl.as_ref().and_then(|d| d.has_gps)) {
+        (Some(a), Some(b)) if a != b => return empty_window(),
+        (a, b) => a.or(b),
+    };
+    let gps_bbox = match (p.gps_bbox, p.dsl.as_ref().and_then(|d| d.gps_bbox)) {
+        (Some(a), Some(b)) => {
+            let Some(intersected) = phoenix_core::GeoBbox::new(
+                a.min_lat.max(b.min_lat),
+                a.min_lon.max(b.min_lon),
+                a.max_lat.min(b.max_lat),
+                a.max_lon.min(b.max_lon),
+            ) else {
+                return empty_window();
+            };
+            Some(intersected)
+        }
+        (a, b) => a.or(b),
+    };
+    if has_gps == Some(false) && gps_bbox.is_some() {
+        return empty_window();
+    }
     if has_gps.is_some() || gps_bbox.is_some() {
         let exif_filter = phoenix_db::exif::ExifSqlFilter {
             has_gps,
@@ -2279,8 +2334,12 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
         SortKey::SizeBytes => format!("ORDER BY i.size_bytes {dir_sql}, i.id {dir_sql}"),
         SortKey::Rating => format!("ORDER BY i.rating {dir_sql}, i.created_at_ms DESC, i.id DESC"),
         SortKey::Random(seed) => {
-            let s = (seed as i64) | 1;
-            format!("ORDER BY ((i.id * {s}) ^ (i.id * 2654435761)) ASC, i.id ASC")
+            // SQLite has no `^` operator; emulate bitwise XOR with `(a | b) - (a & b)` and mask
+            // the seed to 30 bits so `i.id * s` stays strictly within signed 64-bit range.
+            let s = ((seed & 0x3FFF_FFFF) as i64) | 1;
+            format!(
+                "ORDER BY (((i.id * {s}) | (i.id * 1103515245)) - ((i.id * {s}) & (i.id * 1103515245))) ASC, i.id ASC"
+            )
         }
         SortKey::ManualFolderOrder => format!("ORDER BY i.created_at_ms {dir_sql}, i.id {dir_sql}"),
     };
@@ -4209,6 +4268,111 @@ mod tests {
             &call(TOOL_SEARCH, json!({ "unsorted_only": true })),
         );
         assert!(assert_ok(&unsorted)["total_count"].is_u64());
+    }
+
+    #[test]
+    fn suzaku_query_random_sort_and_dsl_filter_intersection() {
+        let (_library, state) = adopted_state();
+        {
+            let db = state.db.lock().expect("lock db");
+            let exif = phoenix_db::exif::ItemExifRow {
+                item_id: ItemId(1),
+                file_mtime_ns: 100,
+                file_size: 200,
+                has_exif: true,
+                camera_make: Some("Canon".into()),
+                camera_model: Some("R5".into()),
+                camera_label: Some("Canon R5".into()),
+                lens_model: None,
+                iso: None,
+                aperture: None,
+                focal_length_mm: None,
+                focal_length_35mm: None,
+                exposure_secs: None,
+                exposure_label: None,
+                taken_at: None,
+                gps_lat: Some(35.6762),
+                gps_lon: Some(139.6503),
+                gps_alt_m: None,
+                gps_probed: true,
+                indexed_at_ms: 500,
+            };
+            phoenix_db::exif::upsert_item_exif(db.conn(), &exif).expect("upsert exif");
+        }
+
+        // M2: `sort: "random"` with extended filters AND `dsl: "sort:random"` both succeed cleanly
+        // without SQLite `^` operator syntax errors.
+        let random_ext = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SEARCH,
+                json!({
+                    "sort": "random",
+                    "has_gps": true,
+                    "max_rating": 5
+                }),
+            ),
+        );
+        let random_ext = assert_ok(&random_ext);
+        assert_eq!(random_ext["total_count"], json!(1));
+        assert_eq!(random_ext["items"][0]["id"], json!(1));
+
+        let random_dsl = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SEARCH,
+                json!({
+                    "dsl": "sort:random has:gps"
+                }),
+            ),
+        );
+        let random_dsl = assert_ok(&random_dsl);
+        assert_eq!(random_dsl["total_count"], json!(1));
+
+        // L4: Contradictory explicit params + DSL filters intersect to an empty result rather than
+        // one silently overriding the other.
+        let kind_conflict = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SEARCH,
+                json!({
+                    "kinds": ["video"],
+                    "dsl": "kind:image"
+                }),
+            ),
+        );
+        assert_eq!(assert_ok(&kind_conflict)["total_count"], json!(0));
+        assert_eq!(assert_ok(&kind_conflict)["items"], json!([]));
+
+        let gps_conflict = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SEARCH,
+                json!({
+                    "has_gps": false,
+                    "dsl": "has:gps"
+                }),
+            ),
+        );
+        assert_eq!(assert_ok(&gps_conflict)["total_count"], json!(0));
+        assert_eq!(assert_ok(&gps_conflict)["items"], json!([]));
+
+        let bbox_conflict = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SEARCH,
+                json!({
+                    "has_gps": false,
+                    "gps_bbox": {
+                        "min_lat": 35.0,
+                        "min_lon": 139.0,
+                        "max_lat": 36.0,
+                        "max_lon": 140.0
+                    }
+                }),
+            ),
+        );
+        assert_eq!(assert_ok(&bbox_conflict)["total_count"], json!(0));
     }
 
     #[test]

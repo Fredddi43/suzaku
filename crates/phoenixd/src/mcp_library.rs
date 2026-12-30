@@ -367,7 +367,7 @@ fn run_tags(state: &DaemonState, call: &McpToolCall) -> Result<Value, McpToolRes
         .iter()
         .filter_map(|(mcp, http)| Some((http.to_string(), args.get(*mcp)?.clone())))
         .collect();
-    crate::tag_manage_api::run(state, route, &Value::Object(body))
+    crate::tag_manage_api::run_for_session(state, route, &Value::Object(body), None)
         .map_err(|error| api_error(tool, error))
 }
 

@@ -178,8 +178,11 @@ fn parse_expected_updated_at_ms(body: &Value) -> Result<Option<i64>, ApiError> {
     let obj = body
         .as_object()
         .ok_or_else(|| ApiError::bad_request("request body must be a JSON object"))?;
-    let lookup = |key: &str| -> Result<Option<i64>, ApiError> {
-        match obj.get(key) {
+    let nested = obj.get("board").and_then(Value::as_object);
+    let lookup_in = |map: &serde_json::Map<String, Value>,
+                     key: &str|
+     -> Result<Option<i64>, ApiError> {
+        match map.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Number(n)) => n.as_i64().filter(|&v| v >= 0).map(Some).ok_or_else(|| {
                 ApiError::bad_request(format!("{key} must be a non-negative integer"))
@@ -187,15 +190,28 @@ fn parse_expected_updated_at_ms(body: &Value) -> Result<Option<i64>, ApiError> {
             Some(_) => Err(ApiError::bad_request(format!("{key} must be an integer"))),
         }
     };
-    let expected = lookup("expectedUpdatedAtMs")?.or(lookup("expected_updated_at_ms")?);
-    let base = lookup("baseUpdatedAtMs")?.or(lookup("base_updated_at_ms")?);
-    match (expected, base) {
-        (Some(a), Some(b)) if a != b => Err(ApiError::bad_request(
-            "expectedUpdatedAtMs and baseUpdatedAtMs disagree",
-        )),
-        (Some(v), _) | (_, Some(v)) => Ok(Some(v)),
-        (None, None) => Ok(None),
+    const KEYS: [&str; 4] = [
+        "expectedUpdatedAtMs",
+        "expected_updated_at_ms",
+        "baseUpdatedAtMs",
+        "base_updated_at_ms",
+    ];
+    let mut found: Option<i64> = None;
+    for map in std::iter::once(obj).chain(nested) {
+        for key in KEYS {
+            if let Some(val) = lookup_in(map, key)? {
+                if let Some(prev) = found
+                    && prev != val
+                {
+                    return Err(ApiError::bad_request(
+                        "expectedUpdatedAtMs and baseUpdatedAtMs disagree",
+                    ));
+                }
+                found = Some(val);
+            }
+        }
     }
+    Ok(found)
 }
 
 enum SaveOutcome {

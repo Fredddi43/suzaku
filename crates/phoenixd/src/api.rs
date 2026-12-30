@@ -198,6 +198,15 @@ pub(crate) const FORBID_LOCKED_FOLDER: &str = "Folder is password-locked";
 
 /// Appends `EXISTS (SELECT 1 FROM item_folders lf WHERE lf.item_id = <expr> AND ...)`
 /// using inline parameters up to 64 folders and `json_each` above 64 folders.
+pub(crate) fn append_folder_membership_exists_pub(
+    sql: &mut String,
+    args: &mut Vec<SqlValue>,
+    item_id_expr: &str,
+    folder_ids: &[FolderId],
+) {
+    append_folder_membership_exists(sql, args, item_id_expr, folder_ids);
+}
+
 fn append_folder_membership_exists(
     sql: &mut String,
     args: &mut Vec<SqlValue>,
@@ -307,9 +316,98 @@ pub(crate) fn count_visible_items(
     Ok(u64::try_from(count).unwrap_or(0))
 }
 
-/// Returns every tag that is NOT exclusively used on items inside `locked_ids` (unused tags and
-/// tags with at least one unlocked item stay visible). Clears `parent_id` if a visible tag's
-/// parent is itself hidden as vault-only so hidden tag IDs never leak.
+/// Returns every tag ID whose descendant subtree (itself + all recursive children via
+/// `tags.parent_id`) has at least one item assignment total and ZERO item assignments on unlocked
+/// items. Both leaf vault-only tags and 0-direct-item parent container tags whose only children
+/// are vault-only are hidden. Cycle-safe.
+pub(crate) fn hidden_tag_ids_in_conn(
+    conn: &rusqlite::Connection,
+    locked_ids: &[FolderId],
+) -> Result<HashSet<TagId>, ApiError> {
+    if locked_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut parent_of: HashMap<TagId, Option<TagId>> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare_cached("SELECT id, parent_id FROM tags")
+            .map_err(sql_err("prepare tag parents"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    TagId(r.get::<_, u32>(0)?),
+                    r.get::<_, Option<u32>>(1)?.map(TagId),
+                ))
+            })
+            .map_err(sql_err("query tag parents"))?;
+        for row in rows {
+            let (id, pid) = row.map_err(sql_err("read tag parent"))?;
+            parent_of.insert(id, pid);
+        }
+    }
+    if parent_of.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let mut direct_any: Vec<TagId> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare_cached("SELECT DISTINCT tag_id FROM item_tags")
+            .map_err(sql_err("prepare assigned tags"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, u32>(0).map(TagId))
+            .map_err(sql_err("query assigned tags"))?;
+        for row in rows {
+            direct_any.push(row.map_err(sql_err("read assigned tag"))?);
+        }
+    }
+    if direct_any.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let mut direct_unlocked: Vec<TagId> = Vec::new();
+    {
+        let mut sql = String::from("SELECT DISTINCT it.tag_id FROM item_tags it WHERE 1 = 1");
+        let mut args = Vec::new();
+        append_excluded_folders_clause(&mut sql, &mut args, "it.item_id", locked_ids);
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(sql_err("prepare unlocked assigned tags"))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                r.get::<_, u32>(0).map(TagId)
+            })
+            .map_err(sql_err("query unlocked assigned tags"))?;
+        for row in rows {
+            direct_unlocked.push(row.map_err(sql_err("read unlocked assigned tag"))?);
+        }
+    }
+
+    let propagate = |seeds: &[TagId]| -> HashSet<TagId> {
+        let mut out = HashSet::with_capacity(seeds.len());
+        for &seed in seeds {
+            let mut cur = Some(seed);
+            while let Some(tid) = cur {
+                if !out.insert(tid) {
+                    break;
+                }
+                cur = parent_of.get(&tid).copied().flatten();
+            }
+        }
+        out
+    };
+    let subtree_any = propagate(&direct_any);
+    let subtree_unlocked = propagate(&direct_unlocked);
+
+    Ok(subtree_any
+        .into_iter()
+        .filter(|tid| !subtree_unlocked.contains(tid))
+        .collect())
+}
+
+/// Returns every tag that is NOT hidden for `locked_ids` (unused tags and tags whose descendant
+/// subtree contains at least one unlocked item stay visible). Clears `parent_id` if a visible
+/// tag's parent is itself hidden so hidden tag IDs never leak.
 pub(crate) fn visible_tags(
     db: &PhoenixDb,
     locked_ids: &[FolderId],
@@ -318,33 +416,14 @@ pub(crate) fn visible_tags(
     if locked_ids.is_empty() || tags.is_empty() {
         return Ok(tags);
     }
-    let mut sql = String::from(
-        "SELECT t.id FROM tags t
-         WHERE NOT EXISTS (SELECT 1 FROM item_tags it WHERE it.tag_id = t.id)
-            OR EXISTS (
-                SELECT 1 FROM item_tags it
-                WHERE it.tag_id = t.id",
-    );
-    let mut args = Vec::new();
-    append_excluded_folders_clause(&mut sql, &mut args, "it.item_id", locked_ids);
-    sql.push(')');
-    let mut stmt = db
-        .conn()
-        .prepare(&sql)
-        .map_err(sql_err("prepare visible tags"))?;
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(args), |r| {
-            r.get::<_, u32>(0).map(TagId)
-        })
-        .map_err(sql_err("query visible tags"))?;
-    let mut allowed = HashSet::new();
-    for row in rows {
-        allowed.insert(row.map_err(sql_err("read visible tag"))?);
+    let hidden = hidden_tag_ids_in_conn(db.conn(), locked_ids)?;
+    if hidden.is_empty() {
+        return Ok(tags);
     }
-    tags.retain(|t| allowed.contains(&t.id));
+    tags.retain(|t| !hidden.contains(&t.id));
     for tag in &mut tags {
         if let Some(pid) = tag.parent_id
-            && !allowed.contains(&pid)
+            && hidden.contains(&pid)
         {
             tag.parent_id = None;
         }
@@ -352,32 +431,22 @@ pub(crate) fn visible_tags(
     Ok(tags)
 }
 
-/// Counts tags visible when `locked_ids` are locked (excludes vault-only tags).
+/// Counts tags visible when `locked_ids` are locked (excludes vault-only tags and vault-only
+/// parent container tags).
 pub(crate) fn count_visible_tags(db: &PhoenixDb, locked_ids: &[FolderId]) -> Result<i64, ApiError> {
-    if locked_ids.is_empty() {
-        return db
-            .conn()
-            .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))
-            .map_err(sql_err("count tags"));
+    let total: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))
+        .map_err(sql_err("count tags"))?;
+    if locked_ids.is_empty() || total == 0 {
+        return Ok(total);
     }
-    let mut sql = String::from(
-        "SELECT COUNT(*) FROM tags t
-         WHERE NOT EXISTS (SELECT 1 FROM item_tags it WHERE it.tag_id = t.id)
-            OR EXISTS (
-                SELECT 1 FROM item_tags it
-                WHERE it.tag_id = t.id",
-    );
-    let mut args = Vec::new();
-    append_excluded_folders_clause(&mut sql, &mut args, "it.item_id", locked_ids);
-    sql.push(')');
-    db.conn()
-        .query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))
-        .map_err(sql_err("count visible tags"))
+    let hidden = hidden_tag_ids_in_conn(db.conn(), locked_ids)?;
+    Ok((total - i64::try_from(hidden.len()).unwrap_or(0)).max(0))
 }
 
-/// Returns `true` when `tag_id` is hidden as a vault-only tag (has at least one item assignment
-/// and ZERO assignments on items outside `locked_ids`).
-pub(crate) fn is_tag_hidden_for_locked(
+/// Returns `true` when any item currently carrying `tag_id` belongs to a folder in `locked_ids`.
+pub(crate) fn tag_touches_locked_items_in_conn(
     conn: &rusqlite::Connection,
     tag_id: u32,
     locked_ids: &[FolderId],
@@ -385,17 +454,13 @@ pub(crate) fn is_tag_hidden_for_locked(
     if locked_ids.is_empty() {
         return Ok(false);
     }
-    let mut sql = String::from(
-        "SELECT EXISTS (SELECT 1 FROM item_tags it WHERE it.tag_id = ?1)
-            AND NOT EXISTS (
-                SELECT 1 FROM item_tags it
-                WHERE it.tag_id = ?1",
-    );
+    let mut sql =
+        String::from("SELECT EXISTS (SELECT 1 FROM item_tags it WHERE it.tag_id = ?1 AND ");
     let mut args = vec![SqlValue::Integer(i64::from(tag_id))];
-    append_excluded_folders_clause(&mut sql, &mut args, "it.item_id", locked_ids);
+    append_folder_membership_exists(&mut sql, &mut args, "it.item_id", locked_ids);
     sql.push(')');
     conn.query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))
-        .map_err(sql_err("check hidden tag"))
+        .map_err(sql_err("check locked tag items"))
 }
 
 /// Recomputes direct counts and covers for any unlocked folder that shares an item with a locked
@@ -616,6 +681,25 @@ pub(crate) fn ensure_item_unlocked(
         return Err(ApiError::forbidden(FORBID_LOCKED_FOLDER));
     }
     Ok(())
+}
+
+/// Like [`ensure_item_unlocked`], but maps a locked-folder `403` to uniform `404 item <raw> not
+/// found` so read endpoints (`/api/item/info`, `/api/item/comments`, MCP `suzaku_get_item`) do
+/// not act as a 403-vs-404 existence oracle.
+pub(crate) fn ensure_item_visible_or_not_found(
+    state: &DaemonState,
+    db: &PhoenixDb,
+    session_id: Option<u64>,
+    item_id: ItemId,
+    raw: &str,
+) -> Result<(), ApiError> {
+    match ensure_item_unlocked(state, db, session_id, item_id) {
+        Ok(()) => Ok(()),
+        Err(err) if err.status == StatusCode::FORBIDDEN => {
+            Err(ApiError::not_found(format!("item {raw} not found")))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Batched form of [`ensure_item_unlocked`]: verifies all `item_ids` against the caller's locked
@@ -1416,10 +1500,10 @@ fn build_library_info_payload(
         Some((sid, ctx)) => {
             let unlocked =
                 state.unlocked_folders_for_session(Some(sid), &lock_snap.verifier_fingerprints);
-            // Recompute ETag after `folder_lock_snapshot` / `unlocked_folders_for_session` so any
-            // session grants revoked by password rotation are reflected immediately in the emitted
-            // ETag (allowing the very next conditional poll to hit 304 Not Modified).
-            let post_unlock_bits = state.session_unlock_etag_bits(Some(sid));
+            // Compute the ETag unlock fingerprint directly from the snapshotted `unlocked` set so
+            // the emitted ETag and serialized body are always atomically consistent.
+            let post_unlock_bits =
+                DaemonState::unlock_etag_bits_for_set(&unlocked, &lock_snap.verifier_fingerprints);
             (unlocked, ctx.etag_for_unlock_bits(post_unlock_bits))
         }
         None => (HashSet::new(), etag),
@@ -1993,6 +2077,12 @@ pub async fn folder_list(State(state): State<DaemonState>, headers: HeaderMap) -
             let lock_snap = state.folder_lock_snapshot(&db).map_err(storage)?;
             let unlocked =
                 state.unlocked_folders_for_session(session_id, &lock_snap.verifier_fingerprints);
+            // Compute the ETag bits directly from the exact `unlocked` set used to render the
+            // response body so a concurrent unlock/relock cannot tag a locked body with an
+            // unlocked ETag (or vice versa), while preserving the pre-read `(boot_id, epoch,
+            // db_rev)` snapshot without re-acquiring the DB mutex.
+            let post_unlock_bits =
+                DaemonState::unlock_etag_bits_for_set(&unlocked, &lock_snap.verifier_fingerprints);
             let locked_ids = if lock_snap.all_protected_ids.is_empty() {
                 Vec::new()
             } else if unlocked.is_empty() {
@@ -2005,7 +2095,6 @@ pub async fn folder_list(State(state): State<DaemonState>, headers: HeaderMap) -
             adjust_folders_for_locked_items(&db, &mut folders, Some(&mut covers), &locked_ids)?;
             drop(view);
             drop(db);
-            let post_unlock_bits = state.session_unlock_etag_bits(session_id);
             let post_etag =
                 format!("W/\"{boot_id:016x}-folders-{epoch:x}-{db_rev:x}-{post_unlock_bits:x}\"");
             encode_cached_directory_payload(
@@ -3501,7 +3590,7 @@ pub async fn item_info(
         let _view = snapshot(&db)?;
         let id = resolve_item_id(&db, raw)?
             .ok_or_else(|| ApiError::not_found(format!("item {raw} not found")))?;
-        ensure_item_unlocked(&state, &db, current_session_id(), ItemId(id))?;
+        ensure_item_visible_or_not_found(&state, &db, current_session_id(), ItemId(id), raw)?;
         let mut item = item_json_by_id(&db, id)?;
         // Eagle's item info carries its comments; so does ours (region, time and item notes).
         let comments =
@@ -3642,7 +3731,6 @@ fn sync_delta_impl(
     let full_sync = params
         .get("fullSync")
         .is_some_and(|value| matches!(value.trim(), "1" | "true"));
-    let is_full_sync = since.is_none() || full_sync;
 
     let db = read_db(state)?;
     // Delta sync populates mobile's unencrypted local SQLite catalog, so it must ALWAYS exclude
@@ -3676,93 +3764,115 @@ fn sync_delta_impl(
         ));
     }
     let mut deleted_ids: Vec<String> = Vec::new();
-    let emit_protected_tombstones =
-        since.is_some_and(|s| s > 0) && !full_sync && !all_protected.is_empty();
-    let (records, has_more, mut next_since_after) =
-        if emit_protected_tombstones && let Some(since_ms) = since {
-            // Incremental sync when password-protected folders exist: scan all items modified
-            // after `(since, after_id)` in cursor order and emit ONLY the `eagle_id` tombstone in
-            // `deletedIds` for items that now belong to a protected folder (zero leaked metadata).
-            // That way moving a previously synced public item into an already-locked folder
-            // immediately evicts it from mobile's SQLite catalog and thumbnail cache without a
-            // full resync.
-            let mut sql = String::from("SELECT i.id, i.eagle_id, i.modified_at_ms, ");
-            let mut args: Vec<SqlValue> = Vec::new();
-            append_folder_membership_exists(&mut sql, &mut args, "i.id", all_protected);
-            let since_idx = args.len() + 1;
-            let after_idx = args.len() + 2;
-            let limit_idx = args.len() + 3;
-            sql.push_str(&format!(
-                " FROM items i WHERE (i.modified_at_ms, i.id) > (?{since_idx}, ?{after_idx}) \
-                 ORDER BY i.modified_at_ms ASC, i.id ASC LIMIT ?{limit_idx}"
-            ));
+    let (records, has_more, mut next_since_after) = {
+        let mut sql = String::from("SELECT i.id FROM items i WHERE 1 = 1");
+        let mut args: Vec<SqlValue> = Vec::new();
+        if let Some(since_ms) = since {
+            sql.push_str(" AND (i.modified_at_ms, i.id) > (?1, ?2)");
             args.push(SqlValue::Integer(since_ms));
             args.push(SqlValue::Integer(i64::from(after_id)));
-            args.push(SqlValue::Integer(limit as i64 + 1));
-            let mut statement = db.conn().prepare(&sql).map_err(sql_err("prepare delta"))?;
-            let rows = statement
-                .query_map(rusqlite::params_from_iter(args), |row| {
-                    Ok((
-                        row.get::<_, i64>(0)? as u32,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, bool>(3)?,
-                    ))
-                })
-                .map_err(sql_err("query delta"))?;
-            let mut scanned = Vec::new();
-            for row in rows {
-                scanned.push(row.map_err(sql_err("read delta row"))?);
-            }
-            drop(statement);
-            let has_more = scanned.len() > limit;
-            scanned.truncate(limit);
-            let next_since_after = match scanned.last() {
-                Some(&(last_id, _, last_modified, _)) => (last_modified, last_id),
-                None => (since_ms, after_id),
-            };
-            let mut visible_ids = Vec::with_capacity(scanned.len());
-            for (id, eagle_id, _, is_protected) in scanned {
-                if is_protected {
-                    deleted_ids.push(eagle_id);
-                } else {
-                    visible_ids.push(id);
-                }
-            }
-            let records = load_records(&db, &visible_ids)?;
-            (records, has_more, next_since_after)
-        } else {
-            let mut sql = String::from("SELECT i.id FROM items i WHERE 1 = 1");
-            let mut args: Vec<SqlValue> = Vec::new();
-            if let Some(since_ms) = since {
-                sql.push_str(" AND (i.modified_at_ms, i.id) > (?1, ?2)");
-                args.push(SqlValue::Integer(since_ms));
-                args.push(SqlValue::Integer(i64::from(after_id)));
-            }
-            append_excluded_folders_clause(&mut sql, &mut args, "i.id", all_protected);
-            sql.push_str(&format!(
-                " ORDER BY i.modified_at_ms ASC, i.id ASC LIMIT ?{}",
-                args.len() + 1
-            ));
-            args.push(SqlValue::Integer(limit as i64 + 1));
-            let mut statement = db.conn().prepare(&sql).map_err(sql_err("prepare delta"))?;
-            let rows = statement
-                .query_map(rusqlite::params_from_iter(args), |row| row.get::<_, i64>(0))
-                .map_err(sql_err("query delta"))?;
-            let mut ids = Vec::new();
-            for row in rows {
-                ids.push(row.map_err(sql_err("read delta row"))? as u32);
-            }
-            drop(statement);
-            let has_more = ids.len() > limit;
-            ids.truncate(limit);
-            let records = load_records(&db, &ids)?;
-            let next_since_after = match records.last() {
-                Some(last) => (last.modified, last.numeric_id),
-                None => (since.unwrap_or(0), after_id),
-            };
-            (records, has_more, next_since_after)
+        }
+        append_excluded_folders_clause(&mut sql, &mut args, "i.id", all_protected);
+        sql.push_str(&format!(
+            " ORDER BY i.modified_at_ms ASC, i.id ASC LIMIT ?{}",
+            args.len() + 1
+        ));
+        args.push(SqlValue::Integer(limit as i64 + 1));
+        let mut statement = db.conn().prepare(&sql).map_err(sql_err("prepare delta"))?;
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(args), |row| row.get::<_, i64>(0))
+            .map_err(sql_err("query delta"))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row.map_err(sql_err("read delta row"))? as u32);
+        }
+        drop(statement);
+        let has_more = ids.len() > limit;
+        ids.truncate(limit);
+        let records = load_records(&db, &ids)?;
+        let next_since_after = match records.last() {
+            Some(last) => (last.modified, last.numeric_id),
+            None => (since.unwrap_or(0), after_id),
         };
+        (records, has_more, next_since_after)
+    };
+    // Reconcile the vault eviction tracker against the read snapshot so ONLY genuine
+    // public→protected transitions are emitted in `deletedIds` (never pre-existing vault items,
+    // never brand-new items created directly inside a locked folder, never unflagged page 2 or
+    // `?since=1` probes).
+    let incremental_since = since.filter(|&s| s > 0 && !full_sync);
+    let eviction_page_end = if has_more {
+        Some(next_since_after.0)
+    } else {
+        None
+    };
+    let (eviction_floor_ms, raw_evictions) = state
+        .reconcile_and_list_vault_evictions(
+            &db,
+            all_protected,
+            incremental_since,
+            eviction_page_end,
+        )
+        .map_err(storage)?;
+    state.note_observed_public_items(records.iter().map(|r| r.numeric_id));
+    if check_tombstones
+        && let Some(since_ms) = incremental_since
+        && !all_protected.is_empty()
+        && since_ms < eviction_floor_ms
+    {
+        return Err(ApiError::new(
+            StatusCode::GONE,
+            format!(
+                "protected folder changes before {eviction_floor_ms} predate this daemon's \
+                 eviction history; sync again from the start"
+            ),
+        ));
+    }
+    if !raw_evictions.is_empty() && !all_protected.is_empty() {
+        // Keep only evictions whose item is STILL currently in a protected folder (an item moved
+        // back out to public will arrive in `items` instead).
+        let unique_eids: Vec<&str> = {
+            let mut seen = HashSet::with_capacity(raw_evictions.len());
+            raw_evictions
+                .iter()
+                .filter_map(|(_, eid)| seen.insert(eid.as_str()).then_some(eid.as_str()))
+                .collect()
+        };
+        let eids_json = serde_json::to_string(&unique_eids)
+            .map_err(|e| ApiError::internal(format!("encode evicted ids: {e}")))?;
+        let mut still_sql = String::from(
+            "SELECT i.eagle_id FROM items i
+             WHERE i.eagle_id IN (SELECT value FROM json_each(?1)) AND ",
+        );
+        let mut still_args = vec![SqlValue::Text(eids_json)];
+        append_folder_membership_exists(&mut still_sql, &mut still_args, "i.id", all_protected);
+        let mut stmt = db
+            .conn()
+            .prepare(&still_sql)
+            .map_err(sql_err("verify evicted items"))?;
+        let still_protected: HashSet<String> = stmt
+            .query_map(rusqlite::params_from_iter(still_args), |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(sql_err("query evicted items"))?
+            .collect::<rusqlite::Result<HashSet<_>>>()
+            .map_err(sql_err("read evicted item"))?;
+        drop(stmt);
+        let mut emitted = HashSet::new();
+        let mut newest_evict: Option<i64> = None;
+        for (at, eid) in raw_evictions {
+            if still_protected.contains(&eid) && emitted.insert(eid.clone()) {
+                deleted_ids.push(eid);
+                newest_evict = Some(newest_evict.map_or(at, |n| n.max(at)));
+            }
+        }
+        if !has_more
+            && let Some(newest) = newest_evict
+            && newest > next_since_after.0
+        {
+            next_since_after = (newest, 0);
+        }
+    }
     // Hard deletions (Empty Trash) leave no row to page over: they come from the tombstone
     // table. A first/full sync (`since.is_none() || full_sync`) has nothing to remove.
     // Multi-page incremental syncs emit tombstones in `(since, page_end]` on every intermediate
@@ -3771,6 +3881,7 @@ fn sync_delta_impl(
     if let Some(since) = since
         && !full_sync
     {
+        let mut seen_deleted: HashSet<String> = deleted_ids.iter().cloned().collect();
         if has_more {
             let page_end = next_since_after.0;
             if page_end > since {
@@ -3787,7 +3898,10 @@ fn sync_delta_impl(
                     .query_map([since, page_end], |row| row.get::<_, String>(0))
                     .map_err(sql_err("query tombstones"))?;
                 for row in rows {
-                    deleted_ids.push(row.map_err(sql_err("read tombstone"))?);
+                    let eagle_id = row.map_err(sql_err("read tombstone"))?;
+                    if seen_deleted.insert(eagle_id.clone()) {
+                        deleted_ids.push(eagle_id);
+                    }
                 }
             }
         } else {
@@ -3808,7 +3922,9 @@ fn sync_delta_impl(
             let mut newest = None;
             for row in rows {
                 let (eagle_id, at) = row.map_err(sql_err("read tombstone"))?;
-                deleted_ids.push(eagle_id);
+                if seen_deleted.insert(eagle_id.clone()) {
+                    deleted_ids.push(eagle_id);
+                }
                 newest = Some(newest.map_or(at, |n: i64| n.max(at)));
             }
             // Move the cursor past what was just reported, so an idle library does not
@@ -3820,31 +3936,11 @@ fn sync_delta_impl(
             }
         }
     }
-    // On the final page of a full sync or initial `since=0` sync (`since.is_none() || since <= 0
-    // || full_sync`), advance the cursor past any excluded password-protected items that are newer
-    // than the last visible item in this snapshot so the very next incremental poll does not emit
-    // bogus tombstones for pre-existing vault items.
-    let advance_past_protected = is_full_sync || since.is_some_and(|s| s <= 0);
-    if !has_more && advance_past_protected && !all_protected.is_empty() {
-        let max_item_cursor: Option<(i64, u32)> = db
-            .conn()
-            .query_row(
-                "SELECT modified_at_ms, id FROM items ORDER BY modified_at_ms DESC, id DESC LIMIT 1",
-                [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as u32)),
-            )
-            .optional()
-            .map_err(sql_err("read max item cursor"))?;
-        if let Some(max_cursor) = max_item_cursor
-            && max_cursor > next_since_after
-        {
-            next_since_after = max_cursor;
-        }
-    }
-    // A finished sync never hands out a cursor below the floor, or its next incremental sync
-    // would get 410 again although nothing was missed.
-    if !has_more && next_since_after.0 < tombstones_since {
-        next_since_after = (tombstones_since, 0);
+    // A finished sync never hands out a cursor below the tombstone or vault-eviction floor, or its
+    // next incremental sync with `checkTombstones=1` would get 410 again although nothing was missed.
+    let effective_floor = tombstones_since.max(eviction_floor_ms);
+    if !has_more && next_since_after.0 < effective_floor {
+        next_since_after = (effective_floor, 0);
     }
     drop(view);
     drop(db);
@@ -4441,6 +4537,7 @@ struct AppliedItemUpdate {
     written: bool,
     row_changes: u64,
     previous_tags: Option<Vec<TagAssignment>>,
+    previous_folders: Vec<FolderId>,
     tags_added: Option<Vec<String>>,
 }
 
@@ -4537,6 +4634,7 @@ fn apply_item_update(
             written: false,
             row_changes: 0,
             previous_tags: None,
+            previous_folders: lists_before.1,
             tags_added,
         });
     }
@@ -4556,6 +4654,7 @@ fn apply_item_update(
         item,
         written: true,
         previous_tags,
+        previous_folders: lists_before.1,
         tags_added,
     })
 }
@@ -4565,6 +4664,7 @@ fn item_update_impl(state: &DaemonState, caller: Caller, body: &Value) -> Result
     let raw = item_id_from_json(body).ok_or_else(|| ApiError::bad_request("missing item id"))?;
     let request = ItemUpdateRequest::parse(body, caller)?;
     let db = lock_db_writable(state)?;
+    let lock_snap = state.folder_lock_snapshot(&db).map_err(storage)?;
     let locked_folders = state
         .locked_folder_set_for(&db, current_session_id())
         .map_err(storage)?;
@@ -4582,6 +4682,25 @@ fn item_update_impl(state: &DaemonState, caller: Caller, body: &Value) -> Result
         return Ok(json);
     }
     tx.commit().map_err(sql_err("commit item update"))?;
+    if !lock_snap.all_protected_ids.is_empty() {
+        let protected: HashSet<FolderId> = lock_snap.all_protected_ids.iter().copied().collect();
+        let was_protected = applied
+            .previous_folders
+            .iter()
+            .any(|fid| protected.contains(fid));
+        let now_protected = applied
+            .item
+            .folders
+            .iter()
+            .any(|fid| protected.contains(fid));
+        if !was_protected && now_protected {
+            state.record_vault_evictions(std::iter::once((
+                applied.item.id.0,
+                applied.item.modified_at_ms,
+                applied.item.eagle_id.0.clone(),
+            )));
+        }
+    }
     if request.trash.is_none() {
         // The single-item metadata route preserves dimensions, active status and swatches.
         // Do not make a viewer's mark-seen invalidate the similarity index.
@@ -5349,6 +5468,35 @@ fn item_batch_update_impl(
 
         let row_changes = db.conn().total_changes() - changes_before;
         tx.commit().map_err(sql_err("commit batch update"))?;
+        if touches_folders {
+            let lock_snap = state.folder_lock_snapshot(&db).map_err(storage)?;
+            if !lock_snap.all_protected_ids.is_empty() {
+                let protected: HashSet<FolderId> =
+                    lock_snap.all_protected_ids.iter().copied().collect();
+                let mut evictions = Vec::new();
+                for &id in &dirty_ids {
+                    let was_protected = initial_folders
+                        .get(&id)
+                        .is_some_and(|fs| fs.iter().any(|f| protected.contains(f)));
+                    let now_protected = current_folders
+                        .get(&id)
+                        .is_some_and(|fs| fs.iter().any(|f| protected.contains(f)));
+                    if !was_protected
+                        && now_protected
+                        && let Ok(eid) = db.conn().query_row(
+                            "SELECT eagle_id FROM items WHERE id = ?1",
+                            [i64::from(id)],
+                            |r| r.get::<_, String>(0),
+                        )
+                    {
+                        evictions.push((id, timestamp, eid));
+                    }
+                }
+                if !evictions.is_empty() {
+                    state.record_vault_evictions(evictions);
+                }
+            }
+        }
         if request.trash.is_none() {
             // As on the single route: metadata writes must not invalidate image search.
             state.similarity_cache.metadata_write(row_changes);

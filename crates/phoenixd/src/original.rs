@@ -413,6 +413,38 @@ fn open_original(
     })
 }
 
+/// Returns `true` when `path` is an Animated PNG (contains an `acTL` chunk before the first
+/// `IDAT` chunk). Re-encoding an APNG through `image_copy` would silently flatten it to 1 frame.
+fn is_animated_png(path: &FsPath) -> Result<bool, ApiError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| ApiError::internal(format!("open png: {error}")))?;
+    let mut sig = [0u8; 8];
+    if file.read_exact(&mut sig).is_err() || sig != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    {
+        return Ok(false);
+    }
+    let mut header_buf = [0u8; 8];
+    for _ in 0..4_096 {
+        if file.read_exact(&mut header_buf).is_err() {
+            return Ok(false);
+        }
+        let len = u32::from_be_bytes([header_buf[0], header_buf[1], header_buf[2], header_buf[3]]);
+        let chunk_type = &header_buf[4..8];
+        if chunk_type == b"acTL" {
+            return Ok(true);
+        }
+        if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+            return Ok(false);
+        }
+        let skip = i64::from(len) + 4; // payload + CRC32
+        if file.seek(SeekFrom::Current(skip)).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
 fn open_original_without_location(
     state: &DaemonState,
     item_id: phoenix_core::ItemId,
@@ -427,7 +459,14 @@ fn open_original_without_location(
         .to_ascii_lowercase();
     let target_format = match ext.as_str() {
         "jpg" | "jpeg" | "jpe" => crate::image_copy::CopyFormat::Jpg,
-        "png" => crate::image_copy::CopyFormat::Png,
+        "png" => {
+            if is_animated_png(path)? {
+                return Err(ApiError::bad_request(
+                    "removeLocation is not supported for animated PNG images",
+                ));
+            }
+            crate::image_copy::CopyFormat::Png
+        }
         "webp" => crate::image_copy::CopyFormat::Webp,
         "heic" | "heif" | "avif" => crate::image_copy::CopyFormat::Jpg,
         other if phoenix_media::raw::is_raw_ext(other) => crate::image_copy::CopyFormat::Jpg,
@@ -590,9 +629,17 @@ pub async fn item_original(
     let Some(raw) = params.get("id").cloned() else {
         return ApiError::bad_request("missing id").into_response();
     };
-    let remove_location = params
-        .get("removeLocation")
-        .is_some_and(|v| matches!(v.trim(), "1" | "true"));
+    let remove_location = match params.get("removeLocation") {
+        None => false,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => true,
+            "0" | "false" => false,
+            _ => {
+                return ApiError::bad_request("removeLocation must be one of 1, 0, true, or false")
+                    .into_response();
+            }
+        },
+    };
     let request_headers = headers.clone();
     let file = match crate::api::spawn_blocking_with_caller(move || {
         open_original(&state, &raw, &request_headers, remove_location)

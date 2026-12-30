@@ -275,7 +275,8 @@ pub fn list(state: &DaemonState, item_id: ItemId) -> Result<Value, ApiError> {
     list_for_session(state, item_id, crate::api::current_session_id())
 }
 
-/// [`list`] with an explicit unlock session (`None` for MCP).
+/// [`list`] with an explicit unlock session (`None` for MCP). Returns uniform `404` when the
+/// item is missing or inside a folder locked for `session_id`.
 pub fn list_for_session(
     state: &DaemonState,
     item_id: ItemId,
@@ -283,7 +284,19 @@ pub fn list_for_session(
 ) -> Result<Value, ApiError> {
     let db = read_db(state)?;
     let _view = snapshot(&db)?;
-    crate::api::ensure_item_unlocked(state, &db, session_id, item_id)?;
+    let raw = item_id.0.to_string();
+    let exists: bool = db
+        .conn()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)",
+            [i64::from(item_id.0)],
+            |r| r.get(0),
+        )
+        .map_err(|error| ApiError::internal(format!("look up item: {error}")))?;
+    if !exists {
+        return Err(ApiError::not_found(format!("item {raw} not found")));
+    }
+    crate::api::ensure_item_visible_or_not_found(state, &db, session_id, item_id, &raw)?;
     let list = comments::list_comments(db.conn(), item_id).map_err(storage)?;
     Ok(json!({
         "itemId": item_id.0,
@@ -454,6 +467,25 @@ pub(crate) fn caller_actor(caller: Caller) -> &'static str {
     }
 }
 
+fn resolve_for_read_in_db(
+    state: &DaemonState,
+    db: &PhoenixDb,
+    raw: Option<&str>,
+) -> Result<ItemId, ApiError> {
+    let raw = raw.ok_or_else(|| ApiError::bad_request("`itemId` is required"))?;
+    let item_id = resolve_item_id(db, raw)?
+        .map(ItemId)
+        .ok_or_else(|| ApiError::not_found(format!("item {raw} not found")))?;
+    crate::api::ensure_item_visible_or_not_found(
+        state,
+        db,
+        crate::api::current_session_id(),
+        item_id,
+        raw,
+    )?;
+    Ok(item_id)
+}
+
 fn resolve_in_db(
     state: &DaemonState,
     db: &PhoenixDb,
@@ -500,7 +532,7 @@ pub async fn item_comments(
     run_conditional_json(move || {
         let db = read_db(&state)?;
         let _view = snapshot(&db)?;
-        let item_id = resolve_in_db(&state, &db, params.get("id").map(String::as_str))?;
+        let item_id = resolve_for_read_in_db(&state, &db, params.get("id").map(String::as_str))?;
         let list = comments::list_comments(db.conn(), item_id).map_err(storage)?;
         let etag = comments_etag(item_id, &list);
         if etag_list_matches(&if_none_match, &etag) {

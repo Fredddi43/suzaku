@@ -750,6 +750,33 @@ fn resolve_tag_ref(
     }
 }
 
+fn format_tag_ref_display(value: &Value) -> String {
+    match value {
+        Value::Number(num) => num
+            .as_u64()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| value.to_string()),
+        Value::String(raw) => raw.trim().to_string(),
+        _ => value.to_string(),
+    }
+}
+
+fn resolve_visible_tag_ref(
+    tx: &Transaction<'_>,
+    value: &Value,
+    label: &str,
+    hidden_ids: &HashSet<TagId>,
+) -> Result<ResolvedTag, ApiError> {
+    let resolved = resolve_tag_ref(tx, value, label)?;
+    if hidden_ids.contains(&TagId(resolved.0)) {
+        return Err(ApiError::not_found(format!(
+            "tag {} not found",
+            format_tag_ref_display(value)
+        )));
+    }
+    Ok(resolved)
+}
+
 fn preload_exact_tags<'a>(
     tx: &Transaction<'_>,
     names: impl Iterator<Item = &'a str>,
@@ -844,6 +871,11 @@ pub(crate) fn create_tags_impl(
         Vec::new()
     };
     let tx = begin_write(&db)?;
+    let hidden_ids = if hide_locked_parents {
+        crate::api::hidden_tag_ids_in_conn(&tx, &locked_ids)?
+    } else {
+        HashSet::new()
+    };
     let mut groups = GroupCache::load(&tx)?;
     let mut existing = preload_exact_tags(&tx, requests.iter().map(|r| r.name.as_str()))?;
     let mut created_groups = Vec::new();
@@ -851,9 +883,22 @@ pub(crate) fn create_tags_impl(
     let mut hierarchy_changed = false;
     let mut out = Vec::with_capacity(requests.len());
     for request in &requests {
-        let (id, created, group, parent_id) = match existing.get(&request.name).copied() {
+        let existing_hit = match existing.get(&request.name).copied() {
+            Some(hit) => Some(hit),
+            None if hide_locked_parents => find_tag(&tx, &request.name)?,
+            None => None,
+        };
+        let (id, created, group, parent_id) = match existing_hit {
             Some((id, existing_group, existing_parent)) => {
-                (id, false, existing_group, existing_parent)
+                if hide_locked_parents && hidden_ids.contains(&TagId(id)) {
+                    return Err(ApiError::new(
+                        axum::http::StatusCode::CONFLICT,
+                        "tag name is unavailable",
+                    ));
+                }
+                let visible_parent =
+                    existing_parent.filter(|pid| !hidden_ids.contains(&TagId(*pid)));
+                (id, false, existing_group, visible_parent)
             }
             None => {
                 let group = request
@@ -864,13 +909,7 @@ pub(crate) fn create_tags_impl(
                 let parent_id = request
                     .parent
                     .as_ref()
-                    .map(|key| {
-                        let (pid, _, _, _) = resolve_tag_ref(&tx, key, "parentId")?;
-                        if crate::api::is_tag_hidden_for_locked(&tx, pid, &locked_ids)? {
-                            return Err(ApiError::not_found(format!("parentId {} not found", key)));
-                        }
-                        Ok(pid)
-                    })
+                    .map(|key| Ok(resolve_visible_tag_ref(&tx, key, "parentId", &hidden_ids)?.0))
                     .transpose()?;
                 tx.prepare_cached(
                     "INSERT INTO tags (name, group_id, parent_id) VALUES (?1, ?2, ?3)",
@@ -1001,6 +1040,11 @@ pub(crate) fn set_tag_parent_impl(
         Vec::new()
     };
     let tx = begin_write(&db)?;
+    let hidden_ids = if hide_locked_tags {
+        crate::api::hidden_tag_ids_in_conn(&tx, &locked_ids)?
+    } else {
+        HashSet::new()
+    };
     let groups = GroupCache::load(&tx)?;
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -1013,10 +1057,7 @@ pub(crate) fn set_tag_parent_impl(
             .get("id")
             .or_else(|| map.get("name"))
             .ok_or_else(|| ApiError::bad_request("Specify id or name"))?;
-        let (id, name, group_id, _) = resolve_tag_ref(&tx, target_val, "tag")?;
-        if crate::api::is_tag_hidden_for_locked(&tx, id, &locked_ids)? {
-            return Err(ApiError::not_found(format!("tag {} not found", target_val)));
-        }
+        let (id, name, group_id, _) = resolve_visible_tag_ref(&tx, target_val, "tag", &hidden_ids)?;
         let raw_parent = map
             .get("parentId")
             .or_else(|| map.get("parent"))
@@ -1026,14 +1067,7 @@ pub(crate) fn set_tag_parent_impl(
         let new_parent = if raw_parent.is_null() {
             None
         } else {
-            let pid = resolve_tag_ref(&tx, raw_parent, "parentId")?.0;
-            if crate::api::is_tag_hidden_for_locked(&tx, pid, &locked_ids)? {
-                return Err(ApiError::not_found(format!(
-                    "parentId {} not found",
-                    raw_parent
-                )));
-            }
-            Some(pid)
+            Some(resolve_visible_tag_ref(&tx, raw_parent, "parentId", &hidden_ids)?.0)
         };
         phoenix_db::manage::reparent_tag(&tx, TagId(id), new_parent.map(TagId)).map_err(|err| {
             match err {
