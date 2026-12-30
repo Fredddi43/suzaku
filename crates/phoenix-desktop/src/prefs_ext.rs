@@ -468,6 +468,8 @@ pub struct AiModelPrefs {
     pub ocr: OcrPrefs,
 }
 
+pub use phoenix_db::layout::BackupPrefs;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,6 +485,7 @@ mod tests {
         assert!(prefs.notifications.allows(NotifyKind::Import));
         assert!(prefs.lock.password_hash.is_none());
         assert!(prefs.auto_import.folders.is_empty());
+        assert_eq!(prefs.backup, BackupPrefs::default());
     }
 
     #[test]

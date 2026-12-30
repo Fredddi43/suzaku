@@ -346,6 +346,8 @@ pub struct DaemonState {
     /// Daemon data directory; `<data_dir>/uploads/` receives files uploaded from the phone. It
     /// never points into an adopted Eagle library.
     pub data_dir: Option<Arc<std::path::PathBuf>>,
+    /// Path to the live SQLite database file (`None` for in-memory test databases).
+    pub db_path: Option<Arc<std::path::PathBuf>>,
     /// The library's own data folder (`<library>/suzaku/`, see `phoenix_db::layout`):
     /// `uploads/` and `staging/` live here. Defaults to `data_dir`.
     pub library_dir: Option<Arc<std::path::PathBuf>>,
@@ -439,6 +441,8 @@ pub struct DaemonState {
     pub(crate) unlock_limiter: Arc<Mutex<FolderUnlockLimiter>>,
     /// Serializes read-modify-write updates to `<data_dir>/plugin_sources.json`.
     pub(crate) plugin_store_lock: Arc<Mutex<()>>,
+    /// Cached UTC day (`YYYY-MM-DD`) of the latest verified `PreAi` backup for this daemon run.
+    pub(crate) pre_ai_backup_day: Arc<Mutex<Option<String>>>,
 }
 
 pub(crate) const PDF_RENDER_PERMITS: usize = 2;
@@ -888,6 +892,7 @@ impl DaemonState {
     /// API never pay for it.
     pub fn open_lazy(db_path: &Path) -> Result<Self> {
         let mut state = Self::from_db(PhoenixDb::open(db_path)?)?;
+        state.db_path = Some(Arc::new(db_path.to_path_buf()));
         if db_path.is_file() {
             state.readers = Arc::new(
                 (0..READER_CONNECTIONS)
@@ -940,6 +945,7 @@ impl DaemonState {
             index_hydrated: Arc::new(AtomicBool::new(true)),
             hydrate_gate: Arc::new(Mutex::new(())),
             data_dir: None,
+            db_path: None,
             library_dir: None,
             mcp_settings: None,
             proposals: Arc::new(Mutex::new(crate::assistant::ProposalStore::default())),
@@ -1014,7 +1020,19 @@ impl DaemonState {
             argon2_verify: Arc::new(tokio::sync::Semaphore::new(ARGON2_VERIFY_PERMITS)),
             unlock_limiter: Arc::default(),
             plugin_store_lock: Arc::new(Mutex::new(())),
+            pre_ai_backup_day: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Base per-user directory used to resolve default versioned backup paths
+    /// (`<base>/backups/<library-slug>`). Uses the directory holding `desktop_settings.json`
+    /// when configured (keeping tests hermetic), falling back to `data_dir`.
+    pub fn backup_base_dir(&self) -> Option<std::path::PathBuf> {
+        self.mcp_settings
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.data_dir.as_deref().cloned())
     }
 
     /// Lets the capture routes download from loopback and private addresses, so tests can serve

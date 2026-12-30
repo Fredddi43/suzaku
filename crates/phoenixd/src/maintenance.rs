@@ -419,6 +419,166 @@ pub async fn run_snapshot_loop(
     }
 }
 
+fn read_daemon_backup_prefs(state: &DaemonState) -> Option<phoenix_db::layout::BackupPrefs> {
+    let settings_path = state.mcp_settings.as_deref()?;
+    match phoenix_db::layout::read_backup_prefs(settings_path) {
+        Ok(prefs) => Some(prefs),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %settings_path.display(),
+                "ignoring automatic backups because desktop_settings.json could not be trusted"
+            );
+            None
+        }
+    }
+}
+
+/// Runs one scheduled versioned backup check for `state` at `now_ms`.
+///
+/// Respects the shared `"backup"` policy in `desktop_settings.json`, checks the configured
+/// `Daily` / `Weekly` cadence since the last `Scheduled` snapshot, verifies `PRAGMA quick_check`,
+/// and prunes expired snapshots only after verified persistence.
+pub fn run_scheduled_backup_pass(
+    state: &DaemonState,
+    now_ms: i64,
+) -> Result<Option<phoenix_db::layout::BackupReport>> {
+    let Some(db_path) = state.db_path.as_deref() else {
+        return Ok(None);
+    };
+    let Some(prefs) = read_daemon_backup_prefs(state) else {
+        return Ok(None);
+    };
+    if !prefs.backup_enabled {
+        return Ok(None);
+    }
+    let library_root = phoenix_db::layout::read_library_root(db_path);
+    let dest_dir = phoenix_db::layout::resolve_backup_dir(
+        &prefs,
+        state.backup_base_dir().as_deref(),
+        db_path,
+        library_root.as_deref(),
+    )
+    .map_err(|e| PhoenixError::Storage(e.to_string()))?;
+
+    phoenix_db::layout::run_scheduled_backup_if_due(
+        db_path,
+        &dest_dir,
+        prefs.cadence,
+        prefs.effective_retention_count(),
+        now_ms,
+    )
+    .map_err(|e| PhoenixError::Storage(e.to_string()))
+}
+
+/// Background daemon loop running scheduled versioned SQLite backups alongside `run_retention_loop`.
+pub async fn run_backup_loop(
+    state: DaemonState,
+    interval: Duration,
+    mut quit: tokio::sync::watch::Receiver<bool>,
+) {
+    if state.db_path.is_none() {
+        return;
+    }
+    let mut delay = FIRST_PASS_DELAY.min(interval);
+    while !*quit.borrow() {
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            changed = quit.changed() => {
+                if changed.is_err() || *quit.borrow() {
+                    return;
+                }
+                continue;
+            }
+        }
+        if *quit.borrow() {
+            return;
+        }
+        delay = interval;
+        let pass_state = state.clone();
+        match tokio::task::spawn_blocking(move || run_scheduled_backup_pass(&pass_state, now_ms()))
+            .await
+        {
+            Ok(Ok(Some(report))) => tracing::info!(
+                backup = %report.entry.path.display(),
+                items = report.entry.metadata.item_count,
+                pruned = report.pruned.len(),
+                "wrote scheduled library backup"
+            ),
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "scheduled library backup failed, retrying later");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "scheduled library backup worker failed, retrying later");
+            }
+        }
+    }
+}
+
+/// Ensures one verified `PreAi` backup exists for the UTC calendar day of `now_ms` before an
+/// MCP or assistant mutation runs.
+///
+/// Tracks the confirmed day in memory so subsequent mutations on the same day incur zero disk
+/// I/O, and checks existing `PreAi` snapshots on disk after daemon restarts so restarts never
+/// create duplicate same-day checkpoints.
+pub fn ensure_daily_pre_ai_backup(
+    state: &DaemonState,
+    now_ms: i64,
+) -> Result<Option<phoenix_db::layout::BackupReport>> {
+    let Some(db_path) = state.db_path.as_deref() else {
+        return Ok(None);
+    };
+    let Some(prefs) = read_daemon_backup_prefs(state) else {
+        return Ok(None);
+    };
+    if !prefs.pre_ai_backup_enabled {
+        return Ok(None);
+    }
+    let today = phoenix_core::time::utc_day_key(now_ms);
+    let mut day_guard = state
+        .pre_ai_backup_day
+        .lock()
+        .map_err(|_| PhoenixError::Storage("pre-AI backup lock poisoned".into()))?;
+    if day_guard.as_deref() == Some(today.as_str()) {
+        return Ok(None);
+    }
+    let library_root = phoenix_db::layout::read_library_root(db_path);
+    let dest_dir = phoenix_db::layout::resolve_backup_dir(
+        &prefs,
+        state.backup_base_dir().as_deref(),
+        db_path,
+        library_root.as_deref(),
+    )
+    .map_err(|e| PhoenixError::Storage(e.to_string()))?;
+
+    let report = phoenix_db::layout::ensure_pre_ai_backup_for_day(
+        db_path,
+        &dest_dir,
+        prefs.effective_retention_count(),
+        now_ms,
+    )
+    .map_err(|e| PhoenixError::Storage(e.to_string()))?;
+    *day_guard = Some(today);
+    Ok(report)
+}
+
+/// Best-effort pre-AI checkpoint hook called before mutating MCP tools and assistant ChangeSet
+/// applies. Logs warnings if the backup destination is unavailable without wedging mutations.
+pub(crate) fn maybe_create_pre_ai_backup(state: &DaemonState) {
+    match ensure_daily_pre_ai_backup(state, now_ms()) {
+        Ok(Some(report)) => tracing::info!(
+            backup = %report.entry.path.display(),
+            items = report.entry.metadata.item_count,
+            "saved daily pre-AI backup checkpoint"
+        ),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%error, "could not create daily pre-AI backup checkpoint");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,5 +1073,281 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn scheduled_backup_respects_policy_cadence_and_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("suzaku.db");
+        let dest = dir.path().join("backups");
+        let settings = dir.path().join("desktop_settings.json");
+
+        let state = DaemonState::open(&db_path)
+            .unwrap()
+            .with_data_dir(dir.path())
+            .with_mcp_settings(&settings);
+        {
+            let mut db = state.db.lock().unwrap();
+            db.upsert_items_batch(&[item(1, None)]).unwrap();
+        }
+
+        // Disabled by default -> no backup.
+        std::fs::write(
+            &settings,
+            serde_json::json!({
+                "backup": {
+                    "destination": dest,
+                    "backup_enabled": false,
+                    "cadence": "Daily",
+                    "retention_count": 2,
+                    "pre_ai_backup_enabled": true
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let t0 = 1_767_052_800_000i64;
+        assert!(run_scheduled_backup_pass(&state, t0).unwrap().is_none());
+
+        // Enable Weekly cadence -> first run writes, 3 days later skips, 7 days later writes.
+        std::fs::write(
+            &settings,
+            serde_json::json!({
+                "backup": {
+                    "destination": dest,
+                    "backup_enabled": true,
+                    "cadence": "Weekly",
+                    "retention_count": 2,
+                    "pre_ai_backup_enabled": true
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let first = run_scheduled_backup_pass(&state, t0).unwrap().unwrap();
+        assert_eq!(
+            first.entry.metadata.reason,
+            phoenix_db::layout::BackupReason::Scheduled
+        );
+        assert!(
+            run_scheduled_backup_pass(&state, t0 + 3 * DAY_MS)
+                .unwrap()
+                .is_none()
+        );
+        let second = run_scheduled_backup_pass(&state, t0 + 7 * DAY_MS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.entry.metadata.item_count, 1);
+        let third = run_scheduled_backup_pass(&state, t0 + 14 * DAY_MS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.pruned.len(), 1);
+        assert_eq!(
+            phoenix_db::layout::list_backups(&dest, None).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn daily_pre_ai_backup_triggers_only_on_mutating_mcp_calls_and_dedupes_across_restarts() {
+        use phoenix_protocol::McpToolCall;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("suzaku.db");
+        let dest = dir.path().join("backups");
+        let settings = dir.path().join("desktop_settings.json");
+        std::fs::write(
+            &settings,
+            json!({
+                "mcp_enabled": true,
+                "mcp_write_mode": "DirectControl",
+                "read_only_mode": false,
+                "backup": {
+                    "destination": dest,
+                    "backup_enabled": false,
+                    "cadence": "Daily",
+                    "retention_count": 14,
+                    "pre_ai_backup_enabled": true
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let state = DaemonState::open(&db_path)
+            .unwrap()
+            .with_data_dir(dir.path())
+            .with_mcp_settings(&settings);
+        {
+            let mut db = state.db.lock().unwrap();
+            db.upsert_items_batch(&[item(1, None)]).unwrap();
+        }
+
+        // Read-only MCP tools must NOT trigger a pre-AI backup.
+        let stats = crate::mcp::dispatch_mcp_tool_with_state(
+            &state,
+            &McpToolCall {
+                name: "suzaku_stats".into(),
+                arguments: json!({}),
+            },
+        );
+        assert!(stats.ok);
+        let propose = crate::mcp::dispatch_mcp_tool_with_state(
+            &state,
+            &McpToolCall {
+                name: "suzaku_propose_change_set".into(),
+                arguments: json!({
+                    "summary": "rate item 1",
+                    "actor": "mcp",
+                    "ops": [{ "SetRating": { "item_id": 1, "rating": 5 } }]
+                }),
+            },
+        );
+        assert!(propose.ok, "propose failed: {:?}", propose.payload);
+        assert!(
+            phoenix_db::layout::list_backups(&dest, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        // First mutating MCP tool triggers a PreAi backup capturing the PRE-mutation rating (0).
+        let apply1 = crate::mcp::dispatch_mcp_tool_with_state(
+            &state,
+            &McpToolCall {
+                name: "suzaku_apply_change_set".into(),
+                arguments: json!({
+                    "summary": "rate item 1",
+                    "actor": "mcp",
+                    "ops": [{ "SetRating": { "item_id": 1, "rating": 5 } }]
+                }),
+            },
+        );
+        assert!(apply1.ok, "apply1 failed: {:?}", apply1.payload);
+        let backups = phoenix_db::layout::list_backups(&dest, None).unwrap();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            backups[0].metadata.reason,
+            phoenix_db::layout::BackupReason::PreAi
+        );
+        // Verify the PreAi snapshot captured the pre-mutation rating (0), not 5!
+        let snap_conn = rusqlite::Connection::open(&backups[0].path).unwrap();
+        let snap_rating: i64 = snap_conn
+            .query_row("SELECT rating FROM items WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(snap_rating, 0);
+
+        // Second mutating MCP call on the same day must NOT create a duplicate PreAi backup.
+        let apply2 = crate::mcp::dispatch_mcp_tool_with_state(
+            &state,
+            &McpToolCall {
+                name: "suzaku_apply_change_set".into(),
+                arguments: json!({
+                    "summary": "rate item 1 again",
+                    "actor": "mcp",
+                    "ops": [{ "SetRating": { "item_id": 1, "rating": 4 } }]
+                }),
+            },
+        );
+        assert!(apply2.ok);
+        assert_eq!(
+            phoenix_db::layout::list_backups(&dest, None).unwrap().len(),
+            1
+        );
+
+        // Simulated daemon restart (fresh DaemonState with empty in-memory day cache) must still
+        // see today's existing PreAi snapshot on disk and not duplicate it.
+        drop(state);
+        let restarted = DaemonState::open(&db_path)
+            .unwrap()
+            .with_data_dir(dir.path())
+            .with_mcp_settings(&settings);
+        let apply3 = crate::mcp::dispatch_mcp_tool_with_state(
+            &restarted,
+            &McpToolCall {
+                name: "suzaku_apply_change_set".into(),
+                arguments: json!({
+                    "summary": "rate item 1 after restart",
+                    "actor": "mcp",
+                    "ops": [{ "SetRating": { "item_id": 1, "rating": 3 } }]
+                }),
+            },
+        );
+        assert!(apply3.ok);
+        assert_eq!(
+            phoenix_db::layout::list_backups(&dest, None).unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn assistant_batch_apply_triggers_daily_pre_ai_backup_before_mutating() {
+        use axum::body::to_bytes;
+        use axum::extract::State;
+        use axum::{Extension, Json};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("suzaku.db");
+        let dest = dir.path().join("backups");
+        let settings = dir.path().join("desktop_settings.json");
+        std::fs::write(
+            &settings,
+            json!({
+                "read_only_mode": false,
+                "backup": {
+                    "destination": dest,
+                    "backup_enabled": false,
+                    "cadence": "Daily",
+                    "retention_count": 14,
+                    "pre_ai_backup_enabled": true
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let state = DaemonState::open(&db_path)
+            .unwrap()
+            .with_data_dir(dir.path())
+            .with_mcp_settings(&settings);
+        {
+            let mut db = state.db.lock().unwrap();
+            db.upsert_items_batch(&[item(1, None)]).unwrap();
+        }
+        let mut proposal = crate::assistant::Proposal::for_test(
+            "prop-backup-1".into(),
+            crate::assistant::ProposalAction::Rate { stars: 5 },
+        );
+        proposal.summary = "Rate item 1".into();
+        proposal.item_ids = vec![1];
+        state.proposals.lock().unwrap().insert(proposal);
+
+        let resp = crate::assistant::apply(
+            State(state.clone()),
+            Extension(crate::api::Caller {
+                trusted: true,
+                session_id: 1,
+                is_browser_extension: false,
+            }),
+            Json(json!({ "proposalId": "prop-backup-1" })),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let _ = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+
+        let backups = phoenix_db::layout::list_backups(&dest, None).unwrap();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            backups[0].metadata.reason,
+            phoenix_db::layout::BackupReason::PreAi
+        );
+        // Live DB has rating 5, while PreAi snapshot still has rating 0.
+        assert_eq!(count(&state, "SELECT rating FROM items WHERE id = 1"), 5);
+        let snap_conn = rusqlite::Connection::open(&backups[0].path).unwrap();
+        let snap_rating: i64 = snap_conn
+            .query_row("SELECT rating FROM items WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(snap_rating, 0);
     }
 }

@@ -19,6 +19,14 @@ use crate::state::{DesktopState, JobSlot};
 use crate::theme as ui;
 use crate::theme::{PhoenixTheme, TYPE_BODY_MEDIUM, TYPE_META, TYPE_SUBHEAD, rgba};
 
+/// Pending versioned SQLite backup restore executed on the library-open worker once the live
+/// library handle has been dropped and exclusive locks are available.
+#[derive(Debug, Clone)]
+pub struct BackupRestoreRequest {
+    pub backup_path: PathBuf,
+    pub safety_dir: PathBuf,
+}
+
 /// What the "Preparing library…" window is waiting for.
 #[derive(Debug, Clone)]
 pub struct LibraryPreparing {
@@ -30,6 +38,8 @@ pub struct LibraryPreparing {
     pub error: Option<String>,
     /// Present only on the recovery card for a missing portable database.
     restore_offer: Option<SnapshotOffer>,
+    /// Present when restoring a versioned SQLite backup from Settings → Library → Backup.
+    pending_backup_restore: Option<BackupRestoreRequest>,
     /// The launch notice (a settings file that could not be read) that outlives the install.
     /// Any other toast raised while the card is up belongs to the placeholder and is dropped.
     pub notice: Option<String>,
@@ -58,6 +68,7 @@ impl LibraryPreparing {
             stage: STAGE_OPENING.to_string(),
             error: None,
             restore_offer: None,
+            pending_backup_restore: None,
             notice: None,
             queued_imports: Vec::new(),
             daemon_after_open: false,
@@ -142,6 +153,7 @@ impl DesktopState {
                 stage: STAGE_OPENING.to_string(),
                 error: None,
                 restore_offer: None,
+                pending_backup_restore: None,
                 notice: None,
                 queued_imports: Vec::new(),
                 daemon_after_open: false,
@@ -231,6 +243,85 @@ impl DesktopState {
         self.open_with_snapshot(Some(offer));
     }
 
+    /// Drops the active library handle so exclusive SQLite locks can be acquired, runs the
+    /// verified backup restore off the UI thread (saving a `PreRestore` safety copy first), and
+    /// reloads the restored database cleanly.
+    pub fn begin_backup_restore(&mut self, entry: phoenix_db::layout::BackupEntry) {
+        if self.library_open_job.is_some() || self.reject_if_read_only("restore a backup") {
+            return;
+        }
+        let Some(db_path) = self.live_library.as_ref().map(|lib| lib.db_path.clone()) else {
+            return;
+        };
+        let safety_dir = match self.resolved_backup_dir().or_else(|| {
+            entry
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        }) {
+            Some(dir) => dir,
+            None => {
+                self.status_toast_filter = None;
+                self.status_toast =
+                    Some("Could not determine backup folder for Pre-Restore safety copy.".into());
+                return;
+            }
+        };
+
+        self.flush_dirty_boards_save();
+        self.cancel_originals();
+        self.export_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.eagle_sync_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.eagle_sync_handle.take() {
+            handle.cancel_and_detach();
+        }
+        self.cancel_board_export();
+        self.auto_import.cancel_batch();
+        self.query_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Release every Arc<LiveLibrary> held by this window (including UndoStack's Journal)
+        // so the shared `.open.lock` drops before the worker acquires exclusive locks.
+        self.undo = crate::undo::UndoStack::default();
+        if let Some(old_lib) = self.live_library.take() {
+            old_lib.interrupt_running_query();
+        }
+        self.status_toast = None;
+        self.status_toast_filter = None;
+
+        self.library_preparing = Some(LibraryPreparing {
+            path: db_path,
+            stage: "Verifying backup and saving a Pre-Restore safety copy…".to_string(),
+            error: None,
+            restore_offer: None,
+            pending_backup_restore: Some(BackupRestoreRequest {
+                backup_path: entry.path,
+                safety_dir,
+            }),
+            notice: None,
+            queued_imports: Vec::new(),
+            daemon_after_open: false,
+            switching: false,
+            next_path: None,
+            back_to_current: false,
+        });
+        self.begin_library_open();
+    }
+
+    /// Abandons a failed backup restore and reopens the untouched live library database.
+    pub fn keep_current_library_after_restore_error(&mut self) {
+        if self.library_open_job.is_some() {
+            return;
+        }
+        if let Some(p) = self.library_preparing.as_mut() {
+            p.pending_backup_restore = None;
+            p.error = None;
+        }
+        self.begin_library_open();
+    }
+
     fn open_with_snapshot(&mut self, restore: Option<SnapshotOffer>) {
         let Some(preparing) = self.library_preparing.as_mut() else {
             return;
@@ -239,11 +330,16 @@ impl DesktopState {
         if self.library_open_job.is_some() || preparing.error.is_some() {
             return;
         }
-        preparing.stage = STAGE_OPENING.to_string();
+        let backup_restore = preparing.pending_backup_restore.clone();
+        preparing.stage = if backup_restore.is_some() {
+            "Verifying backup and saving a Pre-Restore safety copy…".to_string()
+        } else {
+            STAGE_OPENING.to_string()
+        };
         preparing.restore_offer = None;
         let path = preparing.path.clone();
         let slot: JobSlot<OpenResult> = Arc::new(Mutex::new(None));
-        let stage = Arc::new(Mutex::new(STAGE_OPENING.to_string()));
+        let stage = Arc::new(Mutex::new(preparing.stage.clone()));
         self.library_open_job = Some(LibraryOpenJob {
             slot: slot.clone(),
             stage: stage.clone(),
@@ -268,7 +364,29 @@ impl DesktopState {
                 // "Preparing…" forever.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let user = LiveLibrary::user_dir();
-                    if let Some(offer) = restore {
+                    if let Some(req) = backup_restore {
+                        set_stage("Verifying backup and saving a Pre-Restore safety copy…");
+                        // Brief retry loop in case a just-interrupted background query thread in
+                        // this process is finishing its Arc<LiveLibrary> drop.
+                        let mut attempt = 0u32;
+                        loop {
+                            match phoenix_db::layout::restore_backup(
+                                &path,
+                                &req.backup_path,
+                                &req.safety_dir,
+                                user.as_deref(),
+                            ) {
+                                Ok(_) => break,
+                                Err(phoenix_db::layout::LayoutError::Busy(_)) if attempt < 15 => {
+                                    attempt += 1;
+                                    std::thread::sleep(std::time::Duration::from_millis(100));
+                                }
+                                Err(e) => {
+                                    return Err((format!("Could not restore backup: {e}"), None));
+                                }
+                            }
+                        }
+                    } else if let Some(offer) = restore {
                         set_stage("Verifying and restoring the portable snapshot…");
                         phoenix_db::layout::restore_snapshot(&offer, user.as_deref())
                             .map_err(|e| (e.to_string(), None))?;
@@ -514,7 +632,10 @@ impl DesktopState {
                 self.status_toast_filter = None;
                 self.install_library(lib, boot);
                 self.remember_recent_library(&preparing.path);
-                if preparing.switching {
+                if preparing.pending_backup_restore.is_some() {
+                    self.status_toast =
+                        Some("Restored backup (Pre-Restore safety copy saved)".to_string());
+                } else if preparing.switching {
                     let name = crate::state::display_library_name(&self.library_name).to_string();
                     self.status_toast = Some(format!("Switched to {name}"));
                 } else if launch_notice.is_some() {
@@ -752,6 +873,16 @@ pub fn library_preparing_view(
             button("library-preparing-retry", "Retry", !can_restore)
                 .on_press(|s: &mut DesktopState| s.retry_library_open()),
         );
+        if preparing.pending_backup_restore.is_some() {
+            card = card.child(
+                button(
+                    "library-preparing-keep-current",
+                    "Keep Current Library",
+                    false,
+                )
+                .on_press(DesktopState::keep_current_library_after_restore_error),
+            );
+        }
         // A failed switch left the previous library open: one click back to it.
         if preparing.switching && state.live_library.is_some() {
             card = card.child(

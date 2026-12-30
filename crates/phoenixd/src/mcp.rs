@@ -718,14 +718,22 @@ pub fn dispatch_mcp_tool_with_state(state: &DaemonState, call: &McpToolCall) -> 
         TOOL_SUZAKU_SET_PANELS => ok_or_error(run_desktop_tagged(state, call, "set_panels")),
         TOOL_SUZAKU_SELECT_ITEMS => ok_or_error(run_desktop_tagged(state, call, "select")),
         TOOL_SUZAKU_VIEWER_CONTROL => ok_or_error(run_desktop_tagged(state, call, "viewer")),
-        TOOL_SUZAKU_MUTATE_ITEMS => ok_or_error(
-            require_full_control(state, &call.name)
-                .and_then(|()| run_desktop_tagged(state, call, "mutate_items")),
-        ),
-        TOOL_SUZAKU_AUTO_TAG => ok_or_error(
-            require_full_control(state, &call.name)
-                .and_then(|()| run_desktop_tagged(state, call, "auto_tag")),
-        ),
+        TOOL_SUZAKU_MUTATE_ITEMS => {
+            ok_or_error(require_full_control(state, &call.name).and_then(|()| {
+                if !crate::api::read_only_mode(state) {
+                    crate::maintenance::maybe_create_pre_ai_backup(state);
+                }
+                run_desktop_tagged(state, call, "mutate_items")
+            }))
+        }
+        TOOL_SUZAKU_AUTO_TAG => {
+            ok_or_error(require_full_control(state, &call.name).and_then(|()| {
+                if !crate::api::read_only_mode(state) {
+                    crate::maintenance::maybe_create_pre_ai_backup(state);
+                }
+                run_desktop_tagged(state, call, "auto_tag")
+            }))
+        }
         TOOL_SUZAKU_SETTINGS => ok_or_error(run_desktop_settings(state, call)),
         TOOL_SUZAKU_PLUGINS => ok_or_error(
             require_full_control(state, &call.name).and_then(|()| run_desktop_plugins(state, call)),
@@ -1118,6 +1126,7 @@ fn run_apply_change_set(state: &DaemonState, call: &McpToolCall) -> ToolOutcome 
         change_set.created_at_ms = now_ms;
     }
     let summary = summarize_change_set(&change_set);
+    crate::maintenance::maybe_create_pre_ai_backup(state);
     let applied = match state.apply_change_set_guarded(change_set, |db, ops| {
         state.ensure_change_ops_unlocked(db, None, ops)
     }) {
@@ -1188,6 +1197,7 @@ fn run_undo_change_set(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
             "`change_set_id` must be >= 1",
         ));
     }
+    crate::maintenance::maybe_create_pre_ai_backup(state);
     match state.undo_change_set_for_session(ChangeSetId(id), None, None) {
         Ok(RpcResponse::ChangeSetUndone {
             id,
@@ -1290,6 +1300,8 @@ fn run_write_comment(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
         ));
     }
     let item_id = ItemId(args.required_u32("item_id")?);
+    crate::api::require_writable(state).map_err(|err| comment_api_error(tool, err))?;
+    crate::maintenance::maybe_create_pre_ai_backup(state);
     // The comment layer reads Eagle's field names.
     let mut body = std::mem::take(&mut args.map);
     if let Some(id) = body.remove("comment_id") {

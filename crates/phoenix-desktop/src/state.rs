@@ -1976,6 +1976,8 @@ pub struct DesktopState {
     pub library_job: Option<JobSlot<Result<PathBuf, String>>>,
     /// A user-requested portable copy. Completing it never switches libraries.
     pub snapshot_job: Option<JobSlot<Result<PathBuf, String>>>,
+    /// Settings → Library → Backup runtime state (off-thread listing, manual backup, restore confirm).
+    pub backup: crate::backup_ui::BackupRuntime,
     /// Off-thread plugin install from a URL / repo: installed plugin names or an error, drained
     /// by `plugins::drain_plugin_install`.
     pub plugin_install_job: Option<JobSlot<Result<Vec<String>, String>>>,
@@ -2520,6 +2522,7 @@ pub enum SettingsTab {
     Password,
     AutoImport,
     AutoFiling,
+    Backup,
     AiModels,
     Developer,
 }
@@ -3151,6 +3154,8 @@ pub struct DesktopPreferences {
     pub notifications: crate::prefs_ext::NotificationPrefs,
     pub lock: crate::prefs_ext::LockPrefs,
     pub auto_import: crate::prefs_ext::AutoImportPrefs,
+    /// Scheduled & pre-AI SQLite backup policy (shared with `phoenixd`).
+    pub backup: crate::prefs_ext::BackupPrefs,
     pub ai_models: crate::prefs_ext::AiModelPrefs,
     /// Autotagger plugin settings (install folder, nightly schedule).
     pub tagger: crate::prefs_ext::TaggerPrefs,
@@ -3455,6 +3460,7 @@ impl Default for DesktopPreferences {
             notifications: Default::default(),
             lock: Default::default(),
             auto_import: Default::default(),
+            backup: Default::default(),
             ai_models: Default::default(),
             tagger: Default::default(),
             search_scope: crate::filters::SearchScope::default(),
@@ -3980,6 +3986,7 @@ impl Default for DesktopState {
             funscript_ui: crate::funscript::ui::FunscriptUi::default(),
             library_job: None,
             snapshot_job: None,
+            backup: crate::backup_ui::BackupRuntime::default(),
             eagle_sync_job: None,
             eagle_sync_auto: false,
             eagle_sync_cancel: Arc::new(AtomicBool::new(false)),
@@ -6250,6 +6257,7 @@ impl DesktopState {
             || (self.status_toast.is_some() && self.status_toast_filter.is_none())
             || self.library_job.is_some()
             || self.snapshot_job.is_some()
+            || self.backup.has_pending_job()
             || self.plugin_install_job.is_some()
             || self.plugin_store_ui.busy_job.is_some()
             || self.eagle_sync_job.is_some()
@@ -7250,6 +7258,8 @@ impl DesktopState {
         self.settings_language_open = old.settings_language_open;
         if self.settings_tab == SettingsTab::AutoFiling {
             self.reload_auto_filing_rules();
+        } else if self.settings_tab == SettingsTab::Backup {
+            self.refresh_backups();
         }
         self.plugin_install_edit = old.plugin_install_edit;
         self.plugin_install_job = old.plugin_install_job;
@@ -9623,6 +9633,8 @@ impl DesktopState {
             crate::plugin_store_ui::ensure_loaded(self);
         } else if tab == SettingsTab::AutoFiling {
             self.reload_auto_filing_rules();
+        } else if tab == SettingsTab::Backup {
+            self.refresh_backups();
         }
         if !self.settings_open {
             // Whatever the last probe said may be long out of date: show "Checking" and probe now

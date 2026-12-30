@@ -108,6 +108,7 @@ pub fn settings_modal_view(
         SettingsTab::Password => crate::settings_sections::password_tab(state, theme),
         SettingsTab::AutoImport => crate::settings_sections::auto_import_tab(state, theme),
         SettingsTab::AutoFiling => crate::auto_filing_ui::auto_filing_tab(state, theme),
+        SettingsTab::Backup => crate::backup_ui::backup_tab(state, theme),
         SettingsTab::AiModels => crate::settings_sections::ai_models_tab(state, theme),
         SettingsTab::Developer => crate::settings_sections::developer_tab(state, theme),
     };
@@ -261,6 +262,7 @@ pub const SETTINGS_GROUPS: &[(&str, &[SettingsTab])] = &[
             SettingsTab::Password,
             SettingsTab::AutoImport,
             SettingsTab::AutoFiling,
+            SettingsTab::Backup,
         ],
     ),
     (
@@ -298,6 +300,9 @@ fn tab_title_for(locale: phoenix_core::Locale, tab: SettingsTab) -> (&'static st
         SettingsTab::AutoImport => "Watch folders and add new files to the library as they appear.",
         SettingsTab::AutoFiling => {
             "Automatically tag, file, star, or favourite items on import and batch-apply rules."
+        }
+        SettingsTab::Backup => {
+            "Scheduled SQLite catalog snapshots, daily pre-AI checkpoints, and verified restore."
         }
         SettingsTab::AutoTagging => {
             "Set up local image tagging and choose which predictions to review."
@@ -390,6 +395,12 @@ pub const SETTINGS_INDEX: &[(SettingsTab, &str, &str)] = &[
          domain url extension glob orientation preview apply batch",
     ),
     (
+        SettingsTab::Backup,
+        "Backup",
+        "backup backups scheduled daily weekly retention prune snapshot snapshots restore \
+         checkpoint pre-ai pre-restore sqlite safety recovery folder destination",
+    ),
+    (
         SettingsTab::AutoTagging,
         "Auto-Tagging",
         "auto tagging auto-tagger wd3 onnx model local setup install download cpu gpu \
@@ -460,6 +471,8 @@ fn select_settings_tab(state: &mut DesktopState, tab: SettingsTab) {
         state.refresh_wd3();
     } else if tab == SettingsTab::AutoFiling {
         state.reload_auto_filing_rules();
+    } else if tab == SettingsTab::Backup {
+        state.refresh_backups();
     } else if tab == SettingsTab::McpAndSync {
         state.refresh_paired_devices();
     } else if tab == SettingsTab::Plugins {
@@ -510,12 +523,16 @@ fn tab_glyph(tab: SettingsTab) -> &'static rune::Icon {
         SettingsTab::Password => &assets::LOCK,
         SettingsTab::AutoImport => &assets::FOLDER_DOWNLOAD,
         SettingsTab::AutoFiling => &assets::SLIDERS,
+        SettingsTab::Backup => &assets::REFRESH,
         SettingsTab::AiModels => &assets::CHIP,
         SettingsTab::Developer => &assets::TERMINAL,
     }
 }
 
 fn tab_label_for(locale: phoenix_core::Locale, tab: SettingsTab) -> &'static str {
+    if tab == SettingsTab::Backup {
+        return "Backup";
+    }
     let key = match tab {
         SettingsTab::General => "settings.general",
         SettingsTab::Appearance => "settings.appearance",
@@ -527,6 +544,7 @@ fn tab_label_for(locale: phoenix_core::Locale, tab: SettingsTab) -> &'static str
         SettingsTab::Password => "settings.password",
         SettingsTab::AutoImport => "settings.auto_import",
         SettingsTab::AutoFiling => "settings.auto_filing_rules",
+        SettingsTab::Backup => unreachable!("handled above"),
         SettingsTab::AutoTagging => "settings.auto_tagging",
         SettingsTab::AiModels => "settings.ai_models",
         SettingsTab::McpAndSync => "settings.mcp_and_sync",
@@ -3555,6 +3573,8 @@ mod tests {
             ("plugin", SettingsTab::Plugins),
             ("auto-filing", SettingsTab::AutoFiling),
             ("rules", SettingsTab::AutoFiling),
+            ("backup", SettingsTab::Backup),
+            ("restore", SettingsTab::Backup),
             ("check for updates", SettingsTab::General),
         ] {
             assert!(settings_tab_matches(tab, query), "{query} → {tab:?}");

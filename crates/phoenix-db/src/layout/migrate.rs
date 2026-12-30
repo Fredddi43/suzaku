@@ -464,7 +464,7 @@ fn lock_for_move(dirs: &[&Path], db: &Path) -> Result<Vec<Held>, LayoutError> {
 
 /// Writes every WAL frame into the main file and empties the WAL. Fails when another connection
 /// stops that, which means something still has the database open.
-fn checkpoint_truncate(db: &Path) -> Result<(), LayoutError> {
+pub(super) fn checkpoint_truncate(db: &Path) -> Result<(), LayoutError> {
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|e| LayoutError::Verify(format!("cannot open {}: {e}", db.display())))?;

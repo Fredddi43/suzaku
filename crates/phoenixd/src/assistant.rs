@@ -1459,6 +1459,7 @@ fn apply_impl(state: &DaemonState, caller: Caller, body: &Value) -> Result<Value
     } else {
         MOBILE_ASSISTANT_ACTOR
     };
+    crate::maintenance::maybe_create_pre_ai_backup(state);
     // Pre-checks read a pooled reader snapshot; the writer is taken only to create a missing
     // tag and then by `apply_change_set` itself.
     let tag_id = match &proposal.action {

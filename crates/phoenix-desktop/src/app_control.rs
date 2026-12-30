@@ -1347,6 +1347,7 @@ pub fn apply_app_action_with_origin(
                 "password" | "lock" => SettingsTab::Password,
                 "auto_import" | "autoimport" | "watch" => SettingsTab::AutoImport,
                 "auto_filing" | "autofiling" | "rules" => SettingsTab::AutoFiling,
+                "backup" | "backups" | "restore" => SettingsTab::Backup,
                 "ai_models" | "models" | "providers" => SettingsTab::AiModels,
                 "developer" | "dev" => SettingsTab::Developer,
                 _ => SettingsTab::General,
