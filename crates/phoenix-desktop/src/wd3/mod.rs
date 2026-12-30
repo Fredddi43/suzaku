@@ -134,9 +134,7 @@ impl Install {
         let platform = runtime::current()?;
         Some(Self {
             model: models.join(MODEL_ID),
-            runtime: data
-                .join("onnxruntime")
-                .join(Path::new(platform.archive.name).file_stem()?),
+            runtime: runtime::runtime_dir(data, platform)?,
             platform,
         })
     }
@@ -146,11 +144,9 @@ impl Install {
     }
 
     pub fn installed(&self) -> bool {
-        let lib = self.platform.library;
         MODEL.present(&self.model)
             && VOCAB.present(&self.model)
-            && regular_file(&self.runtime.join(lib.name), lib.bytes)
-            && NOTICES.iter().all(|n| self.runtime.join(n).is_file())
+            && runtime::is_present(&self.runtime, self.platform)
             && fs::read_to_string(self.receipt()).is_ok_and(|s| s == MODEL.sha)
     }
 

@@ -41,7 +41,12 @@ pub(crate) struct Setup {
     pub(crate) last_progress: Option<(Stage, u64, bool, bool, bool)>,
     pub(crate) pending_semantic: Vec<SemanticQueryResult>,
     pub(crate) backfill_dirty: bool,
+    pub(crate) backfill_restart_requested: bool,
     pub(crate) semantic_generation: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(crate) test_became_ready_triggers: usize,
+    #[cfg(test)]
+    pub(crate) test_backfill_restart_triggers: usize,
 }
 
 impl DesktopState {
@@ -80,14 +85,27 @@ impl DesktopState {
 
     /// Polls setup progress, backfill status updates, and finished async semantic queries.
     pub fn poll_siglip2(&mut self, tx: &mut Tx) -> bool {
-        let mut changed = false;
         let finished_queries: Vec<SemanticQueryResult>;
         let became_ready: bool;
+        let restart_backfill: bool;
+        let mut changed: bool;
         {
             let mut shared = self.ai_rt.lock();
-            changed |= std::mem::take(&mut shared.siglip2.changed);
-            changed |= std::mem::take(&mut shared.siglip2.backfill_dirty);
-            became_ready = changed && matches!(shared.siglip2.status, Status::Ready);
+            let status_changed = std::mem::take(&mut shared.siglip2.changed);
+            let backfill_dirty = std::mem::take(&mut shared.siglip2.backfill_dirty);
+            restart_backfill = std::mem::take(&mut shared.siglip2.backfill_restart_requested);
+            changed = status_changed || backfill_dirty || restart_backfill;
+            // Only an actual status transition into `Ready` (never `backfill_dirty` progress
+            // updates!) counts as `became_ready`.
+            became_ready = status_changed && matches!(shared.siglip2.status, Status::Ready);
+            #[cfg(test)]
+            if became_ready {
+                shared.siglip2.test_became_ready_triggers += 1;
+            }
+            #[cfg(test)]
+            if became_ready || restart_backfill {
+                shared.siglip2.test_backfill_restart_triggers += 1;
+            }
             finished_queries = std::mem::take(&mut shared.siglip2.pending_semantic);
             if self.settings_open
                 && self.settings_tab == crate::state::SettingsTab::AiModels
@@ -109,11 +127,11 @@ impl DesktopState {
                 shared.siglip2.last_progress = None;
             }
         }
-        if became_ready {
+        if became_ready || restart_backfill {
             self.spawn_siglip2_backfill_if_allowed();
-            if self.extra.scope.visual_meaning && !self.search_query.trim().is_empty() {
-                self.trigger_semantic_search();
-            }
+        }
+        if became_ready && self.extra.scope.visual_meaning && !self.search_query.trim().is_empty() {
+            self.trigger_semantic_search();
         }
         for done in finished_queries {
             changed |= self.apply_semantic_query_result(done);
@@ -646,5 +664,220 @@ mod tests {
         assert!(rt.presented("set-ai-siglip2-resume").is_some());
 
         let _ = std::fs::remove_dir_all(&lib_dir);
+    }
+
+    #[test]
+    fn backfill_dirty_while_ready_never_retriggers_became_ready_or_respawn() {
+        let state = DesktopState::default();
+        state.set_siglip2_engine_for_test(Arc::new(StubEmbedder));
+        // Clear the initial `changed` flag so we are in steady-state `Ready`.
+        state.ai_rt.lock().siglip2.changed = false;
+
+        let mut rt = Runtime::new(state, crate::view, (800.0, 600.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Simulate worker progress callback setting `backfill_dirty = true` while Ready.
+        rt.update(|s, tx| {
+            s.ai_rt.lock().siglip2.backfill_dirty = true;
+            assert!(s.poll_siglip2(tx));
+        });
+        {
+            let sh = rt.state.ai_rt.lock();
+            assert_eq!(
+                sh.siglip2.test_became_ready_triggers, 0,
+                "backfill_dirty must NEVER trigger became_ready"
+            );
+            assert_eq!(
+                sh.siglip2.test_backfill_restart_triggers, 0,
+                "backfill_dirty must NEVER respawn the backfill worker"
+            );
+        }
+
+        // Explicit restart flag (from Clear Index) restarts backfill without re-firing became_ready.
+        rt.update(|s, tx| {
+            s.ai_rt.lock().siglip2.backfill_restart_requested = true;
+            assert!(s.poll_siglip2(tx));
+        });
+        {
+            let sh = rt.state.ai_rt.lock();
+            assert_eq!(sh.siglip2.test_became_ready_triggers, 0);
+            assert_eq!(sh.siglip2.test_backfill_restart_triggers, 1);
+        }
+
+        // Genuine status transition (`changed = true` with `Status::Ready`) fires became_ready once.
+        rt.update(|s, tx| {
+            s.ai_rt.lock().siglip2.changed = true;
+            assert!(s.poll_siglip2(tx));
+        });
+        {
+            let sh = rt.state.ai_rt.lock();
+            assert_eq!(sh.siglip2.test_became_ready_triggers, 1);
+            assert_eq!(sh.siglip2.test_backfill_restart_triggers, 2);
+        }
+    }
+
+    #[test]
+    fn relock_and_app_lock_cancel_semantic_search_and_wipe_stale_results() {
+        let (lib, dir) = crate::library::tests::seeded_library("siglip2-relock-cancel");
+        let lib = Arc::new(lib);
+        crate::library::tests::install_catalog(&lib);
+        lib.reset_siglip2_index_for_test(4, 100);
+        lib.upsert_siglip2_vector_for_test(ItemId(1), &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        lib.upsert_siglip2_vector_for_test(ItemId(2), &[0.0, 1.0, 0.0, 0.0])
+            .unwrap();
+
+        let boot = lib.bootstrap().expect("boot");
+        let mut s = DesktopState::from_library(Arc::clone(&lib), boot);
+        s.set_siglip2_engine_for_test(Arc::new(StubEmbedder));
+        s.toggle_visual_meaning();
+        s.search_query = "sunset".to_string();
+        s.trigger_semantic_search();
+        assert!(s.extra.semantic.is_some());
+        let gen_before_lock = s.semantic_query_generation;
+
+        // App lock immediately cancels semantic search, wipes extra.semantic, and bumps generation.
+        s.engage_lock_for_tests();
+        assert!(s.extra.semantic.is_none());
+        assert!(!s.semantic_busy);
+        assert!(s.semantic_query_generation > gen_before_lock);
+        assert!(
+            !s.apply_semantic_query_result(SemanticQueryResult {
+                generation: gen_before_lock,
+                query_text: "sunset".to_string(),
+                result: Ok(vec![1, 2]),
+            }),
+            "in-flight semantic result from before App Lock must be dropped"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_library_flushes_old_sidecar_bumps_generation_and_drains_pending_semantic() {
+        let (lib1, dir1) = crate::library::tests::seeded_library("siglip2-switch-1");
+        let (lib2, dir2) = crate::library::tests::seeded_library("siglip2-switch-2");
+        let lib1 = Arc::new(lib1);
+        let lib2 = Arc::new(lib2);
+        lib1.reset_siglip2_index_for_test(4, 100);
+        lib1.upsert_siglip2_vector_for_test(ItemId(1), &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        assert!(!lib1.siglip2_sidecar_path().exists());
+
+        let boot1 = lib1.bootstrap().expect("boot1");
+        let boot2 = lib2.bootstrap().expect("boot2");
+        let mut s = DesktopState::from_library(Arc::clone(&lib1), boot1);
+        let gen_before = s
+            .ai_rt
+            .lock()
+            .siglip2
+            .semantic_generation
+            .load(Ordering::SeqCst);
+        s.ai_rt
+            .lock()
+            .siglip2
+            .pending_semantic
+            .push(SemanticQueryResult {
+                generation: gen_before,
+                query_text: "stale-from-lib1".to_string(),
+                result: Ok(vec![1]),
+            });
+
+        s.install_library(Arc::clone(&lib2), boot2);
+
+        assert!(
+            lib1.siglip2_sidecar_path().is_file(),
+            "switching libraries must flush dirty vectors of the old library"
+        );
+        assert!(lib1.siglip2_status().paused);
+        {
+            let sh = s.ai_rt.lock();
+            assert!(sh.siglip2.pending_semantic.is_empty());
+            assert!(sh.siglip2.semantic_generation.load(Ordering::SeqCst) > gen_before);
+        }
+
+        // Also verify close flush persists < 16 dirty vectors on the active library.
+        lib2.reset_siglip2_index_for_test(4, 100);
+        lib2.upsert_siglip2_vector_for_test(ItemId(2), &[0.0, 1.0, 0.0, 0.0])
+            .unwrap();
+        assert!(!lib2.siglip2_sidecar_path().exists());
+        s.flush_siglip2_index_on_close();
+        assert!(lib2.siglip2_sidecar_path().is_file());
+
+        // Toggling Read-Only Mode ON flushes dirty vectors BEFORE locking writes.
+        lib2.upsert_siglip2_vector_for_test(ItemId(3), &[0.0, 0.0, 1.0, 0.0])
+            .unwrap();
+        s.toggle_read_only_mode();
+        assert!(lib2.is_read_only());
+        let saved = phoenix_ai::embeddings::InMemoryEmbeddingIndex::load_from_file(
+            &lib2.siglip2_sidecar_path(),
+        )
+        .unwrap();
+        assert!(saved.contains(ItemId(3)));
+
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn search_suggestion_smart_folder_and_restore_nav_clear_stale_semantic_state() {
+        let (lib, dir) = crate::library::tests::seeded_library("siglip2-nav-hooks");
+        let lib = Arc::new(lib);
+        crate::library::tests::install_catalog(&lib);
+        lib.reset_siglip2_index_for_test(4, 100);
+        lib.upsert_siglip2_vector_for_test(ItemId(1), &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        lib.upsert_siglip2_vector_for_test(ItemId(2), &[0.0, 1.0, 0.0, 0.0])
+            .unwrap();
+
+        let boot = lib.bootstrap().expect("boot");
+        let mut s = DesktopState::from_library(Arc::clone(&lib), boot);
+        s.set_siglip2_engine_for_test(Arc::new(StubEmbedder));
+        s.toggle_visual_meaning();
+
+        // 1. Push a clean history entry before searching, then run semantic search and go Back.
+        s.push_nav_history();
+        s.search_query = "sunset".to_string();
+        s.trigger_semantic_search();
+        assert!(s.extra.semantic.is_some());
+        let search_gen = s.semantic_query_generation;
+        s.navigate_back();
+        assert!(s.extra.semantic.is_none());
+        assert!(s.semantic_query_generation > search_gen);
+        assert!(
+            !s.apply_semantic_query_result(SemanticQueryResult {
+                generation: search_gen,
+                query_text: "sunset".to_string(),
+                result: Ok(vec![1]),
+            }),
+            "in-flight result from before navigate_back must be dropped"
+        );
+
+        // 2. Applying an operator search suggestion clears stale extra.semantic.
+        s.search_query = "sunset".to_string();
+        s.trigger_semantic_search();
+        assert!(s.extra.semantic.is_some());
+        s.apply_search_suggestion(&crate::state::SearchSuggestion {
+            label: "rating:5".to_string(),
+            match_start: 0,
+            match_end: 0,
+            kind: crate::state::SearchSuggestionKind::Operator {
+                insert: "rating:5".to_string(),
+                hint: "5 stars".to_string(),
+            },
+        });
+        assert!(s.extra.semantic.is_none());
+
+        // 3. Applying a Smart Folder with empty search query clears stale extra.semantic.
+        s.search_query = "sunset".to_string();
+        s.trigger_semantic_search();
+        assert!(s.extra.semantic.is_some());
+        let mut preset = crate::state::SmartFolderPreset::new("preset-empty", "High Rated");
+        preset.min_rating = Some(4);
+        s.smart_folders.push(preset);
+        s.apply_smart_folder("preset-empty");
+        assert!(s.extra.semantic.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

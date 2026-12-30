@@ -78,6 +78,10 @@ pub(crate) struct Siglip2BackfillState {
     pub(crate) last_saved: Option<Instant>,
     pub(crate) queue: BackfillQueue,
     pub(crate) total_eligible: u64,
+    /// Number of indexed vectors belonging to currently active, unlocked images. Kept in sync
+    /// on count refresh / lock transitions so AI Settings never leaks locked-folder counts or
+    /// shows `indexed > total_eligible`.
+    pub(crate) visible_indexed: Option<u64>,
     pub(crate) generation: u64,
     pub(crate) running: bool,
     pub(crate) scan_requested: bool,
@@ -99,12 +103,26 @@ impl Default for Siglip2BackfillState {
                 paused: false,
             }),
             total_eligible: 0,
+            visible_indexed: None,
             generation: 0,
             running: false,
             scan_requested: false,
             wake_requested: false,
         }
     }
+}
+
+/// Outcome of semantic reverse-image lookup for a library item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemanticSimilarOutcome {
+    /// Source item has a stored SigLIP2 embedding; returns ranked active, unlocked match IDs.
+    Matches(Vec<u32>),
+    /// Source item is active and unlocked but has no stored SigLIP2 embedding yet; caller may
+    /// fall back to palette / OKLab / pHash ranking.
+    NoEmbedding,
+    /// Source item is locked (inside a password-protected vault) or trashed; caller must NOT
+    /// fall through to palette / pHash ranking.
+    Blocked,
 }
 
 pub(crate) fn new_siglip2_state() -> Mutex<Siglip2BackfillState> {
@@ -167,7 +185,9 @@ impl LiveLibrary {
         Ok(())
     }
 
-    /// Lazily loads the persisted `PHXEMBED` sidecar into RAM (read-only safe; runs off UI thread).
+    /// Lazily loads the persisted `PHXEMBED` sidecar into RAM (read-only safe; runs off UI thread),
+    /// immediately pruning any vectors whose items were trashed or deleted before the sidecar was
+    /// loaded so stale items never resurrect into RAM or consume `MAX_EMBEDDING_ITEMS` slots.
     pub fn ensure_siglip2_loaded(&self) {
         {
             let state = self.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -176,23 +196,54 @@ impl LiveLibrary {
             }
         }
         let path = self.siglip2_sidecar_path();
-        let loaded = if path.is_file() {
+        let mut loaded = if path.is_file() {
             InMemoryEmbeddingIndex::load_from_file(&path).ok()
         } else {
             None
         };
-        let mut state = self.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.loaded {
-            return;
-        }
-        if let Some(mut disk_index) = loaded {
-            let cap = state.index.max_items().unwrap_or(MAX_EMBEDDING_ITEMS);
-            disk_index.set_max_items(Some(cap));
-            if state.index.is_empty() {
-                state.index = disk_index;
+        let mut pruned_any = false;
+        if let Some(ref mut disk_index) = loaded
+            && !disk_index.is_empty()
+            && let Ok(conn) = open_read_only(&self.db_path)
+            && let Ok(mut stmt) = conn.prepare("SELECT id FROM items WHERE trashed_at_ms IS NULL")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, u32>(0))
+        {
+            let active: HashSet<u32> = rows.flatten().collect();
+            let stale: Vec<ItemId> = disk_index
+                .ids()
+                .iter()
+                .copied()
+                .filter(|id| !active.contains(&id.0))
+                .collect();
+            for id in stale {
+                if disk_index.remove(id).unwrap_or(false) {
+                    pruned_any = true;
+                }
             }
         }
-        state.loaded = true;
+        let should_flush = {
+            let mut state = self.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.loaded {
+                return;
+            }
+            if let Some(mut disk_index) = loaded {
+                let cap = state.index.max_items().unwrap_or(MAX_EMBEDDING_ITEMS);
+                disk_index.set_max_items(Some(cap));
+                if state.index.is_empty() {
+                    state.index = disk_index;
+                    if pruned_any {
+                        state.dirty = true;
+                        state.unsaved_updates += 1;
+                    }
+                }
+            }
+            state.loaded = true;
+            state.visible_indexed = None;
+            pruned_any && !self.is_read_only()
+        };
+        if should_flush {
+            let _ = self.flush_siglip2_index();
+        }
     }
 
     /// Atomically persists the in-memory embedding index if dirty. Strict no-op in Read-Only Mode.
@@ -216,11 +267,15 @@ impl LiveLibrary {
     pub fn siglip2_status(&self) -> Siglip2BackfillStatus {
         let state = self.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
         let snap = state.queue.progress_snapshot();
+        let indexed = match state.visible_indexed {
+            Some(v) => v.min(state.total_eligible),
+            None => state.index.len() as u64,
+        };
         Siglip2BackfillStatus {
             paused: state.queue.config().paused,
             running: state.running,
             total_eligible: state.total_eligible,
-            indexed: state.index.len() as u64,
+            indexed,
             pending: snap.pending,
             in_flight: snap.in_flight,
             completed: snap.completed,
@@ -267,17 +322,20 @@ impl LiveLibrary {
         }
         let removed_any = {
             let mut state = self.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut any = false;
+            let mut removed_count = 0u64;
             for &id in ids {
                 if state.index.remove(id).unwrap_or(false) {
-                    any = true;
+                    removed_count += 1;
                 }
             }
-            if any {
+            if removed_count > 0 {
                 state.dirty = true;
                 state.unsaved_updates += 1;
+                if let Some(vis) = &mut state.visible_indexed {
+                    *vis = vis.saturating_sub(removed_count);
+                }
             }
-            any
+            removed_count > 0
         };
         if removed_any && !self.is_read_only() {
             let _ = self.flush_siglip2_index();
@@ -340,6 +398,7 @@ impl LiveLibrary {
             state.loaded = true;
             state.dirty = false;
             state.unsaved_updates = 0;
+            state.visible_indexed = Some(0);
             state.queue.reset_for_reindex();
             state.scan_requested = true;
             state.wake_requested = true;
@@ -352,7 +411,8 @@ impl LiveLibrary {
         Ok(removed_vecs.max(removed_jobs))
     }
 
-    /// Refreshes total active unlocked still-image count from SQLite (read-only safe).
+    /// Refreshes total active unlocked still-image count AND currently visible (unlocked) indexed
+    /// count from SQLite (read-only safe) so re-locking a vault never leaks locked item counts.
     pub fn refresh_siglip2_counts(&self) -> Result<u64> {
         let conn = open_read_only(&self.db_path)?;
         let unlocked = self.siglip2_unlocked_snapshot();
@@ -362,18 +422,26 @@ impl LiveLibrary {
             .map(|c| format!(" AND {c}"))
             .unwrap_or_default();
         let sql = format!(
-            "SELECT COUNT(*) FROM items i WHERE i.trashed_at_ms IS NULL AND i.kind = 'image'{locked_sql}"
+            "SELECT i.id FROM items i WHERE i.trashed_at_ms IS NULL AND i.kind = 'image'{locked_sql}"
         );
-        let total: u64 = conn
-            .prepare(&sql)
-            .map_err(storage_err)?
-            .query_row(rusqlite::params_from_iter(binds.iter()), |r| {
-                r.get::<_, i64>(0)
+        let mut stmt = conn.prepare(&sql).map_err(storage_err)?;
+        let visible_ids: HashSet<u32> = stmt
+            .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+                r.get::<_, u32>(0)
             })
             .map_err(storage_err)?
-            .max(0) as u64;
+            .collect::<std::result::Result<_, _>>()
+            .map_err(storage_err)?;
+        let total = visible_ids.len() as u64;
         let mut state = self.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
+        let visible_indexed = state
+            .index
+            .ids()
+            .iter()
+            .filter(|id| visible_ids.contains(&id.0))
+            .count() as u64;
         state.total_eligible = total;
+        state.visible_indexed = Some(visible_indexed);
         Ok(total)
     }
 
@@ -448,27 +516,32 @@ impl LiveLibrary {
         Ok(hits.into_iter().map(|(id, _)| id.0).collect())
     }
 
-    /// Reverse-image semantic similarity for a stored library item. Returns `Ok(None)` when
-    /// `item_id` has no stored SigLIP2 embedding so callers fall back to palette / pHash search.
-    /// Never returns trashed or locked-folder items.
+    /// Reverse-image semantic similarity for a stored library item.
+    /// - Returns [`SemanticSimilarOutcome::Blocked`] when `item_id` is locked or trashed so
+    ///   callers never fall through to palette / pHash ranking on a protected item.
+    /// - Returns [`SemanticSimilarOutcome::NoEmbedding`] when `item_id` is active and unlocked
+    ///   but has no stored SigLIP2 embedding yet.
+    /// - Returns [`SemanticSimilarOutcome::Matches`] with ranked active, unlocked items otherwise.
     pub fn find_similar_by_siglip2(
         &self,
         item_id: ItemId,
         top_k: usize,
-    ) -> Result<Option<Vec<u32>>> {
+    ) -> Result<SemanticSimilarOutcome> {
         self.ensure_siglip2_loaded();
         let allowed = self.active_unlocked_filter(&[])?;
         if !allowed.contains(item_id) {
-            return Ok(None);
+            return Ok(SemanticSimilarOutcome::Blocked);
         }
         let state = self.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.index.contains(item_id) {
-            return Ok(None);
+            return Ok(SemanticSimilarOutcome::NoEmbedding);
         }
         let hits = state
             .index
             .find_similar_to_item_where(item_id, top_k, |id| allowed.contains(id))?;
-        Ok(Some(hits.into_iter().map(|(id, _)| id.0).collect()))
+        Ok(SemanticSimilarOutcome::Matches(
+            hits.into_iter().map(|(id, _)| id.0).collect(),
+        ))
     }
 
     /// Seeds up to `limit` unindexed or stale active unlocked images into `BackfillQueue` at
@@ -609,18 +682,28 @@ impl LiveLibrary {
             return Ok(Siglip2JobOutcome::Skipped);
         };
         // Prefer thumbnail when present (much faster to decode to 224x224); fall back to original.
-        let Some(path) = self.resolve_thumb_for_item(item_id).or_else(|| {
+        // Never use a thumbnail's mtime to advance `ai_jobs.updated_at_ms` ahead of
+        // `items.modified_at_ms`, or a regenerated thumbnail could mask a later edit to the item.
+        let (path, is_original) = if let Some(thumb) = self.resolve_thumb_for_item(item_id) {
+            (thumb, false)
+        } else if let Some(orig) =
             self.resolve_original_asset_only_on_disk(&source.eagle_id, &source.name, &source.ext)
-        }) else {
+        {
+            (orig, true)
+        } else {
             return Ok(Siglip2JobOutcome::FailedTransient(format!(
                 "image file missing for item {}",
                 item_id.0
             )));
         };
-        let file_mtime_ms = file_mtime_and_size(&path)
-            .map(|(mtime_ns, _)| mtime_ns / 1_000_000)
-            .unwrap_or(0);
-        let stamp_ms = source.modified_at_ms.max(file_mtime_ms);
+        let stamp_ms = if is_original {
+            let orig_mtime_ms = file_mtime_and_size(&path)
+                .map(|(mtime_ns, _)| mtime_ns / 1_000_000)
+                .unwrap_or(0);
+            source.modified_at_ms.max(orig_mtime_ms)
+        } else {
+            source.modified_at_ms
+        };
         if already_in_index && source.done_stamp_ms.is_some_and(|s| s >= stamp_ms) {
             return Ok(Siglip2JobOutcome::Skipped);
         }
@@ -686,10 +769,14 @@ impl LiveLibrary {
         if state.generation != expected_gen {
             return Ok(Siglip2JobOutcome::Skipped);
         }
-        if state.index.is_at_capacity() && !state.index.contains(item_id) {
+        let was_present = state.index.contains(item_id);
+        if state.index.is_at_capacity() && !was_present {
             return Ok(Siglip2JobOutcome::CapacityReached);
         }
         state.index.upsert(item_id, &vector)?;
+        if !was_present && let Some(vis) = &mut state.visible_indexed {
+            *vis += 1;
+        }
         state.dirty = true;
         state.unsaved_updates += 1;
         Ok(Siglip2JobOutcome::Indexed { item_id })
@@ -770,77 +857,109 @@ impl LiveLibrary {
         let spawned = std::thread::Builder::new()
             .name("suzaku-siglip2-backfill".into())
             .spawn(move || {
-                while let Some(lib) = weak.upgrade() {
-                    if lib.is_read_only() {
-                        let mut state = lib.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
-                        state.running = false;
-                        break;
-                    }
-                    lib.ensure_siglip2_loaded();
-                    let _ = lib.refresh_siglip2_counts();
-                    let scan = {
-                        let mut state = lib.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
-                        if !state.wake_requested
-                            || state.queue.config().paused
-                            || state.index.is_at_capacity()
-                            || lib.is_read_only()
-                        {
+                loop {
+                    let (db_path, scan) = {
+                        let Some(lib) = weak.upgrade() else {
+                            break;
+                        };
+                        if lib.is_read_only() {
+                            let mut state =
+                                lib.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
                             state.running = false;
                             break;
                         }
-                        state.wake_requested = false;
-                        std::mem::take(&mut state.scan_requested)
+                        lib.ensure_siglip2_loaded();
+                        let _ = lib.refresh_siglip2_counts();
+                        let scan = {
+                            let mut state =
+                                lib.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
+                            if !state.wake_requested
+                                || state.queue.config().paused
+                                || state.index.is_at_capacity()
+                                || lib.is_read_only()
+                            {
+                                state.running = false;
+                                break;
+                            }
+                            state.wake_requested = false;
+                            std::mem::take(&mut state.scan_requested)
+                        };
+                        (lib.db_path.clone(), scan)
                     };
+                    // Load embedder and open read connection without holding a strong `Arc<LiveLibrary>`
+                    // so library switches can drop the old library immediately.
                     let Ok(embedder) = embedder_loader() else {
-                        let mut state = lib.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
-                        state.running = false;
+                        if let Some(lib) = weak.upgrade() {
+                            let mut state =
+                                lib.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.running = false;
+                        }
                         break;
                     };
-                    let Ok(conn) = open_read_only(&lib.db_path) else {
-                        let mut state = lib.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
-                        state.running = false;
+                    let Ok(conn) = open_read_only(&db_path) else {
+                        if let Some(lib) = weak.upgrade() {
+                            let mut state =
+                                lib.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.running = false;
+                        }
                         break;
                     };
                     let mut after = 0i64;
                     let mut exhausted = !scan;
                     loop {
-                        if lib.is_read_only() {
-                            break;
-                        }
-                        {
-                            let state = lib.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
-                            if state.queue.config().paused || state.index.is_at_capacity() {
+                        // Re-upgrade on EVERY inner-loop iteration (never hold strong `Arc` across
+                        // sleeps or the full backfill pass).
+                        let step = {
+                            let Some(lib) = weak.upgrade() else {
+                                break;
+                            };
+                            if lib.is_read_only() {
                                 break;
                             }
-                        }
-                        match lib.run_next_siglip2_job_on(&conn, embedder.as_ref()) {
-                            Ok(Some((_, Siglip2JobOutcome::Indexed { .. }))) => {
-                                on_update();
-                                std::thread::sleep(STEP_PAUSE);
-                            }
-                            Ok(Some((_, Siglip2JobOutcome::CapacityReached))) => {
-                                on_update();
-                                break;
-                            }
-                            Ok(Some(_)) => {}
-                            Ok(None) => {
-                                if exhausted {
+                            {
+                                let state =
+                                    lib.siglip2_state.lock().unwrap_or_else(|e| e.into_inner());
+                                if state.queue.config().paused || state.index.is_at_capacity() {
                                     break;
                                 }
-                                match lib
-                                    .seed_siglip2_background_batch(&conn, &mut after, SEED_BATCH)
-                                {
-                                    Ok(0) => exhausted = true,
-                                    Ok(_) => {}
-                                    Err(_) => break,
-                                }
                             }
-                            Err(_) => break,
+                            match lib.run_next_siglip2_job_on(&conn, embedder.as_ref()) {
+                                Ok(Some((_, Siglip2JobOutcome::Indexed { .. }))) => Some(true),
+                                Ok(Some((_, Siglip2JobOutcome::CapacityReached))) => {
+                                    on_update();
+                                    break;
+                                }
+                                Ok(Some(_)) => Some(false),
+                                Ok(None) => {
+                                    if exhausted {
+                                        break;
+                                    }
+                                    match lib.seed_siglip2_background_batch(
+                                        &conn, &mut after, SEED_BATCH,
+                                    ) {
+                                        Ok(0) => {
+                                            exhausted = true;
+                                            Some(false)
+                                        }
+                                        Ok(_) => Some(false),
+                                        Err(_) => break,
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        };
+                        if step == Some(true) {
+                            on_update();
+                            std::thread::sleep(STEP_PAUSE);
                         }
                     }
-                    let _ = lib.flush_siglip2_index();
-                    let _ = lib.refresh_siglip2_counts();
-                    on_update();
+                    if let Some(lib) = weak.upgrade() {
+                        let _ = lib.flush_siglip2_index();
+                        let _ = lib.refresh_siglip2_counts();
+                        on_update();
+                    } else {
+                        break;
+                    }
                 }
             });
         if spawned.is_err() {
@@ -1217,15 +1336,45 @@ mod tests {
             .unwrap();
         assert_eq!(search_hits, vec![1, 2], "locked item 3 must never leak");
 
-        let similar_hits = lib
-            .find_similar_by_siglip2(ItemId(1), 10)
-            .unwrap()
-            .expect("item 1 has an embedding");
+        let similar_hits = match lib.find_similar_by_siglip2(ItemId(1), 10).unwrap() {
+            SemanticSimilarOutcome::Matches(hits) => hits,
+            other => panic!("expected Matches, got {other:?}"),
+        };
         assert_eq!(
             similar_hits,
             vec![2],
             "Find Similar must exclude locked item 3"
         );
+
+        // 3. Find Similar on locked item 3 itself MUST return Blocked and NEVER fall through
+        //    to palette/pHash search even when item 3 shares palette colours with public items!
+        let red_bin = i64::from(phoenix_media::palette::srgb_to_oklab_bin(235, 30, 30));
+        lib.exec_sql_for_test(&format!(
+            "INSERT INTO item_palettes (item_id, rank, r, g, b, ratio, oklab_bin) VALUES
+             (1, 0, 235, 30, 30, 0.9, {red_bin}),
+             (3, 0, 235, 30, 30, 0.9, {red_bin});"
+        ));
+        crate::library::tests::install_catalog(&lib);
+        assert_eq!(
+            lib.find_similar_by_siglip2(ItemId(3), 10).unwrap(),
+            SemanticSimilarOutcome::Blocked
+        );
+        let mut s = crate::state::DesktopState {
+            live_library: Some(Arc::clone(&lib)),
+            ..crate::state::DesktopState::default()
+        };
+        s.start_image_search(ImageSource::Item(ItemId(3)));
+        assert!(
+            s.extra.similar.is_none(),
+            "Find Similar on locked source item must never fall through to palette/pHash"
+        );
+
+        // 4. Visible counts exclude locked item 3 so indexed <= total_eligible (no vault leak).
+        lib.refresh_siglip2_counts().unwrap();
+        let locked_status = lib.siglip2_status();
+        assert_eq!(locked_status.total_eligible, 2);
+        assert_eq!(locked_status.indexed, 2);
+        assert!(locked_status.indexed <= locked_status.total_eligible);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1376,6 +1525,122 @@ mod tests {
         assert!(!fallback_ids.contains(&2));
         assert!(!fallback_ids.contains(&4));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_load_prunes_items_trashed_or_deleted_before_sidecar_was_loaded() {
+        let (lib, dir) =
+            make_siglip2_fixture("lazy-prune", &[(1, "one", "png"), (2, "two", "png")]);
+        lib.reset_siglip2_index_for_test(4, 100);
+        lib.upsert_siglip2_vector_for_test(ItemId(1), &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        lib.upsert_siglip2_vector_for_test(ItemId(2), &[0.0, 1.0, 0.0, 0.0])
+            .unwrap();
+        assert!(lib.flush_siglip2_index().unwrap());
+        let db_path = lib.db_path.clone();
+        drop(lib);
+
+        // Reopen fresh library (sidecar NOT loaded yet), trash & purge item 1 BEFORE load.
+        let reopened = Arc::new(LiveLibrary::open(&db_path).expect("reopen"));
+        reopened
+            .batch_move_to_trash(&[ItemId(1)], now_ms())
+            .unwrap();
+        reopened.empty_trash().unwrap();
+
+        // Now trigger lazy load: deleted item 1 must be immediately pruned from memory & disk!
+        reopened.ensure_siglip2_loaded();
+        reopened.refresh_siglip2_counts().unwrap();
+        assert_eq!(reopened.siglip2_status().indexed, 1);
+        let hits = reopened
+            .search_siglip2_embedding(&[1.0, 0.0, 0.0, 0.0], 10, &[])
+            .unwrap();
+        assert_eq!(hits, vec![2]);
+
+        // Reopening a third time proves the pruned sidecar was flushed to disk too.
+        let reopened2 = Arc::new(LiveLibrary::open(&db_path).expect("reopen2"));
+        let disk = InMemoryEmbeddingIndex::load_from_file(&reopened2.siglip2_sidecar_path())
+            .expect("load pruned sidecar");
+        assert!(!disk.contains(ItemId(1)));
+        assert!(disk.contains(ItemId(2)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_mtime_does_not_mask_subsequent_item_edits() {
+        let (lib, dir) = make_siglip2_fixture("thumb-stamp", &[(1, "photo", "png")]);
+        lib.reset_siglip2_index_for_test(4, 100);
+        // Create a thumbnail sidecar whose wall-clock mtime is far newer than items.modified_at_ms (1000).
+        let thumb_path = dir
+            .join("Siglip2.library")
+            .join("images")
+            .join("SIGLIP000001.info")
+            .join("photo_thumbnail.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([50, 100, 200, 255]))
+            .save(&thumb_path)
+            .unwrap();
+        let embedder = Arc::new(MockEmbedder::new(
+            4,
+            vec![("photo_thumbnail.png", vec![1.0, 0.0, 0.0, 0.0])],
+            vec![],
+        ));
+        let conn = open_read_only(&lib.db_path).unwrap();
+        let out1 = lib
+            .process_siglip2_item_on(&conn, ItemId(1), embedder.as_ref(), 0)
+            .unwrap();
+        assert_eq!(out1, Siglip2JobOutcome::Indexed { item_id: ItemId(1) });
+        let stored_stamp: i64 = conn
+            .query_row(
+                "SELECT updated_at_ms FROM ai_jobs WHERE item_id = 1 AND job_kind = ?1 AND model_id = ?2",
+                rusqlite::params![JOB_KIND, MODEL_ID],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored_stamp, 1_000,
+            "thumbnail mtime must not advance updated_at_ms beyond items.modified_at_ms"
+        );
+
+        // Editing the item bumps modified_at_ms to 2000 -> must be detected as stale and re-indexed!
+        lib.exec_sql_for_test("UPDATE items SET modified_at_ms = 2000 WHERE id = 1");
+        let calls_before = embedder.image_call_count();
+        let out2 = lib
+            .process_siglip2_item_on(&conn, ItemId(1), embedder.as_ref(), 0)
+            .unwrap();
+        assert_eq!(out2, Siglip2JobOutcome::Indexed { item_id: ItemId(1) });
+        assert_eq!(embedder.image_call_count(), calls_before + 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_live_library_stops_siglip2_backfill_worker_promptly() {
+        let specs: Vec<(u32, String, &str)> =
+            (1..=12u32).map(|i| (i, format!("img{i}"), "png")).collect();
+        let spec_refs: Vec<(u32, &str, &str)> =
+            specs.iter().map(|(i, n, e)| (*i, n.as_str(), *e)).collect();
+        let (lib, dir) = make_siglip2_fixture("worker-drop", &spec_refs);
+        lib.reset_siglip2_index_for_test(4, 100);
+        let embedder = Arc::new(MockEmbedder::new(4, vec![], vec![]));
+        let weak = Arc::downgrade(&lib);
+        let emb_clone = Arc::clone(&embedder);
+        LiveLibrary::spawn_siglip2_backfill(
+            &lib,
+            true,
+            move || Ok(Arc::clone(&emb_clone) as Arc<dyn Siglip2Embedder>),
+            || {},
+        );
+        // Drop the only strong reference immediately; worker must NOT keep Arc<LiveLibrary> alive.
+        drop(lib);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while weak.upgrade().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "siglip2 backfill worker held strong Arc<LiveLibrary> past drop"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

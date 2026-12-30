@@ -5788,6 +5788,30 @@ impl DesktopState {
         self.extra = snap.extra;
         self.active_color_filter = snap.active_color_filter;
         self.orientation_filter = snap.orientation_filter;
+        // Drop any in-flight semantic text encode from the view we just left and sync the
+        // semantic query state to the restored navigation snapshot.
+        let next_gen = self
+            .ai_rt
+            .lock()
+            .siglip2
+            .semantic_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        self.semantic_query_generation = next_gen;
+        self.semantic_busy = false;
+        self.semantic_note = None;
+        self.semantic_query_text =
+            if self.extra.scope.visual_meaning && self.extra.semantic.is_some() {
+                self.semantic_free_text()
+            } else {
+                String::new()
+            };
+        if self.extra.scope.visual_meaning
+            && self.extra.semantic.is_none()
+            && !self.semantic_free_text().is_empty()
+        {
+            self.trigger_semantic_search();
+        }
         self.reset_scroll();
         if self.active_view == ActiveView::Duplicates {
             self.reload_duplicates();
@@ -6351,6 +6375,10 @@ impl DesktopState {
             // so pending moodboard edits are not trapped in memory.
             return;
         }
+        if enabling && let Some(lib) = &self.live_library {
+            // Flush any dirty SigLIP2 embeddings BEFORE locking writes.
+            let _ = lib.flush_siglip2_index();
+        }
         self.prefs.read_only_mode = enabling;
         if let Some(lib) = &self.live_library {
             lib.set_read_only_mode(self.prefs.read_only_mode);
@@ -6371,6 +6399,7 @@ impl DesktopState {
                 LiveLibrary::spawn_exif_backfill(lib);
             }
             self.spawn_ocr_backfill_if_allowed();
+            self.spawn_siglip2_backfill_if_allowed();
         }
         self.status_toast_filter = None;
         self.status_toast = Some(if self.prefs.read_only_mode {
@@ -6568,6 +6597,7 @@ impl DesktopState {
             .any(|d| d.added > 0 || d.updated > 0 || d.structure_changed)
         {
             self.spawn_ocr_backfill_if_allowed();
+            self.spawn_siglip2_backfill_if_allowed();
         }
         // Eagle may have edited notes: the tiles' cached ones are stale.
         self.annotations.clear();
@@ -7224,11 +7254,23 @@ impl DesktopState {
         self.reset_viewer_model3d_state();
         // Queued decodes and in-flight queries belong to the old library.
         assets::bump_decode_generation();
-        // Interrupts the old library's in-flight query (its generation no longer matches).
+        // Interrupts the old library's in-flight query (its generation no longer matches),
+        // pauses & flushes its SigLIP2 embedding sidecar, and invalidates stale semantic searches.
         self.query_generation.fetch_add(1, Ordering::SeqCst);
         if let Some(old_lib) = &self.live_library {
             old_lib.interrupt_running_query();
+            old_lib.set_siglip2_paused(true);
+            let _ = old_lib.flush_siglip2_index();
         }
+        let next_semantic_gen = {
+            let mut shared = self.ai_rt.lock();
+            shared.siglip2.pending_semantic.clear();
+            shared
+                .siglip2
+                .semantic_generation
+                .fetch_add(1, Ordering::SeqCst)
+                + 1
+        };
         let fresh = DesktopState::from_library(lib, boot);
         let old = std::mem::replace(self, fresh);
         // The Actions of the new state continue the old state's identity with the next epoch:
@@ -7279,6 +7321,7 @@ impl DesktopState {
         // Downloads, the local server and key store belong to the app, not the library.
         self.ai_rt = old.ai_rt;
         self.ai_ui = old.ai_ui;
+        self.semantic_query_generation = next_semantic_gen;
         self.assistant_rt = old.assistant_rt;
         // UI-thread caches (sidebar rows, dialog pickers, tag browser) key on these counters:
         // move them past the old library's values so no cached row from it survives.
@@ -8736,6 +8779,8 @@ impl DesktopState {
         self.search_edit = TextEdit::new(&preset.search_query);
         self.orientation_filter = preset.orientation;
         self.active_color_filter = preset.color;
+        self.cancel_semantic_search();
+        self.trigger_semantic_search();
         self.refresh_live_query();
         self.status_toast = Some(if missing.is_empty() {
             format!("Smart Folder: {}", preset.name)
@@ -9873,7 +9918,10 @@ impl DesktopState {
         let waker = self.waker.clone();
         let job = move || {
             let _ = lib.clear_siglip2_index();
-            ai_rt.lock().siglip2.backfill_dirty = true;
+            let mut shared = ai_rt.lock();
+            shared.siglip2.backfill_dirty = true;
+            shared.siglip2.backfill_restart_requested = true;
+            drop(shared);
             if let Some(w) = waker {
                 w();
             }
@@ -9884,6 +9932,40 @@ impl DesktopState {
             let _ = std::thread::Builder::new()
                 .name("siglip2-clear-index".into())
                 .spawn(job);
+        }
+    }
+
+    /// Recomputes SigLIP2 eligible and visible-indexed counts for the currently unlocked folder
+    /// set (inline in tests, off-thread in the desktop UI).
+    pub fn refresh_siglip2_counts_async(&self) {
+        let Some(lib) = self.live_library.clone() else {
+            return;
+        };
+        let ai_rt = self.ai_rt.clone();
+        let waker = self.waker.clone();
+        let job = move || {
+            let _ = lib.refresh_siglip2_counts();
+            ai_rt.lock().siglip2.backfill_dirty = true;
+            if let Some(w) = waker {
+                w();
+            }
+        };
+        if self.waker.is_none() {
+            job();
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("siglip2-counts".into())
+                .spawn(job);
+        }
+    }
+
+    /// Flushes any unflushed SigLIP2 embeddings to the per-library sidecar on window close / exit.
+    /// Strict no-op when Read-Only Mode is active or no embeddings are dirty.
+    pub fn flush_siglip2_index_on_close(&self) {
+        if let Some(lib) = &self.live_library
+            && !self.is_read_only()
+        {
+            let _ = lib.flush_siglip2_index();
         }
     }
 
@@ -10417,6 +10499,7 @@ impl DesktopState {
                 }
                 self.search_query.clear();
                 self.search_edit = TextEdit::default();
+                self.cancel_semantic_search();
                 self.search_autocomplete_open = false;
                 self.search_ac_index = 0;
                 self.refresh_live_query();
@@ -10424,6 +10507,7 @@ impl DesktopState {
             SearchSuggestionKind::Folder { id, .. } => {
                 self.search_query.clear();
                 self.search_edit = TextEdit::default();
+                self.cancel_semantic_search();
                 self.search_autocomplete_open = false;
                 self.search_ac_index = 0;
                 self.open_folder_generic(*id);
@@ -10433,6 +10517,7 @@ impl DesktopState {
                     self.untagged_only = true;
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
@@ -10440,6 +10525,7 @@ impl DesktopState {
                     self.filter.favourite_only = true;
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
@@ -10447,6 +10533,7 @@ impl DesktopState {
                     self.filter.unseen_only = true;
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
@@ -10454,6 +10541,7 @@ impl DesktopState {
                     self.filter.min_rating = Some(4);
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
@@ -10461,6 +10549,7 @@ impl DesktopState {
                     self.filter.min_rating = Some(5);
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
@@ -10470,6 +10559,7 @@ impl DesktopState {
                     }
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
@@ -10479,12 +10569,14 @@ impl DesktopState {
                     }
                     self.search_query.clear();
                     self.search_edit = TextEdit::default();
+                    self.cancel_semantic_search();
                     self.search_autocomplete_open = false;
                     self.refresh_live_query();
                 }
                 prefix => {
                     self.search_query = prefix.to_string();
                     self.search_edit = TextEdit::new(prefix);
+                    self.trigger_semantic_search();
                     self.search_autocomplete_open = true;
                     self.search_ac_index = 0;
                 }

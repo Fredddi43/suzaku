@@ -4,10 +4,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use phoenix_ai::local_models::{DownloadControl, DownloadOutcome, verified_marker};
 
 use super::{Artifact, NOTICES, ORT_BASE, extract_runtime_archive, regular_file};
+
+/// Serializes concurrent ONNX Runtime downloads/extractions (e.g. WD3 and SigLIP2 setup started
+/// simultaneously) so both never race on the shared `.part` archive.
+static RUNTIME_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Runtime {
@@ -42,6 +47,10 @@ pub(crate) fn ensure_runtime(
     platform: Runtime,
     control: &DownloadControl,
 ) -> Result<DownloadOutcome, String> {
+    let _guard = RUNTIME_INSTALL_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if platform.library.verify(runtime_dir).is_ok()
         && NOTICES.iter().all(|n| runtime_dir.join(n).is_file())
     {

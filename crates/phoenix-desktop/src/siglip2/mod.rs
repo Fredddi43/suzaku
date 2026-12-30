@@ -156,6 +156,17 @@ impl Install {
     /// so WD3 auto-tagging continues working if installed.
     pub(crate) fn remove_model(&self, protected: &[&Path]) -> Result<(), String> {
         self.check_storage(protected)?;
+        for dir in [&self.model, &self.runtime] {
+            if dir
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(format!(
+                    "Refusing to remove files through symlinked folder {}",
+                    dir.display()
+                ));
+            }
+        }
         for artifact in [VISION_MODEL, TEXT_MODEL, TOKENIZER] {
             let base = self.model.join(artifact.name);
             for path in [&base, &part_path(&base), &verified_marker(&base)] {
@@ -291,5 +302,23 @@ mod tests {
             shared_lib.exists(),
             "shared ONNX Runtime must remain intact for WD3"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_model_refuses_to_delete_through_symlinked_model_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim_dir = tmp.path().join("victim");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let victim_file = victim_dir.join(TOKENIZER.name);
+        fs::write(&victim_file, b"keep-me").unwrap();
+
+        let models = tmp.path().join("models");
+        fs::create_dir_all(&models).unwrap();
+        let install = Install::new(&models, &tmp.path().join("data")).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &install.model).unwrap();
+
+        assert!(install.remove_model(&[]).is_err());
+        assert_eq!(fs::read(&victim_file).unwrap(), b"keep-me");
     }
 }

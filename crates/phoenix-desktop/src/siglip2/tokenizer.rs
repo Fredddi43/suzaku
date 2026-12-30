@@ -262,19 +262,27 @@ impl SentencePieceTokenizer {
     fn normalize_siglip2(&self, text: &str) -> String {
         let lower = text.to_lowercase();
         if self.remove_extra_whitespaces {
-            let words: Vec<&str> = lower.split_whitespace().collect();
-            if words.is_empty() {
+            let trimmed = lower.trim();
+            if trimmed.is_empty() {
                 return String::new();
             }
-            let mut out = String::with_capacity(lower.len() + 4);
-            if self.add_dummy_prefix {
+            let mut out = String::with_capacity(trimmed.len() + 4);
+            if self.add_dummy_prefix && !trimmed.starts_with(SPIECE_UNDERLINE) {
                 out.push(SPIECE_UNDERLINE);
             }
-            for (i, word) in words.iter().enumerate() {
-                if i > 0 {
-                    out.push(SPIECE_UNDERLINE);
+            // Match SentencePiece / Gemma normalizer: collapse runs of ASCII spaces to `▁` while
+            // preserving `\n` and `\t` control whitespace.
+            let mut prev_space = false;
+            for ch in trimmed.chars() {
+                if ch == ' ' {
+                    if !prev_space {
+                        out.push(SPIECE_UNDERLINE);
+                        prev_space = true;
+                    }
+                } else {
+                    prev_space = false;
+                    out.push(ch);
                 }
-                out.push_str(word);
             }
             out
         } else {
@@ -286,7 +294,7 @@ impl SentencePieceTokenizer {
                 out.push(SPIECE_UNDERLINE);
             }
             for ch in lower.chars() {
-                if ch.is_whitespace() {
+                if ch == ' ' {
                     out.push(SPIECE_UNDERLINE);
                 } else {
                     out.push(ch);
@@ -402,11 +410,7 @@ impl SentencePieceTokenizer {
 
         impl PartialEq for MergeCandidate {
             fn eq(&self, other: &Self) -> bool {
-                self.score.to_bits() == other.score.to_bits()
-                    && self.start == other.start
-                    && self.end == other.end
-                    && self.left == other.left
-                    && self.right == other.right
+                self.cmp(other) == Ordering::Equal
             }
         }
         impl Eq for MergeCandidate {}
@@ -415,6 +419,9 @@ impl SentencePieceTokenizer {
                 self.score
                     .total_cmp(&other.score)
                     .then_with(|| Reverse(self.start).cmp(&Reverse(other.start)))
+                    .then_with(|| self.end.cmp(&other.end))
+                    .then_with(|| self.left.cmp(&other.left))
+                    .then_with(|| self.right.cmp(&other.right))
             }
         }
         impl PartialOrd for MergeCandidate {
@@ -800,6 +807,13 @@ mod tests {
         let fallback = tok.encode_siglip2("✨");
         assert_eq!(&fallback.input_ids[..5], &[8, 9, 10, 11, 1]);
         assert_eq!(fallback.token_count, 5);
+
+        // Preserves newline and tab control characters rather than rewriting them to `▁`.
+        assert_eq!(
+            tok.normalize_siglip2("  A   B\nC\tD  "),
+            "\u{2581}a\u{2581}b\nc\td"
+        );
+        assert_eq!(tok.normalize_siglip2("   \t\n  "), "");
     }
 
     #[test]

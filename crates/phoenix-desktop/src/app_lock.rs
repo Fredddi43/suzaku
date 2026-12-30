@@ -769,6 +769,7 @@ impl DesktopState {
             let valid = self.valid_unlocked_folders();
             lib.set_exif_unlocked_folders(&valid);
         }
+        self.refresh_siglip2_counts_async();
         self.clear_tag_recursive_counts();
         self.refresh_counts();
         if rotated_locked {
@@ -963,6 +964,7 @@ impl DesktopState {
         self.touch_folder_tree();
         self.refresh_counts();
         self.refresh_live_query();
+        self.refresh_siglip2_counts_async();
         if self.active_view == crate::state::ActiveView::Duplicates && !self.lock.locked {
             self.reload_duplicates();
         }
@@ -1045,6 +1047,7 @@ impl DesktopState {
     /// hover/preview state so no locked metadata or pixels linger on screen after a folder relock
     /// or password rotation.
     fn clear_locked_folder_ui_state(&mut self) {
+        self.cancel_semantic_search();
         crate::grid::cancel_copy_image(self);
         self.cancel_active_board_drag();
         self.board.clear_selection();
@@ -1168,11 +1171,13 @@ impl DesktopState {
             let valid = self.valid_unlocked_folders();
             lib.set_exif_unlocked_folders(&valid);
         }
+        self.refresh_siglip2_counts_async();
         self.clear_locked_folder_ui_state();
         self.clear_tag_recursive_counts();
         self.touch_folder_tree();
         self.refresh_counts();
         self.refresh_live_query();
+        self.refresh_siglip2_counts_async();
         if self.active_view == crate::state::ActiveView::Duplicates && !self.lock.locked {
             self.reload_duplicates();
         }

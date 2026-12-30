@@ -801,6 +801,7 @@ fn handle_close(state: &DesktopState, quit: impl FnOnce()) {
 /// window; when it should not stay in the background, this quits instead.
 pub fn on_close_request(state: &mut DesktopState, tx: &mut Tx) -> CloseResponse {
     state.flush_dirty_boards_save();
+    state.flush_siglip2_index_on_close();
     if close_response(state, tray_is_live()) == CloseAction::Quit {
         phoenix_ai::llama_runtime::kill_all_servers();
         crate::plugin_jobs::global().shutdown();
@@ -822,6 +823,7 @@ fn close_response(state: &mut DesktopState, tray_live: bool) -> CloseAction {
 /// `App::on_close`: the same decision for every close path (its `Tx::quit` always quits).
 pub fn on_close(state: &mut DesktopState, tx: &mut Tx) {
     state.flush_dirty_boards_save();
+    state.flush_siglip2_index_on_close();
     handle_close(state, || {
         phoenix_ai::llama_runtime::kill_all_servers();
         tx.quit()
