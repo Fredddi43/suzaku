@@ -221,6 +221,9 @@ impl DesktopState {
             })
             .flatten();
         self.quick_switcher.tag_stats = Some(stats);
+        if self.tag_popup.target.is_some() {
+            self.refresh_tag_popup_cache();
+        }
         if let Some(tag) = pinned {
             let list = tag_list(self);
             self.quick_switcher.selected = list

@@ -2833,8 +2833,8 @@ fn tag_predicate_label(state: &DesktopState, pred: &phoenix_core::TagPredicate) 
     match pred {
         phoenix_core::TagPredicate::Has(id) => (format!("#{}", name_of(*id)), false),
         phoenix_core::TagPredicate::Not(id) => (format!("−#{}", name_of(*id)), true),
-        phoenix_core::TagPredicate::HasExact(id) => (format!("=#{}", name_of(*id)), false),
-        phoenix_core::TagPredicate::NotExact(id) => (format!("−=#{}", name_of(*id)), true),
+        phoenix_core::TagPredicate::HasExact(id) => (format!("#{} (exact)", name_of(*id)), false),
+        phoenix_core::TagPredicate::NotExact(id) => (format!("−#{} (exact)", name_of(*id)), true),
         phoenix_core::TagPredicate::AnyOf(ids) => {
             let joined = ids
                 .iter()
@@ -2876,10 +2876,15 @@ fn active_tag_chip(
     theme: &PhoenixTheme,
 ) -> El {
     let (caption, excluded) = tag_predicate_label(state, pred);
+    let is_exact = matches!(
+        pred,
+        phoenix_core::TagPredicate::HasExact(_) | phoenix_core::TagPredicate::NotExact(_)
+    );
     let raw_name = caption
         .trim_start_matches('−')
         .trim_start_matches('=')
         .trim_start_matches('#')
+        .trim_end_matches(" (exact)")
         .to_string();
     let group = match pred {
         phoenix_core::TagPredicate::Has(id)
@@ -2898,6 +2903,11 @@ fn active_tag_chip(
         tag_pill_palette(&raw_name, group, None, theme.dark)
     };
     let a11y = format!("Remove tag filter {caption}");
+    let help_text = if is_exact {
+        format!("{a11y} — exact tag only, child tags are not included (Click to remove)")
+    } else {
+        format!("{a11y} (Click to remove)")
+    };
     el().key(format!("filter-active-tag-{index}"))
         .h(CHIP_HEIGHT)
         .pl(9.0)
@@ -2907,8 +2917,8 @@ fn active_tag_chip(
         .continuous_corners()
         .center()
         .role("button")
-        .label(a11y.clone())
-        .help(format!("{a11y} (Click to remove)"))
+        .label(a11y)
+        .help(help_text)
         .focusable(true)
         .checked(true)
         .press_scale(0.96)
@@ -5508,5 +5518,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tag_predicate_label_formats_exact_predicates_in_plain_language() {
+        let mut s = DesktopState::default();
+        s.tag_catalog.insert(
+            phoenix_core::TagId(1),
+            crate::state::TagDisplayInfo {
+                name: "Lighting".to_string(),
+                group: String::new(),
+            },
+        );
+        assert_eq!(
+            tag_predicate_label(&s, &phoenix_core::TagPredicate::Has(phoenix_core::TagId(1))),
+            ("#Lighting".to_string(), false)
+        );
+        assert_eq!(
+            tag_predicate_label(
+                &s,
+                &phoenix_core::TagPredicate::HasExact(phoenix_core::TagId(1))
+            ),
+            ("#Lighting (exact)".to_string(), false)
+        );
+        assert_eq!(
+            tag_predicate_label(&s, &phoenix_core::TagPredicate::Not(phoenix_core::TagId(1))),
+            ("−#Lighting".to_string(), true)
+        );
+        assert_eq!(
+            tag_predicate_label(
+                &s,
+                &phoenix_core::TagPredicate::NotExact(phoenix_core::TagId(1))
+            ),
+            ("−#Lighting (exact)".to_string(), true)
+        );
     }
 }

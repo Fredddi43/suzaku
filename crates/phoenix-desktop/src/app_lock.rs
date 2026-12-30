@@ -1077,6 +1077,7 @@ impl DesktopState {
         self.inspector_url_edit = TextEdit::default();
         self.inspector_tag_input.clear();
         self.inspector_tag_edit = TextEdit::default();
+        self.tag_popup = crate::tag_suggest::TagFieldPopup::default();
         if self
             .folder_description_target
             .is_some_and(|fid| self.is_folder_locked(fid))
@@ -2643,5 +2644,40 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn re_locking_vault_clears_tag_popup_cache_and_target() {
+        let mut s = DesktopState::default();
+        s.tag_catalog.insert(
+            phoenix_core::TagId(1),
+            crate::state::TagDisplayInfo {
+                name: "vault-secret-tag".to_string(),
+                group: String::new(),
+            },
+        );
+        s.tag_field_focus(
+            crate::tag_suggest::TagFieldTarget::Item(phoenix_core::ItemId(42)),
+            true,
+        );
+        s.inspector_tag_input = "vault".to_string();
+        s.tag_field_typed();
+        assert!(s.tag_popup_visible());
+        assert_eq!(s.tag_popup_cached_rows().len(), 1);
+        assert_eq!(
+            s.tag_popup.target,
+            Some(crate::tag_suggest::TagFieldTarget::Item(
+                phoenix_core::ItemId(42)
+            ))
+        );
+
+        s.clear_locked_folder_ui_state();
+        assert_eq!(s.tag_popup.target, None);
+        assert!(!s.tag_popup.focused);
+        assert!(!s.tag_popup_visible());
+        assert!(
+            s.tag_popup_cached_rows().is_empty(),
+            "vault tag suggestions must be wiped on re-lock"
+        );
     }
 }

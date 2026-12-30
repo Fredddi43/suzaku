@@ -723,6 +723,7 @@ fn open_folder_items(state: &mut DesktopState, id: FolderId) {
     state.active_folder = Some(id);
     state.selected_item = None;
     state.selected_item_detail = None;
+    state.sync_tag_popup_after_detail_clear();
     state.multi_selection.clear();
     state.sync_batch_edits_selection();
     state.hovered_set = None;
@@ -1308,6 +1309,7 @@ pub(crate) fn batch_add_tag(state: &mut DesktopState) {
     }
     state.inspector_tag_edit = TextEdit::default();
     state.inspector_tag_input.clear();
+    state.refresh_tag_popup_cache();
     state.status_toast = Some(format!("Added tag “{name}” to {} items", ids.len()));
 }
 
@@ -4075,6 +4077,7 @@ fn add_tag_row(item_id: ItemId, state: &DesktopState, theme: &PhoenixTheme) -> E
                     state.apply_item_add_tag(item_id, &text);
                     state.inspector_tag_edit = TextEdit::default();
                     state.inspector_tag_input.clear();
+                    state.refresh_tag_popup_cache();
                 }),
         )
 }
@@ -4220,6 +4223,9 @@ fn confirm_suggested_tag(state: &mut DesktopState, item_id: ItemId, tag_id: TagI
             if tag.tag_id == tag_id {
                 tag.suggested = false;
             }
+        }
+        if state.tag_popup.target.is_some() {
+            state.refresh_tag_popup_cache();
         }
     }
 }
@@ -7962,6 +7968,72 @@ mod tests {
         assert!(
             !rerun_locked.focusable && rerun_locked.opacity < 0.9,
             "Re-run OCR must be disabled when library is locked"
+        );
+    }
+
+    #[test]
+    fn accepting_suggested_tag_refreshes_tag_popup_cache() {
+        let mut s = DesktopState::default();
+        let item_id = ItemId(1);
+        let tag_a = TagId(10);
+        let tag_b = TagId(11);
+        s.tag_catalog.insert(
+            tag_a,
+            crate::state::TagDisplayInfo {
+                name: "sunset".to_string(),
+                group: String::new(),
+            },
+        );
+        s.tag_catalog.insert(
+            tag_b,
+            crate::state::TagDisplayInfo {
+                name: "sunrise".to_string(),
+                group: String::new(),
+            },
+        );
+        let mut item = sample_item();
+        item.id = item_id;
+        item.tags = vec![
+            TagAssignment {
+                tag_id: tag_a,
+                suggested: true,
+                provenance: phoenix_core::Provenance {
+                    source: "ai".into(),
+                    updated_at_ms: 0,
+                    confidence_bps: Some(9200),
+                },
+            },
+            TagAssignment {
+                tag_id: tag_b,
+                suggested: true,
+                provenance: phoenix_core::Provenance {
+                    source: "ai".into(),
+                    updated_at_ms: 0,
+                    confidence_bps: Some(8800),
+                },
+            },
+        ];
+        s.selected_item = Some(item_id);
+        s.selected_item_detail = Some(item);
+        s.tag_field_focus(crate::tag_suggest::TagFieldTarget::Item(item_id), true);
+        s.inspector_tag_input = "sun".to_string();
+        s.tag_field_typed();
+        assert_eq!(s.tag_popup_cached_rows().len(), 2);
+
+        accept_tag(&mut s, tag_a);
+        assert_eq!(
+            s.tag_popup_cached_rows()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![tag_b],
+            "accept_tag must immediately exclude the newly confirmed tag from cached popup rows"
+        );
+
+        accept_all_suggested(&mut s);
+        assert!(
+            s.tag_popup_cached_rows().is_empty(),
+            "accept_all_suggested must refresh cached popup rows"
         );
     }
 }

@@ -52,10 +52,16 @@ fn dominant_oklab_bin(item: &Item) -> Option<u8> {
         .map(|swatch| swatch.oklab_bin)
 }
 
-struct RecursiveBitmaps<K> {
-    recursive: HashMap<K, RoaringBitmap>,
-    parent: HashMap<K, K>,
-    children: HashMap<K, Vec<K>>,
+/// Output of [`compute_recursive_bitmaps`]: the folded recursive bitmaps plus the
+/// normalized parent and child adjacency maps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecursiveBitmaps<K>
+where
+    K: Eq + std::hash::Hash,
+{
+    pub recursive: HashMap<K, RoaringBitmap>,
+    pub parent: HashMap<K, K>,
+    pub children: HashMap<K, Vec<K>>,
 }
 
 /// Iteratively computes bottom-up recursive bitmap unions over a parent-pointer forest.
@@ -63,7 +69,7 @@ struct RecursiveBitmaps<K> {
 /// Runs leaf-peeling topological folding followed by a cycle-collapsing pass over any remaining
 /// directed cycles, so arbitrarily deep chains never overflow the call stack while malformed
 /// parent cycles still fold to the exact union of their connected component (`O(V + E)`).
-fn compute_recursive_bitmaps<K>(
+pub fn compute_recursive_bitmaps<K>(
     links: &[(K, Option<K>)],
     direct: &HashMap<K, RoaringBitmap>,
     keep_empty: bool,
@@ -319,8 +325,8 @@ impl BitmapStore {
 
     /// Rebuilds `by_folder_recursive` bottom-up: every folder's bitmap is the union of its direct
     /// items and the full recursive sets of all descendants. Parent-pointer cycles in malformed
-    /// input are collapsed via Tarjan's strongly-connected components, so the fold is exact,
-    /// cycle-safe, and O(V + E).
+    /// input are collapsed iteratively after leaf-peeling, so the fold is exact, cycle-safe,
+    /// stack-safe, and O(V + E).
     ///
     /// This is the source of truth for the folder hierarchy: it also snapshots `folder_parent`,
     /// which `upsert_item` walks to restore recursive membership. Call it after any folder create,
@@ -365,6 +371,113 @@ impl BitmapStore {
         self.tag_children = computed.children;
     }
 
+    /// Read-only view of the current `child -> parent` tag hierarchy map.
+    pub fn tag_parent_map(&self) -> &HashMap<TagId, TagId> {
+        &self.tag_parent
+    }
+
+    /// Read-only view of the current `parent -> children` tag hierarchy map.
+    pub fn tag_children_map(&self) -> &HashMap<TagId, Vec<TagId>> {
+        &self.tag_children
+    }
+
+    /// Returns `true` if walking `tag_parent` from `start` enters a cycle or reaches `forbidden`.
+    fn has_tag_cycle_from(&self, start: TagId, forbidden: Option<TagId>) -> bool {
+        let mut current = Some(start);
+        let mut seen = HashSet::new();
+        while let Some(tag) = current {
+            if forbidden == Some(tag) || !seen.insert(tag) {
+                return true;
+            }
+            current = self.tag_parent.get(&tag).copied();
+        }
+        false
+    }
+
+    /// Rebuilds `by_tag_recursive` from the current `tag_parent` map (fallback when a corrupt
+    /// parent cycle is encountered during an incremental tag hierarchy mutation).
+    fn rebuild_recursive_tags_from_parents(&mut self) {
+        let links: Vec<(TagId, Option<TagId>)> = self
+            .tag_parent
+            .iter()
+            .map(|(&id, &parent)| (id, Some(parent)))
+            .collect();
+        self.rebuild_recursive_tag_links(&links);
+    }
+
+    /// Records a newly created tag's parent link without cloning bitmaps when the tag has no
+    /// direct confirmed items. Falls back to [`Self::reparent_tag`] if `tag_id` already participates
+    /// in the hierarchy, or to a full rebuild only if a cycle is detected.
+    pub fn insert_tag_link(&mut self, tag_id: TagId, parent_id: Option<TagId>) {
+        if self.tag_parent.contains_key(&tag_id) || self.tag_children.contains_key(&tag_id) {
+            self.reparent_tag(tag_id, parent_id);
+            return;
+        }
+        let Some(parent) = parent_id else {
+            return;
+        };
+        if parent == tag_id || self.has_tag_cycle_from(parent, Some(tag_id)) {
+            self.tag_parent.insert(tag_id, parent);
+            self.rebuild_recursive_tags_from_parents();
+            return;
+        }
+        self.tag_parent.insert(tag_id, parent);
+        let kids = self.tag_children.entry(parent).or_default();
+        if !kids.contains(&tag_id) {
+            kids.push(tag_id);
+        }
+        if self.by_tag.get(&tag_id).is_some_and(|bm| !bm.is_empty()) {
+            self.refresh_tag_ancestors_from(tag_id);
+        }
+    }
+
+    /// Moves `tag_id` from its former parent to `new_parent` and refreshes only the affected old
+    /// and new ancestor chains in `O(depth)` time. Falls back to a full rebuild only if an
+    /// existing or newly introduced parent cycle is detected.
+    pub fn reparent_tag(&mut self, tag_id: TagId, new_parent: Option<TagId>) {
+        let old_parent = self.tag_parent.get(&tag_id).copied();
+        if old_parent == new_parent {
+            return;
+        }
+        let old_cyclic =
+            old_parent.is_some_and(|p| p == tag_id || self.has_tag_cycle_from(p, None));
+        let new_cyclic =
+            new_parent.is_some_and(|p| p == tag_id || self.has_tag_cycle_from(p, Some(tag_id)));
+        if old_cyclic || new_cyclic {
+            match new_parent {
+                Some(parent) => {
+                    self.tag_parent.insert(tag_id, parent);
+                }
+                None => {
+                    self.tag_parent.remove(&tag_id);
+                }
+            }
+            self.rebuild_recursive_tags_from_parents();
+            return;
+        }
+        if let Some(old) = self.tag_parent.remove(&tag_id)
+            && let Some(children) = self.tag_children.get_mut(&old)
+        {
+            children.retain(|&c| c != tag_id);
+            if children.is_empty() {
+                self.tag_children.remove(&old);
+            }
+        }
+        if let Some(parent) = new_parent {
+            self.tag_parent.insert(tag_id, parent);
+            let kids = self.tag_children.entry(parent).or_default();
+            if !kids.contains(&tag_id) {
+                kids.push(tag_id);
+            }
+        }
+        if let Some(old) = old_parent {
+            self.refresh_tag_ancestors_from(old);
+        }
+        if let Some(parent) = new_parent {
+            self.refresh_tag_ancestors_from(parent);
+        }
+    }
+
     /// Inserts `item_id` into `by_tag_recursive` for `start` and every ancestor tag.
     fn insert_tag_recursive(&mut self, item_id: u32, start: TagId) {
         let mut current = Some(start);
@@ -403,6 +516,9 @@ impl BitmapStore {
             }
             if let Some(bm) = self.by_tag_recursive.get_mut(&tag) {
                 bm.remove(item_id);
+                if bm.is_empty() {
+                    self.by_tag_recursive.remove(&tag);
+                }
             }
             current = self.tag_parent.get(&tag).copied();
         }
@@ -640,30 +756,47 @@ impl BitmapStore {
             *maybe_untagged |= confirmed;
         }
         // Promote direct children to `tag_id`'s former parent and refresh ancestors.
-        let former_parent = self.tag_parent.remove(&tag_id);
-        let children = self.tag_children.remove(&tag_id).unwrap_or_default();
+        let cyclic = self
+            .tag_parent
+            .get(&tag_id)
+            .is_some_and(|&p| p == tag_id || self.has_tag_cycle_from(p, None));
+        let former_parent = self.tag_parent.remove(&tag_id).filter(|&p| p != tag_id);
+        let children: Vec<TagId> = self
+            .tag_children
+            .remove(&tag_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&c| c != tag_id)
+            .collect();
         if let Some(parent) = former_parent {
+            let promoted: Vec<TagId> = children.iter().copied().filter(|&c| c != parent).collect();
             if let Some(siblings) = self.tag_children.get_mut(&parent) {
                 siblings.retain(|&c| c != tag_id);
-                siblings.extend(children.iter().copied());
+                for &child in &promoted {
+                    if !siblings.contains(&child) {
+                        siblings.push(child);
+                    }
+                }
                 if siblings.is_empty() {
                     self.tag_children.remove(&parent);
                 }
-            } else if !children.is_empty() {
-                self.tag_children.insert(parent, children.clone());
+            } else if !promoted.is_empty() {
+                self.tag_children.insert(parent, promoted);
             }
         }
         for child in children {
             match former_parent {
-                Some(parent) => {
+                Some(parent) if child != parent => {
                     self.tag_parent.insert(child, parent);
                 }
-                None => {
+                _ => {
                     self.tag_parent.remove(&child);
                 }
             }
         }
-        if let Some(parent) = former_parent {
+        if cyclic {
+            self.rebuild_recursive_tags_from_parents();
+        } else if let Some(parent) = former_parent {
             self.refresh_tag_ancestors_from(parent);
         }
     }
@@ -1257,5 +1390,152 @@ mod tests {
         assert!(store.by_folder_recursive[&FolderId(DEPTH / 2)].contains(99));
         assert!(store.by_folder_recursive[&FolderId(DEPTH)].contains(99));
         assert_eq!(store.by_folder_recursive.len(), DEPTH as usize);
+    }
+
+    fn assert_recursive_tags_match_full_rebuild(
+        store: &BitmapStore,
+        links: &[(TagId, Option<TagId>)],
+        context: &str,
+    ) {
+        let mut expected = BitmapStore {
+            by_tag: store.by_tag.clone(),
+            ..Default::default()
+        };
+        expected.rebuild_recursive_tag_links(links);
+        assert_eq!(
+            store.by_tag_recursive, expected.by_tag_recursive,
+            "{context}: by_tag_recursive mismatch"
+        );
+        assert_eq!(
+            store.tag_parent, expected.tag_parent,
+            "{context}: tag_parent mismatch"
+        );
+        let normalize = |m: &HashMap<TagId, Vec<TagId>>| -> HashMap<TagId, Vec<TagId>> {
+            m.iter()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(&k, v)| {
+                    let mut sorted = v.clone();
+                    sorted.sort_unstable();
+                    (k, sorted)
+                })
+                .collect()
+        };
+        assert_eq!(
+            normalize(&store.tag_children),
+            normalize(&expected.tag_children),
+            "{context}: tag_children mismatch"
+        );
+    }
+
+    #[test]
+    fn incremental_tag_create_reparent_and_delete_match_full_rebuild() {
+        let mut store = BitmapStore::default();
+        // Start with tags 1 -> 2 -> 3 -> 4 and a second tree 10 -> 11.
+        let mut links: HashMap<TagId, Option<TagId>> = HashMap::from([
+            (TagId(1), None),
+            (TagId(2), Some(TagId(1))),
+            (TagId(3), Some(TagId(2))),
+            (TagId(4), Some(TagId(3))),
+            (TagId(10), None),
+            (TagId(11), Some(TagId(10))),
+        ]);
+        for (item_id, tag_id) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 10), (6, 11)] {
+            let mut it = item(item_id);
+            it.tags = vec![confirmed(tag_id)];
+            store.upsert_item(&it);
+        }
+        let links_vec = |m: &HashMap<TagId, Option<TagId>>| -> Vec<(TagId, Option<TagId>)> {
+            m.iter().map(|(&k, &v)| (k, v)).collect()
+        };
+        store.rebuild_recursive_tag_links(&links_vec(&links));
+        assert_recursive_tags_match_full_rebuild(&store, &links_vec(&links), "initial");
+
+        // 1. Insert brand-new empty child tag 5 under 4: zero bitmap changes, links updated.
+        store.insert_tag_link(TagId(5), Some(TagId(4)));
+        links.insert(TagId(5), Some(TagId(4)));
+        assert_recursive_tags_match_full_rebuild(&store, &links_vec(&links), "insert empty child");
+        // Adding an item to tag 5 now propagates up through 4 -> 3 -> 2 -> 1.
+        store.add_tag(ItemId(7), TagId(5), false);
+        assert_recursive_tags_match_full_rebuild(&store, &links_vec(&links), "add item to child");
+
+        // 2. Reparent subtree 3 (with 4, 5) from 2 to 10 (cross-tree move).
+        store.reparent_tag(TagId(3), Some(TagId(10)));
+        links.insert(TagId(3), Some(TagId(10)));
+        assert_recursive_tags_match_full_rebuild(&store, &links_vec(&links), "cross-tree reparent");
+
+        // 3. Reparent 5 up to ancestor 10 (old parent 4 is below new parent 10).
+        store.reparent_tag(TagId(5), Some(TagId(10)));
+        links.insert(TagId(5), Some(TagId(10)));
+        assert_recursive_tags_match_full_rebuild(&store, &links_vec(&links), "promote to ancestor");
+
+        // 4. Reparent 5 down under sibling 11 (new parent 11 is below old parent 10).
+        store.reparent_tag(TagId(5), Some(TagId(11)));
+        links.insert(TagId(5), Some(TagId(11)));
+        assert_recursive_tags_match_full_rebuild(
+            &store,
+            &links_vec(&links),
+            "demote under sibling",
+        );
+
+        // 5. Reparent 3 to root (`None`).
+        store.reparent_tag(TagId(3), None);
+        links.insert(TagId(3), None);
+        assert_recursive_tags_match_full_rebuild(&store, &links_vec(&links), "reparent to root");
+
+        // 6. Chained deletion parent-first: delete 10 then 11 (5 promoted to root).
+        store.drop_tag(TagId(10));
+        links.remove(&TagId(10));
+        links.insert(TagId(11), None);
+        assert_recursive_tags_match_full_rebuild(&store, &links_vec(&links), "drop parent 10");
+
+        store.drop_tag(TagId(11));
+        links.remove(&TagId(11));
+        links.insert(TagId(5), None);
+        assert_recursive_tags_match_full_rebuild(&store, &links_vec(&links), "drop child 11");
+    }
+
+    #[test]
+    fn incremental_tag_chained_delete_child_first_and_cycle_fallback_match_full_rebuild() {
+        // Child-first chained deletion on 1 -> 2 -> 3 -> 4 (deleting 3 then 2).
+        let mut store = BitmapStore::default();
+        for i in 1..=4u32 {
+            let mut it = item(i);
+            it.tags = vec![confirmed(i)];
+            store.upsert_item(&it);
+        }
+        store.rebuild_recursive_tag_links(&[
+            (TagId(1), None),
+            (TagId(2), Some(TagId(1))),
+            (TagId(3), Some(TagId(2))),
+            (TagId(4), Some(TagId(3))),
+        ]);
+        let mut maybe_untagged = RoaringBitmap::new();
+        store.drop_tag_deferred(TagId(3), &mut maybe_untagged);
+        store.drop_tag_deferred(TagId(2), &mut maybe_untagged);
+        store.reconcile_tagged(maybe_untagged);
+        assert_recursive_tags_match_full_rebuild(
+            &store,
+            &[(TagId(1), None), (TagId(4), Some(TagId(1)))],
+            "child-first chained delete",
+        );
+
+        // Cycle fallback: introducing a cycle via `reparent_tag` collapses cleanly, and
+        // breaking or deleting a node in the cycle restores exact acyclic bitmaps.
+        let mut cyc = BitmapStore::default();
+        for i in 1..=2u32 {
+            let mut it = item(i);
+            it.tags = vec![confirmed(i)];
+            cyc.upsert_item(&it);
+        }
+        cyc.rebuild_recursive_tag_links(&[(TagId(1), None), (TagId(2), Some(TagId(1)))]);
+        cyc.reparent_tag(TagId(1), Some(TagId(2)));
+        assert_recursive_tags_match_full_rebuild(
+            &cyc,
+            &[(TagId(1), Some(TagId(2))), (TagId(2), Some(TagId(1)))],
+            "cycle introduced by reparent",
+        );
+        // Deleting node 1 from a 2-cycle promotes node 2 to root with only item 2.
+        cyc.drop_tag(TagId(1));
+        assert_recursive_tags_match_full_rebuild(&cyc, &[(TagId(2), None)], "delete from 2-cycle");
     }
 }

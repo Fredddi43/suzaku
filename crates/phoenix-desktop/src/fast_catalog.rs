@@ -625,126 +625,16 @@ impl FastCatalog {
 
     /// Iterative bottom-up cycle-safe fold of recursive folder bitmaps over 54k+ folders.
     fn rebuild_recursive_folders(&mut self, folders: &[(FolderId, Option<FolderId>)]) {
-        self.by_folder_recursive.clear();
-        let n = folders.len();
-        let index: HashMap<FolderId, usize> = folders
-            .iter()
-            .enumerate()
-            .map(|(i, &(id, _))| (id, i))
-            .collect();
-        let parent_idx: Vec<Option<usize>> = folders
-            .iter()
-            .enumerate()
-            .map(|(i, &(_, p))| {
-                p.and_then(|pid| index.get(&pid).copied())
-                    .filter(|&pi| pi != i)
-            })
-            .collect();
-        let mut child_count = vec![0u32; n];
-        for p in parent_idx.iter().flatten() {
-            child_count[*p] += 1;
-        }
-        let mut bitmaps: Vec<RoaringBitmap> = folders
-            .iter()
-            .map(|&(id, _)| self.by_folder_direct.get(&id).cloned().unwrap_or_default())
-            .collect();
-        let mut pending = child_count;
-        let mut ready: Vec<usize> = (0..n).filter(|&i| pending[i] == 0).collect();
-        while let Some(i) = ready.pop() {
-            if let Some(p) = parent_idx[i] {
-                if !bitmaps[i].is_empty() {
-                    let child_bm = bitmaps[i].clone();
-                    bitmaps[p] |= &child_bm;
-                }
-                pending[p] -= 1;
-                if pending[p] == 0 {
-                    ready.push(p);
-                }
-            }
-        }
-        for (i, bm) in bitmaps.into_iter().enumerate() {
-            if !bm.is_empty() {
-                self.by_folder_recursive.insert(folders[i].0, bm);
-            }
-        }
+        self.by_folder_recursive =
+            phoenix_index::compute_recursive_bitmaps(folders, &self.by_folder_direct, false)
+                .recursive;
     }
 
     /// Iterative bottom-up cycle-safe fold of recursive tag bitmaps (mirroring
     /// [`Self::rebuild_recursive_folders`]). Any corrupt cycle in `tags` is collapsed cleanly.
     fn rebuild_recursive_tags(&mut self, tags: &[(TagId, Option<TagId>)]) {
-        self.by_tag_recursive.clear();
-        let n = tags.len();
-        let index: HashMap<TagId, usize> = tags
-            .iter()
-            .enumerate()
-            .map(|(i, &(id, _))| (id, i))
-            .collect();
-        let parent_idx: Vec<Option<usize>> = tags
-            .iter()
-            .enumerate()
-            .map(|(i, &(_, p))| {
-                p.and_then(|pid| index.get(&pid).copied())
-                    .filter(|&pi| pi != i)
-            })
-            .collect();
-        let mut child_count = vec![0u32; n];
-        for p in parent_idx.iter().flatten() {
-            child_count[*p] += 1;
-        }
-        let mut bitmaps: Vec<RoaringBitmap> = tags
-            .iter()
-            .map(|&(id, _)| self.by_tag.get(&id).cloned().unwrap_or_default())
-            .collect();
-        let mut pending = child_count;
-        let mut ready: Vec<usize> = (0..n).filter(|&i| pending[i] == 0).collect();
-        while let Some(i) = ready.pop() {
-            if let Some(p) = parent_idx[i] {
-                if !bitmaps[i].is_empty() {
-                    let child_bm = bitmaps[i].clone();
-                    bitmaps[p] |= &child_bm;
-                }
-                pending[p] -= 1;
-                if pending[p] == 0 {
-                    ready.push(p);
-                }
-            }
-        }
-        // Any nodes with `pending[i] > 0` belong to a malformed cycle: collapse each cycle's union.
-        let mut cycle_done = vec![false; n];
-        for start in 0..n {
-            if pending[start] == 0 || cycle_done[start] {
-                continue;
-            }
-            let mut members = Vec::new();
-            let mut cur = Some(start);
-            let mut seen = HashSet::new();
-            while let Some(node) = cur {
-                if !seen.insert(node) {
-                    break;
-                }
-                members.push(node);
-                cur = parent_idx[node];
-            }
-            let mut union = RoaringBitmap::new();
-            for &m in &members {
-                union |= &bitmaps[m];
-            }
-            for &m in &members {
-                bitmaps[m] = union.clone();
-                cycle_done[m] = true;
-            }
-        }
-        for (i, bm) in bitmaps.into_iter().enumerate() {
-            if !bm.is_empty() {
-                self.by_tag_recursive.insert(tags[i].0, bm);
-            }
-        }
-        // Keep any `by_tag` keys absent from `tags` (e.g. synthetic test catalogs).
-        for (&tid, bm) in &self.by_tag {
-            if !index.contains_key(&tid) && !bm.is_empty() {
-                self.by_tag_recursive.insert(tid, bm.clone());
-            }
-        }
+        self.by_tag_recursive =
+            phoenix_index::compute_recursive_bitmaps(tags, &self.by_tag, false).recursive;
     }
 
     fn rebuild_permutations(&mut self) {
@@ -4024,5 +3914,79 @@ mod tests {
         // Verify parity after warm mutation vs fresh SQL rebuild.
         assert_parity(&q_pred(TagPredicate::Has(lighting.id)), &[1, 3]);
         assert_parity(&q_search("tag:lighting"), &[1, 3]);
+    }
+
+    #[test]
+    fn fast_catalog_recursive_folds_handle_cycles_unlinked_keys_and_deep_chains() {
+        // Folder cycle collapse + unlinked direct key + parent-only node.
+        let mut cat = FastCatalog::default();
+        cat.by_folder_direct
+            .entry(FolderId(1))
+            .or_default()
+            .insert(10);
+        cat.by_folder_direct
+            .entry(FolderId(2))
+            .or_default()
+            .insert(20);
+        cat.by_folder_direct
+            .entry(FolderId(99))
+            .or_default()
+            .insert(99);
+        cat.by_folder_direct
+            .entry(FolderId(3))
+            .or_default()
+            .insert(30);
+        cat.rebuild_recursive_folders(&[
+            (FolderId(1), Some(FolderId(2))),
+            (FolderId(2), Some(FolderId(1))),
+            // Folder 4 is referenced only as a parent of 3.
+            (FolderId(3), Some(FolderId(4))),
+        ]);
+        assert_eq!(
+            cat.by_folder_recursive[&FolderId(1)]
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        assert_eq!(
+            cat.by_folder_recursive[&FolderId(2)]
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        assert_eq!(
+            cat.by_folder_recursive[&FolderId(4)]
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![30]
+        );
+        assert_eq!(
+            cat.by_folder_recursive[&FolderId(99)]
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![99]
+        );
+
+        // Deep 15,000-level chains for both folders and tags without stack overflow.
+        const DEPTH: u32 = 15_000;
+        let mut deep = FastCatalog::default();
+        deep.by_folder_direct
+            .entry(FolderId(DEPTH))
+            .or_default()
+            .insert(7);
+        let folder_links: Vec<(FolderId, Option<FolderId>)> = (1..=DEPTH)
+            .map(|id| (FolderId(id), (id > 1).then_some(FolderId(id - 1))))
+            .collect();
+        deep.rebuild_recursive_folders(&folder_links);
+        assert!(deep.by_folder_recursive[&FolderId(1)].contains(7));
+        assert!(deep.by_folder_recursive[&FolderId(DEPTH)].contains(7));
+
+        deep.by_tag.entry(TagId(DEPTH)).or_default().insert(8);
+        let tag_links: Vec<(TagId, Option<TagId>)> = (1..=DEPTH)
+            .map(|id| (TagId(id), (id > 1).then_some(TagId(id - 1))))
+            .collect();
+        deep.rebuild_recursive_tags(&tag_links);
+        assert!(deep.by_tag_recursive[&TagId(1)].contains(8));
+        assert!(deep.by_tag_recursive[&TagId(DEPTH)].contains(8));
     }
 }

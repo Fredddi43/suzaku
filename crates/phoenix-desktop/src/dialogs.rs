@@ -368,41 +368,17 @@ impl DesktopState {
         }
     }
 
-    /// Every folder below `id` (bounded breadth-first walk, cycle-safe).
+    /// Every folder below `id` (iterative, cycle-safe walk).
     pub fn descendants_of(&self, id: FolderId) -> HashSet<FolderId> {
-        let mut out = HashSet::new();
-        let mut queue = vec![id];
-        while let Some(current) = queue.pop() {
-            for child in self.child_folder_ids(Some(current)) {
-                if child != id && out.insert(child) {
-                    queue.push(child);
-                }
-            }
-            if out.len() > 1_000_000 {
-                break;
-            }
-        }
-        out
+        crate::tree_walk::collect_descendants(id, |current| self.child_folder_ids(Some(current)))
     }
 
-    /// `Cosplay / Mira` for a folder's ancestors (empty at the top level).
+    /// `Cosplay / Mira` for a folder's ancestors (empty at the top level). Cycle-safe.
     pub fn folder_ancestor_path(&self, id: FolderId) -> String {
-        let mut parts = Vec::new();
-        let mut cursor = self.folder(id).and_then(|f| f.parent_id);
-        let mut hops = 0;
-        while let Some(current) = cursor {
-            let Some(folder) = self.folder(current) else {
-                break;
-            };
-            parts.push(folder.name.clone());
-            cursor = folder.parent_id;
-            hops += 1;
-            if hops > 64 {
-                break;
-            }
-        }
-        parts.reverse();
-        parts.join(" / ")
+        let first_parent = self.folder(id).and_then(|f| f.parent_id);
+        crate::tree_walk::ancestor_path(id, first_parent, |current| {
+            self.folder(current).map(|f| (f.name.as_str(), f.parent_id))
+        })
     }
 
     /// The best fuzzy folder matches for `query` (the command palette's matcher, so Japanese
@@ -1157,24 +1133,15 @@ fn dialog_body(state: &DesktopState, theme: &PhoenixTheme, dialog: Dialog) -> El
                 None,
             )
         }
-        Dialog::DeleteTag(id) => {
-            let name = state
-                .tag_catalog
-                .get(&id)
-                .map(|t| t.name.clone())
-                .unwrap_or_default();
-            confirm_dialog(
-                theme,
-                &format!(
-                    "Delete the tag “{name}”? It is removed from every item that has it. The items themselves stay."
-                ),
-                "Delete Tag",
-                |s: &mut DesktopState, _tx: &mut Tx| {
-                    s.dialog_confirm();
-                },
-                None,
-            )
-        }
+        Dialog::DeleteTag(id) => confirm_dialog(
+            theme,
+            &delete_tag_message(state, id),
+            "Delete Tag",
+            |s: &mut DesktopState, _tx: &mut Tx| {
+                s.dialog_confirm();
+            },
+            None,
+        ),
         Dialog::EmptyTrash => confirm_dialog(
             theme,
             &empty_trash_message(state),
@@ -1549,6 +1516,47 @@ fn text_line(theme: &PhoenixTheme, key: String, message: String, strong: bool) -
         })
         .w_full()
         .wrap()
+}
+
+/// Confirmation copy for deleting tag `id`. Leaf tags keep the concise message, while parent
+/// tags explicitly state how many direct child tags move up instead of being deleted.
+pub(crate) fn delete_tag_message(state: &DesktopState, id: TagId) -> String {
+    let name = state
+        .tag_catalog
+        .get(&id)
+        .map(|t| t.name.clone())
+        .unwrap_or_default();
+    let child_count = state
+        .tag_parents
+        .iter()
+        .filter(|&(&child, &parent)| {
+            parent == id && child != id && state.tag_catalog.contains_key(&child)
+        })
+        .count();
+    if child_count == 0 {
+        return format!(
+            "Delete the tag “{name}”? It is removed from every item that has it. The items themselves stay."
+        );
+    }
+    let parent_name = state
+        .tag_parents
+        .get(&id)
+        .copied()
+        .filter(|&pid| pid != id)
+        .and_then(|pid| state.tag_catalog.get(&pid))
+        .map(|t| t.name.as_str());
+    let dest = match parent_name {
+        Some(parent) => format!("under “{parent}”"),
+        None => "to the top level".to_string(),
+    };
+    let children_phrase = if child_count == 1 {
+        "Its 1 child tag will move".to_string()
+    } else {
+        format!("Its {child_count} child tags will move")
+    };
+    format!(
+        "Delete the tag “{name}”? {children_phrase} {dest} instead of being deleted. It is removed from every item that has it. The items themselves stay."
+    )
 }
 
 /// The Empty Trash confirmation text: the real number of items that are deleted and how many
@@ -3225,5 +3233,80 @@ mod tests {
         assert_eq!(s.tag_parents.get(&rim), None);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn folder_ancestor_path_stops_immediately_on_cycles_and_self_parents() {
+        let mut s = DesktopState::default();
+        let make_folder = |id: u32, parent: Option<u32>, name: &str| phoenix_core::Folder {
+            id: FolderId(id),
+            eagle_id: None,
+            parent_id: parent.map(FolderId),
+            name: name.to_string(),
+            description: None,
+            tags: Vec::new(),
+            modified_at_ms: 0,
+            sort_order: 0,
+            cover_item_id: None,
+            pinned: false,
+            unseen_count: 0,
+            item_count: 0,
+            eagle_extra_json: None,
+        };
+        s.folders = vec![
+            make_folder(1, Some(2), "Alpha"),
+            make_folder(2, Some(1), "Beta"),
+            make_folder(3, Some(3), "SelfLoop"),
+            make_folder(4, None, "Root"),
+            make_folder(5, Some(4), "Child"),
+            make_folder(6, Some(5), "Grandchild"),
+        ];
+        s.touch_folder_rows();
+
+        // 2-node cycle stops at first repeated parent instead of repeating 65 hops.
+        assert_eq!(s.folder_ancestor_path(FolderId(1)), "Beta");
+        assert_eq!(s.folder_ancestor_path(FolderId(2)), "Alpha");
+        // Self-parent stops immediately with empty breadcrumb.
+        assert_eq!(s.folder_ancestor_path(FolderId(3)), "");
+        // Acyclic chain preserves normal breadcrumb order.
+        assert_eq!(s.folder_ancestor_path(FolderId(6)), "Root / Child");
+    }
+
+    #[test]
+    fn delete_tag_message_explains_child_promotion_for_parent_tags_and_keeps_leaf_copy() {
+        let mut s = DesktopState::default();
+        let insert_tag = |s: &mut DesktopState, id: u32, name: &str, parent: Option<u32>| {
+            s.tag_catalog.insert(
+                TagId(id),
+                crate::state::TagDisplayInfo {
+                    name: name.to_string(),
+                    group: String::new(),
+                },
+            );
+            if let Some(p) = parent {
+                s.tag_parents.insert(TagId(id), TagId(p));
+            }
+        };
+        insert_tag(&mut s, 1, "Visual", None);
+        insert_tag(&mut s, 2, "Lighting", Some(1));
+        insert_tag(&mut s, 3, "Studio", Some(2));
+        insert_tag(&mut s, 4, "Rim", Some(2));
+        insert_tag(&mut s, 5, "Solo", None);
+
+        // Leaf tag keeps existing concise copy.
+        assert_eq!(
+            delete_tag_message(&s, TagId(5)),
+            "Delete the tag “Solo”? It is removed from every item that has it. The items themselves stay."
+        );
+        // Root parent with 1 direct child states promotion to top level.
+        assert_eq!(
+            delete_tag_message(&s, TagId(1)),
+            "Delete the tag “Visual”? Its 1 child tag will move to the top level instead of being deleted. It is removed from every item that has it. The items themselves stay."
+        );
+        // Nested parent with 2 direct children states promotion under its parent tag.
+        assert_eq!(
+            delete_tag_message(&s, TagId(2)),
+            "Delete the tag “Lighting”? Its 2 child tags will move under “Visual” instead of being deleted. It is removed from every item that has it. The items themselves stay."
+        );
     }
 }

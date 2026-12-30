@@ -175,6 +175,17 @@ impl TagFieldTarget {
     }
 }
 
+/// Cache invalidation key for [`TagFieldPopup::cached_rows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TagPopupCacheKey {
+    catalog_len: usize,
+    tags_rev: u64,
+    stats_ptr: usize,
+    target: Option<TagFieldTarget>,
+    query: String,
+    excluded_tags: Vec<TagId>,
+}
+
 /// The open suggestion popup of a tag field (one at a time: only one field has focus).
 #[derive(Debug, Clone, Default)]
 pub struct TagFieldPopup {
@@ -186,12 +197,79 @@ pub struct TagFieldPopup {
     /// Highlighted row; only meaningful once the user arrowed into the list.
     pub index: usize,
     pub navigated: bool,
+    /// Ranked suggestions cached for the current query, target, catalog, and item tags.
+    cached_rows: Vec<TagSuggestion>,
+    cache_key: Option<TagPopupCacheKey>,
+    #[cfg(test)]
+    cache_rebuilds: usize,
 }
 
 /// Most rows the popup lists.
 const POPUP_ROWS: usize = 8;
 
 impl DesktopState {
+    fn tag_popup_cache_key(&self) -> TagPopupCacheKey {
+        let mut excluded_tags = Vec::new();
+        if let Some(TagFieldTarget::Item(id)) = self.tag_popup.target
+            && let Some(detail) = self.selected_item_detail.as_ref().filter(|d| d.id == id)
+        {
+            excluded_tags.extend(
+                detail
+                    .tags
+                    .iter()
+                    .filter(|t| !t.suggested)
+                    .map(|t| t.tag_id),
+            );
+            excluded_tags.sort_unstable();
+            excluded_tags.dedup();
+        }
+        TagPopupCacheKey {
+            catalog_len: self.tag_catalog.len(),
+            tags_rev: self.tags_browser_rev,
+            stats_ptr: self
+                .quick_switcher
+                .tag_stats
+                .as_ref()
+                .map_or(0, |s| std::sync::Arc::as_ptr(s) as usize),
+            target: self.tag_popup.target,
+            query: self.inspector_tag_input.trim().to_string(),
+            excluded_tags,
+        }
+    }
+
+    /// Recomputes `tag_popup.cached_rows` only when the catalog, query, target, or item tags
+    /// changed since the last refresh, clamping `tag_popup.index` if the row count shrank.
+    pub fn refresh_tag_popup_cache(&mut self) {
+        if self.tag_popup.target.is_none() || self.inspector_tag_input.trim().is_empty() {
+            if !self.tag_popup.cached_rows.is_empty() || self.tag_popup.cache_key.is_some() {
+                self.tag_popup.cached_rows.clear();
+                self.tag_popup.cache_key = None;
+                self.tag_popup.index = 0;
+            }
+            return;
+        }
+        let key = self.tag_popup_cache_key();
+        if self.tag_popup.cache_key.as_ref() == Some(&key) {
+            return;
+        }
+        let exclude: HashSet<TagId> = key.excluded_tags.iter().copied().collect();
+        let rows = self.suggest_tags_excluding(&key.query, POPUP_ROWS, &exclude);
+        self.tag_popup.cached_rows = rows;
+        self.tag_popup.cache_key = Some(key);
+        #[cfg(test)]
+        {
+            self.tag_popup.cache_rebuilds += 1;
+        }
+        if self.tag_popup.cached_rows.is_empty() {
+            self.tag_popup.index = 0;
+        } else {
+            self.tag_popup.index = self
+                .tag_popup
+                .index
+                .min(self.tag_popup.cached_rows.len() - 1);
+        }
+    }
+
     /// A tag field gained or lost focus.
     pub fn tag_field_focus(&mut self, target: TagFieldTarget, focused: bool) {
         if focused {
@@ -202,6 +280,7 @@ impl DesktopState {
             };
             // Usage counts for ranking (a no-op once loaded).
             self.ensure_tag_stats();
+            self.refresh_tag_popup_cache();
         } else if self.tag_popup.target == Some(target) {
             self.tag_popup.focused = false;
         }
@@ -211,33 +290,32 @@ impl DesktopState {
     pub fn tag_field_typed(&mut self) {
         self.tag_popup.index = 0;
         self.tag_popup.navigated = false;
+        self.refresh_tag_popup_cache();
     }
 
     /// The popup is showing: its field has focus (or the pointer is on the list) and something
-    /// is typed.
+    /// is typed. Reads the cached suggestion slice in `O(1)` without scanning the catalog.
     pub fn tag_popup_visible(&self) -> bool {
         self.tag_popup.target.is_some()
             && (self.tag_popup.focused || self.tag_popup.hovered)
             && !self.inspector_tag_input.trim().is_empty()
-            && !self.tag_popup_rows().is_empty()
+            && !self.tag_popup.cached_rows.is_empty()
+    }
+
+    /// Zero-copy `O(1)` slice of the cached popup suggestions.
+    pub fn tag_popup_cached_rows(&self) -> &[TagSuggestion] {
+        &self.tag_popup.cached_rows
     }
 
     /// Suggestions for the typed text, leaving out the tags the item(s) already carry when
-    /// that is known cheaply (the single-item field).
+    /// that is known cheaply (the single-item field). Reuses the popup cache when warm.
     pub fn tag_popup_rows(&self) -> Vec<TagSuggestion> {
-        let mut exclude = HashSet::new();
-        if let Some(TagFieldTarget::Item(id)) = self.tag_popup.target
-            && let Some(detail) = self.selected_item_detail.as_ref().filter(|d| d.id == id)
-        {
-            exclude.extend(
-                detail
-                    .tags
-                    .iter()
-                    .filter(|t| !t.suggested)
-                    .map(|t| t.tag_id),
-            );
+        let key = self.tag_popup_cache_key();
+        if self.tag_popup.cache_key.as_ref() == Some(&key) {
+            return self.tag_popup.cached_rows.clone();
         }
-        self.suggest_tags_excluding(&self.inspector_tag_input, POPUP_ROWS, &exclude)
+        let exclude: HashSet<TagId> = key.excluded_tags.iter().copied().collect();
+        self.suggest_tags_excluding(&key.query, POPUP_ROWS, &exclude)
     }
 
     /// Adds the chosen tag to what the field serves and clears the field.
@@ -245,12 +323,12 @@ impl DesktopState {
         let Some(target) = self.tag_popup.target else {
             return;
         };
+        if self.reject_if_item_edit_blocked("add tags") {
+            return;
+        }
         self.inspector_tag_input.clone_from(&tag.name);
         match target {
             TagFieldTarget::Item(id) => {
-                if self.reject_if_item_edit_blocked("add tags") {
-                    return;
-                }
                 self.apply_item_add_tag(id, &tag.name);
             }
             TagFieldTarget::Batch => crate::inspector::batch_add_tag(self),
@@ -260,6 +338,7 @@ impl DesktopState {
         self.tag_popup.navigated = false;
         self.tag_popup.index = 0;
         self.tag_popup.hovered = false;
+        self.refresh_tag_popup_cache();
     }
 
     /// Keys typed in a tag field while its popup may be up: Up/Down move through the list, Tab
@@ -267,11 +346,14 @@ impl DesktopState {
     /// (only after arrowing into the list; otherwise Enter adds exactly what was typed), Esc
     /// closes the popup. Returns `true` when the key was used.
     pub fn tag_field_key(&mut self, ev: &KeyEvent) -> bool {
-        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || !self.tag_popup_visible() {
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
             return false;
         }
-        let rows = self.tag_popup_rows();
-        let count = rows.len();
+        self.refresh_tag_popup_cache();
+        if !self.tag_popup_visible() {
+            return false;
+        }
+        let count = self.tag_popup.cached_rows.len();
         match &ev.key {
             Key::Down => {
                 if self.tag_popup.navigated {
@@ -292,15 +374,18 @@ impl DesktopState {
                 true
             }
             Key::Tab => {
-                let pick = &rows[self.tag_popup.index.min(count - 1)];
-                self.inspector_tag_edit = TextEdit::new(&pick.name);
-                self.inspector_tag_input.clone_from(&pick.name);
+                let pick_name = self.tag_popup.cached_rows[self.tag_popup.index.min(count - 1)]
+                    .name
+                    .clone();
+                self.inspector_tag_edit = TextEdit::new(&pick_name);
+                self.inspector_tag_input = pick_name;
                 self.tag_popup.navigated = false;
                 self.tag_popup.index = 0;
+                self.refresh_tag_popup_cache();
                 true
             }
             Key::Enter if self.tag_popup.navigated => {
-                let pick = rows[self.tag_popup.index.min(count - 1)].clone();
+                let pick = self.tag_popup.cached_rows[self.tag_popup.index.min(count - 1)].clone();
                 self.tag_popup_pick(&pick);
                 true
             }
@@ -318,7 +403,7 @@ impl DesktopState {
 /// The popup under the focused tag field: matching tags, most used first, with their group and
 /// item count (an empty tag shows no count).
 pub fn tag_popup_view(state: &DesktopState, theme: &PhoenixTheme) -> El {
-    let rows = state.tag_popup_rows();
+    let rows = state.tag_popup_cached_rows();
     let selected = if rows.is_empty() {
         0
     } else {
@@ -665,5 +750,177 @@ mod tests {
             per_key < std::time::Duration::from_millis(25),
             "{per_key:?} a keystroke"
         );
+    }
+
+    #[test]
+    fn tag_popup_cache_reuses_rows_across_renders_and_keys_and_invalidates_on_mutations() {
+        use phoenix_core::{ContentRating, EagleId, Item, MediaKind, Provenance, TagAssignment};
+
+        let mut s = broken_state();
+        let theme = crate::theme::PhoenixTheme::studio(true);
+        s.selected_item = Some(ItemId(1));
+        s.selected_item_detail = Some(Item {
+            id: ItemId(1),
+            eagle_id: EagleId("ITEM00001".into()),
+            name: "sample".into(),
+            ext: "png".into(),
+            kind: MediaKind::Image,
+            size_bytes: 100,
+            width: 100,
+            height: 100,
+            duration_ms: None,
+            created_at_ms: 0,
+            modified_at_ms: 0,
+            rating: 0,
+            content_rating: ContentRating::Unrated,
+            favourite: false,
+            seen: true,
+            trashed_at_ms: None,
+            url: None,
+            annotation: None,
+            blake3_hash: None,
+            phash: None,
+            thumbhash: None,
+            folders: vec![],
+            tags: vec![],
+            palettes: vec![],
+            eagle_extra_json: None,
+        });
+
+        s.tag_field_focus(TagFieldTarget::Item(ItemId(1)), true);
+        s.inspector_tag_input = "bro".to_string();
+        s.tag_field_typed();
+        assert_eq!(s.tag_popup.cache_rebuilds, 1);
+        let initial_len = s.tag_popup_cached_rows().len();
+        assert_eq!(initial_len, 8);
+
+        // Repeated visibility checks, view renders, and arrow navigation incur zero rebuilds.
+        for _ in 0..20 {
+            assert!(s.tag_popup_visible());
+            let _ = tag_popup_view(&s, &theme);
+        }
+        assert!(s.tag_field_key(&key(Key::Down)));
+        assert!(s.tag_field_key(&key(Key::Down)));
+        assert!(s.tag_field_key(&key(Key::Up)));
+        assert_eq!(
+            s.tag_popup.cache_rebuilds, 1,
+            "idle redraws and arrow navigation must not rescan the catalog"
+        );
+
+        // Adding a confirmed tag to the selected item invalidates on refresh and excludes it.
+        let excluded_id = s.tag_popup_cached_rows()[0].id;
+        s.selected_item_detail
+            .as_mut()
+            .unwrap()
+            .tags
+            .push(TagAssignment {
+                tag_id: excluded_id,
+                suggested: false,
+                provenance: Provenance {
+                    source: "test".into(),
+                    updated_at_ms: 0,
+                    confidence_bps: None,
+                },
+            });
+        s.refresh_tag_popup_cache();
+        assert_eq!(s.tag_popup.cache_rebuilds, 2);
+        assert!(
+            s.tag_popup_cached_rows()
+                .iter()
+                .all(|t| t.id != excluded_id),
+            "newly assigned confirmed tag must be excluded after refresh"
+        );
+
+        // Changing query invalidates and clamps `tag_popup.index`.
+        s.tag_popup.index = 5;
+        s.inspector_tag_input = "floating".to_string();
+        s.tag_field_typed();
+        assert_eq!(s.tag_popup.cache_rebuilds, 3);
+        assert_eq!(s.tag_popup_cached_rows().len(), 1);
+        assert_eq!(s.tag_popup.index, 0);
+
+        // Updating tag stats or catalog rev invalidates the cache.
+        let mut new_stats = TagStats::default();
+        new_stats.counts.insert(TagId(103), 999);
+        s.apply_tag_stats(Arc::new(new_stats));
+        assert_eq!(s.tag_popup.cache_rebuilds, 4);
+        assert_eq!(s.tag_popup_cached_rows()[0].count, Some(999));
+
+        s.invalidate_tags_browser();
+        assert_eq!(s.tag_popup.cache_rebuilds, 5);
+    }
+
+    #[test]
+    fn tag_popup_cache_tracks_in_place_tag_adds_selection_clear_and_read_only_pick() {
+        use phoenix_core::{ContentRating, EagleId, Item, MediaKind, Provenance, TagAssignment};
+
+        let mut s = broken_state();
+        s.selected_item = Some(ItemId(1));
+        s.selected_item_detail = Some(Item {
+            id: ItemId(1),
+            eagle_id: EagleId("ITEM00001".into()),
+            name: "sample".into(),
+            ext: "png".into(),
+            kind: MediaKind::Image,
+            size_bytes: 100,
+            width: 100,
+            height: 100,
+            duration_ms: None,
+            created_at_ms: 0,
+            modified_at_ms: 0,
+            rating: 0,
+            content_rating: ContentRating::Unrated,
+            favourite: false,
+            seen: true,
+            trashed_at_ms: None,
+            url: None,
+            annotation: None,
+            blake3_hash: None,
+            phash: None,
+            thumbhash: None,
+            folders: vec![],
+            tags: vec![TagAssignment {
+                tag_id: TagId(103),
+                suggested: true,
+                provenance: Provenance {
+                    source: "ai".into(),
+                    updated_at_ms: 0,
+                    confidence_bps: Some(9000),
+                },
+            }],
+            palettes: vec![],
+            eagle_extra_json: None,
+        });
+
+        s.tag_field_focus(TagFieldTarget::Item(ItemId(1)), true);
+        s.inspector_tag_input = "bro".to_string();
+        s.tag_field_typed();
+        assert!(
+            s.tag_popup_cached_rows().iter().any(|t| t.id == TagId(103)),
+            "suggested tag stays suggestible until confirmed"
+        );
+
+        // 1. Read-Only blocked pick must NOT mutate `inspector_tag_input` or desync cached rows.
+        let pick = s.tag_popup_cached_rows()[0].clone();
+        s.prefs.read_only_mode = true;
+        s.tag_popup_pick(&pick);
+        assert_eq!(s.inspector_tag_input, "bro");
+        assert!(s.tag_popup_visible());
+        assert_eq!(s.tag_popup_cached_rows()[0].id, pick.id);
+        s.prefs.read_only_mode = false;
+
+        // 2. Adding a tag in place via `apply_item_add_tag` (calls `sync_selected_detail_tags`)
+        //    refreshes the cache automatically so the newly confirmed tag is excluded.
+        s.apply_item_add_tag(ItemId(1), "broken: floating");
+        assert!(
+            s.tag_popup_cached_rows().iter().all(|t| t.id != TagId(103)),
+            "confirmed tag must be excluded immediately after sync_selected_detail_tags"
+        );
+
+        // 3. Clearing selection clears `tag_popup` target and cached rows.
+        s.clear_selection();
+        assert_eq!(s.tag_popup.target, None);
+        assert!(!s.tag_popup_visible());
+        assert!(s.tag_popup_cached_rows().is_empty());
     }
 }

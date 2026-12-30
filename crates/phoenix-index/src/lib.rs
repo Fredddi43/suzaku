@@ -8,7 +8,7 @@ pub mod index;
 pub mod snapshot;
 pub mod sort;
 
-pub use bitmaps::BitmapStore;
+pub use bitmaps::{BitmapStore, RecursiveBitmaps, compute_recursive_bitmaps};
 pub use columns::{ColumnStore, IndexedItemRef};
 pub use index::{ItemMetadataPatch, LibraryIndex, LibraryIndexBuilder};
 pub use snapshot::QuerySnapshot;

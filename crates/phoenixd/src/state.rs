@@ -1224,11 +1224,6 @@ impl DaemonState {
         modified: &[(ItemId, i64)],
         dropped: &[TagId],
     ) {
-        let tag_links = if !dropped.is_empty() && self.is_index_hydrated() {
-            read_tag_links(db)
-        } else {
-            None
-        };
         let mut index = self.write_index();
         let epoch = self.bump_epoch();
         if self.is_index_hydrated() {
@@ -1239,9 +1234,6 @@ impl DaemonState {
                     .chain(add.iter().map(move |&tag| (*id, tag, Some(suggested))))
             });
             index.set_tag_states(states, dropped);
-            if let Some(links) = tag_links.as_deref() {
-                index.rebuild_recursive_tag_links(links);
-            }
             index.update_modified(modified);
         }
         index.epoch = epoch;
@@ -1249,18 +1241,26 @@ impl DaemonState {
         self.note_non_folder_write(db, None);
     }
 
-    /// Rebuilds the in-memory recursive tag bitmaps after a tag hierarchy write (`POST /api/tag`
-    /// with `parentId`, `POST /api/tag/parent`, etc.). The caller holds the database mutex.
-    pub(crate) fn index_rebuild_tag_hierarchy(&self, db: &PhoenixDb) {
-        let tag_links = if self.is_index_hydrated() {
-            read_tag_links(db)
-        } else {
-            None
-        };
+    /// Incrementally records newly created child tag links in the in-memory index without
+    /// scanning the `tags` table or cloning bitmaps. The caller holds the database mutex.
+    pub(crate) fn index_tag_links_created(&self, db: &PhoenixDb, links: &[(TagId, Option<TagId>)]) {
         let mut index = self.write_index();
         let epoch = self.bump_epoch();
-        if let Some(links) = tag_links.as_deref() {
-            index.rebuild_recursive_tag_links(links);
+        if self.is_index_hydrated() {
+            index.insert_tag_links(links);
+        }
+        index.epoch = epoch;
+        drop(index);
+        self.note_non_folder_write(db, None);
+    }
+
+    /// Incrementally updates `by_tag_recursive` along changed ancestor chains after committed tag
+    /// reparents (`POST /api/tag/parent`). The caller holds the database mutex.
+    pub(crate) fn index_tags_reparented(&self, db: &PhoenixDb, changes: &[(TagId, Option<TagId>)]) {
+        let mut index = self.write_index();
+        let epoch = self.bump_epoch();
+        if self.is_index_hydrated() {
+            index.reparent_tags(changes);
         }
         index.epoch = epoch;
         drop(index);
@@ -3179,7 +3179,9 @@ fn to_u8(value: i64, field: &str) -> Result<u8> {
 type FolderLinks = Vec<(FolderId, Option<FolderId>)>;
 type TagLinks = Vec<(TagId, Option<TagId>)>;
 
-/// Reads `(id, parent_id)` for every tag row so `phoenix-index` can rebuild `by_tag_recursive`.
+/// Reads `(id, parent_id)` for every tag row so tests can compare incremental updates against
+/// a full `rebuild_recursive_tag_links` pass.
+#[cfg(test)]
 fn read_tag_links(db: &PhoenixDb) -> Option<TagLinks> {
     let mut stmt = db
         .conn()
@@ -5695,5 +5697,200 @@ mod tests {
 
         cache.insert("k1".into(), mk(30, 4));
         assert_eq!(cache.total_bytes(), 110);
+    }
+
+    #[test]
+    fn incremental_daemon_tag_hierarchy_updates_match_full_rebuild() {
+        use phoenix_core::{ContentRating, EagleId, MediaKind, Provenance, TagAssignment};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        let mut db = PhoenixDb::open(&db_path).unwrap();
+        let items: Vec<Item> = (1..=6u32)
+            .map(|i| Item {
+                id: ItemId(i),
+                eagle_id: EagleId(format!("taginc{i:07}")),
+                name: format!("item-{i}"),
+                ext: "png".into(),
+                kind: MediaKind::Image,
+                size_bytes: 100,
+                width: 100,
+                height: 100,
+                duration_ms: None,
+                created_at_ms: i64::from(i) * 1000,
+                modified_at_ms: i64::from(i) * 1000,
+                rating: 0,
+                content_rating: ContentRating::Unrated,
+                favourite: false,
+                seen: true,
+                trashed_at_ms: None,
+                url: None,
+                annotation: None,
+                blake3_hash: None,
+                phash: None,
+                thumbhash: None,
+                folders: vec![],
+                tags: vec![],
+                palettes: vec![],
+                eagle_extra_json: None,
+            })
+            .collect();
+        db.upsert_items_batch(&items).unwrap();
+        drop(db);
+
+        let state = DaemonState::open(&db_path).unwrap();
+        // Hydrate index so every subsequent tag mutation runs incrementally against it.
+        state.ensure_index_hydrated().unwrap();
+        assert!(state.is_index_hydrated());
+
+        let assert_parity = |label: &str| {
+            let db = state.lock_db().unwrap();
+            let links = read_tag_links(&db).expect("read_tag_links");
+            let idx = state.read_index();
+            let expected =
+                phoenix_index::compute_recursive_bitmaps(&links, &idx.bitmaps.by_tag, false);
+            assert_eq!(
+                idx.bitmaps.by_tag_recursive, expected.recursive,
+                "{label}: by_tag_recursive diverged from full rebuild"
+            );
+            assert_eq!(
+                idx.bitmaps.tag_parent_map(),
+                &expected.parent,
+                "{label}: tag_parent diverged from full rebuild"
+            );
+            let normalize_children = |m: &HashMap<TagId, Vec<TagId>>| {
+                let mut out: HashMap<TagId, Vec<TagId>> = m
+                    .iter()
+                    .map(|(&k, v)| {
+                        let mut sorted = v.clone();
+                        sorted.sort_unstable();
+                        (k, sorted)
+                    })
+                    .collect();
+                out.retain(|_, v| !v.is_empty());
+                out
+            };
+            assert_eq!(
+                normalize_children(idx.bitmaps.tag_children_map()),
+                normalize_children(&expected.children),
+                "{label}: tag_children diverged from full rebuild"
+            );
+        };
+
+        // 1. Create root + nested child tags via `create_tags_impl`.
+        let root_a =
+            crate::tag_api::create_tags_impl(&state, &json!({"name": "root_a"}), None, false)
+                .unwrap()["tags"][0]["id"]
+                .as_u64()
+                .unwrap() as u32;
+        let root_b =
+            crate::tag_api::create_tags_impl(&state, &json!({"name": "root_b"}), None, false)
+                .unwrap()["tags"][0]["id"]
+                .as_u64()
+                .unwrap() as u32;
+        let mid = crate::tag_api::create_tags_impl(
+            &state,
+            &json!({"name": "mid", "parentId": root_a}),
+            None,
+            false,
+        )
+        .unwrap()["tags"][0]["id"]
+            .as_u64()
+            .unwrap() as u32;
+        let leaf = crate::tag_api::create_tags_impl(
+            &state,
+            &json!({"name": "leaf", "parentId": mid}),
+            None,
+            false,
+        )
+        .unwrap()["tags"][0]["id"]
+            .as_u64()
+            .unwrap() as u32;
+        let deep = crate::tag_api::create_tags_impl(
+            &state,
+            &json!({"name": "deep", "parentId": leaf}),
+            None,
+            false,
+        )
+        .unwrap()["tags"][0]["id"]
+            .as_u64()
+            .unwrap() as u32;
+        assert_parity("after create_tags_impl");
+
+        // Assign items to tags through DB + `index_tags_edited`.
+        {
+            let mut db = state.lock_db().unwrap();
+            let assign = |tag_id: u32| TagAssignment {
+                tag_id: TagId(tag_id),
+                suggested: false,
+                provenance: Provenance {
+                    source: "test".into(),
+                    updated_at_ms: 1,
+                    confidence_bps: None,
+                },
+            };
+            db.assign_tag(ItemId(1), &assign(root_a)).unwrap();
+            db.assign_tag(ItemId(2), &assign(mid)).unwrap();
+            db.assign_tag(ItemId(3), &assign(leaf)).unwrap();
+            db.assign_tag(ItemId(4), &assign(deep)).unwrap();
+            db.assign_tag(ItemId(5), &assign(root_b)).unwrap();
+            state.index_tags_edited(
+                &db,
+                &[
+                    (ItemId(1), vec![TagId(root_a)], vec![]),
+                    (ItemId(2), vec![TagId(mid)], vec![]),
+                    (ItemId(3), vec![TagId(leaf)], vec![]),
+                    (ItemId(4), vec![TagId(deep)], vec![]),
+                    (ItemId(5), vec![TagId(root_b)], vec![]),
+                ],
+                false,
+                &[],
+                &[],
+            );
+        }
+        assert_parity("after tag assignments");
+
+        // 2. Reparent `mid` (carrying `leaf` -> `deep`) from `root_a` to `root_b`.
+        crate::tag_api::set_tag_parent_impl(
+            &state,
+            &json!({"id": mid, "parentId": root_b}),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_parity("after reparent mid -> root_b");
+
+        // 3. Batch reparent: promote `deep` to `root_a`, move `mid` to root.
+        crate::tag_api::set_tag_parent_impl(
+            &state,
+            &json!({"tags": [
+                {"id": deep, "parentId": root_a},
+                {"id": mid, "parentId": null}
+            ]}),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_parity("after batch reparent");
+
+        // 4. Chained delete: delete `mid` (parent of `leaf`) via SQL + `index_tags_edited`.
+        {
+            let db = state.lock_db().unwrap();
+            db.conn()
+                .execute(
+                    "UPDATE tags SET parent_id = NULL WHERE parent_id = ?1",
+                    [mid],
+                )
+                .unwrap();
+            db.conn()
+                .execute("DELETE FROM item_tags WHERE tag_id = ?1", [mid])
+                .unwrap();
+            db.conn()
+                .execute("DELETE FROM tags WHERE id = ?1", [mid])
+                .unwrap();
+            state.index_tags_edited(&db, &[], false, &[], &[TagId(mid)]);
+        }
+        assert_parity("after deleting mid");
     }
 }

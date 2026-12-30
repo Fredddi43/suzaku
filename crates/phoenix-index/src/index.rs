@@ -493,6 +493,23 @@ impl LibraryIndex {
         self.epoch += 1;
     }
 
+    /// Incrementally records newly created tag parent links without rebuilding all tag bitmaps.
+    pub fn insert_tag_links(&mut self, links: &[(TagId, Option<TagId>)]) {
+        for &(id, parent) in links {
+            self.bitmaps.insert_tag_link(id, parent);
+        }
+        self.epoch += 1;
+    }
+
+    /// Incrementally updates `by_tag_recursive` along changed ancestor chains for committed tag
+    /// reparents (falling back to a full rebuild only if a corrupt parent cycle is detected).
+    pub fn reparent_tags(&mut self, changes: &[(TagId, Option<TagId>)]) {
+        for &(id, parent) in changes {
+            self.bitmaps.reparent_tag(id, parent);
+        }
+        self.epoch += 1;
+    }
+
     /// Inserts or updates one item across the columns, every inverted bitmap, and the presorted
     /// permutations, then bumps `epoch`.
     ///

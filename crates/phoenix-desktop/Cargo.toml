@@ -29,6 +29,7 @@ phoenix-core = { workspace = true, features = ["plugin-store-fetch"] }
 phoenix-crash.workspace = true
 phoenix-db.workspace = true
 phoenix-eagle.workspace = true
+phoenix-index.workspace = true
 phoenix-media.workspace = true
 phoenix-protocol.workspace = true
 phoenix-watch.workspace = true
