@@ -3354,18 +3354,20 @@ fn camera_exif_section(
                         .radius(4.0)
                         .center()
                         .role("button")
-                        .label("Open location in maps")
+                        .label("Open in OpenStreetMap")
+                        .help("Open in OpenStreetMap")
                         .focusable(true)
                         .hover_fill(theme.ctl_strong)
                         .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
                             match tx.open_url(&open_url) {
                                 Ok(()) => {
                                     state.status_toast =
-                                        Some("Opening location in maps".to_string());
+                                        Some("Opening location in OpenStreetMap".to_string());
                                 }
                                 Err(_) => {
-                                    state.status_toast =
-                                        Some("Could not open location in maps".to_string());
+                                    state.status_toast = Some(
+                                        "Could not open location in OpenStreetMap".to_string(),
+                                    );
                                 }
                             }
                         })
@@ -3632,7 +3634,9 @@ fn similar_section(
                 .press_scale(0.96)
                 .hover_border(theme.accent)
                 .on_press(move |s: &mut DesktopState| {
-                    s.select_single(sim_id);
+                    if !s.reject_if_item_locked(sim_id, "open this item") {
+                        s.select_single(sim_id);
+                    }
                 });
         }
         tiles = tiles.child(tile);

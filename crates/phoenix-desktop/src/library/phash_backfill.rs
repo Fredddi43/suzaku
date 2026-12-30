@@ -67,6 +67,16 @@ impl LiveLibrary {
     /// Active images that have no perceptual hash yet and that the backfill has not given up on
     /// this session (shown while Similar mode is incomplete).
     pub fn count_unhashed_images(&self) -> u64 {
+        self.count_unhashed_images_excluding(&[])
+    }
+
+    /// Active images outside `excluded_folders` that have no perceptual hash yet and that the
+    /// backfill has not given up on this session. Uses a dedicated read-only WAL connection so
+    /// duplicate scans never contend with `aux_conn`.
+    pub fn count_unhashed_images_excluding(
+        &self,
+        excluded_folders: &[phoenix_core::FolderId],
+    ) -> u64 {
         let failed: Vec<i64> = self
             .phash_failed
             .lock()
@@ -74,29 +84,75 @@ impl LiveLibrary {
             .iter()
             .copied()
             .collect();
-        let db = self.aux();
-        let conn = db.conn();
+        let Ok(conn) = open_read_only(&self.db_path) else {
+            return 0;
+        };
+        if excluded_folders.is_empty() {
+            let total = conn
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM items WHERE phash IS NULL AND trashed_at_ms IS NULL
+                         AND kind IN {HASHABLE_KINDS_SQL}"
+                    ),
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_or(0, |n| n.max(0) as u64);
+            let mut given_up = 0u64;
+            for chunk in failed.chunks(500) {
+                let marks = vec!["?"; chunk.len()].join(",");
+                given_up += conn
+                    .query_row(
+                        &format!(
+                            "SELECT COUNT(*) FROM items WHERE id IN ({marks}) AND phash IS NULL
+                             AND trashed_at_ms IS NULL AND kind IN {HASHABLE_KINDS_SQL}"
+                        ),
+                        rusqlite::params_from_iter(chunk.iter()),
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_or(0, |n| n.max(0) as u64);
+            }
+            return total.saturating_sub(given_up);
+        }
+        let locked_ids: Vec<u32> = excluded_folders.iter().map(|f| f.0).collect();
+        let Ok(locked_json) = serde_json::to_string(&locked_ids) else {
+            return 0;
+        };
         let total = conn
             .query_row(
                 &format!(
-                    "SELECT COUNT(*) FROM items WHERE phash IS NULL AND trashed_at_ms IS NULL
-                     AND kind IN {HASHABLE_KINDS_SQL}"
+                    "SELECT COUNT(*) FROM items i WHERE i.phash IS NULL AND i.trashed_at_ms IS NULL
+                     AND i.kind IN {HASHABLE_KINDS_SQL}
+                     AND NOT EXISTS (
+                         SELECT 1 FROM item_folders lif
+                         WHERE lif.item_id = i.id
+                           AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))
+                     )"
                 ),
-                [],
+                [&locked_json],
                 |r| r.get::<_, i64>(0),
             )
             .map_or(0, |n| n.max(0) as u64);
-        // Subtract the given-up items that the total still counts (some may since be trashed).
         let mut given_up = 0u64;
         for chunk in failed.chunks(500) {
             let marks = vec!["?"; chunk.len()].join(",");
+            let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            for id in chunk {
+                sql_params.push(id);
+            }
+            sql_params.push(&locked_json);
             given_up += conn
                 .query_row(
                     &format!(
-                        "SELECT COUNT(*) FROM items WHERE id IN ({marks}) AND phash IS NULL
-                         AND trashed_at_ms IS NULL AND kind IN {HASHABLE_KINDS_SQL}"
+                        "SELECT COUNT(*) FROM items i WHERE i.id IN ({marks}) AND i.phash IS NULL
+                         AND i.trashed_at_ms IS NULL AND i.kind IN {HASHABLE_KINDS_SQL}
+                         AND NOT EXISTS (
+                             SELECT 1 FROM item_folders lif
+                             WHERE lif.item_id = i.id
+                               AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+                         )"
                     ),
-                    rusqlite::params_from_iter(chunk.iter()),
+                    rusqlite::params_from_iter(sql_params),
                     |r| r.get::<_, i64>(0),
                 )
                 .map_or(0, |n| n.max(0) as u64);
@@ -136,6 +192,9 @@ impl LiveLibrary {
         batch: usize,
         wait_catalog_before_commit: bool,
     ) -> Result<Option<PhashStep>> {
+        if self.is_read_only() {
+            return Ok(None);
+        }
         let candidates: Vec<(i64, String, String, String)> = {
             let mut stmt = conn
                 .prepare_cached(&format!(
@@ -202,7 +261,13 @@ impl LiveLibrary {
 
     /// Writes `(id, phash)` pairs for rows that still have no hash, as one bookkeeping commit.
     fn write_phashes(&self, hashes: &[(i64, u64)]) -> Result<usize> {
+        if self.is_read_only() {
+            return Ok(0);
+        }
         let mut db = self.lock_writer_ready()?;
+        if self.is_read_only() {
+            return Ok(0);
+        }
         Self::with_backfill_pragmas(&mut db, |db| {
             let (written, _) = self.run_bookkeeping_tx(db, |tx| {
                 let mut written = 0usize;
@@ -235,6 +300,9 @@ impl LiveLibrary {
         lib: &Arc<Self>,
         on_done: impl FnOnce() + Send + 'static,
     ) {
+        if lib.is_read_only() {
+            return;
+        }
         if lib
             .phash_backfill_running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -268,6 +336,9 @@ impl LiveLibrary {
         let Some(first_lib) = lib.upgrade() else {
             return 0;
         };
+        if first_lib.is_read_only() {
+            return 0;
+        }
         let Ok(read_conn) = open_read_only(&first_lib.db_path) else {
             return 0;
         };
@@ -286,6 +357,9 @@ impl LiveLibrary {
             let Some(lib) = lib.upgrade() else {
                 return total_written;
             };
+            if lib.is_read_only() {
+                return total_written;
+            }
             lib.wait_while_catalog_builds();
             if idle && crate::assets::is_thumbnail_decode_busy() {
                 drop(lib);

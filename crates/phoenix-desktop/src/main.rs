@@ -1442,6 +1442,15 @@ fn on_key_inner(state: &mut DesktopState, event: &KeyEvent, tx: &mut Tx) -> bool
         }
         tx.instant();
     }
+    if !typing
+        && !state.viewer_open
+        && !state.modal_overlay_open()
+        && state.dialog.is_none()
+        && !state.sidebar_collapsed
+        && sidebar::handle_tree_key(state, event, tx)
+    {
+        return true;
+    }
     let was_fs = state.viewer_fullscreen;
     let was_editing_name = state.inspector_editing_name;
     let was_viewer_open = state.viewer_open;

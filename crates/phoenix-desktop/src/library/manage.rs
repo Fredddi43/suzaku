@@ -164,10 +164,16 @@ impl LiveLibrary {
 
     /// The sidebar counters — O(1) from the in-memory [`FastCatalog`] when fresh, else SQLite.
     pub fn library_counts(&self) -> LibraryCounts {
-        if let Some(counts) = self.with_fresh_catalog(crate::fast_catalog::FastCatalog::counts) {
+        self.library_counts_excluding(&[])
+    }
+
+    /// Sidebar counters excluding items belonging to any folder in `excluded_folders`.
+    pub fn library_counts_excluding(&self, excluded_folders: &[FolderId]) -> LibraryCounts {
+        if let Some(counts) = self.with_fresh_catalog(|cat| cat.counts_excluding(excluded_folders))
+        {
             return counts;
         }
-        count_all(self.aux().conn())
+        count_all_excluding(self.aux().conn(), excluded_folders)
     }
 
     // ── Reading edit state (for Undo) ────────────────────────────────────────────────────
@@ -1233,6 +1239,61 @@ pub(super) fn count_all(conn: &rusqlite::Connection) -> LibraryCounts {
             trash,
             unsorted: total_items.saturating_sub(filed_active),
             untagged,
+        })
+    })
+    .unwrap_or(LibraryCounts {
+        total_items: 0,
+        favourites: 0,
+        trash: 0,
+        unsorted: 0,
+        untagged: 0,
+    })
+}
+
+/// Counts for the sidebar excluding items belonging to any folder in `excluded_folders`.
+pub(super) fn count_all_excluding(
+    conn: &rusqlite::Connection,
+    excluded_folders: &[FolderId],
+) -> LibraryCounts {
+    if excluded_folders.is_empty() {
+        return count_all(conn);
+    }
+    let locked_ids: Vec<u32> = excluded_folders.iter().map(|f| f.0).collect();
+    let Ok(locked_json) = serde_json::to_string(&locked_ids) else {
+        return LibraryCounts {
+            total_items: 0,
+            favourites: 0,
+            trash: 0,
+            unsorted: 0,
+            untagged: 0,
+        };
+    };
+    const SQL: &str = "WITH locked_folders(id) AS (
+            SELECT CAST(value AS INTEGER) FROM json_each(?1)
+        ),
+        visible AS (
+            SELECT i.id, i.favourite, i.trashed_at_ms, i.tags_text
+            FROM items i
+            WHERE NOT EXISTS (
+                SELECT 1 FROM item_folders lif
+                WHERE lif.item_id = i.id AND lif.folder_id IN (SELECT id FROM locked_folders)
+            )
+        )
+        SELECT
+            (SELECT COUNT(*) FROM visible WHERE trashed_at_ms IS NULL),
+            (SELECT COUNT(*) FROM visible WHERE trashed_at_ms IS NULL AND favourite != 0),
+            (SELECT COUNT(*) FROM visible WHERE trashed_at_ms IS NOT NULL),
+            (SELECT COUNT(*) FROM visible v
+             WHERE v.trashed_at_ms IS NULL
+               AND NOT EXISTS (SELECT 1 FROM item_folders f WHERE f.item_id = v.id)),
+            (SELECT COUNT(*) FROM visible WHERE trashed_at_ms IS NULL AND tags_text = '')";
+    conn.query_row(SQL, [locked_json], |r| {
+        Ok(LibraryCounts {
+            total_items: r.get::<_, u32>(0)?,
+            favourites: r.get::<_, u32>(1)?,
+            trash: r.get::<_, u32>(2)?,
+            unsorted: r.get::<_, u32>(3)?,
+            untagged: r.get::<_, u32>(4)?,
         })
     })
     .unwrap_or(LibraryCounts {

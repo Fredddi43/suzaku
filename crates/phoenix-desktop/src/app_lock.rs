@@ -310,43 +310,23 @@ impl DesktopState {
         self.smart_folder_editing_id = None;
         self.smart_folder_clear_confirm = false;
         self.unlocked_folders.clear();
-        if let Some(lib) = &self.live_library {
-            lib.set_exif_unlocked_folders(&std::collections::HashSet::new());
-        }
-        self.clear_tag_recursive_counts();
-        self.refresh_tag_recursive_counts();
-        self.invalidate_multi_meta();
-        self.purge_board_item_cache();
         self.folder_unlock_input.clear();
         self.folder_unlock_edit = TextEdit::default();
         self.folder_unlock_error = None;
         self.search_autocomplete_open = false;
         self.search_focused = false;
-        self.cancel_originals();
-        self.export_cancel.store(true, Ordering::Release);
-        self.cancel_board_export();
         self.auto_filing.preview = None;
         self.dialog = None;
         self.dialog_text.clear();
         self.dialog_edit = TextEdit::default();
         self.board.dialog_note_target = None;
-        self.viewer_open = false;
-        self.viewer_pane_open = false;
-        self.viewer_fullscreen = false;
-        self.viewer_slideshow = false;
         self.status_toast = None;
         self.status_toast_filter = None;
         self.app_menu = Default::default();
-        if self.viewer_detached {
-            crate::viewer::close_detached_viewer(self);
-        }
-        crate::viewer::stop_video_player();
-        crate::viewer::edit::clear_grayscale_cache();
-        crate::bookmark_preview::clear_cache();
-        crate::viewer::clear_font_preview_cache();
-        self.viewer_font_sample_edit = rune::TextEdit::default();
-        self.reset_viewer_model3d_state();
-        crate::inspector::stop_inspector_video_player();
+        // Share the full folder-relock cleanup routine so App Lock -> Unlock never leaves
+        // re-locked vault items, selection, inspector metadata, duplicate groups, or covers on screen.
+        self.finish_folder_relock();
+        self.purge_board_item_cache();
         if self.click_through || crate::window_pin::is_click_through() {
             let res = crate::window_pin::apply_click_through(false);
             if !matches!(res, crate::window_pin::OverlayApplyResult::Failed(_)) {
@@ -482,6 +462,8 @@ impl DesktopState {
                 self.refresh_board_visible_counts();
                 if self.active_view == crate::state::ActiveView::Board {
                     self.ensure_active_board_cache();
+                } else if self.active_view == crate::state::ActiveView::Duplicates {
+                    self.reload_duplicates();
                 }
                 // Launch or background notices (unreadable settings, update alerts) waited for this.
                 self.show_next_pending_notice();
@@ -780,12 +762,14 @@ impl DesktopState {
         for fid in stale {
             self.unlocked_folders.remove(&fid);
         }
+        self.lock_epoch = self.lock_epoch.wrapping_add(1);
+        self.smart_counts_key = None;
         if let Some(lib) = &self.live_library {
             let valid = self.valid_unlocked_folders();
             lib.set_exif_unlocked_folders(&valid);
         }
         self.clear_tag_recursive_counts();
-        self.refresh_tag_recursive_counts();
+        self.refresh_counts();
         if rotated_locked {
             self.clear_locked_folder_ui_state();
         }
@@ -967,12 +951,20 @@ impl DesktopState {
             .active_folder
             .and_then(|active| self.blocking_locked_folder(active));
         self.unlocked_folders.insert(target, verifier_fp);
+        self.lock_epoch = self.lock_epoch.wrapping_add(1);
+        self.smart_counts_key = None;
+        self.covers_generation.fetch_add(1, Ordering::AcqRel);
+        self.covers_pending.clear();
+        self.covers_empty.clear();
         if active_blocker == Some(target) || self.active_folder.is_none() {
             self.reset_folder_unlock_prompt();
         }
         self.touch_folder_tree();
-        self.refresh_tag_recursive_counts();
+        self.refresh_counts();
         self.refresh_live_query();
+        if self.active_view == crate::state::ActiveView::Duplicates && !self.lock.locked {
+            self.reload_duplicates();
+        }
         self.status_toast = Some(format!("Unlocked “{name}”"));
         true
     }
@@ -1048,15 +1040,32 @@ impl DesktopState {
         true
     }
 
-    /// Clears viewer, selection, inspector, compare, moodboard cache, and hover/preview state so
-    /// no locked metadata or pixels linger on screen after a folder relock or password rotation.
+    /// Clears viewer, selection, inspector, compare, duplicate finder, moodboard cache, and
+    /// hover/preview state so no locked metadata or pixels linger on screen after a folder relock
+    /// or password rotation.
     fn clear_locked_folder_ui_state(&mut self) {
         crate::grid::cancel_copy_image(self);
         self.cancel_active_board_drag();
         self.board.clear_selection();
         self.board.close_popovers();
         self.clear_selection();
+        self.detail_generation.fetch_add(1, Ordering::SeqCst);
+        self.selected_item_detail = None;
         self.inspector_extra = None;
+        self.duplicate_groups.clear();
+        self.duplicates_unhashed = 0;
+        self.duplicates_loading = false;
+        self.duplicates_generation = self.duplicates_generation.wrapping_add(1);
+        self.covers_generation.fetch_add(1, Ordering::AcqRel);
+        self.covers_pending.clear();
+        self.covers_empty.clear();
+        for meta in self.folder_meta.values_mut() {
+            meta.cover_path = None;
+        }
+        self.viewer_path_generation.fetch_add(1, Ordering::AcqRel);
+        for pending in &self.viewer_path_requests {
+            pending.set(None);
+        }
         self.invalidate_multi_meta();
         self.inspector_editing_name = false;
         self.inspector_name_input.clear();
@@ -1143,6 +1152,34 @@ impl DesktopState {
         self.reset_folder_unlock_prompt();
     }
 
+    /// Shared cleanup after locking folders (both [`Self::engage_lock`] and
+    /// [`Self::lock_folder_again`]): updates the lock epoch and EXIF unlocked set, clears locked
+    /// UI/selection/inspector/duplicate/cover state, bumps `detail_generation`, invalidates Smart
+    /// Folder counts, refreshes sidebar & tag counts, touches the folder tree, and refreshes the
+    /// live query so no re-locked vault items survive on screen.
+    fn finish_folder_relock(&mut self) {
+        self.lock_epoch = self.lock_epoch.wrapping_add(1);
+        self.smart_counts_key = None;
+        self.smart_folder_counts.clear();
+        if let Some(lib) = &self.live_library {
+            let valid = self.valid_unlocked_folders();
+            lib.set_exif_unlocked_folders(&valid);
+        }
+        self.clear_locked_folder_ui_state();
+        self.clear_tag_recursive_counts();
+        self.touch_folder_tree();
+        self.refresh_counts();
+        self.refresh_live_query();
+        if self.active_view == crate::state::ActiveView::Duplicates && !self.lock.locked {
+            self.reload_duplicates();
+        }
+        if self.lock.locked {
+            self.clear_selection();
+            self.selected_item_detail = None;
+            self.inspector_extra = None;
+        }
+    }
+
     /// Re-locks `folder_id` and its full protected chain (itself if protected, any unlocked
     /// protected ancestors up to the root, and any unlocked nested protected descendants under
     /// those locked folders), immediately clearing viewer, selection, inspector, compare, and
@@ -1170,11 +1207,7 @@ impl DesktopState {
             .folder(label_target)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| format!("Folder {}", label_target.0));
-        self.clear_locked_folder_ui_state();
-        self.clear_tag_recursive_counts();
-        self.touch_folder_tree();
-        self.refresh_tag_recursive_counts();
-        self.refresh_live_query();
+        self.finish_folder_relock();
         self.status_toast_filter = None;
         self.status_toast = Some(format!("Locked “{name}”"));
     }
@@ -2388,6 +2421,224 @@ mod tests {
             "stale unlock pruning must exclude newly re-locked folder items"
         );
         assert_eq!(s.tag_recursive_counts.get(&TagId(2)), None);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn app_lock_then_unlock_clears_relocked_vault_items_selection_and_duplicates() {
+        use phoenix_core::{FolderId, ItemId};
+        let dir = std::env::temp_dir().join(format!(
+            "phoenix-app-lock-relock-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).expect("open");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO folders (id, name, modified_at_ms, eagle_extra_json)
+                     VALUES (1, 'Public', 1, NULL),
+                            (2, 'Vault', 1, '{\"password\":\"vaultpw\"}');
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, blake3_hash, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES (1, 'e1', 'pub-photo', 'jpg', 'image', 100, X'01020304', 1, 1, NULL),
+                            (2, 'e2', 'vault-photo', 'jpg', 'image', 100, X'01020304', 2, 2, NULL);
+                     INSERT INTO item_folders (item_id, folder_id) VALUES (1, 1), (2, 2);",
+                )
+                .unwrap();
+        }
+        let lib = crate::library::LiveLibrary::open(&db_path).expect("live");
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut s = DesktopState::from_library(Arc::new(lib), boot);
+        s.refresh_live_query();
+        s.refresh_counts();
+        assert_eq!(s.total_items, 1, "locked vault item excluded initially");
+        assert!(s.store.index_of(ItemId(2)).is_none());
+
+        // Unlock vault, select the vault item, populate duplicate groups.
+        assert!(s.try_unlock_folder(FolderId(2), "vaultpw"));
+        assert_eq!(s.total_items, 2);
+        assert!(s.store.index_of(ItemId(2)).is_some());
+        s.select_single(ItemId(2));
+        assert_eq!(s.selected_item, Some(ItemId(2)));
+        assert_eq!(
+            s.selected_item_detail.as_ref().map(|d| d.id),
+            Some(ItemId(2))
+        );
+        s.reload_duplicates();
+        assert_eq!(
+            s.duplicate_groups.len(),
+            1,
+            "unlocked vault duplicate visible"
+        );
+
+        let detail_gen_before = s.detail_generation.load(Ordering::SeqCst);
+        let dup_gen_before = s.duplicates_generation;
+
+        // Engage App Lock, then unlock App Lock.
+        s.engage_lock_for_tests();
+        assert!(s.lock.locked);
+        s.lock.locked = false;
+
+        assert!(s.unlocked_folders.is_empty(), "vault stays re-locked");
+        assert!(
+            s.store.index_of(ItemId(2)).is_none(),
+            "vault item must not remain in grid after app lock -> unlock"
+        );
+        assert_eq!(s.selected_item, None);
+        assert!(s.selected_item_detail.is_none());
+        assert!(s.inspector_extra.is_none());
+        assert!(
+            s.duplicate_groups.is_empty(),
+            "duplicate_groups must be cleared on app lock"
+        );
+        assert_eq!(
+            s.total_items, 1,
+            "sidebar count must exclude relocked vault"
+        );
+        assert!(
+            s.detail_generation.load(Ordering::SeqCst) > detail_gen_before,
+            "detail_generation must bump so in-flight vault details drop"
+        );
+        assert!(
+            s.duplicates_generation > dup_gen_before,
+            "duplicates_generation must bump so in-flight vault scans drop"
+        );
+
+        // Selecting the re-locked item directly (e.g. from a stale UI callback) must be refused.
+        s.select_single(ItemId(2));
+        assert_eq!(s.selected_item, None);
+        assert!(s.selected_item_detail.is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cold_launch_from_library_excludes_locked_folder_counts_without_refresh() {
+        let dir = std::env::temp_dir().join(format!(
+            "phoenix-cold-launch-counts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).expect("open");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO folders (id, parent_id, name, modified_at_ms, eagle_extra_json)
+                     VALUES (1, NULL, 'Public', 1, NULL),
+                            (2, NULL, 'Vault', 1, '{\"password\":\"pw\"}'),
+                            (3, 2, 'NestedVault', 1, NULL);
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, favourite, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES (1, 'e1', 'pub-a', 'jpg', 'image', 100, 1, 1, 1, NULL),
+                            (2, 'e2', 'pub-trash', 'jpg', 'image', 100, 0, 2, 2, 100),
+                            (3, 'e3', 'vault-direct', 'jpg', 'image', 100, 1, 3, 3, NULL),
+                            (4, 'e4', 'vault-nested', 'jpg', 'image', 100, 1, 4, 4, NULL),
+                            (5, 'e5', 'vault-trash', 'jpg', 'image', 100, 0, 5, 5, 200);
+                     INSERT INTO item_folders (item_id, folder_id)
+                     VALUES (1, 1), (2, 1), (3, 2), (4, 3), (5, 2);",
+                )
+                .unwrap();
+        }
+        let lib = crate::library::LiveLibrary::open(&db_path).expect("live");
+        let boot = lib.bootstrap().expect("bootstrap");
+        // Do NOT call refresh_counts(): bootstrap() itself must already exclude locked folders
+        // and their descendants from every sidebar counter.
+        let s = DesktopState::from_library(Arc::new(lib), boot);
+        assert_eq!(s.total_items, 1, "cold launch total_items leaks locked");
+        assert_eq!(s.recent_count, 1, "cold launch recent_count leaks locked");
+        assert_eq!(
+            s.favourites_count, 1,
+            "cold launch favourites_count leaks locked"
+        );
+        assert_eq!(
+            s.untagged_count, 1,
+            "cold launch untagged_count leaks locked"
+        );
+        assert_eq!(s.trash_count, 1, "cold launch trash_count leaks locked");
+        assert_eq!(s.unsorted_count, 0);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicates_view_refreshes_on_folder_unlock_relock_and_app_lock_unlock() {
+        use phoenix_core::FolderId;
+        let dir = std::env::temp_dir().join(format!(
+            "phoenix-dup-lock-refresh-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).expect("open");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO folders (id, name, modified_at_ms, eagle_extra_json)
+                     VALUES (1, 'Public', 1, NULL),
+                            (2, 'Vault', 1, '{\"password\":\"vaultpw\"}');
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, blake3_hash, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES (1, 'e1', 'pub-1', 'jpg', 'image', 100, X'01010101', 1, 1, NULL),
+                            (2, 'e2', 'pub-2', 'jpg', 'image', 100, X'01010101', 2, 2, NULL),
+                            (3, 'e3', 'vault-1', 'jpg', 'image', 100, X'02020202', 3, 3, NULL),
+                            (4, 'e4', 'vault-2', 'jpg', 'image', 100, X'02020202', 4, 4, NULL);
+                     INSERT INTO item_folders (item_id, folder_id)
+                     VALUES (1, 1), (2, 1), (3, 2), (4, 2);",
+                )
+                .unwrap();
+        }
+        let lib = crate::library::LiveLibrary::open(&db_path).expect("live");
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut s = DesktopState::from_library(Arc::new(lib), boot);
+        s.active_view = crate::state::ActiveView::Duplicates;
+        s.reload_duplicates();
+        assert_eq!(
+            s.duplicate_groups.len(),
+            1,
+            "initially only public duplicate group is visible"
+        );
+
+        // Unlocking vault refreshes ActiveView::Duplicates automatically.
+        assert!(s.try_unlock_folder(FolderId(2), "vaultpw"));
+        assert_eq!(
+            s.duplicate_groups.len(),
+            2,
+            "unlocking vault folder must refresh Duplicates view"
+        );
+
+        // Re-locking vault refreshes ActiveView::Duplicates back to public-only.
+        s.lock_folder_again(FolderId(2));
+        assert_eq!(
+            s.duplicate_groups.len(),
+            1,
+            "re-locking vault folder must refresh Duplicates view to public items"
+        );
+
+        // Re-unlock vault, engage App Lock, then unlock App Lock via drain_lock_job.
+        assert!(s.try_unlock_folder(FolderId(2), "vaultpw"));
+        assert_eq!(s.duplicate_groups.len(), 2);
+        s.engage_lock_for_tests();
+        assert!(s.lock.locked);
+        assert!(s.duplicate_groups.is_empty());
+
+        *s.lock.job.lock().unwrap() = Some(LockJobResult::Unlock(true));
+        assert!(s.drain_lock_job());
+        assert!(!s.lock.locked);
+        assert_eq!(
+            s.duplicate_groups.len(),
+            1,
+            "App Lock unlock must repopulate Duplicates view with public groups only"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

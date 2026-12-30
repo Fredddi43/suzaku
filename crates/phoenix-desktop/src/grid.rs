@@ -847,7 +847,12 @@ pub fn grid_view(state: &DesktopState, theme: &PhoenixTheme, cx: &mut Cx<Desktop
     }
     root = root.child(canvas);
     if let Some((label, progress)) = &state.progress_banner {
-        root = root.child(progress_bar(theme, label, *progress));
+        root = root.child(progress_bar(
+            theme,
+            label,
+            *progress,
+            state.progress_cancellable,
+        ));
     }
     if state.multi_selection.len() > 1
         && !state.tags_browser_open
@@ -1621,12 +1626,57 @@ fn trash_bar(state: &DesktopState, theme: &PhoenixTheme) -> El {
 /// The live background-task progress band right above the status bar (Eagle's blue
 /// `Adding files... 14/16` bar): a full-width track whose accent fill grows left to right with
 /// the label and percentage on top.
-fn progress_bar(theme: &PhoenixTheme, label: &str, progress: f32) -> El {
+fn progress_bar(theme: &PhoenixTheme, label: &str, progress: f32, cancellable: bool) -> El {
     let fraction = if progress.is_finite() {
         progress.clamp(0.0, 1.0)
     } else {
         0.0
     };
+    let mut labels = row()
+        .key("grid-progress-labels")
+        .w_full()
+        .h_full()
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .paint_order(1)
+        .child(
+            text(label.to_string())
+                .key("grid-progress-label")
+                .font(TYPE_MICRO_MEDIUM)
+                .color(theme.text_primary)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(el().grow(1.0))
+        .child(
+            text(format!("{}%", (fraction * 100.0).round() as u32))
+                .key("grid-progress-percent")
+                .font(TYPE_MICRO)
+                .color(theme.text_secondary),
+        );
+    if cancellable {
+        labels = labels.child(
+            row()
+                .key("grid-progress-cancel")
+                .h(20.0)
+                .px(8.0)
+                .center()
+                .radius(4.0)
+                .fill(theme.ctl)
+                .border(1.0, theme.border)
+                .hover_fill(theme.hover)
+                .role("button")
+                .label("Cancel export")
+                .focusable(true)
+                .on_press(|s: &mut DesktopState| s.cancel_active_export())
+                .child(
+                    text("Cancel")
+                        .font(TYPE_MICRO_MEDIUM)
+                        .color(theme.text_primary),
+                ),
+        );
+    }
     col()
         .key("grid-progress")
         .w_full()
@@ -1645,31 +1695,7 @@ fn progress_bar(theme: &PhoenixTheme, label: &str, progress: f32) -> El {
                 )
                 .child(el().key("grid-progress-rest").grow(1.0 - fraction)),
         )
-        .child(
-            row()
-                .key("grid-progress-labels")
-                .w_full()
-                .h_full()
-                .px(12.0)
-                .gap(10.0)
-                .center_y()
-                .paint_order(1)
-                .child(
-                    text(label.to_string())
-                        .key("grid-progress-label")
-                        .font(TYPE_MICRO_MEDIUM)
-                        .color(theme.text_primary)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    text(format!("{}%", (fraction * 100.0).round() as u32))
-                        .key("grid-progress-percent")
-                        .font(TYPE_MICRO)
-                        .color(theme.text_secondary),
-                ),
-        )
+        .child(labels)
 }
 
 /// Clean minimalist `34px` desktop status bar under the grid canvas: contextual item/selection
@@ -7029,13 +7055,16 @@ fn duplicates_mode_controls(state: &DesktopState, theme: &PhoenixTheme) -> El {
 /// Moves one duplicate to the Suzaku Trash (the source file stays untouched), removes it from
 /// every group and drops groups that no longer hold at least two files.
 fn trash_duplicate_member(state: &mut DesktopState, id: ItemId) {
-    state.apply_item_trash(id);
+    if !state.apply_items_trash(&[id]) {
+        return;
+    }
     for group in &mut state.duplicate_groups {
         group.members.retain(|member| member.id != id);
     }
     state
         .duplicate_groups
         .retain(|group| group.members.len() >= 2);
+    state.status_toast = Some("Moved to Suzaku Trash (source file untouched)".to_string());
 }
 
 /// Batched duplicate trash: one SQLite write + one refresh instead of N sequential writes.
@@ -9797,11 +9826,13 @@ mod tests {
         state.duplicates_loading = true;
         let stale = state.duplicate_groups.clone();
         state.duplicate_groups.clear();
+        let generation = state.duplicates_generation;
         state
             .aux_inbox
             .lock()
             .unwrap()
             .push(AuxDelivery::Duplicates {
+                generation,
                 mode: DuplicateMode::Similar(DuplicateSensitivity::Loose),
                 groups: stale.clone(),
                 unhashed: 9,
@@ -9817,6 +9848,7 @@ mod tests {
             .lock()
             .unwrap()
             .push(AuxDelivery::Duplicates {
+                generation,
                 mode: DuplicateMode::Similar(DuplicateSensitivity::Strict),
                 groups: stale,
                 unhashed: 3,

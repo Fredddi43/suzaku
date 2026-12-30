@@ -470,6 +470,10 @@ pub struct NavSnapshot {
     pub active_smart_folder: Option<String>,
     pub active_board_id: Option<String>,
     pub active_tag_group: Option<TagGroupId>,
+    pub filter: Filter,
+    pub extra: crate::filters::ExtraQuery,
+    pub active_color_filter: Option<ColorFilterBucket>,
+    pub orientation_filter: Option<OrientationFilter>,
 }
 
 const NAV_HISTORY_LIMIT: usize = 100;
@@ -959,6 +963,7 @@ pub enum AuxDelivery {
     Originals(Box<crate::dialogs::originals::Delivery>),
     OpenWithFailed(String),
     ViewerPath {
+        generation: u64,
         pane: usize,
         id: ItemId,
         path: Option<PathBuf>,
@@ -971,11 +976,13 @@ pub enum AuxDelivery {
     /// from the direct counts in `snapshot` (see [`DesktopState::reload_library_metadata_async`]).
     FolderTree {
         generation: u64,
+        tag_catalog_generation: u64,
         snapshot: HashMap<u32, u32>,
         result: Box<Result<crate::library::FolderTree, String>>,
     },
     /// Only the tag catalog, tag groups & parent links changed: re-read off the UI thread.
     TagCatalog {
+        generation: u64,
         catalog: HashMap<TagId, TagDisplayInfo>,
         groups: Vec<TagGroup>,
         members: HashMap<TagGroupId, Vec<TagId>>,
@@ -990,6 +997,7 @@ pub enum AuxDelivery {
     TagStats(Arc<crate::quick_switcher::TagStats>),
     /// Cover thumbnails for `requested` folders (`covers` holds the ones that resolved).
     Covers {
+        generation: u64,
         requested: Vec<FolderId>,
         covers: HashMap<FolderId, PathBuf>,
     },
@@ -1000,12 +1008,16 @@ pub enum AuxDelivery {
         result: Box<Result<Option<(Item, InspectorExtraMeta)>, String>>,
     },
     /// Fresh sidebar counters (a COUNT over the whole library, off the UI thread).
-    Counts(crate::library::LibraryCounts),
-    /// Smart Folder counts computed for `key` (catalog stamp, presets, tag catalog size).
+    Counts {
+        generation: u64,
+        counts: crate::library::LibraryCounts,
+    },
+    /// Smart Folder counts computed for `key` (catalog stamp, presets rev, preset count,
+    /// tag catalog size, lock epoch).
     /// `None`: the catalog was not fresh while they were computed (a rebuild landed stale during
     /// another process's burst of commits), so the previous counts stay and the poll tries again.
     SmartFolderCounts {
-        key: (i64, u64, usize),
+        key: (i64, u64, usize, usize, u64),
         counts: Option<HashMap<String, u32>>,
     },
     /// What Empty Trash would delete and leave, for the confirmation dialog.
@@ -1015,6 +1027,7 @@ pub enum AuxDelivery {
     /// Finished duplicate-finder scan (off the UI thread) for `mode`; `unhashed` counts the
     /// images Similar mode could not consider yet (always 0 in Identical mode).
     Duplicates {
+        generation: u64,
         mode: DuplicateMode,
         groups: Vec<DuplicateGroup>,
         unhashed: u64,
@@ -1678,15 +1691,27 @@ pub(crate) fn run_prewarm(
     }
 }
 
-/// One Duplicate Finder scan in `mode`: the groups, and (Similar mode) how many images had no
-/// perceptual hash yet, so the screen can say the result is still incomplete.
-fn scan_duplicates(lib: &LiveLibrary, mode: DuplicateMode) -> (Vec<DuplicateGroup>, u64) {
+/// One Duplicate Finder scan in `mode` excluding `locked_folders`: the groups, and (Similar mode)
+/// how many unlocked images had no perceptual hash yet, so the screen can say the result is still
+/// incomplete.
+fn scan_duplicates(
+    lib: &LiveLibrary,
+    mode: DuplicateMode,
+    locked_folders: &[FolderId],
+) -> (Vec<DuplicateGroup>, u64) {
     const GROUP_LIMIT: usize = 200;
     match mode {
-        DuplicateMode::Identical => (lib.find_duplicate_groups(GROUP_LIMIT), 0),
+        DuplicateMode::Identical => (
+            lib.find_duplicate_groups_excluding(GROUP_LIMIT, locked_folders),
+            0,
+        ),
         DuplicateMode::Similar(sensitivity) => (
-            lib.find_similar_groups(sensitivity.max_distance(), GROUP_LIMIT),
-            lib.count_unhashed_images(),
+            lib.find_similar_groups_excluding(
+                sensitivity.max_distance(),
+                GROUP_LIMIT,
+                locked_folders,
+            ),
+            lib.count_unhashed_images_excluding(locked_folders),
         ),
     }
 }
@@ -1784,6 +1809,16 @@ pub struct DesktopState {
     pub tag_catalog_worker: Arc<CoalescingWorker>,
     /// Generation of the newest folder-tree request; older results are dropped.
     pub tree_generation: u64,
+    /// Generation of the newest tag-catalog reload; older results are dropped.
+    pub tag_catalog_generation: u64,
+    /// Generation of the newest sidebar counts request; older results are dropped.
+    pub counts_generation: u64,
+    /// Generation of the newest duplicate scan; bumped on rescan, mode switch, and relock.
+    pub duplicates_generation: u64,
+    /// Monotonic epoch bumped on every folder lock/unlock, app lock, or password change.
+    pub lock_epoch: u64,
+    /// Monotonic revision bumped whenever `smart_folders` is loaded or saved.
+    pub smart_folders_rev: u64,
     /// Direct counts the sync computed since the newest tree request, re-applied over the tree
     /// when it arrives (it was read from older counts, and may not know a new folder yet).
     pub tree_pending_counts: HashMap<FolderId, u32>,
@@ -1825,6 +1860,8 @@ pub struct DesktopState {
     pub covers_generation: Arc<AtomicU64>,
     /// Monotonic id of the newest selection-detail request; older answers are discarded.
     pub detail_generation: Arc<AtomicU64>,
+    /// Monotonic id bumped on relock / library switch so stale `ViewerPath` deliveries drop.
+    pub viewer_path_generation: Arc<AtomicU64>,
     /// Cached All Tags browser payload `(rev, entries, group_colors)` loaded off the UI thread.
     pub tags_browser_rev: u64,
     pub tags_browser_cache: Option<TagsBrowserCache>,
@@ -2177,7 +2214,7 @@ pub struct DesktopState {
     /// refreshed whenever the catalog or the presets change (see
     /// [`Self::poll_smart_folder_counts`]). A folder without an entry shows no count.
     pub smart_folder_counts: HashMap<String, u32>,
-    pub(crate) smart_counts_key: Option<(i64, u64, usize)>,
+    pub(crate) smart_counts_key: Option<(i64, u64, usize, usize, u64)>,
     pub(crate) smart_counts_started: Option<std::time::Instant>,
     pub smart_counts_worker: Arc<CoalescingWorker>,
     pub active_smart_folder: Option<String>,
@@ -2273,6 +2310,8 @@ pub struct DesktopState {
     pub server_status_startup_retries: u8,
     /// Background task progress (`label`, `0.0..=1.0`) shown as a bottom progress bar.
     pub progress_banner: Option<(String, f32)>,
+    /// `true` while the active `progress_banner` belongs to a cancellable export job.
+    pub progress_cancellable: bool,
     /// Folder the sidebar/folder-bar context menu currently targets.
     pub folder_context_target: Option<FolderId>,
     /// Direct child folders of the open folder, for the compact Subfolders bar.
@@ -3839,6 +3878,11 @@ impl Default for DesktopState {
             tree_worker: CoalescingWorker::new("suzaku-tree"),
             tag_catalog_worker: CoalescingWorker::new("suzaku-tag-catalog"),
             tree_generation: 0,
+            tag_catalog_generation: 0,
+            counts_generation: 0,
+            duplicates_generation: 0,
+            lock_epoch: 0,
+            smart_folders_rev: 0,
             tree_pending_counts: HashMap::new(),
             duplicates_worker: CoalescingWorker::new("suzaku-dups"),
             board_worker: CoalescingWorker::new("suzaku-board-hydrate"),
@@ -3859,6 +3903,7 @@ impl Default for DesktopState {
             reorder_worker: SerialWorker::new("suzaku-reorder"),
             covers_generation: Arc::new(AtomicU64::new(0)),
             detail_generation: Arc::new(AtomicU64::new(0)),
+            viewer_path_generation: Arc::new(AtomicU64::new(0)),
             tags_browser_rev: 0,
             tags_browser_cache: None,
             tags_browser_loading: false,
@@ -4126,6 +4171,7 @@ impl Default for DesktopState {
             server_status_gen: 0,
             server_status_startup_retries: 0,
             progress_banner: None,
+            progress_cancellable: false,
             folder_context_target: None,
             active_subfolders: Vec::new(),
             nav_back: Vec::new(),
@@ -4387,6 +4433,38 @@ impl DesktopState {
             self.selected_item_detail = None;
             return;
         };
+        let locked_folders = self.locked_folder_ids_set();
+        if !locked_folders.is_empty() {
+            let known_locked = self
+                .store
+                .get_by_id(id)
+                .is_some_and(|s| s.folders.iter().any(|f| locked_folders.contains(f)))
+                || self.live_library.as_ref().is_some_and(|lib| {
+                    lib.with_fresh_catalog_nonblocking(|cat| {
+                        cat.is_item_in_folders(id, &locked_folders)
+                    })
+                    .unwrap_or(false)
+                })
+                || (self.live_library.is_none()
+                    && (self
+                        .active_folder
+                        .is_some_and(|fid| locked_folders.contains(&fid))
+                        || self
+                            .selected_item_detail
+                            .as_ref()
+                            .filter(|d| d.id == id)
+                            .is_some_and(|d| {
+                                d.folders.iter().any(|f| locked_folders.contains(f))
+                            })));
+            if known_locked {
+                self.selected_item = None;
+                self.multi_selection.remove(&id);
+                self.selected_item_detail = None;
+                self.inspector_extra = None;
+                self.detail_generation.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+        }
         if let Some(lib) = self.live_library.clone() {
             if let Some(waker) = self.waker.clone() {
                 let generation = self.detail_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4413,7 +4491,7 @@ impl DesktopState {
                         return; // superseded before it even started
                     }
                     let result = lib
-                        .get_item_detail(id)
+                        .get_item_detail_excluding(id, &locked_folders)
                         .map(|opt| {
                             opt.map(|(item, mut extra)| {
                                 if current.load(Ordering::SeqCst) == generation {
@@ -4512,18 +4590,28 @@ impl DesktopState {
                 return;
             }
             // Live SQLite library (headless/tests): fetch authoritative detail inline.
-            if let Ok(Some((item, mut extra))) = lib.get_item_detail(id) {
-                extra.thumb_path = lib.resolve_thumb_for_item(id);
-                extra.original_path = lib.resolve_original_for_item(id);
-                if matches!(item.kind, MediaKind::Image | MediaKind::AnimatedImage)
-                    && let Some(ref p) = extra.original_path
-                {
-                    extra.camera_exif = assets::read_camera_exif(p);
+            match lib.get_item_detail_excluding(id, &locked_folders) {
+                Ok(Some((item, mut extra))) => {
+                    extra.thumb_path = lib.resolve_thumb_for_item(id);
+                    extra.original_path = lib.resolve_original_for_item(id);
+                    if matches!(item.kind, MediaKind::Image | MediaKind::AnimatedImage)
+                        && let Some(ref p) = extra.original_path
+                    {
+                        extra.camera_exif = assets::read_camera_exif(p);
+                    }
+                    self.sync_inspector_editors_from(&item);
+                    self.selected_item_detail = Some(item);
+                    self.inspector_extra = Some(extra);
+                    return;
                 }
-                self.sync_inspector_editors_from(&item);
-                self.selected_item_detail = Some(item);
-                self.inspector_extra = Some(extra);
-                return;
+                Ok(None) | Err(_) if !locked_folders.is_empty() => {
+                    self.selected_item = None;
+                    self.multi_selection.remove(&id);
+                    self.selected_item_detail = None;
+                    self.inspector_extra = None;
+                    return;
+                }
+                _ => {}
             }
         }
         // Offline / demo fallback: keep rich detail if already matching this item, otherwise
@@ -4586,7 +4674,15 @@ impl DesktopState {
         let mut exif_refreshed = false;
         for delivery in deliveries {
             match delivery {
-                AuxDelivery::ViewerPath { pane, id, path } => {
+                AuxDelivery::ViewerPath {
+                    generation,
+                    pane,
+                    id,
+                    path,
+                } => {
+                    if generation != self.viewer_path_generation.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let pending = &self.viewer_path_requests[pane];
                     if pending.get().is_some_and(|(requested, _)| requested == id) {
                         pending.set(None);
@@ -4626,7 +4722,14 @@ impl DesktopState {
                         }
                     }
                 }
-                AuxDelivery::Covers { requested, covers } => {
+                AuxDelivery::Covers {
+                    generation,
+                    requested,
+                    covers,
+                } => {
+                    if generation != self.covers_generation.load(Ordering::Acquire) {
+                        continue;
+                    }
                     for id in requested {
                         self.covers_pending.remove(&id);
                         if !covers.contains_key(&id) {
@@ -4648,31 +4751,54 @@ impl DesktopState {
                     {
                         continue;
                     }
-                    if let Ok(Some((item, extra))) = *result {
-                        let fallback_path = extra.thumb_path.as_ref().or_else(|| {
-                            matches!(item.kind, MediaKind::Image | MediaKind::AnimatedImage)
-                                .then_some(extra.original_path.as_ref())
-                                .flatten()
-                        });
-                        if let Some(p) = fallback_path {
-                            let needs_seed = match self.item_media_paths.get(&id) {
-                                None => true,
-                                Some((existing, 0)) => assets::is_tile_backed_off(existing),
-                                Some(_) => false,
-                            };
-                            if needs_seed {
-                                self.item_media_paths.insert(id, (p.clone(), 0));
+                    match *result {
+                        Ok(Some((item, extra))) => {
+                            let locked_folders = self.locked_folder_ids_set();
+                            if !locked_folders.is_empty()
+                                && item.folders.iter().any(|f| locked_folders.contains(f))
+                            {
+                                self.selected_item = None;
+                                self.multi_selection.remove(&id);
+                                self.selected_item_detail = None;
+                                self.inspector_extra = None;
+                                changed = true;
+                                continue;
                             }
+                            let fallback_path = extra.thumb_path.as_ref().or_else(|| {
+                                matches!(item.kind, MediaKind::Image | MediaKind::AnimatedImage)
+                                    .then_some(extra.original_path.as_ref())
+                                    .flatten()
+                            });
+                            if let Some(p) = fallback_path {
+                                let needs_seed = match self.item_media_paths.get(&id) {
+                                    None => true,
+                                    Some((existing, 0)) => assets::is_tile_backed_off(existing),
+                                    Some(_) => false,
+                                };
+                                if needs_seed {
+                                    self.item_media_paths.insert(id, (p.clone(), 0));
+                                }
+                            }
+                            self.sync_inspector_editors_from(&item);
+                            self.selected_item_detail = Some(item);
+                            self.inspector_extra = Some(extra);
+                            changed = true;
                         }
-                        self.sync_inspector_editors_from(&item);
-                        self.selected_item_detail = Some(item);
-                        self.inspector_extra = Some(extra);
-                        changed = true;
+                        Ok(None) | Err(_) if !self.locked_folder_ids_set().is_empty() => {
+                            self.selected_item = None;
+                            self.multi_selection.remove(&id);
+                            self.selected_item_detail = None;
+                            self.inspector_extra = None;
+                            changed = true;
+                        }
+                        _ => {}
                     }
                 }
-                AuxDelivery::Counts(counts) => {
-                    self.apply_counts_delivery(counts);
-                    changed = true;
+                AuxDelivery::Counts { generation, counts } => {
+                    if generation == self.counts_generation {
+                        self.apply_counts_delivery(counts);
+                        changed = true;
+                    }
                 }
                 AuxDelivery::SmartFolderCounts { key, counts } => {
                     // Only the newest request's answer counts; an older one raced a change.
@@ -4698,18 +4824,28 @@ impl DesktopState {
                 }
                 AuxDelivery::FolderTree {
                     generation,
+                    tag_catalog_generation,
                     snapshot,
                     result,
                 } => {
-                    self.apply_folder_tree_delivery(generation, snapshot, *result);
+                    self.apply_folder_tree_delivery(
+                        generation,
+                        tag_catalog_generation,
+                        snapshot,
+                        *result,
+                    );
                     changed = true;
                 }
                 AuxDelivery::TagCatalog {
+                    generation,
                     catalog,
                     groups,
                     members,
                     parents,
                 } => {
+                    if generation != self.tag_catalog_generation {
+                        continue;
+                    }
                     self.tag_catalog = catalog;
                     self.tag_groups = groups;
                     self.tag_group_members = members;
@@ -4738,13 +4874,13 @@ impl DesktopState {
                     changed = true;
                 }
                 AuxDelivery::Duplicates {
+                    generation,
                     mode,
                     groups,
                     unhashed,
                 } => {
-                    // A scan for a mode the user has since left is dropped; the newer scan
-                    // is on its way.
-                    if mode == self.duplicates_mode {
+                    // A scan superseded by a rescan, relock, or mode switch is dropped.
+                    if generation == self.duplicates_generation && mode == self.duplicates_mode {
                         self.duplicate_groups = groups;
                         self.duplicates_unhashed = unhashed;
                         self.duplicates_loading = false;
@@ -4884,14 +5020,14 @@ impl DesktopState {
                     entries,
                     colors,
                 } => {
-                    self.tags_browser_loading = false;
                     if rev == self.tags_browser_rev {
+                        self.tags_browser_loading = false;
                         self.tags_browser_cache = Some((rev, entries, colors));
                         changed = true;
                     }
                 }
                 AuxDelivery::Progress { label, fraction } => {
-                    if self.task_busy {
+                    if self.task_busy && !self.export_cancel.load(Ordering::Acquire) {
                         self.progress_banner = Some((label, fraction));
                         changed = true;
                     }
@@ -5536,6 +5672,10 @@ impl DesktopState {
             active_smart_folder: self.active_smart_folder.clone(),
             active_board_id: self.board.active_board_id.clone(),
             active_tag_group: self.active_tag_group,
+            filter: self.filter.clone(),
+            extra: self.extra.clone(),
+            active_color_filter: self.active_color_filter,
+            orientation_filter: self.orientation_filter,
         }
     }
 
@@ -5592,6 +5732,10 @@ impl DesktopState {
         self.active_smart_folder = snap.active_smart_folder;
         self.board.active_board_id = snap.active_board_id;
         self.active_tag_group = snap.active_tag_group;
+        self.filter = snap.filter;
+        self.extra = snap.extra;
+        self.active_color_filter = snap.active_color_filter;
+        self.orientation_filter = snap.orientation_filter;
         self.reset_scroll();
         if self.active_view == ActiveView::Duplicates {
             self.reload_duplicates();
@@ -5616,8 +5760,10 @@ impl DesktopState {
     }
 
     /// Re-runs the duplicate scan (up to 200 groups) in the current [`DuplicateMode`] off the UI
-    /// thread in interactive mode.
+    /// thread in interactive mode, excluding currently locked folders.
     pub fn reload_duplicates(&mut self) {
+        self.duplicates_generation = self.duplicates_generation.wrapping_add(1);
+        let generation = self.duplicates_generation;
         let Some(lib) = self.live_library.clone() else {
             self.duplicate_groups.clear();
             self.duplicates_unhashed = 0;
@@ -5625,8 +5771,9 @@ impl DesktopState {
             return;
         };
         let mode = self.duplicates_mode;
+        let locked_folders = self.locked_folder_ids_set();
         let Some(waker) = self.waker.clone() else {
-            let (groups, unhashed) = scan_duplicates(&lib, mode);
+            let (groups, unhashed) = scan_duplicates(&lib, mode, &locked_folders);
             self.duplicate_groups = groups;
             self.duplicates_unhashed = unhashed;
             self.duplicates_loading = false;
@@ -5649,11 +5796,12 @@ impl DesktopState {
         self.duplicates_loading = true;
         let inbox = Arc::clone(&self.aux_inbox);
         self.duplicates_worker.submit(move || {
-            let (groups, unhashed) = scan_duplicates(&lib, mode);
+            let (groups, unhashed) = scan_duplicates(&lib, mode, &locked_folders);
             inbox
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(AuxDelivery::Duplicates {
+                    generation,
                     mode,
                     groups,
                     unhashed,
@@ -6095,7 +6243,13 @@ impl DesktopState {
 
     /// Toggles Read-Only Mode, persists the preference, and announces the new state.
     pub fn toggle_read_only_mode(&mut self) {
-        self.prefs.read_only_mode = !self.prefs.read_only_mode;
+        let enabling = !self.prefs.read_only_mode;
+        if enabling && !self.flush_dirty_boards_save() {
+            // Preserve the failure toast from `flush_dirty_boards_save` and keep writes unlocked
+            // so pending moodboard edits are not trapped in memory.
+            return;
+        }
+        self.prefs.read_only_mode = enabling;
         if let Some(lib) = &self.live_library {
             lib.set_read_only_mode(self.prefs.read_only_mode);
         }
@@ -6878,21 +7032,42 @@ impl DesktopState {
         let Some(name) = self.tag_catalog.get(&id).map(|t| t.name.clone()) else {
             return;
         };
+        self.push_nav_history();
         let pred = if exact {
             phoenix_core::TagPredicate::NotExact(id)
         } else {
             phoenix_core::TagPredicate::Not(id)
         };
-        self.filter.tags.retain(|p| {
-            !matches!(
-                p,
+        self.filter.tags = std::mem::take(&mut self.filter.tags)
+            .into_iter()
+            .filter_map(|p| match p {
                 phoenix_core::TagPredicate::Has(t)
-                    | phoenix_core::TagPredicate::HasExact(t)
-                    | phoenix_core::TagPredicate::Not(t)
-                    | phoenix_core::TagPredicate::NotExact(t)
-                    if *t == id
-            )
-        });
+                | phoenix_core::TagPredicate::HasExact(t)
+                | phoenix_core::TagPredicate::Not(t)
+                | phoenix_core::TagPredicate::NotExact(t)
+                    if t == id =>
+                {
+                    None
+                }
+                phoenix_core::TagPredicate::AnyOf(mut list) => {
+                    list.retain(|&t| t != id);
+                    match list.len() {
+                        0 => None,
+                        1 => Some(phoenix_core::TagPredicate::Has(list[0])),
+                        _ => Some(phoenix_core::TagPredicate::AnyOf(list)),
+                    }
+                }
+                phoenix_core::TagPredicate::AllOf(mut list) => {
+                    list.retain(|&t| t != id);
+                    match list.len() {
+                        0 => None,
+                        1 => Some(phoenix_core::TagPredicate::Has(list[0])),
+                        _ => Some(phoenix_core::TagPredicate::AllOf(list)),
+                    }
+                }
+                other => Some(other),
+            })
+            .collect();
         self.filter.tags.push(pred);
         self.tags_browser_open = false;
         self.active_view = ActiveView::AllItems;
@@ -7582,6 +7757,7 @@ impl DesktopState {
     }
 
     fn remember_saved_smart_folders(&mut self) {
+        self.smart_folders_rev = self.smart_folders_rev.wrapping_add(1);
         self.smart_folders_known = self
             .smart_folders
             .iter()
@@ -7625,6 +7801,7 @@ impl DesktopState {
             return false;
         }
         let Some(lib) = self.live_library.clone() else {
+            self.remember_saved_smart_folders();
             return true;
         };
         let stored = lib.load_smart_folders();
@@ -7777,14 +7954,15 @@ impl DesktopState {
         let Some(lib) = self.live_library.clone() else {
             return;
         };
+        let locked_folders = self.locked_folder_ids_set();
         let unlocked_ids: Vec<FolderId> = folder_ids
             .iter()
             .copied()
-            .filter(|fid| !self.is_folder_locked(*fid))
+            .filter(|fid| !locked_folders.contains(fid))
             .collect();
         let folder_ids = unlocked_ids.as_slice();
         // Step 1: instant validated in-RAM cover lookup (< 0.1 ms, zero SQLite, zero disk writes).
-        let instant_hits = lib.cached_folder_covers(folder_ids);
+        let instant_hits = lib.cached_folder_covers_excluding(folder_ids, &locked_folders);
         let catalog_ready = lib.is_catalog_ready();
         for &fid in folder_ids {
             if let Some(path) = instant_hits.get(&fid) {
@@ -7832,7 +8010,7 @@ impl DesktopState {
             return;
         }
         let Some(waker) = self.waker.clone() else {
-            let covers = lib.folder_covers_batch(&missing);
+            let covers = lib.folder_covers_batch_excluding(&missing, &locked_folders);
             for &id in &missing {
                 if !covers.contains_key(&id) {
                     self.covers_empty.insert(id);
@@ -7859,7 +8037,11 @@ impl DesktopState {
                 let batch_size = if offset == 0 { 48 } else { 32 };
                 let end = (offset + batch_size).min(missing.len());
                 let slice = missing[offset..end].to_vec();
-                let covers = lib.folder_covers_batch_cancellable(&slice, &is_cancelled);
+                let covers = lib.folder_covers_batch_cancellable_excluding(
+                    &slice,
+                    &locked_folders,
+                    &is_cancelled,
+                );
                 if is_cancelled() {
                     return;
                 }
@@ -7875,6 +8057,7 @@ impl DesktopState {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(AuxDelivery::Covers {
+                        generation: wave_gen,
                         requested: slice,
                         covers,
                     });
@@ -7945,6 +8128,7 @@ impl DesktopState {
                 .is_none_or(|(current, at)| current != id || at.elapsed() >= VIEWER_PATH_TTL)
             {
                 pending.set(Some((id, now)));
+                let generation = self.viewer_path_generation.load(Ordering::Acquire);
                 let lib = Arc::clone(lib);
                 let wake = Arc::clone(wake);
                 let inbox = Arc::clone(&self.aux_inbox);
@@ -7953,7 +8137,12 @@ impl DesktopState {
                     inbox
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .push(AuxDelivery::ViewerPath { pane, id, path });
+                        .push(AuxDelivery::ViewerPath {
+                            generation,
+                            pane,
+                            id,
+                            path,
+                        });
                     wake();
                 });
             }
@@ -8250,11 +8439,13 @@ impl DesktopState {
         (filter, missing)
     }
 
-    /// The query that lists exactly what opening `preset` shows (everything, not one folder).
+    /// The query that lists exactly what opening `preset` shows (everything, not one folder),
+    /// excluding currently locked folders.
     fn smart_folder_query(&self, preset: &SmartFolderPreset) -> LiveQuery {
         let (filter, _) = self.preset_filter(preset);
         let mut extra = preset.extra.clone();
         extra.scope = self.extra.scope;
+        extra.excluded_folders = self.locked_folder_ids_set();
         LiveQuery {
             folder: None,
             search: preset.search_query.clone(),
@@ -8271,10 +8462,11 @@ impl DesktopState {
         }
     }
 
-    /// Keeps [`Self::smart_folder_counts`] current: when the warm catalog's stamp, the presets or
-    /// the tag catalog changed since the last request (at most once a second) the counts are
-    /// recomputed on a worker from the catalog alone, never from SQLite on the shared query
-    /// connection. Cheap when nothing changed (one lock read), so `on_poll` calls it freely.
+    /// Keeps [`Self::smart_folder_counts`] current: when the warm catalog's stamp, the presets,
+    /// the tag catalog, or the lock epoch changed since the last request (at most once a second)
+    /// the counts are recomputed on a worker from the catalog alone, never from SQLite on the
+    /// shared query connection. Cheap when nothing changed (one lock read), so `on_poll` calls it
+    /// freely.
     ///
     /// Returns when to poll again: a change that arrives inside the one-second throttle would
     /// otherwise be seen only at the next unrelated poll (a quiet window never polls), so the
@@ -8287,13 +8479,13 @@ impl DesktopState {
         let Some(stamp) = lib.catalog_stamp() else {
             return Some(std::time::Duration::from_secs(1));
         };
-        let presets_hash = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            format!("{:?}", self.smart_folders).hash(&mut hasher);
-            hasher.finish()
-        };
-        let key = (stamp, presets_hash, self.tag_catalog.len());
+        let key = (
+            stamp,
+            self.smart_folders_rev,
+            self.smart_folders.len(),
+            self.tag_catalog.len(),
+            self.lock_epoch,
+        );
         if self.smart_counts_key == Some(key) {
             return None;
         }
@@ -9236,6 +9428,27 @@ impl DesktopState {
         let Some((id, since)) = self.pending_random_image else {
             return false;
         };
+        let locked_folders = self.locked_folder_ids_set();
+        if !locked_folders.is_empty() {
+            let is_locked = self
+                .store
+                .get_by_id(id)
+                .is_some_and(|it| it.folders.iter().any(|f| locked_folders.contains(f)))
+                || self.live_library.as_ref().is_some_and(|lib| {
+                    lib.with_fresh_catalog_nonblocking(|cat| {
+                        cat.is_item_in_folders(id, &locked_folders)
+                    })
+                    .unwrap_or_else(|| {
+                        let set: HashSet<FolderId> = locked_folders.iter().copied().collect();
+                        lib.locked_item_ids_among(&[id], &set)
+                            .map_or(true, |locked| locked.contains(&id))
+                    })
+                });
+            if is_locked {
+                self.pending_random_image = None;
+                return false;
+            }
+        }
         let snapshot = Arc::clone(self.store.snapshot());
         if !snapshot.has_lookup() {
             crate::item_store::prewarm_lookup_bg(&snapshot);
@@ -9635,7 +9848,7 @@ impl DesktopState {
             let inbox = Arc::clone(&self.aux_inbox);
             let lib_db_path = lib.db_path.clone();
             self.status_toast = Some("Clearing OCR cache…".to_string());
-            let _ = std::thread::Builder::new()
+            if let Err(e) = std::thread::Builder::new()
                 .name("suzaku-ocr-reindex".into())
                 .spawn(move || {
                     let result = lib.reindex_ocr().map_err(|e| e.to_string());
@@ -9646,7 +9859,10 @@ impl DesktopState {
                         },
                     );
                     waker();
-                });
+                })
+            {
+                self.status_toast = Some(format!("Could not re-index OCR: {e}"));
+            }
             return;
         }
         match lib.reindex_ocr() {
@@ -14806,5 +15022,236 @@ mod tests {
         assert_eq!(s.tag_recursive_counts.get(&TagId(1)), None);
 
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn nav_history_restores_filters_and_exclude_removes_tag_from_any_group() {
+        let mut s = DesktopState::default();
+        s.tag_catalog.insert(
+            TagId(1),
+            TagDisplayInfo {
+                name: "Alpha".into(),
+                group: "General".into(),
+            },
+        );
+        s.tag_catalog.insert(
+            TagId(2),
+            TagDisplayInfo {
+                name: "Beta".into(),
+                group: "General".into(),
+            },
+        );
+        s.tag_catalog.insert(
+            TagId(3),
+            TagDisplayInfo {
+                name: "Gamma".into(),
+                group: "General".into(),
+            },
+        );
+
+        // Start with no filter, click sidebar tag 1, then press Back -> filter is undone cleanly.
+        assert!(s.filter.tags.is_empty());
+        s.apply_sidebar_tag_filter(TagId(1), false);
+        assert_eq!(
+            s.filter.tags,
+            vec![phoenix_core::TagPredicate::Has(TagId(1))]
+        );
+        assert!(s.can_navigate_back());
+        s.navigate_back();
+        assert!(
+            s.filter.tags.is_empty(),
+            "Back must cleanly undo a sidebar tag click"
+        );
+
+        // Excluding a tag that sits inside an AnyOf group removes it from AnyOf cleanly.
+        s.filter.tags = vec![phoenix_core::TagPredicate::AnyOf(vec![
+            TagId(1),
+            TagId(2),
+            TagId(3),
+        ])];
+        s.exclude_sidebar_tag_filter(TagId(2), false);
+        assert_eq!(
+            s.filter.tags,
+            vec![
+                phoenix_core::TagPredicate::AnyOf(vec![TagId(1), TagId(3)]),
+                phoenix_core::TagPredicate::Not(TagId(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_aux_deliveries_drop_without_clobbering_newer_state() {
+        let mut s = DesktopState::default();
+        s.tag_catalog.insert(
+            TagId(99),
+            TagDisplayInfo {
+                name: "Current".into(),
+                group: "General".into(),
+            },
+        );
+        s.tag_catalog_generation = 5;
+        s.covers_generation.store(5, Ordering::Release);
+        s.viewer_path_generation.store(5, Ordering::Release);
+        s.tags_browser_rev = 5;
+        s.tags_browser_loading = true;
+        s.viewer_path_requests[0].set(Some((ItemId(1), std::time::Instant::now())));
+
+        {
+            let mut inbox = s.aux_inbox.lock().unwrap();
+            inbox.push(AuxDelivery::TagCatalog {
+                generation: 4,
+                catalog: HashMap::new(),
+                groups: Vec::new(),
+                members: HashMap::new(),
+                parents: HashMap::new(),
+            });
+            inbox.push(AuxDelivery::Covers {
+                generation: 4,
+                requested: vec![FolderId(1)],
+                covers: HashMap::from([(FolderId(1), PathBuf::from("/stale.jpg"))]),
+            });
+            inbox.push(AuxDelivery::ViewerPath {
+                generation: 4,
+                pane: 0,
+                id: ItemId(1),
+                path: Some(PathBuf::from("/stale-orig.jpg")),
+            });
+            inbox.push(AuxDelivery::TagsBrowser {
+                rev: 4,
+                entries: Vec::new(),
+                colors: HashMap::new(),
+            });
+        }
+        s.drain_aux();
+
+        assert!(
+            s.tag_catalog.contains_key(&TagId(99)),
+            "stale TagCatalog dropped"
+        );
+        assert!(
+            s.folder_meta
+                .get(&FolderId(1))
+                .and_then(|m| m.cover_path.as_ref())
+                .is_none(),
+            "stale Covers dropped"
+        );
+        assert!(
+            s.viewer_paths.borrow().is_empty(),
+            "stale ViewerPath dropped"
+        );
+        assert!(
+            s.tags_browser_loading,
+            "stale TagsBrowser result must not clear tags_browser_loading"
+        );
+    }
+
+    #[test]
+    fn cancel_export_preserves_cancelling_banner_and_detail_err_fails_closed_when_locked() {
+        // 1. Queued AuxDelivery::Progress must not overwrite "Cancelling export…".
+        let mut s = DesktopState {
+            task_busy: true,
+            progress_cancellable: true,
+            progress_banner: Some(("Exporting 1 of 10…".into(), 0.1)),
+            ..DesktopState::default()
+        };
+        s.cancel_active_export();
+        assert_eq!(
+            s.progress_banner.as_ref().map(|(l, _)| l.as_str()),
+            Some("Cancelling export…")
+        );
+        s.aux_inbox.lock().unwrap().push(AuxDelivery::Progress {
+            label: "Exporting 2 of 10…".into(),
+            fraction: 0.2,
+        });
+        s.drain_aux();
+        assert_eq!(
+            s.progress_banner.as_ref().map(|(l, _)| l.as_str()),
+            Some("Cancelling export…"),
+            "queued progress updates must not clobber Cancelling export banner"
+        );
+
+        // 2. AuxDelivery::Detail Err fails closed when locked folders exist.
+        s.folders = vec![phoenix_core::Folder {
+            id: FolderId(10),
+            eagle_id: Some(phoenix_core::EagleId("F10".into())),
+            parent_id: None,
+            name: "Vault".into(),
+            description: None,
+            tags: Vec::new(),
+            cover_item_id: None,
+            pinned: false,
+            sort_order: 0,
+            modified_at_ms: 1,
+            unseen_count: 0,
+            item_count: 0,
+            eagle_extra_json: Some(r#"{"password":"secret"}"#.into()),
+        }];
+        s.touch_folder_tree();
+        s.selected_item = Some(ItemId(5));
+        s.multi_selection.insert(ItemId(5));
+        s.inspector_extra = Some(InspectorExtraMeta::default());
+        s.detail_generation.store(7, Ordering::SeqCst);
+        s.aux_inbox.lock().unwrap().push(AuxDelivery::Detail {
+            generation: 7,
+            id: ItemId(5),
+            result: Box::new(Err("db busy".into())),
+        });
+        s.drain_aux();
+        assert_eq!(
+            s.selected_item, None,
+            "Detail Err must clear selection when locked folders exist"
+        );
+        assert!(s.selected_item_detail.is_none());
+        assert!(s.inspector_extra.is_none());
+        assert!(!s.multi_selection.contains(&ItemId(5)));
+
+        // 3. Low 10: save_smart_folders_to_library bumps smart_folders_rev in demo/in-memory mode.
+        let rev_before = s.smart_folders_rev;
+        assert!(s.save_smart_folders_to_library());
+        assert!(s.smart_folders_rev > rev_before);
+
+        // 4. Low 11: Back undoes exclude_sidebar_tag_filter.
+        s.tag_catalog.insert(
+            TagId(7),
+            TagDisplayInfo {
+                name: "Draft".into(),
+                group: "General".into(),
+            },
+        );
+        s.filter.tags.clear();
+        s.exclude_sidebar_tag_filter(TagId(7), false);
+        assert_eq!(
+            s.filter.tags,
+            vec![phoenix_core::TagPredicate::Not(TagId(7))]
+        );
+        assert!(s.can_navigate_back());
+        s.navigate_back();
+        assert!(
+            s.filter.tags.is_empty(),
+            "Back must undo exclude_sidebar_tag_filter"
+        );
+
+        // 5. Low 12: In-flight FolderTree with stale tag_catalog_generation keeps newer tag catalog.
+        s.tree_generation = 2;
+        s.tag_catalog_generation = 10;
+        let stale_tree = crate::library::FolderTree {
+            folders: s.folders.clone(),
+            folder_meta: HashMap::new(),
+            tag_catalog: HashMap::new(),
+            tag_groups: Vec::new(),
+            tag_group_members: HashMap::new(),
+            tag_parents: HashMap::new(),
+        };
+        s.aux_inbox.lock().unwrap().push(AuxDelivery::FolderTree {
+            generation: 2,
+            tag_catalog_generation: 9,
+            snapshot: HashMap::new(),
+            result: Box::new(Ok(stale_tree)),
+        });
+        s.drain_aux();
+        assert!(
+            s.tag_catalog.contains_key(&TagId(7)),
+            "in-flight FolderTree must not clobber a newer TagCatalog"
+        );
     }
 }

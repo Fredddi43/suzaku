@@ -630,16 +630,21 @@ pub(crate) fn open_random_folder(state: &mut DesktopState) {
     refresh(state);
 }
 
-/// A random live photo of the open library: from the warm in-memory catalog on a live library
-/// (never a SQL scan), from the resident rows otherwise (demo and headless runs).
+/// A random live photo of the open library (excluding currently locked folders): from the warm
+/// in-memory catalog on a live library (never a SQL scan), from the resident rows otherwise
+/// (demo and headless runs).
 fn pick_random_image(state: &DesktopState, seed: u64) -> Option<ItemId> {
+    let locked_folders = state.locked_folder_ids_set();
     if let Some(lib) = &state.live_library {
-        return lib.random_live_image(seed);
+        return lib.random_live_image(seed, &locked_folders);
     }
     let photos: Vec<ItemId> = state
         .store
         .resident()
-        .filter(|item| matches!(item.kind, MediaKind::Image | MediaKind::AnimatedImage))
+        .filter(|item| {
+            matches!(item.kind, MediaKind::Image | MediaKind::AnimatedImage)
+                && !item.folders.iter().any(|fid| locked_folders.contains(fid))
+        })
         .map(|item| item.id)
         .collect();
     let mixed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 17;
@@ -2211,6 +2216,7 @@ fn folder_row_el(descriptor: &VisibleFolderRow, state: &DesktopState, theme: &Ph
         .focusable(true)
         .focus_ring(2.0, 1.0, theme.selection)
         .press_scale(0.96)
+        .on_key(|s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx| handle_tree_key(s, ev, tx))
         .on_any_press(|s: &mut DesktopState, _button, _press, _tx: &mut Tx| {
             crate::grid::note_folder_pointer_press(s);
         })
@@ -3341,6 +3347,166 @@ fn can_drop_tag_onto(state: &DesktopState, dragged: TagId, target: Option<TagId>
     true
 }
 
+/// Handles roving arrow-key navigation (`Up`/`Down`/`Home`/`End`, `Left`/`Right` collapse/expand)
+/// when a sidebar folder tree row (`folder-row-<id>`) or tag tree row (`tag-tree-row-<id>`) has
+/// keyboard focus. Returns `true` when the key was consumed.
+pub(crate) fn handle_tree_key(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.lock.locked
+        || state.library_preparing.is_some()
+        || state.capturing_shortcut.is_some()
+        || state.viewer_open
+        || state.dialog.is_some()
+        || state.modal_overlay_open()
+        || state.smart_folder_editor_open
+        || state.filter_popover_open
+        || state.app_menu.open
+        || state.sidebar_collapsed
+    {
+        return false;
+    }
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
+        return false;
+    }
+    let Some(focused) = tx.focused() else {
+        return false;
+    };
+    if let Some(id_str) = focused.strip_prefix("folder-row-")
+        && let Ok(raw_id) = id_str.parse::<u32>()
+    {
+        let fid = FolderId(raw_id);
+        let rows = visible_folder_rows(state);
+        let Some(pos) = rows.iter().position(|r| r.folder_id == fid) else {
+            return false;
+        };
+        match &ev.key {
+            Key::Down => {
+                if let Some(next) = rows.get(pos + 1) {
+                    tx.focus(format!("folder-row-{}", next.folder_id.0), true);
+                }
+                return true;
+            }
+            Key::Up => {
+                if pos > 0
+                    && let Some(prev) = rows.get(pos - 1)
+                {
+                    tx.focus(format!("folder-row-{}", prev.folder_id.0), true);
+                }
+                return true;
+            }
+            Key::Home => {
+                if let Some(first) = rows.first() {
+                    tx.focus(format!("folder-row-{}", first.folder_id.0), true);
+                }
+                return true;
+            }
+            Key::End => {
+                if let Some(last) = rows.last() {
+                    tx.focus(format!("folder-row-{}", last.folder_id.0), true);
+                }
+                return true;
+            }
+            Key::Right => {
+                let row = &rows[pos];
+                if row.has_children {
+                    if !row.expanded {
+                        toggle_folder(state, fid);
+                    } else if let Some(child) = rows.get(pos + 1)
+                        && child.depth > row.depth
+                    {
+                        tx.focus(format!("folder-row-{}", child.folder_id.0), true);
+                    }
+                }
+                return true;
+            }
+            Key::Left => {
+                let row = &rows[pos];
+                if row.has_children && row.expanded {
+                    toggle_folder(state, fid);
+                } else if let Some(parent_id) = state.folder(fid).and_then(|f| f.parent_id)
+                    && rows.iter().any(|r| r.folder_id == parent_id)
+                {
+                    tx.focus(format!("folder-row-{}", parent_id.0), true);
+                }
+                return true;
+            }
+            Key::Enter => {
+                open_folder(state, fid);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    if let Some(id_str) = focused.strip_prefix("tag-tree-row-")
+        && let Ok(raw_id) = id_str.parse::<u32>()
+    {
+        let tid = TagId(raw_id);
+        let rows = cached_visible_tag_rows(state);
+        let Some(pos) = rows.iter().position(|r| r.tag_id == tid) else {
+            return false;
+        };
+        match &ev.key {
+            Key::Down => {
+                if let Some(next) = rows.get(pos + 1) {
+                    tx.focus(format!("tag-tree-row-{}", next.tag_id.0), true);
+                }
+                return true;
+            }
+            Key::Up => {
+                if pos > 0
+                    && let Some(prev) = rows.get(pos - 1)
+                {
+                    tx.focus(format!("tag-tree-row-{}", prev.tag_id.0), true);
+                }
+                return true;
+            }
+            Key::Home => {
+                if let Some(first) = rows.first() {
+                    tx.focus(format!("tag-tree-row-{}", first.tag_id.0), true);
+                }
+                return true;
+            }
+            Key::End => {
+                if let Some(last) = rows.last() {
+                    tx.focus(format!("tag-tree-row-{}", last.tag_id.0), true);
+                }
+                return true;
+            }
+            Key::Right => {
+                let row = &rows[pos];
+                if row.has_children {
+                    if !row.expanded {
+                        state.sidebar_tags_expanded.insert(tid);
+                        state.touch_tag_tree();
+                    } else if let Some(child) = rows.get(pos + 1)
+                        && child.depth > row.depth
+                    {
+                        tx.focus(format!("tag-tree-row-{}", child.tag_id.0), true);
+                    }
+                }
+                return true;
+            }
+            Key::Left => {
+                let row = &rows[pos];
+                if row.has_children && row.expanded {
+                    state.sidebar_tags_expanded.remove(&tid);
+                    state.touch_tag_tree();
+                } else if let Some(parent_id) = row.parent_id
+                    && rows.iter().any(|r| r.tag_id == parent_id)
+                {
+                    tx.focus(format!("tag-tree-row-{}", parent_id.0), true);
+                }
+                return true;
+            }
+            Key::Enter => {
+                state.apply_sidebar_tag_filter(tid, false);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn tag_tree_row(
     descriptor: &VisibleTagRow,
     state: &DesktopState,
@@ -3375,6 +3541,7 @@ fn tag_tree_row(
         .focusable(true)
         .focus_ring(2.0, 1.0, theme.selection)
         .press_scale(0.96)
+        .on_key(|s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx| handle_tree_key(s, ev, tx))
         .on_press(move |s: &mut DesktopState| {
             s.apply_sidebar_tag_filter(tid, false);
         })
@@ -7403,5 +7570,151 @@ mod tests {
             !can_drop_tag_onto(&rt.state, TagId(2), None),
             "read-only blocks drops"
         );
+    }
+
+    #[test]
+    fn sidebar_roving_arrow_keys_navigate_and_expand_trees() {
+        use rune::Mods;
+        let mut rt = runtime(vec![
+            folder(1, None, "Alpha", 1, 0),
+            folder(2, Some(1), "Child", 1, 0),
+            folder(3, None, "Beta", 1, 1),
+        ]);
+        rt.state.sidebar_expanded.clear();
+        rt.state.touch_folder_rows();
+        rt.frame(0.0);
+        // Click focuses `folder-row-1` (and opens/expands Alpha).
+        click(&mut rt, "folder-row-1");
+        // Left collapses Alpha; Right expands Alpha again.
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.sidebar_expanded.contains(&FolderId(1)));
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.sidebar_expanded.contains(&FolderId(1)));
+        let focused = |rt: &Runtime<DesktopState>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key)
+        };
+        // Down moves focus to Child (`folder-row-2`), Enter opens it.
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused(&rt).as_deref(), Some("folder-row-2"));
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_folder, Some(FolderId(2)));
+        // Left moves focus back to parent Alpha (`folder-row-1`), second Left collapses Alpha.
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused(&rt).as_deref(), Some("folder-row-1"));
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.sidebar_expanded.contains(&FolderId(1)));
+        // End jumps to Beta (`folder-row-3`), Enter opens it.
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused(&rt).as_deref(), Some("folder-row-3"));
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_folder, Some(FolderId(3)));
+        // Home jumps back to Alpha (`folder-row-1`), Enter opens it.
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(focused(&rt).as_deref(), Some("folder-row-1"));
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_folder, Some(FolderId(1)));
+    }
+
+    #[test]
+    fn sidebar_tree_keys_ignored_when_viewer_dialog_lock_or_capture_active() {
+        use rune::Mods;
+        let mut rt = runtime(vec![
+            folder(1, None, "Alpha", 1, 0),
+            folder(2, Some(1), "Child", 1, 0),
+            folder(3, None, "Beta", 1, 1),
+        ]);
+        rt.state.sidebar_expanded.insert(FolderId(1));
+        rt.state.touch_folder_rows();
+        rt.frame(0.0);
+        click(&mut rt, "folder-row-1");
+        let focused = |rt: &Runtime<DesktopState>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key)
+        };
+        assert_eq!(focused(&rt).as_deref(), Some("folder-row-1"));
+
+        type GuardToggle = (&'static str, fn(&mut DesktopState, bool));
+        let cases: &[GuardToggle] = &[
+            ("viewer_open", |s, on| s.viewer_open = on),
+            ("dialog", |s, on| {
+                s.dialog = on.then_some(crate::dialogs::Dialog::RenameFolder(FolderId(1)));
+            }),
+            ("lock.locked", |s, on| s.lock.locked = on),
+            ("capturing_shortcut", |s, on| {
+                s.capturing_shortcut = on.then_some(crate::state::ShortcutAction::OpenViewer);
+            }),
+            ("filter_popover_open", |s, on| s.filter_popover_open = on),
+            ("app_menu.open", |s, on| s.app_menu.open = on),
+            ("smart_folder_editor_open", |s, on| {
+                s.smart_folder_editor_open = on
+            }),
+        ];
+
+        for &(label, toggle) in cases {
+            toggle(&mut rt.state, true);
+            rt.key(KeyEvent {
+                key: Key::Down,
+                mods: Mods::default(),
+            });
+            rt.key(KeyEvent {
+                key: Key::Left,
+                mods: Mods::default(),
+            });
+            assert_eq!(
+                focused(&rt).as_deref(),
+                Some("folder-row-1"),
+                "focused sidebar row must ignore Down while {label} is active"
+            );
+            assert!(
+                rt.state.sidebar_expanded.contains(&FolderId(1)),
+                "focused sidebar row must ignore Left collapse while {label} is active"
+            );
+            toggle(&mut rt.state, false);
+        }
     }
 }
