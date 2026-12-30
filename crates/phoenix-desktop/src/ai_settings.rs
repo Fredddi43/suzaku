@@ -2995,6 +2995,10 @@ mod tests {
         );
         assert_eq!(engine_headless.lang_calls.load(Ordering::SeqCst), 0);
         assert!(!s_headless.ai_disk_known());
+        assert!(
+            !lib_headless.ocr_status().probed,
+            "headless install_library leaves OCR status unprobed"
+        );
 
         // 2. Interactive mode (waker == Some): install_library triggers off-thread refresh_ai_disk
         //    AFTER restoring waker and ai_rt, even when OCR is disabled and library is read-only.
@@ -3005,6 +3009,7 @@ mod tests {
         });
         lib_live.set_ocr_engine_unprobed_for_test(Arc::clone(&engine_live) as Arc<dyn OcrEngine>);
         lib_live.set_ocr_paused(true);
+        assert!(!lib_live.ocr_status().probed);
         let boot_live = lib_live.bootstrap().expect("boot live");
 
         let mut s_live = DesktopState::default();
@@ -3035,6 +3040,10 @@ mod tests {
         assert_eq!(engine_live.avail_calls.load(Ordering::SeqCst), 1);
         assert_eq!(engine_live.lang_calls.load(Ordering::SeqCst), 1);
         let status = lib_live.ocr_status();
+        assert!(
+            status.probed,
+            "OCR status becomes probed after async refresh"
+        );
         assert!(status.available);
         assert_eq!(status.engine_label, "Install Probe Mock");
         assert!(
@@ -3042,5 +3051,67 @@ mod tests {
             "initial background probe must preserve paused OCR queue state"
         );
         assert!(woke.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn install_library_clears_click_through_and_keeps_armed_if_native_disable_fails() {
+        let _guard = crate::window_pin::lock_overlay_state_for_test();
+        crate::window_pin::init(false, crate::window_pin::DEFAULT_OPACITY);
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
+        crate::tray_app::set_tray_live_for_test(Some(true));
+        crate::tray_app::set_tray_host_live_for_test(Some(true));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("phoenix.db");
+        let _db = phoenix_db::PhoenixDb::open(&db_path).expect("create db");
+
+        // 1. Successful native disable on library switch clears both state and native click-through
+        //    and restores native pin to DESIRED (false).
+        let mut s = DesktopState::default();
+        assert!(s.set_click_through(true));
+        assert!(s.click_through);
+        assert!(crate::window_pin::is_click_through());
+        assert!(crate::window_pin::native_pin_state_for_test());
+
+        let lib1 = Arc::new(crate::library::LiveLibrary::open(&db_path).expect("open 1"));
+        let boot1 = lib1.bootstrap().expect("boot 1");
+        s.install_library(lib1, boot1);
+        assert!(!s.click_through);
+        assert!(
+            !crate::window_pin::is_click_through(),
+            "install_library must clear native window_pin::CLICK_THROUGH"
+        );
+        assert!(
+            !crate::window_pin::native_pin_state_for_test(),
+            "install_library must restore native pin to DESIRED (false)"
+        );
+
+        // 2. If native disable fails during library switch, state.click_through stays true so
+        //    the tray escape hatch and persistent pill remain armed for retry.
+        assert!(s.set_click_through(true));
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Failed("x11 sync".into()),
+        ));
+        let lib2 = Arc::new(crate::library::LiveLibrary::open(&db_path).expect("open 2"));
+        let boot2 = lib2.bootstrap().expect("boot 2");
+        s.install_library(lib2, boot2);
+        assert!(
+            s.click_through,
+            "failed native disable during install_library must keep state.click_through armed"
+        );
+        assert!(crate::window_pin::is_click_through());
+
+        crate::window_pin::set_apply_override_for_test(Some(
+            crate::window_pin::OverlayApplyResult::Applied,
+        ));
+        assert!(s.set_click_through(false));
+        assert!(!s.click_through);
+        assert!(!crate::window_pin::is_click_through());
+
+        crate::tray_app::set_tray_host_live_for_test(None);
+        crate::tray_app::set_tray_live_for_test(None);
+        crate::window_pin::set_apply_override_for_test(None);
     }
 }

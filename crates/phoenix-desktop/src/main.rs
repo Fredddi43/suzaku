@@ -4423,6 +4423,8 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     if window_pin::take_reconcile_wake() {
         tx.wake_after(std::time::Duration::from_millis(80));
     }
+    let click_through_before = state.click_through;
+    let toast_before = state.status_toast.clone();
     if let Some(wait) = tray_app::poll_click_through_tray_host(state, now_s) {
         tx.wake_after(wait);
     }
@@ -4430,6 +4432,8 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
         state.click_through = false;
         window_pin::sync_always_on_top();
     }
+    let click_through_changed =
+        state.click_through != click_through_before || state.status_toast != toast_before;
     state.sync_tray_menu();
     // Transient toasts and the zoom badge dismiss themselves; keep waking until they have.
     let toast_ticked = state.tick_status_toast(now_s);
@@ -4453,6 +4457,7 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
         || actions_resumed
         || ai_import
         || installed
+        || click_through_changed
         || toast_ticked
         || drained
         || aux

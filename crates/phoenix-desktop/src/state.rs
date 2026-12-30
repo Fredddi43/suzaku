@@ -7217,6 +7217,13 @@ impl DesktopState {
         self.actions.owner = old.actions.owner;
         self.actions.library_epoch = old.actions.library_epoch + 1;
         self.apply_loaded_prefs(old.prefs.clone());
+        if old.click_through || crate::window_pin::is_click_through() {
+            let res = crate::window_pin::apply_click_through(false);
+            if matches!(res, crate::window_pin::OverlayApplyResult::Failed(_)) {
+                self.click_through = true;
+            }
+            self.sync_tray_menu();
+        }
         // The first asynchronous library open and subsequent switches both replace this
         // state. Keep the process-wide update schedule, download and cancellation control.
         self.updates = old.updates;
@@ -9804,6 +9811,7 @@ impl DesktopState {
             if let Some((avail, languages)) = probed {
                 crate::library::OcrBackfillStatus {
                     enabled: self.prefs.ai_models.ocr.enabled,
+                    probed: true,
                     available: avail.is_available(),
                     engine_label: avail.label().to_string(),
                     setup_hint: avail.setup_hint().map(ToString::to_string),
@@ -9813,6 +9821,7 @@ impl DesktopState {
             } else {
                 crate::library::OcrBackfillStatus {
                     enabled: self.prefs.ai_models.ocr.enabled,
+                    probed: false,
                     ..Default::default()
                 }
             }

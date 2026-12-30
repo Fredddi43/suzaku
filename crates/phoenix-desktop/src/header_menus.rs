@@ -1540,7 +1540,7 @@ impl DesktopState {
             crate::tray_app::TrayHostAvailability::Available => {}
             crate::tray_app::TrayHostAvailability::Pending => {
                 self.click_through = false;
-                self.status_toast = Some("Checking system tray host…".to_string());
+                self.status_toast = Some("Checking system tray…".to_string());
                 return false;
             }
             crate::tray_app::TrayHostAvailability::Unavailable => {
@@ -2281,12 +2281,17 @@ mod tests {
             "viewer toast {v_toast:?} must not overlap busy_chip {v_busy:?}"
         );
 
-        // 5. Native reset reconciliation in on_poll clears state.click_through, removes pill,
-        //    and restores native pin to DESIRED (false).
+        // 5. Native reset reconciliation in on_poll returns true so Rune repaints, clears
+        //    state.click_through, removes pill, and restores native pin to DESIRED (false).
         crate::window_pin::simulate_window_recreate_for_test();
+        let mut reconciled_dirty = false;
         rt.update(|s, tx| {
-            let _ = crate::on_poll(s, 26.0, tx);
+            reconciled_dirty = crate::on_poll(s, 26.0, tx);
         });
+        assert!(
+            reconciled_dirty,
+            "on_poll must return true when native click-through reset reconciles state"
+        );
         assert!(!rt.state.click_through);
         assert!(!crate::window_pin::native_pin_state_for_test());
         rt.frame(0.0);
@@ -2295,6 +2300,27 @@ mod tests {
             rt.presented("click-through-pill").is_none(),
             "pill disappears once click-through is turned off"
         );
+
+        // 6. Async tray disappearance handled inside on_poll also returns true so Rune repaints.
+        rt.update(|s, _| {
+            assert!(s.set_click_through(true));
+        });
+        rt.frame(0.0);
+        assert!(rt.presented("click-through-pill").is_some());
+        crate::tray_app::set_tray_host_live_for_test(Some(false));
+        let mut tray_lost_dirty = false;
+        rt.update(|s, tx| {
+            tray_lost_dirty = crate::on_poll(s, 27.0, tx);
+        });
+        assert!(
+            tray_lost_dirty,
+            "on_poll must return true when tray polling disables click-through / updates toast"
+        );
+        assert!(!rt.state.click_through);
+        assert!(!crate::window_pin::native_pin_state_for_test());
+        rt.frame(0.0);
+        rt.frame(1.0);
+        assert!(rt.presented("click-through-pill").is_none());
 
         crate::tray_app::set_tray_host_live_for_test(None);
         crate::tray_app::set_tray_live_for_test(None);

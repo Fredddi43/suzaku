@@ -652,8 +652,7 @@ pub fn poll_click_through_tray_host(
     if let Some((_, false)) = drained {
         if state.set_click_through(false) {
             state.status_toast = Some(
-                "Click-Through Overlay turned off because the system tray host disappeared"
-                    .to_string(),
+                "Click-Through Overlay turned off because the system tray disappeared".to_string(),
             );
         }
         return None;
@@ -666,8 +665,7 @@ pub fn poll_click_through_tray_host(
             && state.set_click_through(false)
         {
             state.status_toast = Some(
-                "Click-Through Overlay turned off because the system tray host disappeared"
-                    .to_string(),
+                "Click-Through Overlay turned off because the system tray disappeared".to_string(),
             );
         }
         None
@@ -1652,10 +1650,10 @@ mod tests {
             !crate::window_pin::native_pin_state_for_test(),
             "losing tray host must unpin native window when prefs.always_on_top is false"
         );
+        let lost_toast = s.status_toast.as_deref().unwrap_or("");
         assert!(
-            s.status_toast
-                .as_deref()
-                .is_some_and(|t| t.contains("tray host"))
+            lost_toast.contains("system tray disappeared") && !lost_toast.contains("tray host"),
+            "tray loss notice should use plain 'system tray' wording: {lost_toast}"
         );
 
         // When prefs.always_on_top == true, losing the tray host clears click-through while

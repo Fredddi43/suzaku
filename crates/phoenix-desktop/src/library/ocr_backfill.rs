@@ -46,6 +46,8 @@ pub struct OcrBackfillStatus {
     pub enabled: bool,
     pub paused: bool,
     pub running: bool,
+    /// `true` once the host OCR engine environment has been probed at least once.
+    pub probed: bool,
     pub available: bool,
     pub engine_label: String,
     pub setup_hint: Option<String>,
@@ -65,6 +67,7 @@ impl Default for OcrBackfillStatus {
             enabled: true,
             paused: false,
             running: false,
+            probed: false,
             available: false,
             engine_label: String::new(),
             setup_hint: None,
@@ -343,6 +346,7 @@ impl LiveLibrary {
     /// and counts so UI render frames never spawn subprocesses or run SQLite queries).
     pub fn ocr_status(&self) -> OcrBackfillStatus {
         let state = self.ocr_state.lock().unwrap_or_else(|e| e.into_inner());
+        let probed = state.cached_availability.is_some();
         let (available, engine_label, setup_hint) = match &state.cached_availability {
             Some(avail) => (
                 avail.is_available(),
@@ -356,6 +360,7 @@ impl LiveLibrary {
             enabled: state.enabled,
             paused: state.queue.config().paused,
             running: state.running,
+            probed,
             available,
             engine_label,
             setup_hint,
@@ -2271,16 +2276,20 @@ mod tests {
         let (lib, dir) = make_ocr_fixture("lazy-probe-transition", &[]);
         // Freshly opened library starts unprobed.
         assert!(lib.ocr_state.lock().unwrap().cached_availability.is_none());
-        assert!(!lib.ocr_status().available);
+        let initial_status = lib.ocr_status();
+        assert!(!initial_status.probed);
+        assert!(!initial_status.available);
 
         // 1. Initial probe when available (None -> Available) MUST NOT unpause a paused queue.
         let engine = Arc::new(ProbeCountingOcrEngine::new(true));
         lib.set_ocr_engine_unprobed_for_test(Arc::clone(&engine) as Arc<dyn OcrEngine>);
         lib.set_ocr_paused(true);
+        assert!(!lib.ocr_status().probed);
         assert!(lib.ocr_status().paused);
 
         let (avail, should_wake) = lib.refresh_ocr_environment_with_transition();
         assert!(avail.is_available());
+        assert!(lib.ocr_status().probed);
         assert!(
             !should_wake,
             "None -> Available initial probe must not report became_available"
