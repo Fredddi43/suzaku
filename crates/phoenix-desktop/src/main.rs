@@ -2019,7 +2019,7 @@ fn global_shortcut_with_focus(state: &mut DesktopState, event: &KeyEvent, typing
                 state.save_prefs();
                 true
             } else if state.active_view == ActiveView::Board {
-                if state.cancel_active_board_drag() {
+                if state.cancel_active_board_drag() || state.cancel_board_crop() {
                     true
                 } else if state.board.has_open_popover() {
                     state.board.close_popovers();
@@ -6951,6 +6951,57 @@ mod tests {
                 .iter()
                 .all(|it| !it.grayscale)
         );
+
+        // Escape cancels an active board crop session BEFORE clearing board selection, and Enter
+        // commits the crop session instead of opening the hidden grid item in the viewer.
+        let first_card_id = state.active_board().unwrap().items[0].id.clone();
+        state.board.select_single(first_card_id.clone());
+        assert!(global_shortcut(
+            &mut state,
+            &key_event(Key::Text("c".into()), Mods::default())
+        ));
+        assert!(state.board.has_crop_session());
+        state.board.crop_session.as_mut().unwrap().working_crop = phoenix_core::CropRect {
+            x: 0,
+            y: 0,
+            w: phoenix_core::CROP_UNIT / 2,
+            h: phoenix_core::CROP_UNIT / 2,
+        };
+        // First Escape cancels crop without clearing selection or mutating the card.
+        assert!(global_shortcut(
+            &mut state,
+            &key_event(Key::Escape, Mods::default())
+        ));
+        assert!(!state.board.has_crop_session());
+        assert!(state.board.is_selected(&first_card_id));
+        assert_eq!(state.active_board().unwrap().items[0].crop, None);
+        // Second Escape clears board selection.
+        assert!(global_shortcut(
+            &mut state,
+            &key_event(Key::Escape, Mods::default())
+        ));
+        assert!(!state.board.has_selection());
+
+        // Enter commits active crop session without opening the hidden grid viewer.
+        state.board.select_single(first_card_id);
+        assert!(global_shortcut(
+            &mut state,
+            &key_event(Key::Text("c".into()), Mods::default())
+        ));
+        let half = phoenix_core::CropRect {
+            x: 0,
+            y: 0,
+            w: phoenix_core::CROP_UNIT / 2,
+            h: phoenix_core::CROP_UNIT,
+        };
+        state.board.crop_session.as_mut().unwrap().working_crop = half;
+        assert!(global_shortcut(
+            &mut state,
+            &key_event(Key::Enter, Mods::default())
+        ));
+        assert!(!state.board.has_crop_session());
+        assert!(!state.viewer_open);
+        assert_eq!(state.active_board().unwrap().items[0].crop, Some(half));
     }
 
     #[test]

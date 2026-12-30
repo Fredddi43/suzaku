@@ -862,6 +862,7 @@ fn after_history_step(state: &mut DesktopState) {
 /// Opens the library-wide `All Items` view as a new history entry, leaving any folder scope or
 /// smart view behind.
 fn open_all_items(state: &mut DesktopState) {
+    state.cancel_board_crop();
     state.push_nav_history();
     state.active_view = ActiveView::AllItems;
     state.active_folder = None;

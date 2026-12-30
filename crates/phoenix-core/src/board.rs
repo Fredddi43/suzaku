@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic_fs::{self, WriteOptions};
 use crate::error::{PhoenixError, Result};
+use crate::image_edit::{CROP_UNIT, CropRect};
 
 /// File name inside `<data_dir>` storing all moodboards.
 pub const BOARDS_FILENAME: &str = "boards.json";
@@ -101,6 +102,9 @@ pub struct BoardItem {
     /// Optional caption or reference note attached to this placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Optional non-destructive crop rectangle in `1 / CROP_UNIT` source-image coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<CropRect>,
 }
 
 /// A PureRef-style infinite-canvas moodboard of library references.
@@ -260,6 +264,18 @@ impl BoardItem {
                 return Err(PhoenixError::InvalidInput(
                     "item.note must not contain control characters".to_string(),
                 ));
+            }
+        }
+        if let Some(crop) = self.crop {
+            if self.is_sticky_note() {
+                return Err(PhoenixError::InvalidInput(
+                    "sticky notes cannot have a crop rectangle".to_string(),
+                ));
+            }
+            if !crop.is_valid() {
+                return Err(PhoenixError::InvalidInput(format!(
+                    "item.crop must have positive width/height within 0..={CROP_UNIT}"
+                )));
             }
         }
         Ok(())
@@ -600,6 +616,7 @@ mod tests {
             rotation_deg: 90.0,
             opacity: 0.85,
             note: Some("Lighting reference".to_string()),
+            crop: None,
         }
     }
 
@@ -772,6 +789,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 0.9,
             note: sanitize_board_note("Line 1\r\nLine 2\x07\tindented"),
+            crop: None,
         };
         assert!(sticky.is_sticky_note());
         assert_eq!(sticky.note.as_deref(), Some("Line 1\nLine 2\tindented"));
@@ -818,5 +836,122 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "lock timeout should return promptly"
         );
+    }
+
+    #[test]
+    fn crop_field_serde_round_trips_and_omits_when_none() {
+        // Backwards-compatible v1 JSON without a "crop" field deserializes as None.
+        let legacy_json = r#"{
+            "id": "bi-legacy",
+            "item_id": "EAGLE00001",
+            "x": 10.0,
+            "y": 20.0,
+            "width": 200.0,
+            "height": 150.0
+        }"#;
+        let parsed: BoardItem = serde_json::from_str(legacy_json).expect("parse legacy BoardItem");
+        assert_eq!(parsed.crop, None);
+        assert!(parsed.validate().is_ok());
+
+        // Serializing a BoardItem with crop: None omits the "crop" key completely.
+        let serialized_none = serde_json::to_value(&parsed).expect("serialize none");
+        assert!(
+            serialized_none.get("crop").is_none(),
+            "crop: None must be omitted from JSON: {serialized_none}"
+        );
+
+        // Serializing a BoardItem with crop: Some(...) preserves exact u32 coordinates in boards.json v1.
+        let dir = TestDir::new("crop-roundtrip");
+        let crop = CropRect {
+            x: 8_192,
+            y: 4_096,
+            w: 32_768,
+            h: 49_152,
+        };
+        let mut board = sample_board("board-crop", "Crop Study");
+        board.items[0].crop = Some(crop);
+        save_boards(&dir.0, &[board.clone()]).expect("save cropped board");
+
+        let raw = fs::read_to_string(boards_file_path(&dir.0)).expect("read boards.json");
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+        assert_eq!(json["version"], 1);
+        assert_eq!(
+            json["boards"][0]["items"][0]["crop"],
+            serde_json::json!({ "x": 8192, "y": 4096, "w": 32768, "h": 49152 })
+        );
+
+        let loaded = load_boards(&dir.0).expect("load cropped board");
+        assert_eq!(loaded, vec![board]);
+    }
+
+    #[test]
+    fn validation_rejects_invalid_crops_and_cropped_sticky_notes() {
+        let mut zero_w = sample_item("bi-zw", "EAGLE00001");
+        zero_w.crop = Some(CropRect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 1000,
+        });
+        assert!(zero_w.validate().is_err());
+
+        let mut zero_h = sample_item("bi-zh", "EAGLE00001");
+        zero_h.crop = Some(CropRect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 0,
+        });
+        assert!(zero_h.validate().is_err());
+
+        let mut exceeds_x = sample_item("bi-ex", "EAGLE00001");
+        exceeds_x.crop = Some(CropRect {
+            x: CROP_UNIT / 2,
+            y: 0,
+            w: CROP_UNIT / 2 + 1,
+            h: CROP_UNIT,
+        });
+        assert!(exceeds_x.validate().is_err());
+
+        let mut exceeds_y = sample_item("bi-ey", "EAGLE00001");
+        exceeds_y.crop = Some(CropRect {
+            x: 0,
+            y: CROP_UNIT,
+            w: 1,
+            h: 1,
+        });
+        assert!(exceeds_y.validate().is_err());
+
+        let mut overflow_x = sample_item("bi-ov", "EAGLE00001");
+        overflow_x.crop = Some(CropRect {
+            x: u32::MAX,
+            y: 0,
+            w: 1,
+            h: 1,
+        });
+        assert!(overflow_x.validate().is_err());
+
+        let mut sticky_cropped = sample_item("bi-sticky", BOARD_NOTE_ITEM_ID);
+        sticky_cropped.crop = Some(CropRect {
+            x: 0,
+            y: 0,
+            w: CROP_UNIT / 2,
+            h: CROP_UNIT / 2,
+        });
+        assert!(sticky_cropped.validate().is_err());
+
+        // Full-frame and partial crops on regular items are valid.
+        let mut valid_partial = sample_item("bi-ok", "EAGLE00001");
+        valid_partial.crop = Some(CropRect {
+            x: 1_000,
+            y: 2_000,
+            w: CROP_UNIT - 1_000,
+            h: CROP_UNIT - 2_000,
+        });
+        assert!(valid_partial.validate().is_ok());
+
+        let mut valid_full = sample_item("bi-full", "EAGLE00001");
+        valid_full.crop = Some(CropRect::FULL);
+        assert!(valid_full.validate().is_ok());
     }
 }

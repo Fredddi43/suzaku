@@ -4963,6 +4963,7 @@ async fn board_api_crud_auth_read_only_validation_and_locked_folder_redaction() 
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
             BoardItem {
                 id: "bi-vlt".to_string(),
@@ -4977,6 +4978,7 @@ async fn board_api_crud_auth_read_only_validation_and_locked_folder_redaction() 
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: Some("Vault secret".to_string()),
+                crop: None,
             },
         ],
     };

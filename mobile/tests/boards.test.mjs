@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { PhoenixClient } from "../src/ui/api.ts";
 import {
   BOARD_NOTE_ITEM_ID,
+  CROP_UNIT,
   DEFAULT_CULL_MARGIN_PT,
   MAX_BOARD_NAME_CHARS,
   MAX_BOARD_NOTE_CHARS,
@@ -29,10 +30,13 @@ import {
   isBoardItemInBounds,
   isBoardItemProtectedForCache,
   isStickyNoteItem,
+  isValidBoardCrop,
   loadCachedBoards,
+  mergeMoodboardsThreeWay,
   moveBoardItem,
   normalizeBoard,
   normalizeBoardDeleteReply,
+  normalizeBoardItem,
   normalizeBoardSaveReply,
   normalizeBoards,
   normalizeZOrder,
@@ -47,6 +51,7 @@ import {
   resetViewport,
   resizeBoardItem,
   rotateBoardItem90,
+  sanitizeBoardCrop,
   sanitizeBoardName,
   sanitizeBoardNote,
   sanitizeBoardsForOfflineCache,
@@ -879,4 +884,154 @@ test("viewport culling computes world bounds across pan/zoom states and retains 
 
   // Empty list short-circuits cleanly
   assert.deepEqual(cullBoardItems([], { x: 0, y: 0, zoom: 1 }, canvas), []);
+});
+
+test("board item crop normalizes, validates, round-trips through save, and survives 3-way conflict merge", () => {
+  const validCrop = { x: 8_192, y: 4_096, w: 32_768, h: 49_152 };
+  assert.equal(isValidBoardCrop(validCrop), true);
+  assert.equal(isValidBoardCrop({ x: 0, y: 0, w: 0, h: 100 }), false);
+  assert.equal(isValidBoardCrop({ x: 0, y: 0, w: 100, h: 0 }), false);
+  assert.equal(isValidBoardCrop({ x: 40_000, y: 0, w: 30_000, h: 100 }), false);
+  assert.equal(isValidBoardCrop({ x: -1, y: 0, w: 100, h: 100 }), false);
+  assert.equal(isValidBoardCrop({ x: 1.5, y: 0, w: 100, h: 100 }), false);
+
+  // Full-frame crop and sticky-note crops normalize to undefined.
+  assert.equal(sanitizeBoardCrop({ x: 0, y: 0, w: CROP_UNIT, h: CROP_UNIT }, false), undefined);
+  assert.equal(sanitizeBoardCrop(validCrop, true), undefined);
+  assert.deepEqual(sanitizeBoardCrop(validCrop, false), validCrop);
+
+  // Normalization preserves valid crop on images, drops invalid/sticky crops, and omits when absent.
+  const imgWithCrop = normalizeBoardItem({
+    id: "bi-crop",
+    item_id: "EAGLE00001",
+    x: 10,
+    y: 20,
+    width: 300,
+    height: 200,
+    crop: validCrop,
+  });
+  assert.ok(imgWithCrop);
+  assert.deepEqual(imgWithCrop.crop, validCrop);
+
+  const imgNoCrop = normalizeBoardItem({
+    id: "bi-plain",
+    item_id: "EAGLE00002",
+    x: 10,
+    y: 20,
+    width: 300,
+    height: 200,
+  });
+  assert.ok(imgNoCrop);
+  assert.equal("crop" in imgNoCrop, false);
+
+  const stickyWithBadCrop = normalizeBoardItem({
+    id: "bi-note",
+    item_id: BOARD_NOTE_ITEM_ID,
+    x: 10,
+    y: 20,
+    width: 240,
+    height: 160,
+    note: "Note",
+    crop: validCrop,
+  });
+  assert.ok(stickyWithBadCrop);
+  assert.equal("crop" in stickyWithBadCrop, false);
+
+  const imgBadCrop = normalizeBoardItem({
+    id: "bi-bad",
+    item_id: "EAGLE00003",
+    x: 10,
+    y: 20,
+    width: 300,
+    height: 200,
+    crop: { x: 50_000, y: 0, w: 30_000, h: 10_000 },
+  });
+  assert.ok(imgBadCrop);
+  assert.equal("crop" in imgBadCrop, false);
+
+  // Mobile mutations and serializeBoardForSave preserve desktop crop intact.
+  const baseBoard = normalizeBoard(
+    sampleDaemonBoard({
+      items: [
+        {
+          id: "bi-1",
+          item_id: "EAGLE00001",
+          x: 100,
+          y: 200,
+          width: 320,
+          height: 240,
+          z_index: 1,
+          flip_h: false,
+          grayscale: false,
+          rotation_deg: 0,
+          opacity: 1,
+          crop: validCrop,
+        },
+      ],
+    }),
+  );
+  assert.ok(baseBoard);
+  const moved = moveBoardItem(baseBoard, "bi-1", 180, 260, 0, 1_700_000_010_000);
+  const flipped = toggleBoardItemFlipH(moved, "bi-1", 1_700_000_011_000);
+  assert.deepEqual(flipped.items[0].crop, validCrop);
+  const payload = serializeBoardForSave(flipped);
+  assert.deepEqual(payload.items[0].crop, validCrop);
+
+  // 3-way conflict merge:
+  // 1) Base has no crop; mobile moves card while desktop crops card -> merged keeps both!
+  const uncroppedBase = normalizeBoard(
+    sampleDaemonBoard({
+      updated_at_ms: 1000,
+      items: [
+        {
+          id: "bi-1",
+          item_id: "EAGLE00001",
+          x: 100,
+          y: 200,
+          width: 320,
+          height: 240,
+          z_index: 1,
+          flip_h: false,
+          grayscale: false,
+          rotation_deg: 0,
+          opacity: 1,
+        },
+      ],
+    }),
+  );
+  assert.ok(uncroppedBase);
+  const mobileMoved = moveBoardItem(uncroppedBase, "bi-1", 250, 300, 0, 1005);
+  const desktopCropped = {
+    ...uncroppedBase,
+    updated_at_ms: 1010,
+    items: [
+      {
+        ...uncroppedBase.items[0],
+        width: 160,
+        height: 180,
+        crop: validCrop,
+      },
+    ],
+  };
+  const mergedAddCrop = mergeMoodboardsThreeWay(uncroppedBase, mobileMoved, desktopCropped);
+  assert.equal(mergedAddCrop.items[0].x, 250);
+  assert.equal(mergedAddCrop.items[0].y, 300);
+  assert.equal(mergedAddCrop.items[0].width, 160);
+  assert.equal(mergedAddCrop.items[0].height, 180);
+  assert.deepEqual(mergedAddCrop.items[0].crop, validCrop);
+
+  // 2) Base already has desktop crop; mobile updates note while desktop toggles grayscale -> crop preserved!
+  const mobileNoted = updateBoardItemNote(baseBoard, "bi-1", "Rim light", 2005);
+  const desktopGray = toggleBoardItemGrayscale(baseBoard, "bi-1", 2010);
+  const mergedKeepCrop = mergeMoodboardsThreeWay(baseBoard, mobileNoted, desktopGray);
+  assert.equal(mergedKeepCrop.items[0].note, "Rim light");
+  assert.equal(mergedKeepCrop.items[0].grayscale, true);
+  assert.deepEqual(mergedKeepCrop.items[0].crop, validCrop);
+
+  // 3) Desktop resets crop (crop removed remotely) while mobile only changed note -> crop reset honored!
+  const { crop: _dropped, ...resetItem } = baseBoard.items[0];
+  const desktopResetCrop = { ...baseBoard, updated_at_ms: 2020, items: [resetItem] };
+  const mergedResetCrop = mergeMoodboardsThreeWay(baseBoard, mobileNoted, desktopResetCrop);
+  assert.equal(mergedResetCrop.items[0].note, "Rim light");
+  assert.equal(mergedResetCrop.items[0].crop, undefined);
 });

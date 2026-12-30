@@ -17,7 +17,7 @@ use phoenix_core::board::{
     MIN_UI_OPACITY, MIN_VIEWPORT_ZOOM, Moodboard, load_boards, mutate_boards, sanitize_board_note,
     upsert_board,
 };
-use phoenix_core::{FolderId, ItemEdit, ItemId, PhoenixError};
+use phoenix_core::{CROP_UNIT, CropRect, FolderId, ItemEdit, ItemId, PhoenixError};
 use rune::{
     Color, Cursor, Cx, Drag, El, FileDialogOptions, Key, KeyEvent, MagnifyEvent, Phase,
     PointerButton, PointerPress, PopupItem, PopupMenu, SurfaceFit, Tx, WheelEvent, col, el, icon,
@@ -52,6 +52,8 @@ const FIT_PADDING_PT: f32 = 56.0;
 const VIEWPORT_CULL_MARGIN_PT: f32 = 160.0;
 /// Corner resize handle hit size in screen points.
 const HANDLE_SIZE: f32 = 12.0;
+/// Minimum crop edge span in `1 / CROP_UNIT` source-image units (~1.56% of image extent).
+const MIN_BOARD_CROP_UNITS: u32 = 1_024;
 /// Maximum number of recently viewed moodboards retained in the warm cross-board metadata cache.
 const MAX_CACHED_BOARDS: usize = 4;
 /// Maximum total item metadata entries retained across all cached moodboards.
@@ -89,6 +91,66 @@ impl ResizeCorner {
             Self::Ne | Self::Sw => Cursor::ResizeNesw,
         }
     }
+}
+
+/// Handle identifier for interactive non-destructive card cropping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropHandle {
+    Nw,
+    N,
+    Ne,
+    E,
+    Se,
+    S,
+    Sw,
+    W,
+    Move,
+}
+
+impl CropHandle {
+    fn key_suffix(self) -> &'static str {
+        match self {
+            Self::Nw => "nw",
+            Self::N => "n",
+            Self::Ne => "ne",
+            Self::E => "e",
+            Self::Se => "se",
+            Self::S => "s",
+            Self::Sw => "sw",
+            Self::W => "w",
+            Self::Move => "move",
+        }
+    }
+
+    fn cursor(self) -> Cursor {
+        match self {
+            Self::Nw | Self::Se => Cursor::ResizeNwse,
+            Self::Ne | Self::Sw => Cursor::ResizeNesw,
+            Self::N | Self::S => Cursor::ResizeRow,
+            Self::E | Self::W => Cursor::ResizeColumn,
+            Self::Move => Cursor::Move,
+        }
+    }
+}
+
+/// Active inline non-destructive crop session for one image card on a moodboard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoardCropSession {
+    pub board_id: String,
+    pub card_id: String,
+    /// Working crop rectangle in source-image `1 / CROP_UNIT` coordinates.
+    pub working_crop: CropRect,
+    /// Original `BoardItem::crop` when entering crop mode.
+    pub original_crop: Option<CropRect>,
+    /// Original card world rect `(x, y, width, height)` before entering crop mode.
+    pub original_rect: (f32, f32, f32, f32),
+    /// Reconstructed uncropped full-frame world rect `(x, y, width, height)` over which the
+    /// source tile and crop handles are rendered.
+    pub full_rect: (f32, f32, f32, f32),
+    /// Snapshot of `BoardItem::flip_h` when entering crop mode.
+    pub flip_h: bool,
+    /// Snapshot of `BoardItem::rotation_deg` when entering crop mode.
+    pub rotation_deg: f32,
 }
 
 /// Alignment modes for board items (scoped to selection when 2+ cards are selected).
@@ -160,6 +222,11 @@ enum BoardDrag {
     AdjustOpacity {
         items: HashMap<String, f32>,
         before_snapshot: Vec<BoardItem>,
+    },
+    CropHandle {
+        card_id: String,
+        handle: CropHandle,
+        start_crop: CropRect,
     },
 }
 
@@ -299,6 +366,8 @@ pub struct BoardUiState {
     pub dialog_board_seed_items: Vec<ItemId>,
     /// Active drag operation on the canvas.
     drag: Option<BoardDrag>,
+    /// Active inline non-destructive crop session on a single image card, if any.
+    pub crop_session: Option<BoardCropSession>,
     /// Monotonic timestamp when a board was last dirtied (flushed after [`AUTOSAVE_DEBOUNCE_S`]).
     dirty_since_s: Option<f64>,
     /// Consecutive autosave failures since the last successful save (drives exponential backoff).
@@ -421,6 +490,11 @@ impl BoardUiState {
     /// Returns `true` when any floating board toolbar popover is currently open.
     pub fn has_open_popover(&self) -> bool {
         self.arrange_menu_open || self.opacity_menu_open || self.export_menu_open
+    }
+
+    /// Returns `true` when an inline non-destructive crop session is currently active.
+    pub fn has_crop_session(&self) -> bool {
+        self.crop_session.is_some()
     }
 
     /// Returns `true` when an offscreen PNG / PDF moodboard export is currently running.
@@ -649,6 +723,167 @@ pub fn apply_corner_resize(
         new_w,
         new_h,
     )
+}
+
+/// Reconstructs the uncropped full-frame world rect `(x, y, width, height)` for `item` so that
+/// its currently visible cropped region stays visually anchored at the exact same position and
+/// rotation on the canvas.
+pub fn uncropped_world_rect(item: &BoardItem) -> (f32, f32, f32, f32) {
+    let oriented = item
+        .crop
+        .map(CropRect::clamped)
+        .filter(|c| !c.is_full())
+        .unwrap_or(CropRect::FULL)
+        .to_oriented(0, item.flip_h);
+    if oriented.is_full() {
+        return (item.x, item.y, item.width, item.height);
+    }
+    let (ox, oy, ow, oh) = oriented.to_norm();
+    let min_frac = 1.0 / CROP_UNIT as f32;
+    let full_w = (item.width / ow.max(min_frac)).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT * 16.0);
+    let full_h = (item.height / oh.max(min_frac)).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT * 16.0);
+    let crop_cx = item.x + item.width * 0.5;
+    let crop_cy = item.y + item.height * 0.5;
+    let local_dx = (ox + ow * 0.5 - 0.5) * full_w;
+    let local_dy = (oy + oh * 0.5 - 0.5) * full_h;
+    let (sin, cos) = item.rotation_deg.to_radians().sin_cos();
+    let full_cx = crop_cx - (local_dx * cos - local_dy * sin);
+    let full_cy = crop_cy - (local_dx * sin + local_dy * cos);
+    (
+        full_cx - full_w * 0.5,
+        full_cy - full_h * 0.5,
+        full_w,
+        full_h,
+    )
+}
+
+/// Computes the clamped card world rect `(x, y, width, height)` for `crop` (in source-image
+/// coordinates) relative to `full_rect`, keeping the cropped region visually locked in place
+/// under both `flip_h` and `rotation_deg`.
+pub fn cropped_world_rect(
+    full_rect: (f32, f32, f32, f32),
+    crop: Option<CropRect>,
+    flip_h: bool,
+    rotation_deg: f32,
+) -> (f32, f32, f32, f32) {
+    let (full_x, full_y, full_w, full_h) = full_rect;
+    let oriented = crop
+        .map(CropRect::clamped)
+        .filter(|c| !c.is_full())
+        .unwrap_or(CropRect::FULL)
+        .to_oriented(0, flip_h);
+    let (nx, ny, nw, nh) = oriented.to_norm();
+    let new_w = (full_w * nw).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
+    let new_h = (full_h * nh).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
+    let full_cx = full_x + full_w * 0.5;
+    let full_cy = full_y + full_h * 0.5;
+    let local_dx = (nx + nw * 0.5 - 0.5) * full_w;
+    let local_dy = (ny + nh * 0.5 - 0.5) * full_h;
+    let (sin, cos) = rotation_deg.to_radians().sin_cos();
+    let new_cx = full_cx + (local_dx * cos - local_dy * sin);
+    let new_cy = full_cy + (local_dx * sin + local_dy * cos);
+    let out_x = (new_cx - new_w * 0.5).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
+    let out_y = (new_cy - new_h * 0.5).clamp(-MAX_COORD_ABS, MAX_COORD_ABS);
+    (out_x, out_y, new_w, new_h)
+}
+
+/// Applies a world-space pointer drag `(dx_world, dy_world)` on `handle` to `start_crop` (in
+/// source-image coordinates). Projects the drag into the card's unrotated local frame and maps
+/// through `CropRect::to_oriented` / `from_oriented` so dragging handles always matches the
+/// visual screen edges even when `flip_h` or `rotation_deg` is active.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_crop_handle_drag(
+    start_crop: CropRect,
+    handle: CropHandle,
+    dx_world: f32,
+    dy_world: f32,
+    full_w: f32,
+    full_h: f32,
+    flip_h: bool,
+    rotation_deg: f32,
+) -> CropRect {
+    let start_clamped = start_crop.clamped();
+    if !dx_world.is_finite()
+        || !dy_world.is_finite()
+        || !full_w.is_finite()
+        || !full_h.is_finite()
+        || full_w <= 0.0
+        || full_h <= 0.0
+    {
+        return start_clamped;
+    }
+    let (sin, cos) = (-rotation_deg.to_radians()).sin_cos();
+    let dx_local = dx_world * cos - dy_world * sin;
+    let dy_local = dx_world * sin + dy_world * cos;
+    let du = (dx_local / full_w) * (CROP_UNIT as f32);
+    let dv = (dy_local / full_h) * (CROP_UNIT as f32);
+
+    let o = start_clamped.to_oriented(0, flip_h);
+    let min_w = MIN_BOARD_CROP_UNITS.min(o.w).max(1);
+    let min_h = MIN_BOARD_CROP_UNITS.min(o.h).max(1);
+    let x0 = o.x;
+    let y0 = o.y;
+    let x1 = o.x + o.w;
+    let y1 = o.y + o.h;
+
+    let next_oriented = match handle {
+        CropHandle::Move => {
+            let max_x = CROP_UNIT.saturating_sub(o.w);
+            let max_y = CROP_UNIT.saturating_sub(o.h);
+            let nx = (x0 as f32 + du).round().clamp(0.0, max_x as f32) as u32;
+            let ny = (y0 as f32 + dv).round().clamp(0.0, max_y as f32) as u32;
+            CropRect {
+                x: nx,
+                y: ny,
+                w: o.w,
+                h: o.h,
+            }
+        }
+        _ => {
+            let moves_left = matches!(handle, CropHandle::W | CropHandle::Nw | CropHandle::Sw);
+            let moves_right = matches!(handle, CropHandle::E | CropHandle::Ne | CropHandle::Se);
+            let moves_top = matches!(handle, CropHandle::N | CropHandle::Nw | CropHandle::Ne);
+            let moves_bottom = matches!(handle, CropHandle::S | CropHandle::Sw | CropHandle::Se);
+
+            let (nx0, nx1) = if moves_left {
+                let max_left = x1.saturating_sub(min_w);
+                let nl = (x0 as f32 + du).round().clamp(0.0, max_left as f32) as u32;
+                (nl, x1)
+            } else if moves_right {
+                let min_right = x0.saturating_add(min_w).min(CROP_UNIT);
+                let nr = (x1 as f32 + du)
+                    .round()
+                    .clamp(min_right as f32, CROP_UNIT as f32) as u32;
+                (x0, nr)
+            } else {
+                (x0, x1)
+            };
+
+            let (ny0, ny1) = if moves_top {
+                let max_top = y1.saturating_sub(min_h);
+                let nt = (y0 as f32 + dv).round().clamp(0.0, max_top as f32) as u32;
+                (nt, y1)
+            } else if moves_bottom {
+                let min_bottom = y0.saturating_add(min_h).min(CROP_UNIT);
+                let nb = (y1 as f32 + dv)
+                    .round()
+                    .clamp(min_bottom as f32, CROP_UNIT as f32) as u32;
+                (y0, nb)
+            } else {
+                (y0, y1)
+            };
+
+            CropRect {
+                x: nx0,
+                y: ny0,
+                w: nx1.saturating_sub(nx0),
+                h: ny1.saturating_sub(ny0),
+            }
+            .clamped()
+        }
+    };
+
+    CropRect::from_oriented(next_oriented, 0, flip_h)
 }
 
 /// Stably renumbers `z_index` across `items` to `1..=items.len()`, preserving relative stacking
@@ -943,6 +1178,7 @@ impl DesktopState {
         self.board.dirty_board_epochs.clear();
         self.board.pending_item_bases.clear();
         self.board.drag = None;
+        self.board.crop_session = None;
         self.board.clear_selection();
         self.board.close_popovers();
         self.board.dialog_note_target = None;
@@ -1512,6 +1748,7 @@ impl DesktopState {
     /// Selects every visible (unlocked) placement on the active moodboard without touching the
     /// hidden library grid selection. Returns the number of selected board cards.
     pub fn select_all_board_items(&mut self) -> usize {
+        self.cancel_board_crop();
         let locked = self.locked_folder_ids_set();
         let visible_ids: Vec<String> = self
             .active_board()
@@ -1583,7 +1820,234 @@ impl DesktopState {
                     }
                 }
             }
+            BoardDrag::CropHandle {
+                card_id,
+                start_crop,
+                ..
+            } => {
+                if let Some(session) = self.board.crop_session.as_mut()
+                    && session.card_id == card_id
+                {
+                    session.working_crop = start_crop;
+                }
+            }
         }
+        true
+    }
+
+    /// Cancels an active inline moodboard crop session without modifying the card. Returns `true`
+    /// when a crop session was active.
+    pub fn cancel_board_crop(&mut self) -> bool {
+        if matches!(self.board.drag, Some(BoardDrag::CropHandle { .. })) {
+            self.board.drag = None;
+        }
+        self.board.crop_session.take().is_some()
+    }
+
+    /// Starts an inline non-destructive crop session on the single selected unlocked image card.
+    /// Blocked in Read-Only Mode, when `boards.json` failed to load, or on sticky notes / multi-item
+    /// selections.
+    pub fn begin_board_crop(&mut self) -> bool {
+        if self.reject_if_read_only("edit moodboards") {
+            return false;
+        }
+        if self.board.load_failed || self.is_locked() || self.active_view != ActiveView::Board {
+            return false;
+        }
+        let selected_ids = self.unlocked_selected_board_item_ids();
+        if selected_ids.len() != 1 {
+            return false;
+        }
+        let target_id = &selected_ids[0];
+        let Some((board_id, item)) = self.active_board().and_then(|board| {
+            let it = board.items.iter().find(|it| &it.id == target_id)?;
+            Some((board.id.clone(), it.clone()))
+        }) else {
+            return false;
+        };
+        if item.is_sticky_note() {
+            return false;
+        }
+        self.cancel_active_board_drag();
+        self.board.close_popovers();
+        let working_crop = item
+            .crop
+            .map(CropRect::clamped)
+            .filter(|c| !c.is_full())
+            .unwrap_or(CropRect::FULL);
+        let original_rect = (item.x, item.y, item.width, item.height);
+        let full_rect = uncropped_world_rect(&item);
+        self.board.crop_session = Some(BoardCropSession {
+            board_id,
+            card_id: item.id,
+            working_crop,
+            original_crop: item.crop,
+            original_rect,
+            full_rect,
+            flip_h: item.flip_h,
+            rotation_deg: item.rotation_deg,
+        });
+        true
+    }
+
+    /// Toggles inline non-destructive crop mode: cancels when active, otherwise enters crop mode
+    /// on the single selected unlocked image card.
+    pub fn toggle_board_crop(&mut self) -> bool {
+        if self.board.crop_session.is_some() {
+            self.cancel_board_crop()
+        } else {
+            self.begin_board_crop()
+        }
+    }
+
+    /// Resets the working crop box inside an active crop session back to full frame without
+    /// leaving crop mode.
+    pub fn reset_active_crop_session_rect(&mut self) -> bool {
+        let Some(session) = self.board.crop_session.as_mut() else {
+            return false;
+        };
+        if session.working_crop.is_full() {
+            return false;
+        }
+        session.working_crop = CropRect::FULL;
+        true
+    }
+
+    /// Commits the active inline crop session onto the card, normalizing full-frame crops to
+    /// `None`, scaling/positioning the card proportionally within valid bounds, recording undo,
+    /// and marking the board dirty.
+    pub fn commit_board_crop(&mut self) -> bool {
+        if matches!(self.board.drag, Some(BoardDrag::CropHandle { .. })) {
+            self.board.drag = None;
+        }
+        let Some(session) = self.board.crop_session.take() else {
+            return false;
+        };
+        if self.reject_if_read_only("edit moodboards")
+            || self.board.load_failed
+            || self.is_locked()
+            || self.active_view != ActiveView::Board
+        {
+            return false;
+        }
+        if self.board.active_board_id.as_deref() != Some(session.board_id.as_str()) {
+            return false;
+        }
+        let locked = self.locked_folder_ids_set();
+        let clamped = session.working_crop.clamped();
+        let next_crop = (!clamped.is_full()).then_some(clamped);
+        let normalized_original = session
+            .original_crop
+            .map(CropRect::clamped)
+            .filter(|c| !c.is_full());
+        if next_crop == session.original_crop
+            && (session.original_crop.is_none() || next_crop == normalized_original)
+        {
+            return false;
+        }
+
+        let target_ok = self.active_board().is_some_and(|board| {
+            board.items.iter().any(|it| {
+                it.id == session.card_id
+                    && !it.is_sticky_note()
+                    && !self.board_item_is_locked(it, &locked)
+                    && it.crop == session.original_crop
+                    && it.flip_h == session.flip_h
+                    && (it.rotation_deg - session.rotation_deg).abs() < 1e-4
+                    && (it.x - session.original_rect.0).abs() < 1e-3
+                    && (it.y - session.original_rect.1).abs() < 1e-3
+                    && (it.width - session.original_rect.2).abs() < 1e-3
+                    && (it.height - session.original_rect.3).abs() < 1e-3
+            })
+        });
+        if !target_ok {
+            return false;
+        }
+
+        let (nx, ny, nw, nh) = cropped_world_rect(
+            session.full_rect,
+            next_crop,
+            session.flip_h,
+            session.rotation_deg,
+        );
+
+        let (board_id, before_items, after_items) = {
+            let Some(board) = self.active_board_mut() else {
+                return false;
+            };
+            let before_items = board.items.clone();
+            let Some(item) = board.items.iter_mut().find(|it| it.id == session.card_id) else {
+                return false;
+            };
+            item.x = nx;
+            item.y = ny;
+            item.width = nw;
+            item.height = nh;
+            item.crop = next_crop;
+            (board.id.clone(), before_items, board.items.clone())
+        };
+
+        self.record_board_items_undo(
+            if next_crop.is_some() {
+                "Crop card"
+            } else {
+                "Reset crop"
+            },
+            board_id,
+            before_items,
+            after_items,
+        );
+        self.mark_boards_dirty();
+        self.status_toast = Some(if next_crop.is_some() {
+            "Cropped card".to_string()
+        } else {
+            "Reset card crop".to_string()
+        });
+        true
+    }
+
+    /// Resets the crop on the single selected unlocked image card back to full-frame (`None`),
+    /// restoring proportional uncropped bounds clamped to valid limits, recording undo, and
+    /// marking dirty.
+    pub fn reset_selected_board_item_crop(&mut self) -> bool {
+        if self.reject_if_read_only("edit moodboards") {
+            return false;
+        }
+        if self.board.load_failed || self.is_locked() {
+            return false;
+        }
+        let selected_ids = self.unlocked_selected_board_item_ids();
+        if selected_ids.len() != 1 {
+            return false;
+        }
+        let target_id = selected_ids[0].clone();
+        self.cancel_board_crop();
+
+        let (board_id, before_items, after_items) = {
+            let Some(board) = self.active_board_mut() else {
+                return false;
+            };
+            let before_items = board.items.clone();
+            let Some(item) = board.items.iter_mut().find(|it| it.id == target_id) else {
+                return false;
+            };
+            if item.is_sticky_note() || item.crop.is_none() {
+                return false;
+            }
+            let full_rect = uncropped_world_rect(item);
+            let (nx, ny, nw, nh) =
+                cropped_world_rect(full_rect, None, item.flip_h, item.rotation_deg);
+            item.x = nx;
+            item.y = ny;
+            item.width = nw;
+            item.height = nh;
+            item.crop = None;
+            (board.id.clone(), before_items, board.items.clone())
+        };
+
+        self.record_board_items_undo("Reset crop", board_id, before_items, after_items);
+        self.mark_boards_dirty();
+        self.status_toast = Some("Reset card crop".to_string());
         true
     }
 
@@ -1627,6 +2091,7 @@ impl DesktopState {
         expected: &[BoardItem],
         items: &[BoardItem],
     ) -> bool {
+        self.cancel_board_crop();
         if self.prefs.read_only_mode || self.board.load_failed || self.is_locked() {
             return false;
         }
@@ -1928,6 +2393,23 @@ impl DesktopState {
             && !self.board.boards.iter().any(|b| b.id == *active)
         {
             self.board.active_board_id = None;
+        }
+        if let Some(session) = &self.board.crop_session {
+            let still_valid = self
+                .board
+                .boards
+                .iter()
+                .find(|b| b.id == session.board_id)
+                .and_then(|b| b.items.iter().find(|it| it.id == session.card_id))
+                .is_some_and(|it| {
+                    !it.is_sticky_note()
+                        && it.crop == session.original_crop
+                        && it.flip_h == session.flip_h
+                        && (it.rotation_deg - session.rotation_deg).abs() < 1e-4
+                });
+            if !still_valid {
+                self.cancel_board_crop();
+            }
         }
         if !self.board.dirty_board_ids.is_empty() && self.board.dirty_since_s.is_none() {
             self.board.dirty_since_s = Some(crate::tap_debounce::mono_s());
@@ -2301,6 +2783,7 @@ impl DesktopState {
         self.active_tag_group = None;
         self.active_view = ActiveView::Board;
         self.board.active_board_id = Some(board_id.to_string());
+        self.cancel_board_crop();
         self.board.clear_selection();
         self.board.close_popovers();
         self.board.drag = None;
@@ -2656,6 +3139,7 @@ impl DesktopState {
         }
 
         if self.board.active_board_id.as_deref() == Some(board_id) {
+            self.cancel_board_crop();
             self.board.clear_selection();
             self.board.close_popovers();
             self.board.drag = None;
@@ -2679,6 +3163,7 @@ impl DesktopState {
         if self.reject_if_read_only("edit moodboards") {
             return false;
         }
+        self.cancel_board_crop();
         let selected_ids = self.unlocked_selected_board_item_ids();
         if selected_ids.is_empty() {
             return false;
@@ -2724,6 +3209,7 @@ impl DesktopState {
         if self.reject_if_read_only("edit moodboards") {
             return false;
         }
+        self.cancel_board_crop();
         let selected_ids = self.unlocked_selected_board_item_ids();
         if selected_ids.is_empty() {
             return false;
@@ -2766,6 +3252,7 @@ impl DesktopState {
         if self.reject_if_read_only("edit moodboards") {
             return false;
         }
+        self.cancel_board_crop();
         let selected_ids = self.unlocked_selected_board_item_ids();
         if selected_ids.is_empty() {
             return false;
@@ -2808,6 +3295,7 @@ impl DesktopState {
         if self.reject_if_read_only("edit moodboards") {
             return false;
         }
+        self.cancel_board_crop();
         let selected_ids = self.unlocked_selected_board_item_ids();
         if selected_ids.is_empty() {
             return false;
@@ -2850,6 +3338,7 @@ impl DesktopState {
         if self.reject_if_read_only("edit moodboards") {
             return false;
         }
+        self.cancel_board_crop();
         if !opacity.is_finite() {
             return false;
         }
@@ -2899,6 +3388,7 @@ impl DesktopState {
         if self.reject_if_read_only("edit moodboards") {
             return false;
         }
+        self.cancel_board_crop();
         if !delta.is_finite() {
             return false;
         }
@@ -2980,6 +3470,7 @@ impl DesktopState {
             self.status_toast = Some(format!("Board is full (max {MAX_ITEMS_PER_BOARD} items)"));
             return false;
         }
+        self.cancel_board_crop();
         self.board.close_popovers();
         self.board.dialog_note_target = Some(BoardNoteDialogTarget::New { world_pos });
         self.open_dialog(crate::dialogs::Dialog::EditBoardNote);
@@ -3006,6 +3497,7 @@ impl DesktopState {
         }) else {
             return false;
         };
+        self.cancel_board_crop();
         self.board.close_popovers();
         self.board.dialog_note_target = Some(BoardNoteDialogTarget::Existing {
             board_id,
@@ -3078,6 +3570,7 @@ impl DesktopState {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: Some(clean),
+                crop: None,
             });
             normalize_z_order(&mut board.items);
             (
@@ -3660,6 +4153,7 @@ impl DesktopState {
         if self.reject_if_read_only("arrange moodboard") {
             return false;
         }
+        self.cancel_board_crop();
         let (indices, _scoped) = self.arrange_scope_indices();
         if indices.len() < 2 {
             return false;
@@ -3691,6 +4185,7 @@ impl DesktopState {
         if self.reject_if_read_only("arrange moodboard") {
             return false;
         }
+        self.cancel_board_crop();
         let (indices, _scoped) = self.arrange_scope_indices();
         if indices.len() < 2 {
             return false;
@@ -3720,6 +4215,7 @@ impl DesktopState {
         if self.reject_if_read_only("arrange moodboard") {
             return false;
         }
+        self.cancel_board_crop();
         let (w, h) = self.board_viewport_size();
         let (indices, scoped_selection) = self.arrange_scope_indices();
         if indices.is_empty() {
@@ -3886,6 +4382,7 @@ impl DesktopState {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             });
         }
         out
@@ -4060,7 +4557,12 @@ pub fn handle_board_key(state: &mut DesktopState, event: &KeyEvent) -> bool {
             state.remove_selected_board_item();
             true
         }
+        Key::Enter if no_mod && state.board.crop_session.is_some() => {
+            state.commit_board_crop();
+            true
+        }
         Key::Text(s) if no_mod => match s.as_str() {
+            "c" | "C" => state.toggle_board_crop(),
             "f" | "F" | "0" => {
                 state.fit_active_board();
                 true
@@ -4227,7 +4729,7 @@ pub fn board_canvas_view(
     let (canvas_w, canvas_h) = state.board_viewport_size();
     let viewport =
         visible_world_viewport(vx, vy, zoom, canvas_w, canvas_h, VIEWPORT_CULL_MARGIN_PT);
-    let show_handles = state.board.selected_count() == 1;
+    let show_handles = state.board.selected_count() == 1 && state.board.crop_session.is_none();
 
     if ordered_indices.is_empty() {
         canvas = canvas.child(empty_board_hint(board, theme));
@@ -4238,19 +4740,27 @@ pub fn board_canvas_view(
             let dragged = match &state.board.drag {
                 Some(BoardDrag::MoveItems { items, .. }) => items.contains_key(&item.id),
                 Some(BoardDrag::ResizeItem { item_id, .. }) => item_id == &item.id,
+                Some(BoardDrag::CropHandle { card_id, .. }) => card_id == &item.id,
                 _ => false,
             };
-            if !selected && !dragged && !board_item_intersects_viewport(item, viewport) {
+            let cropping = state
+                .board
+                .crop_session
+                .as_ref()
+                .is_some_and(|c| c.board_id == board.id && c.card_id == item.id);
+            if !selected && !dragged && !cropping && !board_item_intersects_viewport(item, viewport)
+            {
                 continue;
             }
             canvas = canvas.child(render_board_item(
                 state,
+                &board.id,
                 item,
                 vx,
                 vy,
                 zoom,
                 selected,
-                selected && show_handles,
+                selected && show_handles && !cropping,
                 theme,
             ));
         }
@@ -4283,7 +4793,9 @@ pub fn board_canvas_view(
         }
     }
 
-    if state.board.arrange_menu_open {
+    if state.board.crop_session.is_some() {
+        canvas = canvas.child(crop_action_pill(state, theme));
+    } else if state.board.arrange_menu_open {
         canvas = canvas.child(arrange_popover(state, board, &locked_folders, theme));
     } else if state.board.opacity_menu_open {
         canvas = canvas.child(opacity_popover(state, board, &locked_folders, theme));
@@ -4387,6 +4899,10 @@ fn handle_canvas_pan_drag(state: &mut DesktopState, drag: &mut Drag, tx: &mut Tx
                 return;
             }
             if tx.button() == PointerButton::Primary {
+                if state.board.crop_session.is_some() {
+                    state.commit_board_crop();
+                    return;
+                }
                 let additive = tx.mods().shift;
                 let base_selection = state.board.selected_item_ids.clone();
                 let base_anchor = state.board.selection_anchor_id.clone();
@@ -4459,6 +4975,7 @@ fn handle_canvas_pan_drag(state: &mut DesktopState, drag: &mut Drag, tx: &mut Tx
 #[allow(clippy::too_many_arguments)]
 fn render_board_item(
     state: &DesktopState,
+    board_id: &str,
     item: &BoardItem,
     vx: f32,
     vy: f32,
@@ -4467,19 +4984,32 @@ fn render_board_item(
     show_handles: bool,
     theme: &PhoenixTheme,
 ) -> El {
-    let (sx, sy) = world_to_screen(item.x, item.y, vx, vy, zoom);
-    let sw = (item.width * zoom).max(8.0);
-    let sh = (item.height * zoom).max(8.0);
+    let active_crop = state
+        .board
+        .crop_session
+        .as_ref()
+        .filter(|s| s.board_id == board_id && s.card_id == item.id);
+    let is_cropping = active_crop.is_some();
+    let (render_x, render_y, render_w, render_h) = match active_crop {
+        Some(session) => session.full_rect,
+        None => (item.x, item.y, item.width, item.height),
+    };
+    let (sx, sy) = world_to_screen(render_x, render_y, vx, vy, zoom);
+    let sw = (render_w * zoom).max(8.0);
+    let sh = (render_h * zoom).max(8.0);
     let is_sticky = item.is_sticky_note();
 
     let meta = (!is_sticky)
         .then(|| state.board.item_meta_cache.get(&item.item_id))
         .flatten();
     // Decode capped tile-sized bitmaps (and optional Rec.709 grayscale conversion) off the UI
-    // thread so multi-megapixel board items never stall pan/zoom/drag frames.
+    // thread so multi-megapixel board items never stall pan/zoom/drag frames. While inline crop
+    // mode is active for this card, render the uncropped source tile under the crop overlay so
+    // the user can both tighten and widen the crop freely.
     let pixels = meta.and_then(|m| m.media_path.as_ref()).and_then(|path| {
         let edit = ItemEdit {
             flip_h: item.flip_h,
+            crop: if is_cropping { None } else { item.crop },
             ..ItemEdit::default()
         };
         assets::load_board_tile_async(path, edit, item.grayscale, state.waker.clone())
@@ -4500,13 +5030,13 @@ fn render_board_item(
         .radius(if is_sticky { 8.0 } else { 4.0 })
         .clip_rounded(if is_sticky { 8.0 } else { 4.0 })
         .shadow(
-            if selected { 10.0 } else { 4.0 },
-            if selected { 26.0 } else { 14.0 },
-            rgba(0, 0, 0, if selected { 0.55 } else { 0.36 }),
+            if selected || is_cropping { 10.0 } else { 4.0 },
+            if selected || is_cropping { 26.0 } else { 14.0 },
+            rgba(0, 0, 0, if selected || is_cropping { 0.55 } else { 0.36 }),
         )
         .border(
-            if selected { 2.0 } else { 1.0 },
-            if selected {
+            if selected || is_cropping { 2.0 } else { 1.0 },
+            if selected || is_cropping {
                 theme.accent
             } else if is_sticky {
                 rgba(217, 175, 65, 0.75)
@@ -4516,6 +5046,8 @@ fn render_board_item(
         )
         .cursor(if state.board.space_panning {
             Cursor::Grab
+        } else if is_cropping {
+            Cursor::Default
         } else {
             Cursor::Move
         })
@@ -4526,6 +5058,15 @@ fn render_board_item(
             if tx.button() == PointerButton::Middle || s.board.space_panning {
                 handle_canvas_pan_drag(s, drag, tx);
                 return;
+            }
+            if let Some(session) = &s.board.crop_session {
+                if session.card_id == item_id_for_drag {
+                    // Keep the card anchored while cropping; handles & crop frame own drags.
+                    return;
+                }
+                if drag.phase == Phase::Down {
+                    s.commit_board_crop();
+                }
             }
             match drag.phase {
                 Phase::Down => {
@@ -4627,6 +5168,14 @@ fn render_board_item(
             }
         })
         .on_double_press(move |s: &mut DesktopState| {
+            if s.board
+                .crop_session
+                .as_ref()
+                .is_some_and(|c| c.card_id == item_id_for_dbl)
+            {
+                s.commit_board_crop();
+                return;
+            }
             if is_sticky {
                 s.open_edit_board_note(&item_id_for_dbl);
             } else if let Some(id) = local_id
@@ -4647,7 +5196,13 @@ fn render_board_item(
                 let selected_ids = s.unlocked_selected_board_item_ids();
                 let sel_count = selected_ids.len();
                 let sel_set: HashSet<String> = selected_ids.into_iter().collect();
-                let (flip_on, gray_on, common_opacity, has_existing_note) = s
+                let writable = !s.prefs.read_only_mode && !s.board.load_failed;
+                let cropping_this = s
+                    .board
+                    .crop_session
+                    .as_ref()
+                    .is_some_and(|c| c.card_id == item_id_for_menu);
+                let (flip_on, gray_on, common_opacity, has_existing_note, has_existing_crop) = s
                     .active_board()
                     .map(|b| {
                         let mut any = false;
@@ -4656,6 +5211,7 @@ fn render_board_item(
                         let mut first_op: Option<f32> = None;
                         let mut same_op = true;
                         let mut target_has_note = false;
+                        let mut target_has_crop = false;
                         for it in b.items.iter().filter(|it| sel_set.contains(&it.id)) {
                             any = true;
                             all_flip &= it.flip_h;
@@ -4663,6 +5219,7 @@ fn render_board_item(
                             if it.id == item_id_for_menu {
                                 target_has_note =
                                     it.note.as_deref().is_some_and(|n| !n.trim().is_empty());
+                                target_has_crop = it.crop.is_some();
                             }
                             match first_op {
                                 None => first_op = Some(it.opacity),
@@ -4676,12 +5233,13 @@ fn render_board_item(
                                 all_gray,
                                 if same_op { first_op } else { None },
                                 target_has_note,
+                                target_has_crop,
                             )
                         } else {
-                            (false, false, None, false)
+                            (false, false, None, false, false)
                         }
                     })
-                    .unwrap_or((false, false, None, false));
+                    .unwrap_or((false, false, None, false, false));
                 let remove_label = if sel_count > 1 {
                     format!("Remove {sel_count} Items from Board")
                 } else {
@@ -4718,9 +5276,19 @@ fn render_board_item(
                     } else {
                         "Add Caption…"
                     };
-                    menu = menu
-                        .item(PopupItem::new("edit-note", note_label))
-                        .separator();
+                    menu = menu.item(PopupItem::new("edit-note", note_label));
+                    if !is_sticky {
+                        menu = menu.item(
+                            PopupItem::new("crop", "Crop")
+                                .enabled(writable)
+                                .checked(cropping_this),
+                        );
+                        if has_existing_crop {
+                            menu = menu
+                                .item(PopupItem::new("reset-crop", "Reset Crop").enabled(writable));
+                        }
+                    }
+                    menu = menu.separator();
                 }
                 menu = menu
                     .submenu("Opacity", opacity_menu)
@@ -4751,6 +5319,12 @@ fn render_board_item(
                     match picked {
                         "edit-note" => {
                             s.open_edit_board_note(&target_id);
+                        }
+                        "crop" => {
+                            s.toggle_board_crop();
+                        }
+                        "reset-crop" => {
+                            s.reset_selected_board_item_crop();
                         }
                         "opacity-100" => {
                             s.set_selected_board_items_opacity(1.0);
@@ -4914,7 +5488,9 @@ fn render_board_item(
         );
     }
 
-    if show_handles {
+    if let Some(session) = active_crop {
+        card = append_crop_overlay(card, session, sw, sh, theme);
+    } else if show_handles {
         for corner in [
             ResizeCorner::Nw,
             ResizeCorner::Ne,
@@ -4926,6 +5502,363 @@ fn render_board_item(
     }
 
     card
+}
+
+fn append_crop_overlay(
+    mut card: El,
+    session: &BoardCropSession,
+    sw: f32,
+    sh: f32,
+    theme: &PhoenixTheme,
+) -> El {
+    let oriented = session
+        .working_crop
+        .clamped()
+        .to_oriented(0, session.flip_h);
+    let (nx, ny, nw, nh) = oriented.to_norm();
+    let cx = (nx * sw).clamp(0.0, sw);
+    let cy = (ny * sh).clamp(0.0, sh);
+    let cw = (nw * sw).clamp(2.0, (sw - cx).max(2.0));
+    let ch = (nh * sh).clamp(2.0, (sh - cy).max(2.0));
+    let mask = rgba(0, 0, 0, 0.58);
+
+    // Four outer dimming strips masking the cropped-away region.
+    if cy > 0.5 {
+        card = card.child(
+            el().key(format!("board-crop-mask-top-{}", session.card_id))
+                .instant_changes()
+                .absolute(0.0, 0.0)
+                .w(sw)
+                .h(cy)
+                .fill(mask),
+        );
+    }
+    let bottom_h = (sh - cy - ch).max(0.0);
+    if bottom_h > 0.5 {
+        card = card.child(
+            el().key(format!("board-crop-mask-bot-{}", session.card_id))
+                .instant_changes()
+                .absolute(0.0, cy + ch)
+                .w(sw)
+                .h(bottom_h)
+                .fill(mask),
+        );
+    }
+    if cx > 0.5 {
+        card = card.child(
+            el().key(format!("board-crop-mask-left-{}", session.card_id))
+                .instant_changes()
+                .absolute(0.0, cy)
+                .w(cx)
+                .h(ch)
+                .fill(mask),
+        );
+    }
+    let right_w = (sw - cx - cw).max(0.0);
+    if right_w > 0.5 {
+        card = card.child(
+            el().key(format!("board-crop-mask-right-{}", session.card_id))
+                .instant_changes()
+                .absolute(cx + cw, cy)
+                .w(right_w)
+                .h(ch)
+                .fill(mask),
+        );
+    }
+
+    // Interactive crop frame (drag to pan crop box, double-click to commit).
+    let card_id_for_move = session.card_id.clone();
+    card = card.child(
+        el().key(format!("board-crop-frame-{}", session.card_id))
+            .instant_changes()
+            .absolute(cx, cy)
+            .w(cw)
+            .h(ch)
+            .border(2.0, rgba(255, 255, 255, 0.95))
+            .cursor(CropHandle::Move.cursor())
+            .on_drag(move |s: &mut DesktopState, drag: &mut Drag, tx: &mut Tx| {
+                handle_crop_handle_drag(s, &card_id_for_move, CropHandle::Move, drag, tx);
+            })
+            .on_double_press(|s: &mut DesktopState| {
+                s.commit_board_crop();
+            }),
+    );
+
+    // Eight resize handles around corners and edge midpoints.
+    for handle in [
+        CropHandle::N,
+        CropHandle::S,
+        CropHandle::E,
+        CropHandle::W,
+        CropHandle::Nw,
+        CropHandle::Ne,
+        CropHandle::Sw,
+        CropHandle::Se,
+    ] {
+        card = card.child(crop_handle(
+            session.card_id.clone(),
+            handle,
+            cx,
+            cy,
+            cw,
+            ch,
+            sw,
+            sh,
+            theme,
+        ));
+    }
+
+    card
+}
+
+fn handle_crop_handle_drag(
+    s: &mut DesktopState,
+    card_id: &str,
+    handle: CropHandle,
+    drag: &mut Drag,
+    tx: &mut Tx,
+) {
+    if tx.button() == PointerButton::Middle || s.board.space_panning {
+        handle_canvas_pan_drag(s, drag, tx);
+        return;
+    }
+    if s.prefs.read_only_mode {
+        return;
+    }
+    match drag.phase {
+        Phase::Down => {
+            if let Some(session) = &s.board.crop_session
+                && session.card_id == card_id
+            {
+                s.board.drag = Some(BoardDrag::CropHandle {
+                    card_id: card_id.to_string(),
+                    handle,
+                    start_crop: session.working_crop,
+                });
+            }
+        }
+        Phase::Move => {
+            let Some((drag_card_id, drag_handle, start_crop)) = (match &s.board.drag {
+                Some(BoardDrag::CropHandle {
+                    card_id,
+                    handle,
+                    start_crop,
+                }) => Some((card_id.clone(), *handle, *start_crop)),
+                _ => None,
+            }) else {
+                return;
+            };
+            let zoom = s
+                .active_board()
+                .map_or(1.0, |b| b.viewport_zoom.max(MIN_VIEWPORT_ZOOM));
+            if let Some(session) = s.board.crop_session.as_mut()
+                && session.card_id == drag_card_id
+            {
+                let (_, _, full_w, full_h) = session.full_rect;
+                session.working_crop = apply_crop_handle_drag(
+                    start_crop,
+                    drag_handle,
+                    drag.dx / zoom,
+                    drag.dy / zoom,
+                    full_w,
+                    full_h,
+                    session.flip_h,
+                    session.rotation_deg,
+                );
+            }
+        }
+        Phase::Up => {
+            if let Some(BoardDrag::CropHandle {
+                card_id: drag_card_id,
+                start_crop,
+                ..
+            }) = s.board.drag.take()
+                && drag.cancelled()
+                && let Some(session) = s.board.crop_session.as_mut()
+                && session.card_id == drag_card_id
+            {
+                session.working_crop = start_crop;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn crop_handle(
+    card_id: String,
+    handle: CropHandle,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    ch: f32,
+    sw: f32,
+    sh: f32,
+    theme: &PhoenixTheme,
+) -> El {
+    let (hw, hh, left, top, radius) = match handle {
+        CropHandle::Nw => (
+            HANDLE_SIZE,
+            HANDLE_SIZE,
+            (cx - HANDLE_SIZE * 0.5).clamp(0.0, (sw - HANDLE_SIZE).max(0.0)),
+            (cy - HANDLE_SIZE * 0.5).clamp(0.0, (sh - HANDLE_SIZE).max(0.0)),
+            HANDLE_SIZE * 0.5,
+        ),
+        CropHandle::Ne => (
+            HANDLE_SIZE,
+            HANDLE_SIZE,
+            (cx + cw - HANDLE_SIZE * 0.5).clamp(0.0, (sw - HANDLE_SIZE).max(0.0)),
+            (cy - HANDLE_SIZE * 0.5).clamp(0.0, (sh - HANDLE_SIZE).max(0.0)),
+            HANDLE_SIZE * 0.5,
+        ),
+        CropHandle::Sw => (
+            HANDLE_SIZE,
+            HANDLE_SIZE,
+            (cx - HANDLE_SIZE * 0.5).clamp(0.0, (sw - HANDLE_SIZE).max(0.0)),
+            (cy + ch - HANDLE_SIZE * 0.5).clamp(0.0, (sh - HANDLE_SIZE).max(0.0)),
+            HANDLE_SIZE * 0.5,
+        ),
+        CropHandle::Se => (
+            HANDLE_SIZE,
+            HANDLE_SIZE,
+            (cx + cw - HANDLE_SIZE * 0.5).clamp(0.0, (sw - HANDLE_SIZE).max(0.0)),
+            (cy + ch - HANDLE_SIZE * 0.5).clamp(0.0, (sh - HANDLE_SIZE).max(0.0)),
+            HANDLE_SIZE * 0.5,
+        ),
+        CropHandle::N => {
+            let w = 22.0_f32.min((cw - HANDLE_SIZE).max(10.0));
+            let h = 8.0;
+            (
+                w,
+                h,
+                (cx + (cw - w) * 0.5).clamp(0.0, (sw - w).max(0.0)),
+                (cy - h * 0.5).clamp(0.0, (sh - h).max(0.0)),
+                4.0,
+            )
+        }
+        CropHandle::S => {
+            let w = 22.0_f32.min((cw - HANDLE_SIZE).max(10.0));
+            let h = 8.0;
+            (
+                w,
+                h,
+                (cx + (cw - w) * 0.5).clamp(0.0, (sw - w).max(0.0)),
+                (cy + ch - h * 0.5).clamp(0.0, (sh - h).max(0.0)),
+                4.0,
+            )
+        }
+        CropHandle::W => {
+            let w = 8.0;
+            let h = 22.0_f32.min((ch - HANDLE_SIZE).max(10.0));
+            (
+                w,
+                h,
+                (cx - w * 0.5).clamp(0.0, (sw - w).max(0.0)),
+                (cy + (ch - h) * 0.5).clamp(0.0, (sh - h).max(0.0)),
+                4.0,
+            )
+        }
+        CropHandle::E => {
+            let w = 8.0;
+            let h = 22.0_f32.min((ch - HANDLE_SIZE).max(10.0));
+            (
+                w,
+                h,
+                (cx + cw - w * 0.5).clamp(0.0, (sw - w).max(0.0)),
+                (cy + (ch - h) * 0.5).clamp(0.0, (sh - h).max(0.0)),
+                4.0,
+            )
+        }
+        CropHandle::Move => (0.0, 0.0, 0.0, 0.0, 0.0),
+    };
+    let key = format!("board-crop-handle-{}-{}", card_id, handle.key_suffix());
+    el().key(key)
+        .absolute(left, top)
+        .size(hw, hh)
+        .radius(radius)
+        .fill(theme.accent)
+        .border(1.5, rgba(255, 255, 255, 0.95))
+        .cursor(handle.cursor())
+        .instant_changes()
+        .on_drag(move |s: &mut DesktopState, drag: &mut Drag, tx: &mut Tx| {
+            handle_crop_handle_drag(s, &card_id, handle, drag, tx);
+        })
+}
+
+fn crop_action_pill(state: &DesktopState, theme: &PhoenixTheme) -> El {
+    let can_reset = state
+        .board
+        .crop_session
+        .as_ref()
+        .is_some_and(|s| !s.working_crop.is_full());
+    let panel = row()
+        .key("board-crop-pill")
+        .h(36.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(12.0)
+        .continuous_corners()
+        .fill(if theme.dark {
+            rgba(28, 30, 36, 0.96)
+        } else {
+            rgba(255, 255, 255, 0.96)
+        })
+        .backdrop_blur(18.0)
+        .border(
+            1.0,
+            if theme.dark {
+                rgba(255, 255, 255, 0.14)
+            } else {
+                rgba(15, 23, 42, 0.12)
+            },
+        )
+        .shadow(10.0, 28.0, rgba(0, 0, 0, 0.36))
+        .child(
+            text("Crop Card")
+                .font(TYPE_MICRO)
+                .color(theme.text_secondary),
+        )
+        .child(toolbar_divider(theme))
+        .child(tool_text_button(
+            "board-crop-reset",
+            "Reset",
+            "Reset crop box to full frame",
+            false,
+            can_reset,
+            theme,
+            |s| {
+                s.reset_active_crop_session_rect();
+            },
+        ))
+        .child(tool_text_button(
+            "board-crop-cancel",
+            "Cancel",
+            "Cancel crop (Esc)",
+            false,
+            true,
+            theme,
+            |s| {
+                s.cancel_board_crop();
+            },
+        ))
+        .child(tool_text_button(
+            "board-crop-apply",
+            "Apply",
+            "Apply crop (Enter)",
+            true,
+            true,
+            theme,
+            |s| {
+                s.commit_board_crop();
+            },
+        ));
+
+    row()
+        .key("board-crop-pill-wrap")
+        .instant_changes()
+        .pin(Some(0.0), None, Some(0.0), Some(60.0))
+        .center()
+        .child(panel)
 }
 
 fn resize_handle(
@@ -5084,6 +6017,9 @@ fn floating_board_toolbar(
         "Opacity".to_string()
     };
     let writable = !state.prefs.read_only_mode && !state.board.load_failed;
+    let is_cropping = state.board.crop_session.is_some();
+    let can_crop =
+        is_cropping || (writable && sel_count == 1 && !selected_items[0].is_sticky_note());
     let zoom_pct = (board.viewport_zoom * 100.0).round() as u32;
     let pin_on = state.prefs.always_on_top;
     let arrange_tooltip = if sel_count >= 2 {
@@ -5178,6 +6114,21 @@ fn floating_board_toolbar(
             theme,
             |s| {
                 s.rotate_selected_board_item(90.0);
+            },
+        ))
+        .child(tool_button(
+            "board-tool-crop",
+            if is_cropping {
+                "Exit Crop (C / Esc)"
+            } else {
+                "Crop Card (C)"
+            },
+            &crate::viewer::edit::CROP,
+            is_cropping,
+            can_crop,
+            theme,
+            |s| {
+                s.toggle_board_crop();
             },
         ))
         .child(tool_text_button(
@@ -6096,6 +7047,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: None,
+            crop: None,
         }
     }
 
@@ -6453,6 +7405,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
             BoardItem {
                 id: "bi-vlt".into(),
@@ -6467,6 +7420,7 @@ mod tests {
                 rotation_deg: 45.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
         ];
         state.board.boards = vec![board];
@@ -6557,6 +7511,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: None,
+            crop: None,
         });
         let mut board_b = Moodboard::new("b-b", "Board B", 2);
         board_b.items.push(BoardItem {
@@ -6572,6 +7527,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: None,
+            crop: None,
         });
         upsert_board(&data_dir, board_a).expect("save board A");
         upsert_board(&data_dir, board_b).expect("save board B");
@@ -6789,6 +7745,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: None,
+            crop: None,
         });
         closed_board.items.push(BoardItem {
             id: "bi-locked".into(),
@@ -6803,6 +7760,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: None,
+            crop: None,
         });
         upsert_board(&data_dir, closed_board).expect("save closed board");
 
@@ -6945,6 +7903,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
             BoardItem {
                 id: "bi-off".into(),
@@ -6959,6 +7918,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
             BoardItem {
                 id: "bi-sel-off".into(),
@@ -6973,6 +7933,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
         ];
         state.board.boards = vec![board];
@@ -7324,6 +8285,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
             BoardItem {
                 id: "c2".into(),
@@ -7338,6 +8300,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
             BoardItem {
                 id: "c3".into(),
@@ -7352,6 +8315,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
             BoardItem {
                 id: "c-locked".into(),
@@ -7366,6 +8330,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
         ];
         state.board.boards = vec![board];
@@ -7568,6 +8533,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
             BoardItem {
                 id: "b".into(),
@@ -7582,6 +8548,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
             BoardItem {
                 id: "c".into(),
@@ -7596,6 +8563,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
             BoardItem {
                 id: "locked".into(),
@@ -7610,6 +8578,7 @@ mod tests {
                 rotation_deg: 15.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
         ];
         state.board.boards = vec![board];
@@ -7801,6 +8770,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: None,
+            crop: None,
         });
         upsert_board(&data_dir, board).expect("seed board");
         state.load_boards_from_library();
@@ -8006,6 +8976,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: None,
+            crop: None,
         });
         upsert_board(&data_dir, board.clone()).expect("seed");
         state.load_boards_from_library();
@@ -8033,6 +9004,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: None,
+            crop: None,
         });
         upsert_board(&data_dir, remote.clone()).expect("daemon write");
 
@@ -8103,6 +9075,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: None,
+            crop: None,
         });
         let mut board_b = Moodboard::new("b-b", "Board B", 2);
         board_b.items.push(BoardItem {
@@ -8118,6 +9091,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: None,
+            crop: None,
         });
         upsert_board(&data_dir, board_a).expect("save A");
         upsert_board(&data_dir, board_b).expect("save B");
@@ -8230,6 +9204,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             });
             upsert_board(&data_dir, b).expect("save board");
         }
@@ -8820,6 +9795,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: None,
+                crop: None,
             },
             BoardItem {
                 id: "bi-locked".into(),
@@ -8834,6 +9810,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: Some("SECRET".into()),
+                crop: None,
             },
             BoardItem {
                 id: "bi-sticky".into(),
@@ -8848,6 +9825,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: Some("Public note".into()),
+                crop: None,
             },
         ];
         state.board.boards = vec![board];
@@ -8985,6 +9963,7 @@ mod tests {
                 rotation_deg: 15.0,
                 opacity: 0.75,
                 note: Some("Rim light".into()),
+                crop: None,
             },
             BoardItem {
                 id: "bi-note".into(),
@@ -8999,6 +9978,7 @@ mod tests {
                 rotation_deg: 0.0,
                 opacity: 1.0,
                 note: Some("Key Light\nWarm rim".into()),
+                crop: None,
             },
         ];
         state.board.boards = vec![board];
@@ -9202,6 +10182,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: Some("撮影メモ … €\n日本語テスト".into()),
+            crop: None,
         };
         let spec = compute_export_canvas(std::slice::from_ref(&jp_note)).expect("canvas spec");
         assert!(
@@ -9331,6 +10312,7 @@ mod tests {
                     rotation_deg: 0.0,
                     opacity: 1.0,
                     note: None,
+                    crop: None,
                 },
                 media_path: Some(jpeg_path),
                 label: "orient6".into(),
@@ -9543,6 +10525,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: None,
+            crop: None,
         });
         s3.board.boards = vec![b3];
         s3.board.active_board_id = Some("b-stale".into());
@@ -10183,6 +11166,7 @@ mod tests {
                     rotation_deg: 0.0,
                     opacity: 0.5 + (i % 5) as f32 * 0.1,
                     note: Some(format!("Card {i}")),
+                    crop: None,
                 };
                 if i == 0 {
                     // Attach item 0 to a demo library item so we can test binary-search folder locking.
@@ -10366,5 +11350,399 @@ mod tests {
                 .contains(&0)
         );
         let _ = board_id;
+    }
+
+    #[test]
+    fn crop_handle_drag_maps_flip_h_and_rotation_and_round_trips_world_bounds() {
+        // 1. Round-trip between cropped card rect and uncropped full rect across flip_h & rotations.
+        let crop = CropRect {
+            x: CROP_UNIT / 4,
+            y: CROP_UNIT / 8,
+            w: CROP_UNIT / 2,
+            h: (CROP_UNIT * 3) / 4,
+        };
+        let full = (100.0_f32, 200.0_f32, 400.0_f32, 200.0_f32);
+        for flip_h in [false, true] {
+            for rot in [0.0_f32, 90.0, 180.0, 270.0, 37.5] {
+                let (cx, cy, cw, ch) = cropped_world_rect(full, Some(crop), flip_h, rot);
+                let mut card = item("c", cx, cy, cw, ch, 1);
+                card.crop = Some(crop);
+                card.flip_h = flip_h;
+                card.rotation_deg = rot;
+                let restored = uncropped_world_rect(&card);
+                assert!(
+                    (restored.0 - full.0).abs() < 1e-2
+                        && (restored.1 - full.1).abs() < 1e-2
+                        && (restored.2 - full.2).abs() < 1e-2
+                        && (restored.3 - full.3).abs() < 1e-2,
+                    "round-trip failed for flip_h={flip_h}, rot={rot}: expected {full:?}, got {restored:?}"
+                );
+            }
+        }
+
+        // 2. Dragging West handle rightward by 25% of full width:
+        //    - unflipped: trims left 25% of source -> x = 0.25, w = 0.75
+        //    - flipped (`flip_h = true`): trims visual left 25% = source RIGHT 25% -> x = 0, w = 0.75
+        let unflipped = apply_crop_handle_drag(
+            CropRect::FULL,
+            CropHandle::W,
+            100.0,
+            0.0,
+            400.0,
+            200.0,
+            false,
+            0.0,
+        );
+        assert_eq!(
+            unflipped,
+            CropRect {
+                x: CROP_UNIT / 4,
+                y: 0,
+                w: (CROP_UNIT * 3) / 4,
+                h: CROP_UNIT,
+            }
+        );
+
+        let flipped = apply_crop_handle_drag(
+            CropRect::FULL,
+            CropHandle::W,
+            100.0,
+            0.0,
+            400.0,
+            200.0,
+            true,
+            0.0,
+        );
+        assert_eq!(
+            flipped,
+            CropRect {
+                x: 0,
+                y: 0,
+                w: (CROP_UNIT * 3) / 4,
+                h: CROP_UNIT,
+            }
+        );
+        assert_eq!(
+            flipped.to_oriented(0, true),
+            CropRect {
+                x: CROP_UNIT / 4,
+                y: 0,
+                w: (CROP_UNIT * 3) / 4,
+                h: CROP_UNIT,
+            }
+        );
+
+        // 3. Rotation projection: when rotated 90° CW, screen-down (+Y) maps to card-local +X.
+        //    Dragging East handle upward on screen (dy = -100 on 400px card) trims 25% from East.
+        let rotated_e = apply_crop_handle_drag(
+            CropRect::FULL,
+            CropHandle::E,
+            0.0,
+            -100.0,
+            400.0,
+            200.0,
+            false,
+            90.0,
+        );
+        assert_eq!(
+            rotated_e,
+            CropRect {
+                x: 0,
+                y: 0,
+                w: (CROP_UNIT * 3) / 4,
+                h: CROP_UNIT,
+            }
+        );
+
+        // 4. Move handle slides crop box without resizing and clamps inside CROP_UNIT.
+        let half = CropRect {
+            x: 0,
+            y: 0,
+            w: CROP_UNIT / 2,
+            h: CROP_UNIT / 2,
+        };
+        let moved = apply_crop_handle_drag(
+            half,
+            CropHandle::Move,
+            300.0,
+            200.0,
+            400.0,
+            200.0,
+            false,
+            0.0,
+        );
+        assert_eq!(
+            moved,
+            CropRect {
+                x: CROP_UNIT / 2,
+                y: CROP_UNIT / 2,
+                w: CROP_UNIT / 2,
+                h: CROP_UNIT / 2,
+            }
+        );
+    }
+
+    #[test]
+    fn inline_crop_session_commit_cancel_reset_undo_guards_and_lifecycle() {
+        use rune::{Env, Mods, Runtime};
+
+        let mut state = crate::demo_state(true, ActiveView::Board);
+        let dir = tempfile::tempdir().expect("tempdir");
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+
+        let mut b1 = Moodboard::new("b-crop-1", "Crop One", 1);
+        b1.items = vec![
+            item("img-1", 100.0, 200.0, 400.0, 200.0, 1),
+            item("img-2", 560.0, 200.0, 200.0, 200.0, 2),
+            BoardItem {
+                id: "note-1".into(),
+                item_id: BOARD_NOTE_ITEM_ID.into(),
+                x: 100.0,
+                y: 440.0,
+                width: DEFAULT_NOTE_WIDTH,
+                height: DEFAULT_NOTE_HEIGHT,
+                z_index: 3,
+                flip_h: false,
+                grayscale: false,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                note: Some("Sticky".into()),
+                crop: None,
+            },
+        ];
+        let b2 = Moodboard::new("b-crop-2", "Crop Two", 2);
+        phoenix_core::board::save_boards(dir.path(), &[b1.clone(), b2.clone()])
+            .expect("seed boards.json");
+        state.board.boards = vec![b1, b2];
+        state.open_board("b-crop-1");
+
+        let key = |ch: &str| KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        };
+        let enter_key = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        };
+
+        // 1. Guards: empty selection, sticky note, multi-select, and Read-Only Mode are ignored.
+        assert!(!handle_board_key(&mut state, &key("c")));
+        assert!(state.board.crop_session.is_none());
+
+        state.board.select_single("note-1".into());
+        assert!(!handle_board_key(&mut state, &key("c")));
+        assert!(state.board.crop_session.is_none());
+
+        state.board.select_single("img-1".into());
+        state.board.toggle_selected("img-2".into());
+        assert!(!handle_board_key(&mut state, &key("c")));
+        assert!(state.board.crop_session.is_none());
+
+        state.board.select_single("img-1".into());
+        state.prefs.read_only_mode = true;
+        assert!(!handle_board_key(&mut state, &key("c")));
+        assert!(state.board.crop_session.is_none());
+        state.prefs.read_only_mode = false;
+
+        // 2. Start crop via `C`, drag West & South handles, commit via `Enter`.
+        assert!(handle_board_key(&mut state, &key("c")));
+        assert!(state.board.crop_session.is_some());
+        {
+            let session = state.board.crop_session.as_mut().unwrap();
+            let (_, _, fw, fh) = session.full_rect;
+            session.working_crop = apply_crop_handle_drag(
+                session.working_crop,
+                CropHandle::W,
+                100.0,
+                0.0,
+                fw,
+                fh,
+                session.flip_h,
+                session.rotation_deg,
+            );
+            session.working_crop = apply_crop_handle_drag(
+                session.working_crop,
+                CropHandle::S,
+                0.0,
+                -50.0,
+                fw,
+                fh,
+                session.flip_h,
+                session.rotation_deg,
+            );
+        }
+        assert!(handle_board_key(&mut state, &enter_key));
+        assert!(state.board.crop_session.is_none());
+
+        let cropped = state
+            .active_board()
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.id == "img-1")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            cropped.crop,
+            Some(CropRect {
+                x: CROP_UNIT / 4,
+                y: 0,
+                w: (CROP_UNIT * 3) / 4,
+                h: (CROP_UNIT * 3) / 4,
+            })
+        );
+        // Card stays visually in place: x shifted +100, y unchanged, width 300, height 150.
+        assert!((cropped.x - 200.0).abs() < 1e-2, "x={}", cropped.x);
+        assert!((cropped.y - 200.0).abs() < 1e-2, "y={}", cropped.y);
+        assert!((cropped.width - 300.0).abs() < 1e-2, "w={}", cropped.width);
+        assert!(
+            (cropped.height - 150.0).abs() < 1e-2,
+            "h={}",
+            cropped.height
+        );
+        assert!(state.board.dirty_board_ids.contains("b-crop-1"));
+
+        // 3. Undo & Redo restore pre-crop and re-apply crop cleanly.
+        assert!(state.undo_last_edit());
+        let undone = state
+            .active_board()
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.id == "img-1")
+            .unwrap()
+            .clone();
+        assert_eq!(undone.crop, None);
+        assert!((undone.x - 100.0).abs() < 1e-2);
+        assert!((undone.width - 400.0).abs() < 1e-2);
+        assert!((undone.height - 200.0).abs() < 1e-2);
+
+        assert!(state.redo_last_edit());
+        let redone = state
+            .active_board()
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.id == "img-1")
+            .unwrap()
+            .clone();
+        assert_eq!(redone.crop, cropped.crop);
+
+        // 4. Re-enter crop, drag, cancel -> card untouched and selection retained!
+        assert!(state.begin_board_crop());
+        state.board.crop_session.as_mut().unwrap().working_crop = CropRect {
+            x: 0,
+            y: 0,
+            w: CROP_UNIT / 2,
+            h: CROP_UNIT / 2,
+        };
+        assert!(state.cancel_board_crop());
+        assert!(state.board.crop_session.is_none());
+        assert!(state.board.is_selected("img-1"));
+        assert_eq!(
+            state
+                .active_board()
+                .unwrap()
+                .items
+                .iter()
+                .find(|i| i.id == "img-1")
+                .unwrap()
+                .crop,
+            cropped.crop
+        );
+
+        // 5. Reset crop via reset_selected_board_item_crop restores uncropped bounds & records undo.
+        state.prefs.read_only_mode = true;
+        assert!(!state.reset_selected_board_item_crop());
+        state.prefs.read_only_mode = false;
+        assert!(state.reset_selected_board_item_crop());
+        let reset = state
+            .active_board()
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.id == "img-1")
+            .unwrap()
+            .clone();
+        assert_eq!(reset.crop, None);
+        assert!((reset.x - 100.0).abs() < 1e-2);
+        assert!((reset.y - 200.0).abs() < 1e-2);
+        assert!((reset.width - 400.0).abs() < 1e-2);
+        assert!((reset.height - 200.0).abs() < 1e-2);
+
+        // Undo brings back the cropped state.
+        assert!(state.undo_last_edit());
+        assert_eq!(
+            state
+                .active_board()
+                .unwrap()
+                .items
+                .iter()
+                .find(|i| i.id == "img-1")
+                .unwrap()
+                .crop,
+            cropped.crop
+        );
+
+        // 6. Full-frame commit normalizes crop to None.
+        assert!(state.begin_board_crop());
+        assert!(state.reset_active_crop_session_rect());
+        assert!(state.commit_board_crop());
+        assert_eq!(
+            state
+                .active_board()
+                .unwrap()
+                .items
+                .iter()
+                .find(|i| i.id == "img-1")
+                .unwrap()
+                .crop,
+            None
+        );
+
+        // 7. Lifecycle cancellation: board switch, view switch, item delete, undo, app lock.
+        state.board.select_single("img-1".into());
+        assert!(state.begin_board_crop());
+        state.open_board("b-crop-2");
+        assert!(state.board.crop_session.is_none());
+
+        state.open_board("b-crop-1");
+        state.board.select_single("img-1".into());
+        assert!(state.begin_board_crop());
+        state.open_library_root();
+        assert!(state.board.crop_session.is_none());
+
+        state.open_board("b-crop-1");
+        state.board.select_single("img-1".into());
+        assert!(state.begin_board_crop());
+        state.engage_lock_for_tests();
+        assert!(state.board.crop_session.is_none());
+        state.lock.locked = false;
+
+        state.open_board("b-crop-1");
+        state.board.select_single("img-1".into());
+        assert!(state.begin_board_crop());
+        assert!(state.undo_last_edit());
+        assert!(state.board.crop_session.is_none());
+
+        state.board.select_single("img-2".into());
+        assert!(state.begin_board_crop());
+        assert!(state.remove_selected_board_item());
+        assert!(state.board.crop_session.is_none());
+
+        // 8. Canvas render with active crop session paints crop handles & action pill cleanly.
+        state.board.select_single("img-1".into());
+        assert!(state.begin_board_crop());
+        let mut rt = Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                let theme = PhoenixTheme::from_state(s);
+                board_canvas_view(s, &theme, cx)
+            },
+            (1200.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.state.board.crop_session.is_some());
     }
 }

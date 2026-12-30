@@ -22,6 +22,7 @@ export const MAX_VIEWPORT_ZOOM = 16.0;
 export const MIN_ITEM_EXTENT = 16.0;
 export const MAX_ITEM_EXTENT = 100_000.0;
 export const MAX_COORD_ABS = 1_000_000.0;
+export const CROP_UNIT = 65_536;
 
 export const DEFAULT_ITEM_HEIGHT = 280;
 export const DEFAULT_NOTE_WIDTH = 240;
@@ -54,6 +55,13 @@ export const BOARD_BACKGROUND_SWATCHES: readonly {
 // Data Model
 // ---------------------------------------------------------------------------
 
+export interface BoardCropRect {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+}
+
 export interface BoardItem {
   readonly id: string;
   readonly item_id: string;
@@ -67,6 +75,7 @@ export interface BoardItem {
   readonly rotation_deg: number;
   readonly opacity: number;
   readonly note?: string;
+  readonly crop?: BoardCropRect;
 }
 
 export interface Moodboard {
@@ -167,6 +176,38 @@ export function isValidHexColor(hex: string): boolean {
 
 export function isStickyNoteItem(item: Pick<BoardItem, "item_id">): boolean {
   return item.item_id === BOARD_NOTE_ITEM_ID;
+}
+
+export function isValidBoardCrop(crop: unknown): crop is BoardCropRect {
+  if (!isRecord(crop)) return false;
+  const x = crop["x"];
+  const y = crop["y"];
+  const w = crop["w"];
+  const h = crop["h"];
+  return (
+    typeof x === "number" &&
+    typeof y === "number" &&
+    typeof w === "number" &&
+    typeof h === "number" &&
+    Number.isInteger(x) &&
+    Number.isInteger(y) &&
+    Number.isInteger(w) &&
+    Number.isInteger(h) &&
+    x >= 0 &&
+    y >= 0 &&
+    w > 0 &&
+    h > 0 &&
+    x + w <= CROP_UNIT &&
+    y + h <= CROP_UNIT
+  );
+}
+
+export function sanitizeBoardCrop(raw: unknown, stickyNote = false): BoardCropRect | undefined {
+  if (stickyNote || !isValidBoardCrop(raw)) return undefined;
+  if (raw.x === 0 && raw.y === 0 && raw.w === CROP_UNIT && raw.h === CROP_UNIT) {
+    return undefined;
+  }
+  return { x: raw.x, y: raw.y, w: raw.w, h: raw.h };
 }
 
 export function clampBoardCoord(value: number, fallback = 0): number {
@@ -271,6 +312,7 @@ export function normalizeBoardItem(raw: unknown): BoardItem | null {
   const rotationDeg = clampRotationDeg(readNum(raw, "rotation_deg", "rotationDeg") ?? 0, 0);
   const opacity = clampOpacity(readNum(raw, "opacity") ?? 1.0, 1.0);
   const note = sanitizeBoardNote(readStr(raw, "note"));
+  const crop = sanitizeBoardCrop(raw["crop"], itemId === BOARD_NOTE_ITEM_ID);
 
   return {
     id,
@@ -285,6 +327,7 @@ export function normalizeBoardItem(raw: unknown): BoardItem | null {
     rotation_deg: rotationDeg,
     opacity,
     ...(note !== undefined ? { note } : {}),
+    ...(crop !== undefined ? { crop } : {}),
   };
 }
 
@@ -388,6 +431,7 @@ export function serializeBoardForSave(board: Moodboard): Record<string, unknown>
     if (!isValidBoardId(item.id) || !isValidItemRef(item.item_id) || seenIds.has(item.id)) continue;
     seenIds.add(item.id);
     const note = sanitizeBoardNote(item.note);
+    const crop = sanitizeBoardCrop(item.crop, isStickyNoteItem(item));
     items.push({
       id: item.id,
       item_id: item.item_id,
@@ -401,6 +445,7 @@ export function serializeBoardForSave(board: Moodboard): Record<string, unknown>
       rotation_deg: clampRotationDeg(item.rotation_deg, 0),
       opacity: clampOpacity(item.opacity, 1.0),
       ...(note !== undefined ? { note } : {}),
+      ...(crop !== undefined ? { crop } : {}),
     });
   }
   const backgroundHex =
@@ -1244,6 +1289,12 @@ export function isBoardConflictError(error: unknown): boolean {
   return error instanceof SuzakuApiError && error.status === 409;
 }
 
+function sameBoardCrop(a: BoardCropRect | undefined, b: BoardCropRect | undefined): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+}
+
 function sameBoardItem(a: BoardItem, b: BoardItem): boolean {
   return (
     a.id === b.id &&
@@ -1257,7 +1308,8 @@ function sameBoardItem(a: BoardItem, b: BoardItem): boolean {
     a.grayscale === b.grayscale &&
     a.rotation_deg === b.rotation_deg &&
     a.opacity === b.opacity &&
-    (a.note ?? undefined) === (b.note ?? undefined)
+    (a.note ?? undefined) === (b.note ?? undefined) &&
+    sameBoardCrop(a.crop, b.crop)
   );
 }
 
@@ -1265,6 +1317,7 @@ function mergeBoardItemThreeWay(base: BoardItem, local: BoardItem, remote: Board
   const pick = <K extends keyof BoardItem>(key: K): BoardItem[K] =>
     local[key] !== base[key] ? local[key] : remote[key];
   const note = (local.note ?? undefined) !== (base.note ?? undefined) ? local.note : remote.note;
+  const crop = !sameBoardCrop(local.crop, base.crop) ? local.crop : remote.crop;
   return {
     id: local.id,
     item_id: pick("item_id"),
@@ -1278,6 +1331,7 @@ function mergeBoardItemThreeWay(base: BoardItem, local: BoardItem, remote: Board
     rotation_deg: pick("rotation_deg"),
     opacity: pick("opacity"),
     ...(note !== undefined ? { note } : {}),
+    ...(crop !== undefined ? { crop } : {}),
   };
 }
 

@@ -5645,6 +5645,7 @@ impl DesktopState {
     }
 
     pub fn open_folder_generic(&mut self, folder_id: FolderId) {
+        self.cancel_board_crop();
         let changed_folder =
             self.active_folder != Some(folder_id) || self.active_view != ActiveView::SetDetail;
         self.push_nav_history();
@@ -5671,6 +5672,7 @@ impl DesktopState {
     /// Opens the library root (`All items`) as a history entry, leaving any folder scope or
     /// smart view behind (the `▴` button of the folder bar at a top-level folder).
     pub fn open_library_root(&mut self) {
+        self.cancel_board_crop();
         self.push_nav_history();
         self.reset_folder_unlock_prompt();
         self.active_view = ActiveView::AllItems;
@@ -5750,6 +5752,7 @@ impl DesktopState {
     }
 
     fn restore_nav(&mut self, snap: NavSnapshot) {
+        self.cancel_board_crop();
         if self.active_folder != snap.active_folder || self.active_view != snap.active_view {
             self.reset_folder_unlock_prompt();
         }
@@ -5782,6 +5785,7 @@ impl DesktopState {
 
     /// Opens the duplicate finder view and scans the library.
     pub fn open_duplicates_view(&mut self) {
+        self.cancel_board_crop();
         self.push_nav_history();
         self.reset_folder_unlock_prompt();
         self.active_view = ActiveView::Duplicates;
