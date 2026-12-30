@@ -170,12 +170,15 @@ MCP: `suzaku_refresh_item` (`item_id`, optional `thumbnail`).
   Group changes touch no item; clients read the groups again from `/api/library/info` or
   `GET /api/tag/groups`.
 - None of these is in the op log, so the API has no undo for them (`undoable: false`).
-- The writes need the local per-run token; a paired phone gets `403`. Creating, regrouping and
+- Rename, merge, and tag-group writes need the local per-run token; a paired phone gets `403`.
+  `POST /api/tag/parent` is also allowed for authenticated paired phones (affecting only tags
+  visible to the caller's session) while Read-Only Mode is off. Creating, regrouping and
   deleting single tags stays with `POST /api/tag`, `/api/tag/group` and `/api/tag/delete`
   (see `docs/design/tag-write-path.md`); those routes obey Read-Only Mode too.
 - MCP: `suzaku_rename_tag` (`tag`, `new_name`), `suzaku_merge_tags` (`source`, `target`),
-  `suzaku_create_tag_group` (`name`, `color`, `tags`), `suzaku_update_tag_group` (`group` and
-  any of `name`, `color`, `add_tags`, `remove_tags`) and `suzaku_delete_tag_group` (`group`).
+  `suzaku_set_tag_parent` (`tag`, `parent`), `suzaku_create_tag_group` (`name`, `color`, `tags`),
+  `suzaku_update_tag_group` (`group` and any of `name`, `color`, `add_tags`, `remove_tags`) and
+  `suzaku_delete_tag_group` (`group`).
 
 ## Smart Folders
 

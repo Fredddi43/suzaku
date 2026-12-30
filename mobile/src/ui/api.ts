@@ -249,7 +249,7 @@ async function send<T>(
   token: string,
   read: (response: HttpResponse) => Promise<T>,
   init: {
-    method?: "GET" | "POST";
+    method?: "GET" | "HEAD" | "POST";
     body?: string;
     headers?: Readonly<Record<string, string>>;
     allowNotModified?: boolean;
@@ -328,6 +328,8 @@ export class PhoenixClient {
   private batchStatus = false;
   private batchUpdateMax = 0;
   private batchItemInfoSupported = true;
+  private tagListSupported = true;
+  private tagListFallback?: { readonly etag: string | null; readonly tagParents: Record<string, string> };
   private copyFormats: readonly string[] = [];
   private stripLocation = false;
   private readonly etagStore?: EtagStore;
@@ -485,6 +487,7 @@ export class PhoenixClient {
   }
 
   private clearDirectoryEtags(): void {
+    this.tagListFallback = undefined;
     for (const key of ["folders", "library:basic", "library:mobile"]) {
       this.etagCache.delete(key);
       try {
@@ -850,24 +853,43 @@ export class PhoenixClient {
   originalLoader(id: string) {
     return imageLoaderFor(this.originalUrl(id), this.token, mediaPath(this.baseUrl, id, "original"), false, "original", id);
   }
-  /** Probes `GET /api/item/original?id=...&removeLocation=1` with a 1-byte Range request so unsupported formats (e.g. APNG) surface clear feedback before invoking the native share sheet. */
+  /** Probes `HEAD /api/item/original?id=...&removeLocation=1` (falling back to a 1-byte `GET` Range only on `405`) so unsupported formats (e.g. APNG) fail closed without rendering the full image twice. */
   async probeOriginalRemoveLocation(
     id: string,
   ): Promise<{ readonly ok: true } | { readonly ok: false; readonly status: number; readonly message: string }> {
+    const url = this.originalUrl(id, true);
     try {
-      await send(
-        this.originalUrl(id, true),
-        this.token,
-        async () => undefined,
-        { headers: { Range: "bytes=0-0" }, timeoutMs: 15_000 },
-      );
+      await send(url, this.token, async () => undefined, {
+        method: "HEAD",
+        timeoutMs: 15_000,
+      });
       return { ok: true };
     } catch (error) {
+      if (error instanceof SuzakuApiError && !(error instanceof NetworkError) && error.status === 405) {
+        try {
+          await send(url, this.token, async () => undefined, {
+            method: "GET",
+            headers: { Range: "bytes=0-0" },
+            timeoutMs: 15_000,
+          });
+          return { ok: true };
+        } catch (fallbackError) {
+          if (fallbackError instanceof NetworkError) {
+            return { ok: false, status: 0, message: fallbackError.message };
+          }
+          if (fallbackError instanceof SuzakuApiError) {
+            const msg = /^HTTP \d{3}$/.test(fallbackError.message) ? "" : fallbackError.message;
+            return { ok: false, status: fallbackError.status, message: msg };
+          }
+          return { ok: false, status: 0, message: fallbackError instanceof Error ? fallbackError.message : String(fallbackError) };
+        }
+      }
       if (error instanceof NetworkError) {
         return { ok: false, status: 0, message: error.message };
       }
       if (error instanceof SuzakuApiError) {
-        return { ok: false, status: error.status, message: error.message };
+        const msg = /^HTTP \d{3}$/.test(error.message) ? "" : error.message;
+        return { ok: false, status: error.status, message: msg };
       }
       return { ok: false, status: 0, message: error instanceof Error ? error.message : String(error) };
     }
@@ -883,6 +905,7 @@ export class PhoenixClient {
       name,
       parentId: parent,
     });
+    this.clearDirectoryEtags();
   }
   thumbnailLoader(id: string, cache = true, revision?: number) {
     return imageLoaderFor(
@@ -1110,14 +1133,25 @@ export class PhoenixClient {
     let stats = rawStats;
     if (stats.tagParents === undefined) {
       // Older daemon that did not emit compact `tagParents` in `/api/library/info?mobile=1`:
-      // try `GET /api/tag/list` and degrade cleanly to flat tags when unsupported.
-      const tags = await this.tagList(signal).catch(() => null);
-      if (tags && tags.length > 0) {
-        const derived = tagParentsFromTagList(tags);
-        if (Object.keys(derived).length > 0) {
+      // reuse cached `/api/tag/list` result on `304 Not Modified`, latch off on `404`/`405`,
+      // and always attach `tagParents` (even `{}`) on success so cleared hierarchies overwrite stale cache.
+      const currentEtag = this.etagCache.get("library:mobile")?.etag ?? null;
+      if (currentEtag !== null && this.tagListFallback?.etag === currentEtag) {
+        stats = { ...stats, tagParents: this.tagListFallback.tagParents };
+      } else if (this.tagListSupported) {
+        try {
+          const tags = await this.tagList(signal);
+          const derived = tagParentsFromTagList(tags);
+          this.tagListFallback = { etag: currentEtag, tagParents: derived };
           stats = { ...stats, tagParents: derived };
+        } catch (error) {
+          if (error instanceof SuzakuApiError && !(error instanceof NetworkError) && (error.status === 404 || error.status === 405)) {
+            this.tagListSupported = false;
+          }
         }
       }
+    } else {
+      this.tagListFallback = undefined;
     }
     this.listDelta=(stats.listDeltaVersion??0)>=1;
     this.batchStatus=(stats.batchStatusVersion??0)>=1;

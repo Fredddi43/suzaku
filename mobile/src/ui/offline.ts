@@ -1085,6 +1085,11 @@ export class OfflineLibrary {
     this.parsedTags = undefined;
     this.records.write("tagParents", normalized);
   }
+  clearTagParents() {
+    this.cachedTagParents = {};
+    this.parsedTags = undefined;
+    this.records.remove("tagParents");
+  }
   private protectedIdsCache: ReadonlySet<string> | null = null;
   private protectedIds(): ReadonlySet<string> {
     this.protectedIdsCache ??= protectedFolderSubtreeIds(this.folders);
@@ -2495,4 +2500,12 @@ export async function loadFolderPage(index: OfflineLibrary, client: PageClient |
     return { items: page.map(i => edits.get(i.id)?.reduce(applyItemUpdate, i) ?? i), hasMore, fromIndex: false };
   }
   return index.folderPage(folderId,options,current);
+}
+
+/** Removes persisted `tagParents` and `tagGroups` for a forgotten or replaced desktop library. */
+export function purgePersistedTagMetadata(serverUrl: string, kv: KeyValueStore = storage): void {
+  if (!serverUrl) return;
+  const prefix = `suzaku/1/${encodeURIComponent(serverUrl)}/`;
+  kv.remove(`${prefix}tagParents`);
+  kv.remove(`${prefix}tagGroups`);
 }

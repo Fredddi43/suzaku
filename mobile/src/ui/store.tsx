@@ -6,7 +6,7 @@ import { errorText, failureText, localizedError, sameText, showText, type Messag
 import {reconcileHistory,changes,batchProgress} from "./batch.ts";
 import {intent} from "./listDelta.ts";
 import { desktopQuery } from "./search.ts";
-import { recoverTransfers } from "./offline.ts";
+import { purgePersistedTagMetadata, recoverTransfers } from "./offline.ts";
 import { resolveShareMediaSource, type ShareSourceResolution } from "./sharePrivacy.ts";
 import { withUpdatedTagParent } from "./tagHierarchy.ts";
 import {
@@ -1156,6 +1156,9 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
       stopCameraBackup();
       setBackupDestination(null);
       purgeCachedBoards(url);
+      session.index.clearTagParents();
+      session.index.setTagGroups([]);
+      setStats((prev) => ({ ...prev, tagParents: {}, tagGroups: [], tagGroupCount: 0 }));
       boardsRef.current = [];
       setBoards([]);
       setLibraryFingerprintChanged({ previous: fpCheck.previous, current: snap.stats.libraryFingerprint });
@@ -2615,6 +2618,7 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
           onForgetBackup: forgetCameraBackup,
           onClearActiveBackup: () => setBackupDestination(null),
           onPurgeBoards: purgeCachedBoards,
+          onPurgeTagMetadata: purgePersistedTagMetadata,
           onProfilesUpdated: setProfiles,
           onDisconnectActive: (fallbackUrl, demo) => {
             paired.current = null;
@@ -3101,16 +3105,27 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         const s = active.current;
         if (!s) throw localizedError("error.pair_to_unlock_folder");
         await s.client.unlockFolder(folderId, password);
-        const nextFolders = await s.client.folders();
+        const refreshed = await s.client.fetchDirectory().catch(async () => ({
+          stats: null as LibraryStats | null,
+          folders: await s.client.folders(),
+        }));
         if (active.current !== s) return;
-        const committed = s.index.setFolders(nextFolders);
+        const committed = s.index.setFolders(refreshed.folders);
         setFolders(committed);
+        if (refreshed.stats) {
+          s.index.setSummary(refreshed.stats);
+          s.index.setTagGroups(refreshed.stats.tagGroups ?? []);
+          if (refreshed.stats.tagParents !== undefined) {
+            s.index.setTagParents(refreshed.stats.tagParents);
+          }
+          setStats(refreshed.stats);
+        }
         bumpFolderLocks(n => n + 1);
       },
       lockFolder: async folderId => {
         const s = active.current;
         if (!s) throw localizedError("error.pair_to_lock_folder");
-        const purgeLocalLocked = (committed: readonly PhoenixFolder[]) => {
+        const purgeLocalLocked = (committed: readonly PhoenixFolder[], stripTags: boolean) => {
           const lockedIds = lockedFolderSubtreeIds(committed);
           const removedIds: string[] = drainRelockedTrackedItems(seenProtectedItemsRef.current, lockedIds);
           for (const [id, item] of ephemeralProtectedItemsRef.current) {
@@ -3128,14 +3143,19 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
           if (removedIds.length > 0) void deleteCachedThumbnails(s.client.baseUrl, removedIds);
           purgeCachedBoards(activeLibraryKeyRef.current);
           setBoards((prev) => stripLockedItemsFromBoards(prev, (id) => isBoardItemCurrentlyLocked(id, lockedIds, resolveKnownItem, seenProtectedItemsRef.current)));
+          if (stripTags) {
+            s.index.clearTagParents();
+            s.index.setTagGroups([]);
+            setStats((prev) => ({ ...prev, tagParents: {}, tagGroups: [], tagGroupCount: 0 }));
+          }
           exifCacheRef.current?.invalidate();
           ocrTextCacheRef.current.clear();
           sequencesRef.current?.clear();
           clearImageLoaders();
           bumpFolderLocks(n => n + 1);
         };
-        // Purge locked items locally BEFORE awaiting network lock/refresh so flaky networks never
-        // leave protected items visible or cached locally.
+        // Purge locked items and vault-only tag names locally BEFORE awaiting network lock/refresh
+        // so flaky networks never leave protected items or vault tag names visible or cached locally.
         const lockingSubtree = folderSubtreeIds(foldersRef.current, folderId);
         const locallyLocked = foldersRef.current.map(f =>
           lockingSubtree.has(f.id)
@@ -3144,14 +3164,23 @@ export function PhoenixProvider({ children }: { children: ReactNode }) {
         );
         const localCommitted = s.index.setFolders(locallyLocked);
         setFolders(localCommitted);
-        purgeLocalLocked(localCommitted);
+        purgeLocalLocked(localCommitted, true);
 
         await s.client.lockFolder(folderId);
-        const nextFolders = await s.client.folders();
+        const refreshed = await s.client.fetchDirectory().catch(async () => ({
+          stats: null as LibraryStats | null,
+          folders: await s.client.folders(),
+        }));
         if (active.current !== s) return;
-        const committed = s.index.setFolders(nextFolders);
+        const committed = s.index.setFolders(refreshed.folders);
         setFolders(committed);
-        purgeLocalLocked(committed);
+        if (refreshed.stats) {
+          s.index.setSummary(refreshed.stats);
+          s.index.setTagGroups(refreshed.stats.tagGroups ?? []);
+          s.index.setTagParents(refreshed.stats.tagParents ?? {});
+          setStats(refreshed.stats);
+        }
+        purgeLocalLocked(committed, !refreshed.stats);
       },
       loadBoards: async () => (await refreshBoardsInternal()).boards,
       prepareBoardsForEdit: async () =>

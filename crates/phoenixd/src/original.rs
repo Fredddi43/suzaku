@@ -11,7 +11,7 @@ use std::time::UNIX_EPOCH;
 use axum::{
     body::Body,
     extract::{Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use futures_util::stream;
@@ -375,10 +375,13 @@ fn open_original(
     raw: &str,
     headers: &HeaderMap,
     remove_location: bool,
+    head_only: bool,
 ) -> Result<OriginalFile, ApiError> {
     let (item_id, path, protected) = source_path_with_protection(state, raw)?;
     if remove_location {
-        return open_original_without_location(state, item_id, &path, protected, headers);
+        return open_original_without_location(
+            state, item_id, &path, protected, headers, head_only,
+        );
     }
     let mut file = std::fs::File::open(&path)
         .map_err(|error| ApiError::internal(format!("open original: {error}")))?;
@@ -451,6 +454,7 @@ fn open_original_without_location(
     path: &FsPath,
     protected: bool,
     headers: &HeaderMap,
+    head_only: bool,
 ) -> Result<OriginalFile, ApiError> {
     let ext = path
         .extension()
@@ -486,6 +490,30 @@ fn open_original_without_location(
             len: 0,
             etag,
             mime: None,
+            active: false,
+            protected,
+        });
+    }
+    if head_only {
+        if protected {
+            let db = crate::api::read_db(state)?;
+            crate::api::ensure_item_unlocked(
+                state,
+                &db,
+                crate::api::current_session_id(),
+                item_id,
+            )?;
+        }
+        let out_ext = match target_format {
+            crate::image_copy::CopyFormat::Jpg => "jpg",
+            crate::image_copy::CopyFormat::Png => "png",
+            crate::image_copy::CopyFormat::Webp => "webp",
+        };
+        return Ok(OriginalFile {
+            body: OriginalBody::Bytes(Vec::new()),
+            len: 0,
+            etag,
+            mime: Some(mime_for_ext(out_ext)),
             active: false,
             protected,
         });
@@ -620,9 +648,10 @@ fn bytes_from(buffer: Vec<u8>) -> axum::body::Bytes {
     axum::body::Bytes::from(buffer)
 }
 
-/// `GET /api/item/original?id=[&removeLocation=1]`
+/// `GET` / `HEAD /api/item/original?id=[&removeLocation=1]`
 pub async fn item_original(
     State(state): State<DaemonState>,
+    method: Method,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
@@ -640,9 +669,10 @@ pub async fn item_original(
             }
         },
     };
+    let head_only = method == Method::HEAD;
     let request_headers = headers.clone();
     let file = match crate::api::spawn_blocking_with_caller(move || {
-        open_original(&state, &raw, &request_headers, remove_location)
+        open_original(&state, &raw, &request_headers, remove_location, head_only)
     })
     .await
     {

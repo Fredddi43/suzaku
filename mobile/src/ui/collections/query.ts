@@ -531,6 +531,8 @@ export function compileCollectionQuery(
   }
   const searchConstraints = compiledSearch?.options.constraints;
   const searchOrientation = compiledSearch?.options.orientation;
+  const searchShape = compiledSearch?.options.shape;
+  const effectiveShape = resolved.shape ?? searchShape ?? null;
 
   // Merge rating bounds (exact rating vs min rating).
   const rating: RatingFilter = resolved.rating ?? { mode: "any" };
@@ -542,7 +544,7 @@ export function compileCollectionQuery(
     folderId: folderId,
     includeSubfolders: recursive,
     colorFamily: resolved.colorFamily ?? null,
-    shape: resolved.shape ?? null,
+    shape: effectiveShape,
     orientation: searchOrientation ?? null,
     rating,
     tagFilter: resolved.tagFilter,
@@ -590,7 +592,7 @@ export function compileCollectionQuery(
   );
   const hasMultipleKinds = (resolved.kinds?.length ?? 0) > 1;
   const hasMultipleExts = (resolved.extensions?.length ?? 0) > 1;
-  const hasPanoramic = resolved.shape === "panoramic";
+  const hasPanoramic = effectiveShape === "panoramic";
   const hasExactRating = rating.mode === "exact";
   const hasColor = Boolean(resolved.colorFamily);
   const hasSearchFields = Boolean(resolved.searchFields?.length);
@@ -623,7 +625,7 @@ export function compileCollectionQuery(
     if (favoritesOnly && !isFavourite(item)) return false;
     if (unseenOnly && item.seen) return false;
     if (folderScope && !item.folders.some((id) => folderScope.has(id))) return false;
-    if (resolved.shape && !matchesShape(item, resolved.shape)) return false;
+    if (effectiveShape && !matchesShape(item, effectiveShape)) return false;
     if (searchOrientation && !matchesShape(item, searchOrientation)) return false;
     if (!matchesRating(item, rating)) return false;
     if (resolved.kinds?.length && !resolved.kinds.includes(item.kind)) return false;

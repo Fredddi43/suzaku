@@ -110,12 +110,15 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
         sort = option.id; break;
       }
       case "shape:":
-        if (value === "panoramic") {
+        if (value === "panoramic" || value === "panorama" || value === "pano") {
           panoramic = true;
+          orientation = undefined;
           break;
         }
         if (value !== "landscape" && value !== "square" && value !== "portrait") return false;
-        orientation = value; break;
+        orientation = value;
+        panoramic = false;
+        break;
       case "after:": case "before:": {
         const day = calendarDay(value);
         if (day === undefined) return false;
@@ -242,7 +245,7 @@ export function classifyFilterToken(raw: string):
       return { kind: "rating" };
     }
     case "shape:":
-      return value === "portrait" || value === "landscape" || value === "square" || value === "panoramic"
+      return value === "portrait" || value === "landscape" || value === "square" || value === "panoramic" || value === "panorama" || value === "pano"
         ? { kind: "shape" }
         : null;
     case "is:":
@@ -411,8 +414,12 @@ export function humanQuery(query: string) {
       case "exact_tag": return value;
       case "is":
         return cls?.kind === "status" ? tr(STATUS_KEYS[cls.flag]) : clean;
-      case "shape":
-        return cls?.kind === "shape" ? shapeFilterLabel(lower as ShapeFilter) : clean;
+      case "shape": {
+        if (cls?.kind !== "shape") return clean;
+        const normalizedShape: ShapeFilter =
+          lower === "panorama" || lower === "pano" ? "panoramic" : (lower as ShapeFilter);
+        return shapeFilterLabel(normalizedShape);
+      }
       case "sort": {
         const sort = SORTS.find((option) => option.id === lower);
         return sort ? tr(SORTED_BY_KEYS[sort.id]) : clean;

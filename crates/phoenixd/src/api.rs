@@ -2778,7 +2778,11 @@ fn plan_item_filter_in(
         .map(|s| phoenix_core::ParsedQuery::parse_lenient(s));
     if let Some(q) = &dsl {
         use phoenix_core::query::Shape;
-        if let Some(shape) = q.shape {
+        if q.panoramic {
+            sql.push_str(
+                " AND i.width>0 AND i.height>0 AND CAST(i.width AS INTEGER) >= CAST(i.height AS INTEGER) * 2",
+            );
+        } else if let Some(shape) = q.shape {
             let op = match shape {
                 Shape::Portrait => "<",
                 Shape::Landscape => ">",

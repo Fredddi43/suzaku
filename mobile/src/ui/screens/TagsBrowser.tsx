@@ -140,14 +140,22 @@ export function TagsBrowserBody({ onNavigate }: TagsBrowserBodyProps = {}) {
     const currentParent = hierarchy.parentOf(tagName);
     const currentParentLower = currentParent?.toLowerCase() ?? null;
     const rootOption = tr("tagsui.move_to_root");
-    const candidates: string[] = [];
-    for (const candidate of entriesRef.current) {
-      const lower = candidate.name.toLowerCase();
-      if (hierarchy.isDescendantOrSelf(candidate.name, tagName)) continue;
-      if (currentParentLower && lower === currentParentLower) continue;
-      candidates.push(candidate.name);
-      if (candidates.length >= 60) break;
+    const allKnown = new Map<string, string>();
+    const addCandidate = (name: string) => {
+      const clean = name.trim();
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (hierarchy.isDescendantOrSelf(clean, tagName)) return;
+      if (currentParentLower && lower === currentParentLower) return;
+      if (!allKnown.has(lower)) allKnown.set(lower, clean);
+    };
+    const fullPage = await s.readTagPage("", null, 10_000).catch(() => null);
+    for (const entry of fullPage?.entries ?? entriesRef.current) addCandidate(entry.name);
+    for (const group of s.libraryStats.tagGroups ?? []) {
+      for (const name of group.tags) addCandidate(name);
     }
+    for (const name of hierarchy.allNames) addCandidate(name);
+    const candidates = [...allKnown.values()].sort((a, b) => a.localeCompare(b));
     const choices = currentParent ? [rootOption, ...candidates] : candidates;
     if (choices.length === 0) return;
     const picked = await choose(tr("tagsui.choose_parent_tag", { tag: tagName }), choices);

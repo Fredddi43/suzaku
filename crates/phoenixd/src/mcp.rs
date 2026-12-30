@@ -270,8 +270,8 @@ pub fn list_mcp_tools() -> Vec<Value> {
                     },
                     "shape": {
                         "type": "string",
-                        "enum": ["portrait", "landscape", "square"],
-                        "description": "Aspect ratio orientation filter."
+                        "enum": ["portrait", "landscape", "square", "panoramic"],
+                        "description": "Aspect ratio orientation filter (`panoramic` matches width / height >= 2.0)."
                     },
                     "after_ms": {
                         "type": "integer",
@@ -1524,6 +1524,7 @@ fn parsed_query_json(parsed: &ParsedQuery) -> Value {
         "untagged_only": parsed.untagged_only,
         "unsorted_only": parsed.unsorted_only,
         "shape": parsed.shape,
+        "panoramic": parsed.panoramic,
         "after_ms": parsed.effective_after_ms(),
         "before_ms": parsed.before_ms,
         "has_gps": parsed.has_gps,
@@ -1638,6 +1639,7 @@ struct ParsedSearchArgs {
     min_rating: Option<u8>,
     max_rating: Option<u8>,
     shape: Option<phoenix_core::query::Shape>,
+    panoramic: bool,
     after_ms: Option<i64>,
     before_ms: Option<i64>,
     has_gps: Option<bool>,
@@ -1658,6 +1660,7 @@ impl ParsedSearchArgs {
             || self.unsorted_only
             || self.max_rating.is_some()
             || self.shape.is_some()
+            || self.panoramic
             || self.after_ms.is_some()
             || self.before_ms.is_some()
             || self.has_gps.is_some()
@@ -1821,17 +1824,22 @@ fn parse_search_args(tool: &str, arguments: &Value) -> Result<ParsedSearchArgs, 
         rating => rating.map(|rating| rating as u8),
     };
 
-    let shape = match args.optional_string("shape")? {
-        None => None,
+    let (shape, panoramic) = match args.optional_string("shape")? {
+        None => (None, false),
         Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "portrait" => Some(phoenix_core::query::Shape::Portrait),
-            "landscape" => Some(phoenix_core::query::Shape::Landscape),
-            "square" => Some(phoenix_core::query::Shape::Square),
+            "portrait" => (Some(phoenix_core::query::Shape::Portrait), false),
+            "landscape" => (Some(phoenix_core::query::Shape::Landscape), false),
+            "square" => (Some(phoenix_core::query::Shape::Square), false),
+            "panoramic" | "panorama" | "pano" => {
+                (Some(phoenix_core::query::Shape::Landscape), true)
+            }
             other => {
                 return Err(field_error(
                     tool,
                     "shape",
-                    format!("unknown shape `{other}`; expected portrait, landscape, or square"),
+                    format!(
+                        "unknown shape `{other}`; expected portrait, landscape, square, or panoramic"
+                    ),
                 ));
             }
         },
@@ -1919,6 +1927,7 @@ fn parse_search_args(tool: &str, arguments: &Value) -> Result<ParsedSearchArgs, 
         min_rating,
         max_rating,
         shape,
+        panoramic,
         after_ms,
         before_ms,
         has_gps,
@@ -2185,9 +2194,21 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
     if p.unsorted_only || p.dsl.as_ref().is_some_and(|d| d.unsorted_only) {
         sql.push_str(" AND NOT EXISTS (SELECT 1 FROM item_folders f WHERE f.item_id = i.id)");
     }
-    for shape in [p.shape, p.dsl.as_ref().and_then(|d| d.shape)]
-        .into_iter()
-        .flatten()
+    let wants_panoramic = p.panoramic || p.dsl.as_ref().is_some_and(|d| d.panoramic);
+    if wants_panoramic {
+        sql.push_str(
+            " AND i.width > 0 AND i.height > 0 AND CAST(i.width AS INTEGER) >= CAST(i.height AS INTEGER) * 2",
+        );
+    }
+    for shape in [
+        (!p.panoramic).then_some(p.shape).flatten(),
+        p.dsl
+            .as_ref()
+            .filter(|d| !d.panoramic)
+            .and_then(|d| d.shape),
+    ]
+    .into_iter()
+    .flatten()
     {
         let op = match shape {
             phoenix_core::query::Shape::Portrait => "<",
@@ -4387,5 +4408,82 @@ mod tests {
                 .expect("message")
                 .contains("phoenix_nope")
         );
+    }
+
+    #[test]
+    fn mcp_parse_query_and_search_enforce_panoramic_ratio() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("desktop_settings.json");
+        fs::write(
+            &settings,
+            r#"{ "mcp_enabled": true, "mcp_write_mode": "DirectControl" }"#,
+        )
+        .unwrap();
+        let state = DaemonState::open_in_memory()
+            .unwrap()
+            .with_mcp_settings(settings);
+        {
+            let db = state.lock_db().unwrap();
+            for (id, name, w, h) in [
+                (1u32, "hd_16_9", 1920u32, 1080u32),
+                (2, "photo_4_3", 1200, 900),
+                (3, "pano_exact", 2000, 1000),
+                (4, "pano_wide", 3600, 1200),
+                (5, "portrait", 1000, 2200),
+            ] {
+                db.conn()
+                    .execute(
+                        "INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, width, height, created_at_ms, modified_at_ms)
+                         VALUES (?1, ?2, ?3, 'jpg', 'image', 100, ?4, ?5, ?1, ?1)",
+                        rusqlite::params![id, format!("MCPPANO{id:05}"), name, w, h],
+                    )
+                    .unwrap();
+            }
+        }
+
+        // `parsed_query_json` surfaces `panoramic: true` for panoramic aliases and `false` for landscape.
+        for expr in ["shape:panoramic", "shape:panorama", "shape:pano"] {
+            let parsed = parsed_query_json(&ParsedQuery::parse_lenient(expr));
+            assert_eq!(parsed["panoramic"], json!(true), "{expr}");
+            assert_eq!(parsed["shape"], json!("landscape"), "{expr}");
+        }
+        let landscape = parsed_query_json(&ParsedQuery::parse_lenient("shape:landscape"));
+        assert_eq!(landscape["panoramic"], json!(false));
+        assert_eq!(landscape["shape"], json!("landscape"));
+
+        let ids_of = |v: &Value| -> Vec<String> {
+            let mut out: Vec<String> = v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["name"].as_str().unwrap().to_string())
+                .collect();
+            out.sort();
+            out
+        };
+
+        // Both DSL (`shape:panoramic` / `panorama` / `pano`) and explicit `shape: "panoramic"` match >= 2:1 only.
+        for args in [
+            json!({ "dsl": "shape:panoramic" }),
+            json!({ "dsl": "shape:panorama" }),
+            json!({ "dsl": "shape:pano" }),
+            json!({ "shape": "panoramic" }),
+        ] {
+            let outcome = dispatch_mcp_tool_with_state(&state, &call(TOOL_SEARCH, args.clone()));
+            let res = assert_ok(&outcome);
+            assert_eq!(
+                ids_of(res),
+                vec!["pano_exact".to_string(), "pano_wide".to_string()],
+                "args={args}"
+            );
+        }
+
+        // Explicit `shape: "landscape"` still includes 16:9 and 4:3 alongside panoramic.
+        let land_outcome = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_SEARCH, json!({ "shape": "landscape" })),
+        );
+        let land_res = assert_ok(&land_outcome);
+        assert_eq!(land_res["total_count"], json!(4));
     }
 }

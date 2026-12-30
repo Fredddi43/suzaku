@@ -3,6 +3,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { PhoenixClient } from "../src/ui/api.ts";
@@ -34,7 +35,7 @@ import {
   tagCounts,
 } from "../src/ui/logic.ts";
 import { setNativeModuleForTests } from "../src/ui/nativeBridge.ts";
-import { OfflineLibrary } from "../src/ui/offline.ts";
+import { OfflineLibrary, purgePersistedTagMetadata } from "../src/ui/offline.ts";
 import {
   normalizeLibraryInfo,
   normalizeTagList,
@@ -52,6 +53,8 @@ import {
   tagParentsFromTagList,
   withUpdatedTagParent,
 } from "../src/ui/tagHierarchy.ts";
+
+const readSrc = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
 
 function runSql(db, batch) {
   const result = [];
@@ -519,4 +522,296 @@ test("Strip GPS on share: URL builder, preference persistence, format checks, an
   assert.equal(oldDesktop.ok, false);
   assert.equal(oldDesktop.reason, "server_unsupported");
   assert.equal(oldDesktop.errorKey, "viewerui.strip_location_update_desktop");
+
+  // `.jpe` extension matches phoenixd's `original.rs` allowlist
+  assert.equal(supportsRemoveLocationFormat({ kind: "image", ext: "jpe" }), true);
+  assert.equal(supportsRemoveLocationFormat({ kind: "image", ext: "JPE" }), true);
+});
+
+test("review fixes: HEAD probe avoids double render, falls back on 405, and fails closed on APNG 400", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  let mode = "head_ok";
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url: String(url), method: init?.method ?? "GET", headers: init?.headers ?? {} });
+    if (mode === "head_ok") {
+      return new Response(null, { status: 200, headers: { "Content-Type": "image/jpeg" } });
+    }
+    if (mode === "head_400_apng") {
+      return new Response(null, { status: 400 });
+    }
+    if (mode === "head_405_fallback_ok") {
+      if ((init?.method ?? "GET") === "HEAD") {
+        return new Response(null, { status: 405 });
+      }
+      return new Response(new Uint8Array([0xff]), { status: 206 });
+    }
+    if (mode === "head_405_fallback_400") {
+      if ((init?.method ?? "GET") === "HEAD") {
+        return new Response(null, { status: 405 });
+      }
+      return new Response(
+        JSON.stringify({ status: "error", error: "removeLocation is not supported for animated PNG images" }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`unexpected mode ${mode}`);
+  };
+  try {
+    const client = new PhoenixClient("http://127.0.0.1:47120", "tok");
+
+    // 1. Modern daemon: single HEAD request succeeds with zero GET render.
+    const okRes = await client.probeOriginalRemoveLocation("IMG1");
+    assert.deepEqual(okRes, { ok: true });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].method, "HEAD");
+    assert.match(requests[0].url, /removeLocation=1/);
+
+    // 2. Modern daemon APNG rejection on HEAD: fails closed with status 400 and no raw "HTTP 400" message.
+    requests.length = 0;
+    mode = "head_400_apng";
+    const apngRes = await client.probeOriginalRemoveLocation("APNG1");
+    assert.equal(apngRes.ok, false);
+    assert.equal(apngRes.status, 400);
+    assert.equal(apngRes.message, "");
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].method, "HEAD");
+
+    // 3. Older daemon returning 405 on HEAD falls back to 1-byte GET Range.
+    requests.length = 0;
+    mode = "head_405_fallback_ok";
+    const fallbackOk = await client.probeOriginalRemoveLocation("IMG2");
+    assert.deepEqual(fallbackOk, { ok: true });
+    assert.deepEqual(requests.map((r) => r.method), ["HEAD", "GET"]);
+    assert.equal(requests[1].headers.Range, "bytes=0-0");
+
+    // 4. Older daemon 405 -> GET 400 still fails closed with server detail.
+    requests.length = 0;
+    mode = "head_405_fallback_400";
+    const fallbackBad = await client.probeOriginalRemoveLocation("APNG2");
+    assert.equal(fallbackBad.ok, false);
+    assert.equal(fallbackBad.status, 400);
+    assert.match(fallbackBad.message, /animated PNG/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("review fixes: fetchDirectory caches /api/tag/list on 304, latches off on 404/405, clears stale hierarchies, and invalidates on setTagParent", async () => {
+  const originalFetch = globalThis.fetch;
+  let infoCalls = 0;
+  let tagListCalls = 0;
+  let infoEtag = '"dir-v1"';
+  let tagListMode = "populated";
+  const seenIfNoneMatch = [];
+
+  globalThis.fetch = async (url, init) => {
+    const href = String(url);
+    const headers = init?.headers ?? {};
+    if (href.includes("/api/library/info")) {
+      infoCalls += 1;
+      const inm = headers["If-None-Match"];
+      seenIfNoneMatch.push(inm ?? null);
+      if (inm && inm === infoEtag) {
+        return new Response(null, { status: 304, headers: { ETag: infoEtag } });
+      }
+      return new Response(
+        JSON.stringify({
+          status: "success",
+          data: { name: "Older", totalItems: 2, folders: [], mobileDirectory: true, tagGroups: [] },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json", ETag: infoEtag } },
+      );
+    }
+    if (href.includes("/api/tag/list")) {
+      tagListCalls += 1;
+      if (tagListMode === "404") {
+        return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+      }
+      if (tagListMode === "empty") {
+        return new Response(
+          JSON.stringify({
+            status: "success",
+            data: { tags: [{ id: 1, name: "Solo", group: null, groupId: null, parentId: null }] },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          status: "success",
+          data: {
+            tags: [
+              { id: 1, name: "Lighting", group: null, groupId: null, parentId: null },
+              { id: 2, name: "Studio", group: null, groupId: null, parentId: 1 },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (href.includes("/api/tag/parent")) {
+      return new Response(
+        JSON.stringify({ status: "success", data: { tags: [{ id: 2, name: "Studio", parentId: null }] } }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`unexpected URL ${href}`);
+  };
+  try {
+    const client = new PhoenixClient("http://127.0.0.1:47120", "tok");
+    // First fetch hits /api/tag/list once.
+    const d1 = await client.fetchDirectory();
+    assert.deepEqual(d1.stats.tagParents, { Studio: "Lighting" });
+    assert.equal(tagListCalls, 1);
+
+    // Second fetch returns 304 Not Modified and reuses cached tagParents WITHOUT hitting /api/tag/list!
+    const d2 = await client.fetchDirectory();
+    assert.deepEqual(d2.stats.tagParents, { Studio: "Lighting" });
+    assert.equal(tagListCalls, 1);
+    assert.equal(infoCalls, 2);
+    assert.equal(seenIfNoneMatch[1], '"dir-v1"');
+
+    // setTagParent clears directory ETags so the next fetchDirectory sends NO If-None-Match
+    // and an empty tagList attaches tagParents: {} (overwriting stale persisted hierarchy).
+    tagListMode = "empty";
+    infoEtag = '"dir-v2"';
+    await client.setTagParent("Studio", null);
+    const d3 = await client.fetchDirectory();
+    assert.equal(seenIfNoneMatch[2], null, "setTagParent must clear library:mobile ETag");
+    assert.deepEqual(d3.stats.tagParents, {}, "empty tagList must emit {} to clear stale persisted hierarchy");
+    assert.equal(tagListCalls, 2);
+
+    // Separate client against a daemon without /api/tag/list latches off after a single 404.
+    tagListCalls = 0;
+    tagListMode = "404";
+    const legacy = new PhoenixClient("http://127.0.0.1:47121", "tok");
+    infoEtag = '"leg-v1"';
+    await legacy.fetchDirectory();
+    assert.equal(tagListCalls, 1);
+    infoEtag = '"leg-v2"';
+    await legacy.fetchDirectory();
+    assert.equal(tagListCalls, 1, "404 must latch off /api/tag/list");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("review fixes: vault tag purge on lockFolder, removeProfile, libraryFingerprint change, and screen wiring", () => {
+  // 1. OfflineLibrary.clearTagParents and purgePersistedTagMetadata remove persisted keys from MMKV.
+  const storeMap = new Map();
+  const kv = {
+    getString: (k) => storeMap.get(k),
+    set: (k, v) => storeMap.set(k, v),
+    remove: (k) => storeMap.delete(k),
+  };
+  const lib = new OfflineLibrary("https://vault-tags.test", kv);
+  lib.setTagParents({ VaultChild: "VaultParent" });
+  lib.setTagGroups([{ name: "SecretGroup", color: "#ff0000", tags: ["VaultChild"] }]);
+  assert.equal(lib.tagParents.VaultChild, "VaultParent");
+  lib.clearTagParents();
+  assert.deepEqual(lib.tagParents, {});
+  assert.equal(
+    storeMap.has(`suzaku/1/${encodeURIComponent("https://vault-tags.test")}/tagParents`),
+    false,
+  );
+
+  lib.setTagParents({ VaultChild: "VaultParent" });
+  purgePersistedTagMetadata("https://vault-tags.test", kv);
+  assert.equal(
+    storeMap.has(`suzaku/1/${encodeURIComponent("https://vault-tags.test")}/tagParents`),
+    false,
+  );
+  assert.equal(
+    storeMap.has(`suzaku/1/${encodeURIComponent("https://vault-tags.test")}/tagGroups`),
+    false,
+  );
+
+  // 2. store.tsx wires immediate purge in lockFolder, refresh in lockFolder/unlockFolder,
+  //    purgePersistedTagMetadata in removeProfile, and clearTagParents on libraryFingerprint change.
+  const storeSrc = readSrc("../src/ui/store.tsx");
+  const lifecycleSrc = readSrc("../src/ui/sessionLifecycle.ts");
+  assert.match(storeSrc, /onPurgeTagMetadata:\s*purgePersistedTagMetadata/);
+  assert.match(lifecycleSrc, /options\.onPurgeTagMetadata\?\.\(removed\.serverUrl\)/);
+  assert.match(storeSrc, /fpCheck\.changed[\s\S]{0,400}session\.index\.clearTagParents\(\)/);
+  const unlockIdx = storeSrc.indexOf("unlockFolder: async");
+  const lockIdx = storeSrc.indexOf("lockFolder: async", unlockIdx + 10);
+  const lockBlock = storeSrc.slice(lockIdx, storeSrc.indexOf("loadBoards: async", lockIdx));
+  assert.match(lockBlock, /s\.index\.clearTagParents\(\)/);
+  assert.match(lockBlock, /tagParents: \{\}/);
+  assert.match(lockBlock, /await s\.client\.lockFolder\(folderId\);[\s\S]{0,200}s\.client\.fetchDirectory\(\)/);
+  const unlockBlock = storeSrc.slice(unlockIdx, lockIdx);
+  assert.match(unlockBlock, /s\.client\.fetchDirectory\(\)/);
+
+  // 3. LibraryScreen, FoldersScreen, workspace/gallery.tsx, and InfoScreen forward tagParents.
+  for (const rel of [
+    "../src/ui/screens/LibraryScreen.tsx",
+    "../src/ui/screens/FoldersScreen.tsx",
+    "../src/ui/workspace/gallery.tsx",
+    "../src/ui/screens/InfoScreen.tsx",
+  ]) {
+    assert.match(readSrc(rel), /libraryStats\.tagParents/, `${rel} must pass tagParents`);
+  }
+
+  // 4. Grid.tsx and Peek.tsx surface error feedback via toast/onNotice on blocked GPS-stripped shares.
+  assert.match(readSrc("../src/ui/screens/Grid.tsx"), /showNoticeRef\.current\(res\.detail \|\| tr\(res\.errorKey\)\)/);
+  assert.match(readSrc("../src/ui/screens/Peek.tsx"), /onNotice\?\.\(res\.detail \|\| tr\(res\.errorKey\)\)/);
+
+  // 5. TagsBrowser reparent builds choices from full library tags without 60-entry truncation.
+  const tagsBrowserSrc = readSrc("../src/ui/screens/TagsBrowser.tsx");
+  assert.match(tagsBrowserSrc, /readTagPage\("", null, 10_000\)/);
+  assert.doesNotMatch(tagsBrowserSrc, /candidates\.length >= 60/);
+});
+
+test("review fixes: shape:panorama/pano aliases, last-wins override, and compileCollectionQuery propagation", (t) => {
+  const items = [
+    makeItem("1", [], { width: 1920, height: 1080 }),
+    makeItem("2", [], { width: 2000, height: 1000 }),
+    makeItem("3", [], { width: 3600, height: 1200 }),
+    makeItem("4", [], { width: 800, height: 1200 }),
+  ];
+
+  // Aliases `panorama` and `pano` behave identically to `panoramic`.
+  for (const expr of ["shape:panoramic", "shape:panorama", "shape:pano"]) {
+    const compiled = compileSearch(expr, []);
+    assert.equal(compiled.options.shape, "panoramic", expr);
+    assert.equal(compiled.options.orientation, undefined, expr);
+    assert.deepEqual(browseItems(items, compiled.options).map((i) => i.id).sort(), ["2", "3"], expr);
+  }
+
+  // Last-wins override: `shape:panoramic shape:portrait` clears panoramic, and vice versa.
+  const overridden = compileSearch("shape:panoramic shape:portrait", []);
+  assert.equal(overridden.options.shape, undefined);
+  assert.equal(overridden.options.orientation, "portrait");
+  assert.deepEqual(browseItems(items, overridden.options).map((i) => i.id), ["4"]);
+
+  const restored = compileSearch("shape:portrait shape:pano", []);
+  assert.equal(restored.options.shape, "panoramic");
+  assert.equal(restored.options.orientation, undefined);
+  assert.deepEqual(browseItems(items, restored.options).map((i) => i.id).sort(), ["2", "3"]);
+
+  // compileCollectionQuery propagates shape:panoramic from searchText/base.query to SQLite & localOnlyReason.
+  const cq = compileCollectionQuery(
+    createCollectionQuery({ kind: "search", query: "shape:pano" }),
+    [],
+  );
+  assert.equal(cq.toBrowseOptions().shape, "panoramic");
+  assert.equal(cq.localOnlyReason, "Indexed items only");
+  assert.equal(cq.toItemListQuery(0, 50, 2), null);
+  assert.deepEqual(items.filter(cq.matches).map((i) => i.id), ["2", "3"]);
+
+  // And last-wins override propagates cleanly through compileCollectionQuery too.
+  const cqOverridden = compileCollectionQuery(
+    createCollectionQuery({ kind: "search", query: "shape:panoramic shape:portrait" }),
+    [],
+  );
+  assert.equal(cqOverridden.toBrowseOptions().shape, null);
+  assert.equal(cqOverridden.toBrowseOptions().orientation, "portrait");
+  assert.deepEqual(items.filter(cqOverridden.matches).map((i) => i.id), ["4"]);
+
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  runSql(db, schema);
+  runSql(db, updateCatalog(items.map((i) => [i.id, i]), 1));
+  assert.deepEqual(runSql(db, [selectCatalog(cq.toBrowseOptions(), 50)]).sort(), ["2", "3"]);
 });

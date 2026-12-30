@@ -505,8 +505,8 @@ export function FolderDetailScreen() {
   const { resolved, pinned } = paging;
 
   const visible = useMemo(
-    () => browseItems(resolved, { ...filters.options, sort, sortSpec: store.sortSpec, colorFamily }),
-    [resolved, filters.options, sort, store.sortSpec, colorFamily],
+    () => browseItems(resolved, { ...filters.options, sort, sortSpec: store.sortSpec, colorFamily, tagParents: store.libraryStats.tagParents }),
+    [resolved, filters.options, sort, store.sortSpec, colorFamily, store.libraryStats.tagParents],
   );
 
   const togglePin = async () => {

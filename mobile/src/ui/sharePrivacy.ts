@@ -10,6 +10,7 @@ import { originalUrl, type PhoenixItem } from "./protocol.ts";
 export const STRIP_LOCATION_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
   "jpg",
   "jpeg",
+  "jpe",
   "png",
   "webp",
   "heic",

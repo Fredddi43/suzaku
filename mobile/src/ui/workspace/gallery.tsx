@@ -355,12 +355,13 @@ export function useGallery(query: CollectionQuery | null, filters: WallFilters) 
                   : "all",
         kind: query?.kinds?.[0],
         ...Object.fromEntries(Object.entries(filters.options).filter(([, v]) => v !== undefined)),
+        ...(store.libraryStats.tagParents ? { tagParents: store.libraryStats.tagParents } : {}),
         sort,
         colorFamily,
         orientation,
       };
     },
-    [legacy, base, folders, query, filters.options, sort, colorFamily, orientation],
+    [legacy, base, folders, query, filters.options, store.libraryStats.tagParents, sort, colorFamily, orientation],
   );
   const old = useArchive(
     legacy && !trash && !folder,

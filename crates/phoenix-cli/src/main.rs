@@ -1174,7 +1174,10 @@ async fn daemon_status(base_url: &str) -> Result<Value> {
     }))
 }
 
-/// Returns tag ids whose ONLY item assignments reside in `locked_folders` (vault-only tags).
+/// Returns tag ids whose subtree (itself or any descendant via `tags.parent_id`) has at least
+/// one item assignment total and ZERO item assignments on unlocked items. Both leaf vault-only
+/// tags and 0-direct-item parent container tags whose only children are vault-only are hidden.
+/// Cycle-safe, matching `phoenixd`'s `hidden_tag_ids_in_conn`.
 fn hidden_vault_tag_ids(
     db: &PhoenixDb,
     locked_folders: &HashSet<FolderId>,
@@ -1182,38 +1185,84 @@ fn hidden_vault_tag_ids(
     if locked_folders.is_empty() {
         return Ok(HashSet::new());
     }
+    let conn = db.conn();
+    let mut parent_of: HashMap<TagId, Option<TagId>> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, parent_id FROM tags")
+            .map_err(|e| storage_error("prepare tag parents", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    TagId(row.get::<_, u32>(0)?),
+                    row.get::<_, Option<u32>>(1)?.map(TagId),
+                ))
+            })
+            .map_err(|e| storage_error("query tag parents", e))?;
+        for row in rows {
+            let (id, pid) = row.map_err(|e| storage_error("read tag parent", e))?;
+            parent_of.insert(id, pid);
+        }
+    }
+    if parent_of.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let mut direct_any: Vec<TagId> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT tag_id FROM item_tags")
+            .map_err(|e| storage_error("prepare assigned tags", e))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, u32>(0).map(TagId))
+            .map_err(|e| storage_error("query assigned tags", e))?;
+        for row in rows {
+            direct_any.push(row.map_err(|e| storage_error("read assigned tag", e))?);
+        }
+    }
+    if direct_any.is_empty() {
+        return Ok(HashSet::new());
+    }
+
     let locked_json =
         serde_json::to_string(&locked_folders.iter().map(|f| f.0).collect::<Vec<_>>())
             .map_err(|e| storage_error("encode locked folder ids", e))?;
-    let mut stmt = db
-        .conn()
-        .prepare(
-            "SELECT t.id FROM tags t
-             WHERE EXISTS (
-                 SELECT 1 FROM item_tags it
-                 WHERE it.tag_id = t.id
-             )
-             AND NOT EXISTS (
-                 SELECT 1 FROM item_tags it
-                 WHERE it.tag_id = t.id
-                   AND NOT EXISTS (
-                       SELECT 1 FROM item_folders lf
-                       WHERE lf.item_id = it.item_id
-                         AND lf.folder_id IN (SELECT value FROM json_each(?1))
-                   )
-             )",
-        )
-        .map_err(|e| storage_error("prepare hidden vault tag query", e))?;
-    let rows = stmt
-        .query_map([locked_json], |row| row.get::<_, u32>(0))
-        .map_err(|e| storage_error("query hidden vault tags", e))?;
-    let mut hidden = HashSet::new();
-    for row in rows {
-        hidden.insert(TagId(
-            row.map_err(|e| storage_error("read hidden vault tag id", e))?,
-        ));
+    let mut direct_unlocked: Vec<TagId> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT it.tag_id FROM item_tags it
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM item_folders lf
+                     WHERE lf.item_id = it.item_id
+                       AND lf.folder_id IN (SELECT value FROM json_each(?1))
+                 )",
+            )
+            .map_err(|e| storage_error("prepare unlocked assigned tags", e))?;
+        let rows = stmt
+            .query_map([locked_json], |row| row.get::<_, u32>(0).map(TagId))
+            .map_err(|e| storage_error("query unlocked assigned tags", e))?;
+        for row in rows {
+            direct_unlocked.push(row.map_err(|e| storage_error("read unlocked assigned tag", e))?);
+        }
     }
-    Ok(hidden)
+
+    let propagate = |seeds: &[TagId]| -> HashSet<TagId> {
+        let mut out = HashSet::with_capacity(seeds.len());
+        for &seed in seeds {
+            let mut cur = Some(seed);
+            while let Some(tid) = cur {
+                if !out.insert(tid) {
+                    break;
+                }
+                cur = parent_of.get(&tid).copied().flatten();
+            }
+        }
+        out
+    };
+    let subtree_any = propagate(&direct_any);
+    let subtree_unlocked = propagate(&direct_unlocked);
+    Ok(subtree_any.difference(&subtree_unlocked).copied().collect())
 }
 
 #[cfg(test)]
@@ -3347,5 +3396,110 @@ mod tests {
         let dedupe_all = run_dedupe_with_locked(&db_path, 4, true).unwrap();
         assert_eq!(dedupe_all["items_scanned"], 4);
         assert_eq!(dedupe_all["exact_clusters"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cli_hides_zero_direct_item_vault_only_parent_container_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vault-parent-tags.db");
+        {
+            let mut db = PhoenixDb::open(&db_path).unwrap();
+            let make_folder = |id: u32, name: &str, extra: Option<&str>| phoenix_core::Folder {
+                id: FolderId(id),
+                eagle_id: None,
+                parent_id: None,
+                name: name.into(),
+                description: None,
+                tags: Vec::new(),
+                modified_at_ms: 1,
+                sort_order: id as i32,
+                cover_item_id: None,
+                pinned: false,
+                item_count: 0,
+                unseen_count: 0,
+                eagle_extra_json: extra.map(str::to_string),
+            };
+            db.upsert_folders_batch(&[
+                make_folder(1, "Public", None),
+                make_folder(2, "Vault", Some(r#"{"password":"secret"}"#)),
+            ])
+            .unwrap();
+
+            // 0-direct-item grandparent & parent whose ONLY leaf child is on a locked vault item.
+            let vault_grandparent =
+                phoenix_db::manage::create_tag(db.conn(), "VaultGrandparent", None, None)
+                    .unwrap()
+                    .id;
+            let vault_parent = phoenix_db::manage::create_tag(
+                db.conn(),
+                "VaultParent",
+                None,
+                Some(vault_grandparent),
+            )
+            .unwrap()
+            .id;
+            let vault_child =
+                phoenix_db::manage::create_tag(db.conn(), "VaultChild", None, Some(vault_parent))
+                    .unwrap()
+                    .id;
+
+            // Public parent container with a public child (must remain visible).
+            let pub_parent = phoenix_db::manage::create_tag(db.conn(), "PublicParent", None, None)
+                .unwrap()
+                .id;
+            let pub_child =
+                phoenix_db::manage::create_tag(db.conn(), "PublicChild", None, Some(pub_parent))
+                    .unwrap()
+                    .id;
+
+            // Truly unused tag (0 assignments anywhere — stays visible).
+            let _unused = phoenix_db::manage::create_tag(db.conn(), "UnusedTag", None, None)
+                .unwrap()
+                .id;
+
+            let mut pub_item = seed_item(1, "VPUB00000001", "public");
+            pub_item.folders = vec![FolderId(1)];
+            pub_item.tags = vec![TagAssignment {
+                tag_id: pub_child,
+                suggested: false,
+                provenance: Provenance {
+                    source: "user".into(),
+                    updated_at_ms: 1,
+                    confidence_bps: None,
+                },
+            }];
+            let mut vault_item = seed_item(2, "VVLT00000002", "vault");
+            vault_item.folders = vec![FolderId(2)];
+            vault_item.tags = vec![TagAssignment {
+                tag_id: vault_child,
+                suggested: false,
+                provenance: Provenance {
+                    source: "user".into(),
+                    updated_at_ms: 1,
+                    confidence_bps: None,
+                },
+            }];
+            db.upsert_items_batch(&[pub_item, vault_item]).unwrap();
+        }
+
+        // Default status hides VaultGrandparent, VaultParent, and VaultChild (leaving 3 visible tags).
+        let status_default = run_status_local_with_locked(&db_path, false).unwrap();
+        assert_eq!(status_default["tags"], 3);
+        let status_all = run_status_local_with_locked(&db_path, true).unwrap();
+        assert_eq!(status_all["tags"], 6);
+
+        // Default query rejects vault-only container parent & grandparent as unknown tags.
+        assert!(run_query_with_locked(&db_path, "tag:VaultParent", 20, false).is_err());
+        assert!(run_query_with_locked(&db_path, "tag:VaultGrandparent", 20, false).is_err());
+        assert!(run_query_with_locked(&db_path, "tag:VaultChild", 20, false).is_err());
+
+        // PublicParent container still resolves PublicChild.
+        let q_pub = run_query_with_locked(&db_path, "tag:PublicParent", 20, false).unwrap();
+        assert_eq!(q_pub["total"], 1);
+
+        // With `--include-locked`, VaultGrandparent and VaultParent resolve the vault item.
+        let q_vault_gp = run_query_with_locked(&db_path, "tag:VaultGrandparent", 20, true).unwrap();
+        assert_eq!(q_vault_gp["total"], 1);
+        assert_eq!(q_vault_gp["items"][0]["id"], 2);
     }
 }
