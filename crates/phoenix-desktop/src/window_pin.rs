@@ -61,6 +61,9 @@ thread_local! {
     /// Count of native disable attempts observed on this test thread.
     #[cfg(test)]
     static TEST_DISABLE_ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Last effective always-on-top pin state applied on this test thread.
+    #[cfg(test)]
+    static TEST_NATIVE_PIN_STATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Outcome of applying native window opacity or click-through.
@@ -132,6 +135,26 @@ pub fn is_click_through() -> bool {
     CLICK_THROUGH.load(Ordering::SeqCst)
 }
 
+/// Whether the native window should currently be pinned always-on-top: either the user's saved
+/// Always on Top preference is enabled, or transient click-through overlay mode is active.
+pub fn effective_always_on_top() -> bool {
+    DESIRED.load(Ordering::SeqCst) || CLICK_THROUGH.load(Ordering::SeqCst)
+}
+
+/// Applies the derived effective always-on-top state (`DESIRED || CLICK_THROUGH`) to the live
+/// native window and fullscreen helper without mutating the user's saved `DESIRED` preference.
+pub fn sync_always_on_top() {
+    let pin = effective_always_on_top();
+    #[cfg(test)]
+    TEST_NATIVE_PIN_STATE.with(|c| c.set(pin));
+    phoenix_media::win_fullscreen::set_keep_topmost(pin);
+    HANDLE.with(|slot| {
+        if let Some(handle) = slot.borrow().as_ref() {
+            handle.set_always_on_top(pin);
+        }
+    });
+}
+
 /// Requests a short deferred wake in `on_poll` so [`reconcile`] runs after queued winit style diffs.
 fn schedule_reconcile_wake() {
     RECONCILE_WAKE.store(true, Ordering::SeqCst);
@@ -149,6 +172,13 @@ pub fn init(always_on_top: bool, window_opacity: f32) {
     DESIRED_OPACITY_BITS.store(clamp_opacity(window_opacity).to_bits(), Ordering::SeqCst);
     CLICK_THROUGH.store(false, Ordering::SeqCst);
     OVERLAY_SUPPORT.store(SUPPORT_UNKNOWN, Ordering::SeqCst);
+    #[cfg(test)]
+    TEST_NATIVE_PIN_STATE.with(|c| c.set(always_on_top));
+}
+
+fn reset_click_through_for_window_recreate() {
+    CLICK_THROUGH.store(false, Ordering::SeqCst);
+    sync_always_on_top();
 }
 
 /// `App::on_window`: remember the new native window, probe overlay support, re-apply always-on-top
@@ -156,7 +186,7 @@ pub fn init(always_on_top: bool, window_opacity: f32) {
 /// window never traps pointer input.
 pub fn on_window(handle: &rune::WindowHandle) {
     HANDLE.with(|slot| *slot.borrow_mut() = Some(handle.clone()));
-    CLICK_THROUGH.store(false, Ordering::SeqCst);
+    reset_click_through_for_window_recreate();
     let supported = probe_handle_overlay_support(handle);
     OVERLAY_SUPPORT.store(
         if supported {
@@ -166,9 +196,6 @@ pub fn on_window(handle: &rune::WindowHandle) {
         },
         Ordering::SeqCst,
     );
-    if DESIRED.load(Ordering::SeqCst) {
-        handle.set_always_on_top(true);
-    }
     if supported {
         let opacity = desired_opacity();
         if opacity < MAX_OPACITY - f32::EPSILON {
@@ -216,7 +243,7 @@ pub fn set_full_screen(tx: &mut rune::Tx, on: bool) {
         let _ = apply_click_through(false);
     }
     tx.set_full_screen(on);
-    let keep = DESIRED.load(Ordering::SeqCst);
+    let keep = effective_always_on_top();
     if on {
         phoenix_media::win_fullscreen::schedule_enforce_fullscreen(main_hwnd(), keep);
     } else {
@@ -238,16 +265,12 @@ pub fn window_focus_changed(focused: bool) {
     }
 }
 
-/// Sets the wanted Always on Top state and applies it to the live window, if there is one.
+/// Sets the wanted Always on Top state and applies the effective pin state to the live window,
+/// if there is one.
 pub fn apply(on: bool) {
     DESIRED.store(on, Ordering::SeqCst);
     // A window that is fullscreen right now must follow the change on its next Alt-Tab.
-    phoenix_media::win_fullscreen::set_keep_topmost(on);
-    HANDLE.with(|slot| {
-        if let Some(handle) = slot.borrow().as_ref() {
-            handle.set_always_on_top(on);
-        }
-    });
+    sync_always_on_top();
     if desired_opacity() < MAX_OPACITY - f32::EPSILON || is_click_through() {
         schedule_reconcile_wake();
     }
@@ -320,11 +343,14 @@ pub fn apply_click_through(on: bool) -> OverlayApplyResult {
         if !on {
             if !matches!(result, OverlayApplyResult::Failed(_)) {
                 CLICK_THROUGH.store(false, Ordering::SeqCst);
+                sync_always_on_top();
             }
         } else if matches!(result, OverlayApplyResult::Applied) {
             CLICK_THROUGH.store(true, Ordering::SeqCst);
+            sync_always_on_top();
         } else {
             CLICK_THROUGH.store(false, Ordering::SeqCst);
+            sync_always_on_top();
         }
         return result;
     }
@@ -337,6 +363,7 @@ pub fn apply_click_through(on: bool) -> OverlayApplyResult {
         });
         if !matches!(result, OverlayApplyResult::Failed(_)) {
             CLICK_THROUGH.store(false, Ordering::SeqCst);
+            sync_always_on_top();
             if matches!(result, OverlayApplyResult::Applied) {
                 schedule_reconcile_wake();
             }
@@ -346,6 +373,7 @@ pub fn apply_click_through(on: bool) -> OverlayApplyResult {
 
     if !overlay_supported() {
         CLICK_THROUGH.store(false, Ordering::SeqCst);
+        sync_always_on_top();
         return OverlayApplyResult::Unsupported(
             "Window opacity and click-through overlay are not supported on Wayland",
         );
@@ -358,9 +386,11 @@ pub fn apply_click_through(on: bool) -> OverlayApplyResult {
     });
     if matches!(result, OverlayApplyResult::Applied) {
         CLICK_THROUGH.store(true, Ordering::SeqCst);
+        sync_always_on_top();
         schedule_reconcile_wake();
     } else {
         CLICK_THROUGH.store(false, Ordering::SeqCst);
+        sync_always_on_top();
     }
     result
 }
@@ -381,6 +411,26 @@ pub fn set_overlay_supported_for_test(supported: Option<bool>) {
 #[cfg(test)]
 pub fn take_disable_attempts_for_test() -> u32 {
     TEST_DISABLE_ATTEMPTS.with(|c| c.replace(0))
+}
+
+/// Test hook: returns the last effective always-on-top pin state applied on this test thread.
+#[cfg(test)]
+pub fn native_pin_state_for_test() -> bool {
+    TEST_NATIVE_PIN_STATE.with(std::cell::Cell::get)
+}
+
+/// Test hook: simulates native window recreation (same reset path as [`on_window`]).
+#[cfg(test)]
+pub fn simulate_window_recreate_for_test() {
+    reset_click_through_for_window_recreate();
+}
+
+/// Serializes unit tests that mutate the process-wide `DESIRED` / `CLICK_THROUGH` atomics so
+/// parallel test threads never step on each other's overlay state.
+#[cfg(test)]
+pub fn lock_overlay_state_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn probe_handle_overlay_support(handle: &rune::WindowHandle) -> bool {
@@ -674,6 +724,7 @@ mod tests {
 
     #[test]
     fn the_wanted_state_follows_apply_even_without_a_window() {
+        let _guard = lock_overlay_state_for_test();
         init(false, DEFAULT_OPACITY);
         assert!(!DESIRED.load(Ordering::SeqCst));
         apply(true);
@@ -704,6 +755,7 @@ mod tests {
 
     #[test]
     fn pending_window_refuses_click_through_and_failed_disable_keeps_flag_armed() {
+        let _guard = lock_overlay_state_for_test();
         set_apply_override_for_test(None);
         set_overlay_supported_for_test(None);
         init(true, 0.05);
@@ -905,5 +957,97 @@ mod tests {
             matches!(bad, OverlayApplyResult::Failed(_)),
             "expected Failed for invalid X11 window, got {bad:?}"
         );
+    }
+
+    #[test]
+    fn click_through_pins_transiently_and_restores_desired_on_every_exit_path() {
+        let _guard = lock_overlay_state_for_test();
+        set_apply_override_for_test(Some(OverlayApplyResult::Applied));
+        set_overlay_supported_for_test(Some(true));
+
+        // 1. Saved always_on_top == false: enabling click-through pins natively without changing DESIRED.
+        init(false, DEFAULT_OPACITY);
+        assert!(!DESIRED.load(Ordering::SeqCst));
+        assert!(!effective_always_on_top());
+        assert!(!native_pin_state_for_test());
+
+        assert_eq!(apply_click_through(true), OverlayApplyResult::Applied);
+        assert!(!DESIRED.load(Ordering::SeqCst), "DESIRED stays false");
+        assert!(is_click_through());
+        assert!(effective_always_on_top());
+        assert!(native_pin_state_for_test());
+
+        // Direct disable restores native pin to DESIRED (false).
+        assert_eq!(apply_click_through(false), OverlayApplyResult::Applied);
+        assert!(!is_click_through());
+        assert!(!effective_always_on_top());
+        assert!(!native_pin_state_for_test());
+
+        // Fullscreen entry clears click-through and restores native pin to DESIRED (false).
+        assert_eq!(apply_click_through(true), OverlayApplyResult::Applied);
+        assert!(native_pin_state_for_test());
+        let mut rt = rune::Runtime::new(
+            (),
+            |_: &(), _: &mut rune::Cx<()>| rune::el().key("fs-pin-test"),
+            (100.0, 100.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.update(|_, tx| set_full_screen(tx, true));
+        assert!(!is_click_through());
+        assert!(!effective_always_on_top());
+        assert!(!native_pin_state_for_test());
+
+        // Window recreation clears click-through and restores native pin to DESIRED (false).
+        assert_eq!(apply_click_through(true), OverlayApplyResult::Applied);
+        assert!(native_pin_state_for_test());
+        simulate_window_recreate_for_test();
+        assert!(!is_click_through());
+        assert!(!effective_always_on_top());
+        assert!(!native_pin_state_for_test());
+
+        // 2. Saved always_on_top == true: exiting click-through via any path keeps window pinned.
+        apply(true);
+        assert!(DESIRED.load(Ordering::SeqCst));
+        assert!(native_pin_state_for_test());
+        assert_eq!(apply_click_through(true), OverlayApplyResult::Applied);
+        assert!(native_pin_state_for_test());
+
+        assert_eq!(apply_click_through(false), OverlayApplyResult::Applied);
+        assert!(!is_click_through());
+        assert!(effective_always_on_top());
+        assert!(native_pin_state_for_test());
+
+        assert_eq!(apply_click_through(true), OverlayApplyResult::Applied);
+        rt.update(|_, tx| set_full_screen(tx, true));
+        assert!(!is_click_through());
+        assert!(effective_always_on_top());
+        assert!(native_pin_state_for_test());
+
+        assert_eq!(apply_click_through(true), OverlayApplyResult::Applied);
+        simulate_window_recreate_for_test();
+        assert!(!is_click_through());
+        assert!(effective_always_on_top());
+        assert!(native_pin_state_for_test());
+
+        // Failed disable keeps click-through and native pin armed until retry succeeds.
+        apply(false);
+        assert!(!native_pin_state_for_test());
+        assert_eq!(apply_click_through(true), OverlayApplyResult::Applied);
+        assert!(native_pin_state_for_test());
+        set_apply_override_for_test(Some(OverlayApplyResult::Failed("x11 sync".into())));
+        assert!(matches!(
+            apply_click_through(false),
+            OverlayApplyResult::Failed(_)
+        ));
+        assert!(is_click_through());
+        assert!(effective_always_on_top());
+        assert!(native_pin_state_for_test());
+        set_apply_override_for_test(Some(OverlayApplyResult::Applied));
+        assert_eq!(apply_click_through(false), OverlayApplyResult::Applied);
+        assert!(!is_click_through());
+        assert!(!native_pin_state_for_test());
+
+        set_overlay_supported_for_test(None);
+        set_apply_override_for_test(None);
     }
 }

@@ -26,6 +26,10 @@ pub const TRAY_ID: &str = "jp.lipphardt.suzaku";
 pub const LOGIN_ITEM_APP_ID: &str = "Suzaku";
 /// Launch argument that starts Suzaku hidden in the tray (`--hidden` is accepted too).
 pub const MINIMIZED_ARG: &str = "--minimized";
+/// Plain-language notice shown when Click-Through Overlay cannot be enabled because no visible
+/// system tray area is available to display Suzaku's exit icon.
+pub const TRAY_UNAVAILABLE_FOR_CLICK_THROUGH: &str =
+    "Click-Through Overlay requires a visible system tray icon so you can exit safely";
 
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/suzaku-icon-64.png");
 
@@ -625,10 +629,7 @@ pub fn poll_click_through_tray_host(
             if alive {
                 let _ = state.set_click_through(true);
             } else {
-                state.status_toast = Some(
-                    "Click-Through Overlay requires a visible system tray host (StatusNotifier) so you can exit safely"
-                        .to_string(),
-                );
+                state.status_toast = Some(TRAY_UNAVAILABLE_FOR_CLICK_THROUGH.to_string());
             }
         } else {
             return Some(std::time::Duration::from_millis(100));
@@ -1571,6 +1572,8 @@ mod tests {
 
     #[test]
     fn tray_escape_hatch_clears_click_through_even_when_locked_and_on_open() {
+        let _guard = crate::window_pin::lock_overlay_state_for_test();
+        crate::window_pin::init(false, crate::window_pin::DEFAULT_OPACITY);
         crate::window_pin::set_apply_override_for_test(Some(
             crate::window_pin::OverlayApplyResult::Applied,
         ));
@@ -1580,11 +1583,13 @@ mod tests {
         assert!(s.set_click_through(true));
         assert!(s.click_through);
         assert!(crate::window_pin::is_click_through());
+        assert!(crate::window_pin::native_pin_state_for_test());
 
-        // Activating the tray icon (TrayCommand::Open) clears click-through.
+        // Activating the tray icon (TrayCommand::Open) clears click-through and restores pin.
         assert!(apply_state_command(&mut s, &TrayCommand::Open(None)));
         assert!(!s.click_through);
         assert!(!crate::window_pin::is_click_through());
+        assert!(!crate::window_pin::native_pin_state_for_test());
 
         // Even when state thinks click-through is already off, TrayCommand::Open still attempts
         // the native disable unconditionally as a failsafe (H1).
@@ -1632,9 +1637,11 @@ mod tests {
         assert!(!s.click_through);
         assert!(!crate::window_pin::is_click_through());
 
-        // If the Linux StatusNotifier tray host disappears while click-through is active,
-        // polling turns click-through off automatically (H2).
+        // If the Linux tray host disappears while click-through is active,
+        // polling turns click-through off automatically and restores native pin to DESIRED (false).
+        assert!(!s.prefs.always_on_top);
         assert!(s.set_click_through(true));
+        assert!(crate::window_pin::native_pin_state_for_test());
         set_tray_host_live_for_test(Some(false));
         let _ = poll_click_through_tray_host(&mut s, 5.0);
         assert!(
@@ -1642,9 +1649,41 @@ mod tests {
             "losing the tray host must automatically disable click-through"
         );
         assert!(
+            !crate::window_pin::native_pin_state_for_test(),
+            "losing tray host must unpin native window when prefs.always_on_top is false"
+        );
+        assert!(
             s.status_toast
                 .as_deref()
                 .is_some_and(|t| t.contains("tray host"))
+        );
+
+        // When prefs.always_on_top == true, losing the tray host clears click-through while
+        // preserving the user's pinned preference.
+        set_tray_host_live_for_test(Some(true));
+        s.set_always_on_top(true);
+        assert!(s.set_click_through(true));
+        set_tray_host_live_for_test(Some(false));
+        let _ = poll_click_through_tray_host(&mut s, 6.0);
+        assert!(!s.click_through);
+        assert!(
+            crate::window_pin::native_pin_state_for_test(),
+            "losing tray host must keep native pin on when prefs.always_on_top is true"
+        );
+
+        // Pending async enable failure uses shared plain-language copy without StatusNotifier.
+        TRAY_HOST_MONITOR.with(|c| {
+            let mut m = c.borrow_mut();
+            let gen_id = m.generation;
+            m.pending_enable = true;
+            *m.completed.lock().unwrap() = Some((gen_id, false));
+        });
+        let _ = poll_click_through_tray_host(&mut s, 7.0);
+        let msg = s.status_toast.as_deref().unwrap_or("");
+        assert_eq!(msg, TRAY_UNAVAILABLE_FOR_CLICK_THROUGH);
+        assert!(
+            !msg.contains("StatusNotifier") && !msg.contains("D-Bus"),
+            "tray error must omit internal jargon: {msg}"
         );
 
         // Menu item stays enabled when click-through is on, even while locked.
@@ -1665,6 +1704,8 @@ mod tests {
 
     #[test]
     fn stale_host_lost_result_is_ignored_after_new_click_through_session() {
+        let _guard = crate::window_pin::lock_overlay_state_for_test();
+        crate::window_pin::init(false, crate::window_pin::DEFAULT_OPACITY);
         crate::window_pin::set_apply_override_for_test(Some(
             crate::window_pin::OverlayApplyResult::Applied,
         ));

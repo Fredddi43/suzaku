@@ -113,13 +113,13 @@ fn is_valid_token(token: &str) -> bool {
 
 fn generate_random_token() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(hex(&bytes))
 }
 
 fn generate_device_id() -> String {
     let mut bytes = [0u8; 8];
-    if getrandom::getrandom(&mut bytes).is_err() {
+    if getrandom::fill(&mut bytes).is_err() {
         let fallback = now_unix_ms() as u64;
         bytes = fallback.to_le_bytes();
     }
@@ -353,7 +353,7 @@ pub fn load_or_create_mobile_token(data_dir: &Path) -> std::io::Result<String> {
         return Ok(token);
     }
     let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
     let token = hex(&bytes);
     let mut open = std::fs::OpenOptions::new();
     open.write(true).create_new(true);

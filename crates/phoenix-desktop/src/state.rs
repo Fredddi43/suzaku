@@ -7300,6 +7300,7 @@ impl DesktopState {
         // Catch up on whatever Eagle changed while this library was not open.
         self.auto_sync_eagle_on_launch();
         if self.waker.is_some() {
+            self.refresh_ai_disk();
             self.refresh_live_query();
         }
     }
@@ -9979,7 +9980,11 @@ impl DesktopState {
             let engine = NativeOcrEngine::new();
             engine.set_language_preferences(&self.prefs.ai_models.ocr.languages, locale);
             let avail = engine.availability();
-            let info = engine.language_info();
+            let info = if avail.is_available() {
+                engine.language_info()
+            } else {
+                None
+            };
             self.ai_rt.lock().ocr_probe = Some((avail, info));
         }
     }

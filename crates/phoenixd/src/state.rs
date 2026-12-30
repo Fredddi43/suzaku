@@ -3052,7 +3052,7 @@ fn error_code(error: &PhoenixError) -> &'static str {
 
 fn new_boot_id() -> u64 {
     let mut bytes = [0u8; 8];
-    if getrandom::getrandom(&mut bytes).is_ok() {
+    if getrandom::fill(&mut bytes).is_ok() {
         let value = u64::from_le_bytes(bytes);
         if value != 0 {
             return value;
