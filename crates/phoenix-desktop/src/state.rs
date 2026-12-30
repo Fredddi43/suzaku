@@ -4606,6 +4606,9 @@ impl DesktopState {
                     self.sync_inspector_editors_from(&item);
                     self.selected_item_detail = Some(item);
                     self.inspector_extra = Some(extra);
+                    if self.tag_popup.target.is_some() {
+                        self.refresh_tag_popup_cache();
+                    }
                     return;
                 }
                 Ok(None) | Err(_) if !locked_folders.is_empty() => {
@@ -4667,6 +4670,9 @@ impl DesktopState {
         };
         self.sync_inspector_editors_from(&item);
         self.selected_item_detail = Some(item);
+        if self.tag_popup.target.is_some() {
+            self.refresh_tag_popup_cache();
+        }
     }
 
     /// Applies finished off-thread lookups (folder covers, selection detail). Called from the
@@ -4786,6 +4792,9 @@ impl DesktopState {
                             self.sync_inspector_editors_from(&item);
                             self.selected_item_detail = Some(item);
                             self.inspector_extra = Some(extra);
+                            if self.tag_popup.target.is_some() {
+                                self.refresh_tag_popup_cache();
+                            }
                             changed = true;
                         }
                         Ok(None) | Err(_) if !self.locked_folder_ids_set().is_empty() => {
@@ -5871,6 +5880,9 @@ impl DesktopState {
         self.tags_browser_rev = self.tags_browser_rev.wrapping_add(1);
         self.tags_browser_cache = None;
         self.tags_browser_loading = false;
+        if self.tag_popup.target.is_some() {
+            self.refresh_tag_popup_cache();
+        }
     }
 
     /// Looks up a tag group by id.
@@ -6949,40 +6961,19 @@ impl DesktopState {
         for (&child, &parent) in &self.tag_parents {
             children.entry(parent).or_default().push(child);
         }
-        let mut out = HashSet::new();
-        let mut stack = vec![root];
-        while let Some(cur) = stack.pop() {
-            if let Some(kids) = children.get(&cur) {
-                for &kid in kids {
-                    if kid != root && out.insert(kid) {
-                        stack.push(kid);
-                    }
-                }
-            }
-            if out.len() > 1_000_000 {
-                break;
-            }
-        }
-        out
+        crate::tree_walk::collect_descendants(root, |cur| {
+            children.get(&cur).into_iter().flatten().copied()
+        })
     }
 
     /// `lighting / studio` ancestor path above `id` (empty for root tags). Cycle-safe.
     pub fn tag_ancestor_path(&self, id: TagId) -> String {
-        let mut parts = Vec::new();
-        let mut cursor = self.tag_parents.get(&id).copied();
-        let mut seen = HashSet::from([id]);
-        while let Some(current) = cursor {
-            if !seen.insert(current) || parts.len() >= 64 {
-                break;
-            }
-            let Some(info) = self.tag_catalog.get(&current) else {
-                break;
-            };
-            parts.push(info.name.clone());
-            cursor = self.tag_parents.get(&current).copied();
-        }
-        parts.reverse();
-        parts.join(" / ")
+        let first_parent = self.tag_parents.get(&id).copied();
+        crate::tree_walk::ancestor_path(id, first_parent, |current| {
+            self.tag_catalog
+                .get(&current)
+                .map(|info| (info.name.as_str(), self.tag_parents.get(&current).copied()))
+        })
     }
 
     /// Marks the sidebar tag tree cache dirty after any tag catalog, parent, group, count, or
@@ -8345,6 +8336,9 @@ impl DesktopState {
             .filter(|i| ids.contains(&i.id))
         {
             item.tags.retain(|t| t.tag_id != tag_id);
+            if self.tag_popup.target.is_some() {
+                self.refresh_tag_popup_cache();
+            }
         }
         self.quick_toast(if ids.len() == 1 {
             format!("Removed “{name}”")
@@ -8360,6 +8354,9 @@ impl DesktopState {
             && let Some(item) = self.selected_item_detail.as_mut().filter(|i| i.id == id)
         {
             item.tags.retain(|t| t.tag_id != tag_id);
+            if self.tag_popup.target.is_some() {
+                self.refresh_tag_popup_cache();
+            }
         }
     }
 

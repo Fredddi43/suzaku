@@ -880,7 +880,7 @@ pub(crate) fn create_tags_impl(
     let mut existing = preload_exact_tags(&tx, requests.iter().map(|r| r.name.as_str()))?;
     let mut created_groups = Vec::new();
     let mut any_created = false;
-    let mut hierarchy_changed = false;
+    let mut created_links: Vec<(TagId, Option<TagId>)> = Vec::new();
     let mut out = Vec::with_capacity(requests.len());
     for request in &requests {
         let existing_hit = match existing.get(&request.name).copied() {
@@ -919,11 +919,11 @@ pub(crate) fn create_tags_impl(
                 })
                 .map_err(sql_err("insert tag"))?;
                 any_created = true;
-                if parent_id.is_some() {
-                    hierarchy_changed = true;
-                }
                 let id = u32::try_from(tx.last_insert_rowid())
                     .map_err(|_| ApiError::internal("tag id out of range"))?;
+                if let Some(pid) = parent_id {
+                    created_links.push((TagId(id), Some(TagId(pid))));
+                }
                 existing.insert(request.name.clone(), (id, group, parent_id));
                 (id, true, group, parent_id)
             }
@@ -935,8 +935,8 @@ pub(crate) fn create_tags_impl(
         }));
     }
     tx.commit().map_err(sql_err("commit tag create"))?;
-    if hierarchy_changed {
-        state.index_rebuild_tag_hierarchy(&db);
+    if !created_links.is_empty() {
+        state.index_tag_links_created(&db, &created_links);
     } else if any_created || !created_groups.is_empty() {
         state.bump_epoch();
     }
@@ -1047,6 +1047,7 @@ pub(crate) fn set_tag_parent_impl(
     };
     let groups = GroupCache::load(&tx)?;
     let mut out = Vec::with_capacity(entries.len());
+    let mut reparented: Vec<(TagId, Option<TagId>)> = Vec::with_capacity(entries.len());
     for entry in entries {
         let Value::Object(map) = entry else {
             return Err(ApiError::bad_request(
@@ -1076,6 +1077,7 @@ pub(crate) fn set_tag_parent_impl(
                 other => crate::api::storage(other),
             }
         })?;
+        reparented.push((TagId(id), new_parent.map(TagId)));
         out.push(json!({
             "id": id,
             "name": name,
@@ -1085,7 +1087,7 @@ pub(crate) fn set_tag_parent_impl(
         }));
     }
     tx.commit().map_err(sql_err("commit tag reparent"))?;
-    state.index_rebuild_tag_hierarchy(&db);
+    state.index_tags_reparented(&db, &reparented);
     drop(db);
     Ok(json!({ "tags": out }))
 }

@@ -93,42 +93,190 @@ impl DesktopState {
         self.smart_folder_draft.extra.exif = crate::filters::ExifFilter::default();
     }
 
-    /// Adds any typed tag(s) in `smart_folder_tag_input` into `smart_folder_draft.tags`.
+    /// Adds any typed tag(s) in `smart_folder_tag_input` into `smart_folder_draft.tags`
+    /// (or `exact_tags` when prefixed with `=`).
     pub fn commit_smart_folder_draft_tag(&mut self) {
+        self.commit_smart_folder_draft_tag_inner(false);
+    }
+
+    /// Adds any typed tag(s) in `smart_folder_tag_input` into `smart_folder_draft.exact_tags`.
+    pub fn commit_smart_folder_draft_exact_tag(&mut self) {
+        self.commit_smart_folder_draft_tag_inner(true);
+    }
+
+    fn commit_smart_folder_draft_tag_inner(&mut self, force_exact: bool) {
         self.smart_folder_clear_confirm = false;
         let raw = std::mem::take(&mut self.smart_folder_tag_input);
         self.smart_folder_tag_edit = TextEdit::default();
         for piece in raw.split(',') {
-            let clean = piece.trim().trim_start_matches('#').trim();
-            if !clean.is_empty()
-                && !self
+            let trimmed = piece.trim();
+            let (exact, rest) = if let Some(after) = trimmed.strip_prefix('=') {
+                (true, after)
+            } else {
+                (force_exact, trimmed)
+            };
+            let clean = rest.trim().trim_start_matches('#').trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if exact {
+                self.smart_folder_draft
+                    .tags
+                    .retain(|t| !t.eq_ignore_ascii_case(clean));
+                if !self
+                    .smart_folder_draft
+                    .exact_tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(clean))
+                {
+                    self.smart_folder_draft.exact_tags.push(clean.to_string());
+                }
+                self.smart_folder_draft.tags_any = false;
+            } else {
+                self.smart_folder_draft
+                    .exact_tags
+                    .retain(|t| !t.eq_ignore_ascii_case(clean));
+                if !self
                     .smart_folder_draft
                     .tags
                     .iter()
                     .any(|t| t.eq_ignore_ascii_case(clean))
-            {
-                self.smart_folder_draft.tags.push(clean.to_string());
+                {
+                    self.smart_folder_draft.tags.push(clean.to_string());
+                }
             }
         }
     }
 
-    /// Adds any typed excluded tag(s) into `smart_folder_draft.excluded_tags`.
+    /// Switches an included Smart Folder draft tag between recursive (`tags`) and exact
+    /// (`exact_tags`).
+    pub fn toggle_smart_folder_draft_tag_exact(&mut self, tag: &str) {
+        self.smart_folder_clear_confirm = false;
+        if let Some(pos) = self
+            .smart_folder_draft
+            .tags
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case(tag))
+        {
+            let name = self.smart_folder_draft.tags.remove(pos);
+            if !self
+                .smart_folder_draft
+                .exact_tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&name))
+            {
+                self.smart_folder_draft.exact_tags.push(name);
+            }
+            self.smart_folder_draft.tags_any = false;
+        } else if let Some(pos) = self
+            .smart_folder_draft
+            .exact_tags
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case(tag))
+        {
+            let name = self.smart_folder_draft.exact_tags.remove(pos);
+            if !self
+                .smart_folder_draft
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&name))
+            {
+                self.smart_folder_draft.tags.push(name);
+            }
+        }
+    }
+
+    /// Adds any typed excluded tag(s) into `smart_folder_draft.excluded_tags`
+    /// (or `exact_excluded_tags` when prefixed with `=`).
     pub fn commit_smart_folder_draft_exclude_tag(&mut self) {
+        self.commit_smart_folder_draft_exclude_tag_inner(false);
+    }
+
+    /// Adds any typed excluded tag(s) into `smart_folder_draft.exact_excluded_tags`.
+    pub fn commit_smart_folder_draft_exact_exclude_tag(&mut self) {
+        self.commit_smart_folder_draft_exclude_tag_inner(true);
+    }
+
+    fn commit_smart_folder_draft_exclude_tag_inner(&mut self, force_exact: bool) {
         self.smart_folder_clear_confirm = false;
         let raw = std::mem::take(&mut self.smart_folder_exclude_tag_input);
         self.smart_folder_exclude_tag_edit = TextEdit::default();
         for piece in raw.split(',') {
-            let clean = piece.trim().trim_start_matches('#').trim();
-            if !clean.is_empty()
-                && !self
+            let trimmed = piece.trim();
+            let (exact, rest) = if let Some(after) = trimmed.strip_prefix('=') {
+                (true, after)
+            } else {
+                (force_exact, trimmed)
+            };
+            let clean = rest.trim().trim_start_matches('#').trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if exact {
+                self.smart_folder_draft
+                    .excluded_tags
+                    .retain(|t| !t.eq_ignore_ascii_case(clean));
+                if !self
+                    .smart_folder_draft
+                    .exact_excluded_tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(clean))
+                {
+                    self.smart_folder_draft
+                        .exact_excluded_tags
+                        .push(clean.to_string());
+                }
+            } else {
+                self.smart_folder_draft
+                    .exact_excluded_tags
+                    .retain(|t| !t.eq_ignore_ascii_case(clean));
+                if !self
                     .smart_folder_draft
                     .excluded_tags
                     .iter()
                     .any(|t| t.eq_ignore_ascii_case(clean))
+                {
+                    self.smart_folder_draft
+                        .excluded_tags
+                        .push(clean.to_string());
+                }
+            }
+        }
+    }
+
+    /// Switches an excluded Smart Folder draft tag between recursive (`excluded_tags`) and exact
+    /// (`exact_excluded_tags`).
+    pub fn toggle_smart_folder_draft_exclude_tag_exact(&mut self, tag: &str) {
+        self.smart_folder_clear_confirm = false;
+        if let Some(pos) = self
+            .smart_folder_draft
+            .excluded_tags
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case(tag))
+        {
+            let name = self.smart_folder_draft.excluded_tags.remove(pos);
+            if !self
+                .smart_folder_draft
+                .exact_excluded_tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&name))
             {
-                self.smart_folder_draft
-                    .excluded_tags
-                    .push(clean.to_string());
+                self.smart_folder_draft.exact_excluded_tags.push(name);
+            }
+        } else if let Some(pos) = self
+            .smart_folder_draft
+            .exact_excluded_tags
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case(tag))
+        {
+            let name = self.smart_folder_draft.exact_excluded_tags.remove(pos);
+            if !self
+                .smart_folder_draft
+                .excluded_tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&name))
+            {
+                self.smart_folder_draft.excluded_tags.push(name);
             }
         }
     }
@@ -327,14 +475,18 @@ fn preset_summary_lines(preset: &SmartFolderPreset) -> Vec<String> {
         lines.push(format!("Tags ({mode}): {}", tags.join(", ")));
     }
     if !preset.exact_tags.is_empty() {
-        let tags: Vec<String> = preset.exact_tags.iter().map(|t| format!("=#{t}")).collect();
+        let tags: Vec<String> = preset
+            .exact_tags
+            .iter()
+            .map(|t| format!("#{t} (exact)"))
+            .collect();
         lines.push(format!("Exact tags: {}", tags.join(", ")));
     }
     if !preset.excluded_tags.is_empty() {
         let tags: Vec<String> = preset
             .excluded_tags
             .iter()
-            .map(|t| format!("-#{t}"))
+            .map(|t| format!("−#{t}"))
             .collect();
         lines.push(format!("Exclude tags: {}", tags.join(", ")));
     }
@@ -342,7 +494,7 @@ fn preset_summary_lines(preset: &SmartFolderPreset) -> Vec<String> {
         let tags: Vec<String> = preset
             .exact_excluded_tags
             .iter()
-            .map(|t| format!("-=#{t}"))
+            .map(|t| format!("−#{t} (exact)"))
             .collect();
         lines.push(format!("Exclude exact tags: {}", tags.join(", ")));
     }
@@ -562,41 +714,155 @@ fn save_smart_folder_draft(state: &mut DesktopState) {
     }
 }
 
+fn tag_rule_pill(
+    key: String,
+    label: String,
+    exact: bool,
+    theme: &PhoenixTheme,
+    on_toggle_exact: impl Fn(&mut DesktopState) + 'static,
+    on_remove: impl Fn(&mut DesktopState) + 'static,
+) -> El {
+    let toggle_key = format!("{key}-exact");
+    let remove_key = format!("{key}-remove");
+    let toggle_help = if exact {
+        "Exact only — child tags are not included (click to include children)"
+    } else {
+        "Include children — click to match this tag only"
+    };
+    row()
+        .key(key)
+        .h(22.0)
+        .pl(7.0)
+        .pr(4.0)
+        .gap(4.0)
+        .radius(11.0)
+        .center_y()
+        .fill(if exact {
+            with_alpha(theme.accent, 0.14)
+        } else {
+            theme.ctl
+        })
+        .border(1.0, if exact { theme.accent } else { theme.border })
+        .child(
+            text(label.clone())
+                .font(TYPE_MICRO_CONTROL)
+                .color(theme.text_primary),
+        )
+        .child(
+            el().key(toggle_key)
+                .h(16.0)
+                .px(4.0)
+                .radius(8.0)
+                .center()
+                .role("switch")
+                .label(format!(
+                    "{} exact match for {label}",
+                    if exact { "Disable" } else { "Enable" }
+                ))
+                .help(toggle_help)
+                .checked(exact)
+                .focusable(true)
+                .fill(if exact {
+                    with_alpha(theme.accent, 0.24)
+                } else {
+                    theme.surface
+                })
+                .hover_fill(theme.ctl_strong)
+                .on_press(on_toggle_exact)
+                .child(text("Exact").font(TYPE_MICRO).color(if exact {
+                    theme.text_primary
+                } else {
+                    theme.text_tertiary
+                })),
+        )
+        .child(
+            el().key(remove_key)
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .center()
+                .role("button")
+                .label(format!("Remove {label}"))
+                .focusable(true)
+                .hover_fill(theme.ctl_strong)
+                .on_press(on_remove)
+                .child(
+                    text("×")
+                        .font(TYPE_MICRO_CONTROL)
+                        .color(theme.text_secondary),
+                ),
+        )
+}
+
 fn rules_builder_section(state: &DesktopState, theme: &PhoenixTheme) -> El {
     let draft = &state.smart_folder_draft;
+    let has_exact_includes = !draft.exact_tags.is_empty();
 
-    // 1. Tag Match Mode (AND / OR) + Included Tags
+    // 1. Tag Match Mode (AND / OR) + Included Tags (recursive + exact)
     let mut inc_tags_row = row().key("sf-inc-tags-row").w_full().flex_wrap().gap(5.0);
+    let mut any_chip = rule_chip(
+        "sf-rule-tags-any",
+        "Match ANY tag (OR)",
+        draft.tags_any && !has_exact_includes,
+        theme,
+        |s: &mut DesktopState| {
+            s.smart_folder_clear_confirm = false;
+            if !s.smart_folder_draft.exact_tags.is_empty() {
+                s.smart_folder_draft.tags_any = false;
+                s.status_toast = Some(
+                    "Exact-match tags only support Match ALL (AND) — switch exact tags back to recursive or remove them first"
+                        .to_string(),
+                );
+                return;
+            }
+            s.smart_folder_draft.tags_any = true;
+        },
+    );
+    if has_exact_includes {
+        any_chip = any_chip
+            .opacity(0.45)
+            .help("Exact-match tags only support Match ALL (AND)");
+    }
     inc_tags_row = inc_tags_row
         .child(rule_chip(
             "sf-rule-tags-all",
             "Match ALL tags (AND)",
-            !draft.tags_any,
+            !draft.tags_any || has_exact_includes,
             theme,
             |s: &mut DesktopState| {
                 s.smart_folder_clear_confirm = false;
                 s.smart_folder_draft.tags_any = false;
             },
         ))
-        .child(rule_chip(
-            "sf-rule-tags-any",
-            "Match ANY tag (OR)",
-            draft.tags_any,
-            theme,
-            |s: &mut DesktopState| {
-                s.smart_folder_clear_confirm = false;
-                s.smart_folder_draft.tags_any = true;
-            },
-        ));
+        .child(any_chip);
     for (i, tag) in draft.tags.iter().enumerate() {
-        let target = tag.clone();
-        inc_tags_row = inc_tags_row.child(removable_pill(
+        let target_toggle = tag.clone();
+        let target_remove = tag.clone();
+        inc_tags_row = inc_tags_row.child(tag_rule_pill(
             format!("sf-inc-tag-{i}"),
             format!("#{tag}"),
+            false,
             theme,
+            move |s: &mut DesktopState| s.toggle_smart_folder_draft_tag_exact(&target_toggle),
             move |s: &mut DesktopState| {
                 s.smart_folder_clear_confirm = false;
-                s.smart_folder_draft.tags.retain(|t| t != &target);
+                s.smart_folder_draft.tags.retain(|t| t != &target_remove);
+            },
+        ));
+    }
+    for (i, tag) in draft.exact_tags.iter().enumerate() {
+        let target_toggle = tag.clone();
+        let target_remove = tag.clone();
+        inc_tags_row = inc_tags_row.child(tag_rule_pill(
+            format!("sf-inc-exact-tag-{i}"),
+            format!("#{tag} (exact)"),
+            true,
+            theme,
+            move |s: &mut DesktopState| s.toggle_smart_folder_draft_tag_exact(&target_toggle),
+            move |s: &mut DesktopState| {
+                s.smart_folder_clear_confirm = false;
+                s.smart_folder_draft
+                    .exact_tags
+                    .retain(|t| t != &target_remove);
             },
         ));
     }
@@ -620,7 +886,10 @@ fn rules_builder_section(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 .px(6.0)
                 .focusable(true)
                 .label("Include tag")
-                .placeholder("Include tag (comma-separated)…", theme.text_tertiary)
+                .placeholder(
+                    "Include tag (comma-separated, =tag for exact)…",
+                    theme.text_tertiary,
+                )
                 .color(theme.text_primary)
                 .caret_color(theme.accent)
                 .on_edit(|s: &mut DesktopState| &mut s.smart_folder_tag_edit)
@@ -636,19 +905,52 @@ fn rules_builder_section(state: &DesktopState, theme: &PhoenixTheme) -> El {
             false,
             theme,
             |s: &mut DesktopState| s.commit_smart_folder_draft_tag(),
+        ))
+        .child(rule_chip(
+            "sf-add-exact-tag-btn",
+            "+ Exact",
+            false,
+            theme,
+            |s: &mut DesktopState| s.commit_smart_folder_draft_exact_tag(),
         ));
 
-    // 2. Excluded Tags (NOT)
+    // 2. Excluded Tags (NOT — recursive + exact)
     let mut exc_tags_row = row().key("sf-exc-tags-row").w_full().flex_wrap().gap(5.0);
     for (i, tag) in draft.excluded_tags.iter().enumerate() {
-        let target = tag.clone();
-        exc_tags_row = exc_tags_row.child(removable_pill(
+        let target_toggle = tag.clone();
+        let target_remove = tag.clone();
+        exc_tags_row = exc_tags_row.child(tag_rule_pill(
             format!("sf-exc-tag-{i}"),
-            format!("-#{tag}"),
+            format!("−#{tag}"),
+            false,
             theme,
             move |s: &mut DesktopState| {
+                s.toggle_smart_folder_draft_exclude_tag_exact(&target_toggle)
+            },
+            move |s: &mut DesktopState| {
                 s.smart_folder_clear_confirm = false;
-                s.smart_folder_draft.excluded_tags.retain(|t| t != &target);
+                s.smart_folder_draft
+                    .excluded_tags
+                    .retain(|t| t != &target_remove);
+            },
+        ));
+    }
+    for (i, tag) in draft.exact_excluded_tags.iter().enumerate() {
+        let target_toggle = tag.clone();
+        let target_remove = tag.clone();
+        exc_tags_row = exc_tags_row.child(tag_rule_pill(
+            format!("sf-exc-exact-tag-{i}"),
+            format!("−#{tag} (exact)"),
+            true,
+            theme,
+            move |s: &mut DesktopState| {
+                s.toggle_smart_folder_draft_exclude_tag_exact(&target_toggle)
+            },
+            move |s: &mut DesktopState| {
+                s.smart_folder_clear_confirm = false;
+                s.smart_folder_draft
+                    .exact_excluded_tags
+                    .retain(|t| t != &target_remove);
             },
         ));
     }
@@ -671,7 +973,7 @@ fn rules_builder_section(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 .px(6.0)
                 .focusable(true)
                 .label("Exclude tag")
-                .placeholder("Exclude tag (NOT)…", theme.text_tertiary)
+                .placeholder("Exclude tag (NOT, =tag for exact)…", theme.text_tertiary)
                 .color(theme.text_primary)
                 .caret_color(theme.accent)
                 .on_edit(|s: &mut DesktopState| &mut s.smart_folder_exclude_tag_edit)
@@ -687,6 +989,13 @@ fn rules_builder_section(state: &DesktopState, theme: &PhoenixTheme) -> El {
             false,
             theme,
             |s: &mut DesktopState| s.commit_smart_folder_draft_exclude_tag(),
+        ))
+        .child(rule_chip(
+            "sf-exc-exact-tag-btn",
+            "- Exact",
+            false,
+            theme,
+            |s: &mut DesktopState| s.commit_smart_folder_draft_exact_exclude_tag(),
         ));
 
     // 3. Media types, rating, orientation & status flags
@@ -1229,7 +1538,7 @@ fn rules_builder_section(state: &DesktopState, theme: &PhoenixTheme) -> El {
         .border(1.0, theme.border)
         .child(inc_tags_row)
         .child(add_inc_tag);
-    if !draft.excluded_tags.is_empty() {
+    if !draft.excluded_tags.is_empty() || !draft.exact_excluded_tags.is_empty() {
         rules = rules.child(exc_tags_row);
     }
     rules = rules
@@ -1823,5 +2132,94 @@ mod tests {
         assert!(rt.state.smart_folder_exif_edits.camera.text.is_empty());
         assert_eq!(rt.state.smart_folder_exif_edits.has_gps, None);
         assert_eq!(rt.state.smart_folder_exif_edits.gps_bbox, None);
+    }
+
+    #[test]
+    fn smart_folder_editor_manages_exact_include_and_exclude_tags_round_trip() {
+        let mut s = DesktopState::default();
+        s.open_new_smart_folder_editor();
+        s.smart_folder_draft_name = "Exact Lighting".into();
+        s.smart_folder_draft_edit = TextEdit::new("Exact Lighting");
+        s.smart_folder_draft.tags_any = true;
+
+        // Add recursive tag + exact tag via direct exact helper and `=` prefix.
+        s.smart_folder_tag_input = "Studio".into();
+        s.commit_smart_folder_draft_tag();
+        s.smart_folder_tag_input = "Lighting".into();
+        s.commit_smart_folder_draft_exact_tag();
+        assert_eq!(s.smart_folder_draft.tags, vec!["Studio"]);
+        assert_eq!(s.smart_folder_draft.exact_tags, vec!["Lighting"]);
+        assert!(
+            !s.smart_folder_draft.tags_any,
+            "adding an exact include must enforce ALL mode"
+        );
+
+        // Add excluded recursive tag + exact excluded tag via `=` prefix.
+        s.smart_folder_exclude_tag_input = "Draft, =Sketch".into();
+        s.commit_smart_folder_draft_exclude_tag();
+        assert_eq!(s.smart_folder_draft.excluded_tags, vec!["Draft"]);
+        assert_eq!(s.smart_folder_draft.exact_excluded_tags, vec!["Sketch"]);
+
+        // Summary lines use plain-language `(exact)` labels.
+        let summary = preset_summary_lines(&s.smart_folder_draft);
+        assert!(summary.iter().any(|l| l == "Exact tags: #Lighting (exact)"));
+        assert!(
+            summary
+                .iter()
+                .any(|l| l == "Exclude exact tags: −#Sketch (exact)")
+        );
+
+        // Toggle recursive <-> exact in place for both include and exclude tags.
+        s.toggle_smart_folder_draft_tag_exact("Studio");
+        assert!(s.smart_folder_draft.tags.is_empty());
+        assert_eq!(s.smart_folder_draft.exact_tags, vec!["Lighting", "Studio"]);
+        s.toggle_smart_folder_draft_tag_exact("Lighting");
+        assert_eq!(s.smart_folder_draft.tags, vec!["Lighting"]);
+        assert_eq!(s.smart_folder_draft.exact_tags, vec!["Studio"]);
+
+        s.toggle_smart_folder_draft_exclude_tag_exact("Draft");
+        assert!(s.smart_folder_draft.excluded_tags.is_empty());
+        assert_eq!(
+            s.smart_folder_draft.exact_excluded_tags,
+            vec!["Sketch", "Draft"]
+        );
+
+        // Save, reopen, and verify exact tags survive intact and mount in the editor UI.
+        assert!(s.save_smart_folder_draft_preset());
+        let saved_id = s.smart_folders.last().expect("saved").id.clone();
+        s.open_edit_smart_folder(&saved_id);
+        assert_eq!(s.smart_folder_draft.tags, vec!["Lighting"]);
+        assert_eq!(s.smart_folder_draft.exact_tags, vec!["Studio"]);
+        assert_eq!(
+            s.smart_folder_draft.exact_excluded_tags,
+            vec!["Sketch", "Draft"]
+        );
+
+        let view = |state: &DesktopState, cx: &mut Cx<DesktopState>| {
+            let theme = PhoenixTheme::studio(true);
+            smart_folder_editor_view(state, &theme, cx)
+        };
+        let mut rt = rune::Runtime::new(
+            s,
+            view,
+            (1280.0, 720.0),
+            rune::Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        for key in [
+            "sf-inc-tag-0",
+            "sf-inc-tag-0-exact",
+            "sf-inc-exact-tag-0",
+            "sf-inc-exact-tag-0-exact",
+            "sf-add-exact-tag-btn",
+            "sf-exc-exact-tag-0",
+            "sf-exc-exact-tag-0-exact",
+            "sf-exc-exact-tag-btn",
+        ] {
+            assert!(rt.presented(key).is_some(), "expected {key} to mount");
+        }
     }
 }

@@ -155,11 +155,16 @@ pub fn flatten_visible_folder_rows_sorted(
         by_id.insert(f.id, i);
     }
 
+    let filter = jump_filter.trim().to_lowercase();
+    if filter.is_empty() {
+        return flatten_expanded(folders, &by_id, expanded, sort);
+    }
+
     let mut children: HashMap<FolderId, Vec<usize>> = HashMap::with_capacity(folders.len());
     let mut roots: Vec<usize> = Vec::new();
     for (i, f) in folders.iter().enumerate() {
         match f.parent_id {
-            Some(parent) if by_id.contains_key(&parent) => {
+            Some(parent) if parent != f.id && by_id.contains_key(&parent) => {
                 children.entry(parent).or_default().push(i);
             }
             _ => roots.push(i),
@@ -171,59 +176,41 @@ pub fn flatten_visible_folder_rows_sorted(
         kids.sort_by_cached_key(|&i| folder_sort_key(&folders[i], sort));
     }
 
-    let filter = jump_filter.trim().to_lowercase();
-    if filter.is_empty() {
-        flatten_expanded(folders, &by_id, &children, &roots, expanded)
-    } else {
-        flatten_filtered(folders, &by_id, &children, &roots, &filter)
-    }
+    flatten_filtered(folders, &by_id, &children, &roots, &filter)
 }
 
 fn flatten_expanded(
     folders: &[Folder],
     by_id: &HashMap<FolderId, usize>,
-    children: &HashMap<FolderId, Vec<usize>>,
-    roots: &[usize],
     expanded: &HashSet<FolderId>,
+    sort: FolderTreeSort,
 ) -> Vec<VisibleFolderRow> {
-    let mut rows = Vec::new();
-    // Cycle guard: corrupted/cyclic `parent_id` chains must never loop forever into OOM.
-    let mut visited: HashSet<FolderId> = HashSet::with_capacity(roots.len());
-    // (folder id, depth); pushed in reverse so the sorted order survives the stack pop.
-    let mut stack: Vec<(FolderId, u32)> = Vec::new();
-    for &r in roots.iter().rev() {
-        stack.push((folders[r].id, 0));
-    }
-    while let Some((id, depth)) = stack.pop() {
-        if !visited.insert(id) {
-            continue;
-        }
-        let Some(&slot) = by_id.get(&id) else {
-            continue;
-        };
-        let f = &folders[slot];
-        let kids = children.get(&id).map(|v| v.as_slice()).unwrap_or(&[]);
-        let has_children = !kids.is_empty();
-        let is_expanded = has_children && expanded.contains(&id);
-        rows.push(VisibleFolderRow {
-            folder_id: id,
-            depth,
-            expanded: is_expanded,
-            has_children,
+    crate::tree_walk::flatten_expanded_tree(
+        folders.iter().map(|f| (f.id, f.parent_id)),
+        expanded,
+        |ids| {
+            ids.sort_by_cached_key(|id| {
+                by_id
+                    .get(id)
+                    .map(|&slot| folder_sort_key(&folders[slot], sort))
+            });
+        },
+    )
+    .into_iter()
+    .filter_map(|node| {
+        let f = &folders[*by_id.get(&node.id)?];
+        Some(VisibleFolderRow {
+            folder_id: node.id,
+            depth: node.depth,
+            expanded: node.expanded,
+            has_children: node.has_children,
             name: f.name.clone(),
             item_count: f.item_count,
             unseen_count: f.unseen_count,
             pinned: f.pinned,
-        });
-        if is_expanded {
-            for &k in kids.iter().rev() {
-                if !visited.contains(&folders[k].id) {
-                    stack.push((folders[k].id, depth + 1));
-                }
-            }
-        }
-    }
-    rows
+        })
+    })
+    .collect()
 }
 
 fn flatten_filtered(
@@ -3122,118 +3109,43 @@ pub fn flatten_visible_tag_rows(state: &DesktopState) -> Vec<VisibleTagRow> {
         .iter()
         .map(|(&id, info)| (id, info.name.to_lowercase()))
         .collect();
-    let mut children: HashMap<Option<TagId>, Vec<TagId>> = HashMap::new();
-    for &id in state.tag_catalog.keys() {
-        let parent = state
-            .tag_parents
-            .get(&id)
-            .copied()
-            .filter(|p| *p != id && state.tag_catalog.contains_key(p));
-        children.entry(parent).or_default().push(id);
-    }
-    let sort_ids = |ids: &mut Vec<TagId>| {
-        ids.sort_unstable_by(|a, b| {
-            let na = lower_names.get(a).map_or("", String::as_str);
-            let nb = lower_names.get(b).map_or("", String::as_str);
-            na.cmp(nb).then_with(|| a.0.cmp(&b.0))
-        });
-    };
-    for list in children.values_mut() {
-        sort_ids(list);
-    }
-
-    let mut visited = HashSet::new();
-    let mut out = Vec::new();
-    // Explicit stack: (tag_id, depth, parent_id). Push in reverse so first-sorted pops first.
-    let mut stack: Vec<(TagId, u32, Option<TagId>)> = Vec::new();
-    if let Some(roots) = children.get(&None) {
-        for &root in roots.iter().rev() {
-            stack.push((root, 0, None));
-        }
-    }
-    while let Some((id, depth, parent_id)) = stack.pop() {
-        if !visited.insert(id) {
-            continue;
-        }
-        let Some(info) = state.tag_catalog.get(&id) else {
-            continue;
-        };
-        let kids = children.get(&Some(id));
-        let has_children = kids.is_some_and(|k| !k.is_empty());
-        let expanded = has_children && state.sidebar_tags_expanded.contains(&id);
+    crate::tree_walk::flatten_expanded_tree(
+        state
+            .tag_catalog
+            .keys()
+            .map(|&id| (id, state.tag_parents.get(&id).copied())),
+        &state.sidebar_tags_expanded,
+        |ids| {
+            ids.sort_unstable_by(|a, b| {
+                let na = lower_names.get(a).map_or("", String::as_str);
+                let nb = lower_names.get(b).map_or("", String::as_str);
+                na.cmp(nb).then_with(|| a.0.cmp(&b.0))
+            });
+        },
+    )
+    .into_iter()
+    .filter_map(|node| {
+        let info = state.tag_catalog.get(&node.id)?;
         let group_color = group_colors
             .get(info.group.as_str())
             .map(|c| (*c).to_string());
-        let item_count = state.tag_recursive_counts.get(&id).copied().unwrap_or(0);
-        out.push(VisibleTagRow {
-            tag_id: id,
+        let item_count = state
+            .tag_recursive_counts
+            .get(&node.id)
+            .copied()
+            .unwrap_or(0);
+        Some(VisibleTagRow {
+            tag_id: node.id,
             name: info.name.clone(),
-            depth,
-            has_children,
-            expanded,
-            parent_id,
+            depth: node.depth,
+            has_children: node.has_children,
+            expanded: node.expanded,
+            parent_id: node.parent_id,
             item_count,
             group_color,
-        });
-        if expanded && let Some(kids) = kids {
-            for &kid in kids.iter().rev() {
-                stack.push((kid, depth + 1, Some(id)));
-            }
-        }
-    }
-
-    // Defensive fallback: any tag stuck inside a corrupt cycle (walking `parent` loops without
-    // reaching a root) still surfaces at depth 0 instead of disappearing silently, while
-    // collapsed descendants of valid roots stay hidden.
-    if visited.len() < state.tag_catalog.len() {
-        let is_cyclic = |start: TagId| -> bool {
-            let mut cur = Some(start);
-            let mut seen = HashSet::new();
-            while let Some(node) = cur {
-                if !seen.insert(node) {
-                    return true;
-                }
-                cur = state
-                    .tag_parents
-                    .get(&node)
-                    .copied()
-                    .filter(|p| state.tag_catalog.contains_key(p));
-            }
-            false
-        };
-        let mut orphans: Vec<TagId> = state
-            .tag_catalog
-            .keys()
-            .copied()
-            .filter(|id| !visited.contains(id) && is_cyclic(*id))
-            .collect();
-        sort_ids(&mut orphans);
-        for id in orphans {
-            if !visited.insert(id) {
-                continue;
-            }
-            let Some(info) = state.tag_catalog.get(&id) else {
-                continue;
-            };
-            let has_children = children.get(&Some(id)).is_some_and(|k| !k.is_empty());
-            let expanded = has_children && state.sidebar_tags_expanded.contains(&id);
-            let group_color = group_colors
-                .get(info.group.as_str())
-                .map(|c| (*c).to_string());
-            let item_count = state.tag_recursive_counts.get(&id).copied().unwrap_or(0);
-            out.push(VisibleTagRow {
-                tag_id: id,
-                name: info.name.clone(),
-                depth: 0,
-                has_children,
-                expanded,
-                parent_id: state.tag_parents.get(&id).copied(),
-                item_count,
-                group_color,
-            });
-        }
-    }
-    out
+        })
+    })
+    .collect()
 }
 
 fn toggle_tags_section(state: &mut DesktopState) {
@@ -7716,5 +7628,30 @@ mod tests {
             );
             toggle(&mut rt.state, false);
         }
+    }
+
+    #[test]
+    fn flatten_visible_folder_rows_surfaces_cyclic_folders_at_depth_zero_and_hides_collapsed_children()
+     {
+        let folders = vec![
+            folder(1, None, "Root", 1, 0),
+            folder(2, Some(1), "CollapsedChild", 1, 0),
+            folder(3, Some(4), "CycleA", 1, 1),
+            folder(4, Some(3), "CycleB", 1, 2),
+            folder(5, Some(5), "SelfParent", 1, 3),
+        ];
+        let rows = flatten_visible_folder_rows(&folders, &HashSet::new(), "");
+        let ids_and_depths: Vec<(u32, u32)> =
+            rows.iter().map(|r| (r.folder_id.0, r.depth)).collect();
+        // Root and SelfParent appear at depth 0; CollapsedChild stays hidden; CycleA and CycleB
+        // surface at depth 0 instead of disappearing silently.
+        assert_eq!(ids_and_depths, vec![(1, 0), (5, 0), (3, 0), (4, 0)]);
+
+        // Filtered walk also treats self-parent folder as a root without dropping it.
+        let filtered = flatten_visible_folder_rows(&folders, &HashSet::new(), "selfparent");
+        assert_eq!(
+            filtered.iter().map(|r| r.folder_id.0).collect::<Vec<_>>(),
+            vec![5]
+        );
     }
 }

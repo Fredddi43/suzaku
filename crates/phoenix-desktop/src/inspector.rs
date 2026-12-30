@@ -1308,6 +1308,7 @@ pub(crate) fn batch_add_tag(state: &mut DesktopState) {
     }
     state.inspector_tag_edit = TextEdit::default();
     state.inspector_tag_input.clear();
+    state.refresh_tag_popup_cache();
     state.status_toast = Some(format!("Added tag “{name}” to {} items", ids.len()));
 }
 
@@ -4075,6 +4076,7 @@ fn add_tag_row(item_id: ItemId, state: &DesktopState, theme: &PhoenixTheme) -> E
                     state.apply_item_add_tag(item_id, &text);
                     state.inspector_tag_edit = TextEdit::default();
                     state.inspector_tag_input.clear();
+                    state.refresh_tag_popup_cache();
                 }),
         )
 }

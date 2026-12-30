@@ -607,6 +607,64 @@ impl DesktopState {
         );
     }
 
+    /// Switches an active tag between recursive (`Include children`) and exact (`Exact only`)
+    /// matching in place. If `id` is not yet in the filter, adds it as an exact-match include.
+    pub fn tag_filter_toggle_exact(&mut self, id: TagId) {
+        if self.tag_filter_is_mixed() {
+            let mut toggled = false;
+            for pred in &mut self.filter.tags {
+                match pred {
+                    TagPredicate::Has(t) if *t == id => {
+                        *pred = TagPredicate::HasExact(id);
+                        toggled = true;
+                    }
+                    TagPredicate::HasExact(t) if *t == id => {
+                        *pred = TagPredicate::Has(id);
+                        toggled = true;
+                    }
+                    TagPredicate::Not(t) if *t == id => {
+                        *pred = TagPredicate::NotExact(id);
+                        toggled = true;
+                    }
+                    TagPredicate::NotExact(t) if *t == id => {
+                        *pred = TagPredicate::Not(id);
+                        toggled = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !toggled {
+                if self.tag_filter_parts().0.contains(&id) {
+                    self.tag_filter_drop_include(id);
+                }
+                self.filter.tags.push(TagPredicate::HasExact(id));
+            }
+            self.apply_filter_change();
+            return;
+        }
+        let (mut includes, excludes, any) = self.tag_filter_parts();
+        let (mut exact_includes, mut exact_excludes) = self.tag_filter_exact_sets();
+        if includes.contains(&id) {
+            if !exact_includes.remove(&id) {
+                exact_includes.insert(id);
+            }
+        } else if excludes.contains(&id) {
+            if !exact_excludes.remove(&id) {
+                exact_excludes.insert(id);
+            }
+        } else {
+            includes.push(id);
+            exact_includes.insert(id);
+        }
+        self.set_tag_filter_parts_with_exact(
+            includes,
+            &exact_includes,
+            excludes,
+            &exact_excludes,
+            any,
+        );
+    }
+
     /// Switches how several included tags combine (any / all).
     pub fn tag_filter_set_any(&mut self, any: bool) {
         if self.tag_filter_is_mixed() {
@@ -2013,7 +2071,8 @@ fn color_page(base: El, state: &DesktopState, theme: &PhoenixTheme) -> El {
 
 fn tags_page(base: El, state: &DesktopState, theme: &PhoenixTheme) -> El {
     let (includes, excludes, any) = state.tag_filter_parts();
-    let has_exact_includes = !state.tag_filter_exact_sets().0.is_empty();
+    let (exact_includes, exact_excludes) = state.tag_filter_exact_sets();
+    let has_exact_includes = !exact_includes.is_empty();
     let mut any_pill = pill(
         "filter-tag-any".to_string(),
         "Any",
@@ -2074,11 +2133,18 @@ fn tags_page(base: El, state: &DesktopState, theme: &PhoenixTheme) -> El {
         } else {
             None
         };
+        let is_exact = match mark {
+            Some(TagMark::Include) => exact_includes.contains(&id),
+            Some(TagMark::Exclude) => exact_excludes.contains(&id),
+            None => false,
+        };
         let pal = tag_pill_palette(&row_data.name, &row_data.group, None, theme.dark);
-        let a11y = match mark {
-            Some(TagMark::Include) => format!("{} (included)", row_data.name),
-            Some(TagMark::Exclude) => format!("{} (excluded)", row_data.name),
-            None => row_data.name.clone(),
+        let a11y = match (mark, is_exact) {
+            (Some(TagMark::Include), true) => format!("{} (included, exact only)", row_data.name),
+            (Some(TagMark::Include), false) => format!("{} (included)", row_data.name),
+            (Some(TagMark::Exclude), true) => format!("{} (excluded, exact only)", row_data.name),
+            (Some(TagMark::Exclude), false) => format!("{} (excluded)", row_data.name),
+            (None, _) => row_data.name.clone(),
         };
         let mut item = list_row(format!("filter-tag-{}", id.0), &a11y, mark.is_some(), theme)
             .child(el().size(8.0, 8.0).radius(4.0).fill(pal.dot))
@@ -2099,6 +2165,59 @@ fn tags_page(base: El, state: &DesktopState, theme: &PhoenixTheme) -> El {
                 text(format_count(row_data.count))
                     .font(TYPE_META_TABULAR)
                     .color(theme.text_tertiary),
+            );
+        }
+        if mark.is_some() {
+            let exact_accent = if mark == Some(TagMark::Exclude) {
+                theme.destructive
+            } else {
+                theme.accent
+            };
+            let exact_label = if is_exact {
+                format!(
+                    "Exact only for {} (click to include child tags)",
+                    row_data.name
+                )
+            } else {
+                format!(
+                    "Include children for {} (click for exact match only)",
+                    row_data.name
+                )
+            };
+            let exact_help = if is_exact {
+                "Exact only — child tags are not included (click to include children)"
+            } else {
+                "Include children — click to match this tag only"
+            };
+            item = item.child(
+                el().key(format!("filter-tag-exact-{}", id.0))
+                    .h(18.0)
+                    .px(5.0)
+                    .radius(4.0)
+                    .center()
+                    .role("switch")
+                    .label(exact_label)
+                    .help(exact_help)
+                    .checked(is_exact)
+                    .focusable(true)
+                    .fill(if is_exact {
+                        exact_accent.alpha(0.18)
+                    } else {
+                        theme.ctl
+                    })
+                    .hover_fill(if is_exact {
+                        exact_accent.alpha(0.26)
+                    } else {
+                        theme.ctl_strong
+                    })
+                    .border(1.0, if is_exact { exact_accent } else { theme.border })
+                    .focus_ring(2.0, 1.0, theme.selection)
+                    .child(text("Exact").font(TYPE_MICRO).color(if is_exact {
+                        exact_accent
+                    } else {
+                        theme.text_tertiary
+                    }))
+                    .on_press(move |s: &mut DesktopState| s.tag_filter_toggle_exact(id)),
             );
         }
         item = item
@@ -2154,7 +2273,7 @@ fn tags_page(base: El, state: &DesktopState, theme: &PhoenixTheme) -> El {
     .child(search)
     .child(list_box(list, state.filter_ui.tag_rows.len(), 260.0))
     .child(
-        text("Click to include · right-click or − to exclude")
+        text("Click to include · right-click or − to exclude · Exact matches this tag only")
             .font(TYPE_MICRO)
             .color(theme.text_tertiary)
             .w_full()
@@ -4540,5 +4659,35 @@ mod tests {
                 TagPredicate::Has(TagId(2))
             ]
         );
+
+        // `tag_filter_toggle_exact` toggles active includes and excludes in place.
+        s.tag_filter_toggle_exact(TagId(1));
+        assert_eq!(
+            s.filter.tags,
+            vec![TagPredicate::Has(TagId(1)), TagPredicate::Has(TagId(2))]
+        );
+        // Switching to Any mode works once exact includes are gone.
+        s.tag_filter_set_any(true);
+        assert_eq!(
+            s.filter.tags,
+            vec![TagPredicate::AnyOf(vec![TagId(1), TagId(2)])]
+        );
+        // Toggling exact on tag 2 switches back to All mode with Has(1) + HasExact(2).
+        s.tag_filter_toggle_exact(TagId(2));
+        assert!(!s.filter_ui.tag_any);
+        assert_eq!(
+            s.filter.tags,
+            vec![
+                TagPredicate::Has(TagId(1)),
+                TagPredicate::HasExact(TagId(2))
+            ]
+        );
+        // Excluded tag toggles between Not and NotExact in place.
+        s.tag_filter_toggle_exclude(TagId(3));
+        assert!(s.filter.tags.contains(&TagPredicate::Not(TagId(3))));
+        s.tag_filter_toggle_exact(TagId(3));
+        assert!(s.filter.tags.contains(&TagPredicate::NotExact(TagId(3))));
+        s.tag_filter_toggle_exact(TagId(3));
+        assert!(s.filter.tags.contains(&TagPredicate::Not(TagId(3))));
     }
 }

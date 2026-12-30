@@ -114,6 +114,7 @@ mod subfolder_dock;
 use subfolder_dock::SubfolderDock;
 mod theme;
 mod tray_app;
+mod tree_walk;
 mod undo;
 mod undo_journal;
 mod unique_file;
