@@ -2314,7 +2314,7 @@ fn app_sources_dialog(state: &DesktopState, theme: &PhoenixTheme, dialog: Dialog
             "Nothing to sync yet: this library was not imported from another app."
         }
     } else {
-        "Pick the app to import a library from. Importing only reads its files."
+        "Pick a source to import. Eagle libraries are read in place; PureRef boards copy their images into Suzaku and create a moodboard."
     };
     let source = if outgoing {
         modal_button(
@@ -2361,6 +2361,39 @@ fn app_sources_dialog(state: &DesktopState, theme: &PhoenixTheme, dialog: Dialog
         || (outgoing && state.can_sync_to_eagle())
     {
         actions = actions.child(source);
+    }
+    if dialog == Dialog::ImportSources {
+        let pureref_btn = if state.is_read_only() {
+            el().key("app-source-pureref")
+                .h(crate::command_palette::MODAL_BUTTON_HEIGHT)
+                .px(14.0)
+                .radius(5.0)
+                .center()
+                .role("button")
+                .label("PureRef board (.pur)…")
+                .disabled(true)
+                .focusable(false)
+                .fill(theme.ctl)
+                .border(1.0, theme.border)
+                .opacity(0.45)
+                .child(
+                    text("PureRef board (.pur)…")
+                        .font(ui::TYPE_CONTROL_MEDIUM)
+                        .color(theme.text_tertiary),
+                )
+        } else {
+            modal_button(
+                "app-source-pureref",
+                "PureRef board (.pur)…",
+                false,
+                theme,
+                |s: &mut DesktopState, tx: &mut Tx| {
+                    s.close_dialog();
+                    s.begin_import_pureref(tx);
+                },
+            )
+        };
+        actions = actions.child(pureref_btn);
     }
     col()
         .key("dialog-body")

@@ -2314,7 +2314,7 @@ pub(crate) fn modal_panel(
 /// Modal header height shared by modal dialogs and scroll-budget calculations.
 const MODAL_HEADER_HEIGHT: f32 = 44.0;
 /// Modal footer action button height shared by modal dialogs and scroll-budget calculations.
-const MODAL_BUTTON_HEIGHT: f32 = 28.0;
+pub(crate) const MODAL_BUTTON_HEIGHT: f32 = 28.0;
 
 /// Modal header: glyph, title and an Esc keycap close control.
 pub(crate) fn modal_header(

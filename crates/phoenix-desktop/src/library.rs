@@ -65,10 +65,10 @@ pub use manage::{
 };
 pub use ocr_backfill::OcrBackfillStatus;
 pub(crate) use transfer::ExportRow;
-pub use transfer::ImportReport;
 pub use transfer::is_supported_media_file;
 pub(crate) use transfer::resolve_export_path;
 pub use transfer::sanitize_filename;
+pub use transfer::{ImportReport, PurerefImportReport};
 
 /// Covering-index aggregate for total direct item links per folder (active + trashed).
 const BOOTSTRAP_FOLDER_COUNTS_SQL: &str = "SELECT folder_id, COUNT(*)

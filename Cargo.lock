@@ -3866,6 +3866,7 @@ name = "phoenix-eagle"
 version = "0.1.3"
 dependencies = [
  "blake3",
+ "flate2",
  "image",
  "phoenix-core",
  "phoenix-db",

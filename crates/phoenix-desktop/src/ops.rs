@@ -3063,19 +3063,30 @@ impl DesktopState {
         }
         // A manual import is one Undo step (its items go to the Trash, the folders it created
         // go when nothing else is in them). Watched-folder imports run in the background and
-        // are not part of the history.
+        // are not part of the history. PureRef `.pur` board items are excluded from UndoImport
+        // so undoing a drop cannot leave a created moodboard full of broken cards.
+        let undo_items: Vec<ItemId> = if report.pureref_imports.is_empty() {
+            report.imported.clone()
+        } else {
+            report
+                .new_files
+                .iter()
+                .filter(|(p, _)| !phoenix_eagle::pureref::is_pureref_path(p))
+                .map(|&(_, id)| id)
+                .collect()
+        };
         if !self.auto_import.import_in_flight
             && self.live_library.is_some()
-            && (1..=UNDO_MAX_ITEMS).contains(&imported)
+            && (1..=UNDO_MAX_ITEMS).contains(&undo_items.len())
         {
             self.record_undo(
-                format!("Import {}", plural(imported, "file", "files")),
+                format!("Import {}", plural(undo_items.len(), "file", "files")),
                 Edit::UndoImport {
-                    items: report.imported.clone(),
+                    items: undo_items.clone(),
                     folders: report.folders_created.clone(),
                 },
                 Edit::RedoImport {
-                    items: report.imported.clone(),
+                    items: undo_items,
                     folders: Vec::new(),
                 },
             );
@@ -3118,6 +3129,14 @@ impl DesktopState {
         }
         let notices = self.prefs.notifications.clone();
         let auto = std::mem::take(&mut self.auto_import.import_in_flight);
+        if !report.pureref_imports.is_empty() {
+            // Persist any unsaved debounced edits on other boards before reloading `boards.json`.
+            let _ = self.flush_dirty_boards_save();
+            self.load_boards_from_library();
+            if !auto && let Some(last) = report.pureref_imports.last() {
+                self.open_board(&last.board_id);
+            }
+        }
         if auto {
             self.commit_auto_import(&report);
         } else if self.prefs.wd3_review_on_import
@@ -3133,11 +3152,38 @@ impl DesktopState {
             crate::prefs_ext::NotifyKind::Import
         };
         let mut parts = Vec::new();
-        if imported > 0 && notices.allows(done_kind) {
-            parts.push(format!("Imported {}", plural(imported, "file", "files")));
-        }
-        if duplicates > 0 && notices.allows(crate::prefs_ext::NotifyKind::Duplicates) {
-            parts.push(format!("{duplicates} already in the library"));
+        if !report.pureref_imports.is_empty() {
+            let pur_new = report
+                .new_files
+                .iter()
+                .filter(|(p, _)| phoenix_eagle::pureref::is_pureref_path(p))
+                .count();
+            let pur_dup = report
+                .duplicate_files
+                .iter()
+                .filter(|(p, _)| phoenix_eagle::pureref::is_pureref_path(p))
+                .count();
+            let loose_imported = imported.saturating_sub(pur_new);
+            let loose_duplicates = duplicates.saturating_sub(pur_dup);
+            if notices.allows(done_kind) {
+                parts.push(format_pureref_import_summary(&report.pureref_imports));
+                if loose_imported > 0 {
+                    parts.push(format!(
+                        "Imported {}",
+                        plural(loose_imported, "file", "files")
+                    ));
+                }
+            }
+            if loose_duplicates > 0 && notices.allows(crate::prefs_ext::NotifyKind::Duplicates) {
+                parts.push(format!("{loose_duplicates} already in the library"));
+            }
+        } else {
+            if imported > 0 && notices.allows(done_kind) {
+                parts.push(format!("Imported {}", plural(imported, "file", "files")));
+            }
+            if duplicates > 0 && notices.allows(crate::prefs_ext::NotifyKind::Duplicates) {
+                parts.push(format!("{duplicates} already in the library"));
+            }
         }
         if !report.folders_created.is_empty() && notices.allows(done_kind) {
             parts.push(format!(
@@ -3156,9 +3202,11 @@ impl DesktopState {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
             parts.push(format!("{} failed ({name}: {reason})", report.failed.len()));
         }
-        let silenced = imported + duplicates > 0 && parts.is_empty();
+        let silenced =
+            (imported + duplicates > 0 || !report.pureref_imports.is_empty()) && parts.is_empty();
         // A watched folder with nothing new is never worth a toast.
-        let nothing_new = auto && imported + duplicates + report.failed.len() == 0;
+        let nothing_new =
+            auto && imported + duplicates + report.failed.len() + report.pureref_imports.len() == 0;
         if silenced || nothing_new {
             return;
         }
@@ -3700,6 +3748,28 @@ impl DesktopState {
         });
     }
 
+    /// Opens the OS file picker filtered to PureRef `.pur` scene files and imports them as
+    /// Suzaku moodboards.
+    pub fn begin_import_pureref(&mut self, tx: &mut Tx) {
+        if self.reject_if_read_only("import PureRef boards") {
+            return;
+        }
+        if self.live_library.is_none() {
+            self.status_toast = Some("Open a Suzaku library to import PureRef boards".to_string());
+            return;
+        }
+        let options = FileDialogOptions {
+            title: "Import PureRef (.pur) board into Suzaku".to_string(),
+            ..FileDialogOptions::default()
+        }
+        .filter("PureRef scene (.pur)", &["pur"]);
+        tx.open_files(options, |s: &mut DesktopState, result, _tx| match result {
+            Ok(Some(paths)) => s.import_paths(paths),
+            Ok(None) => {}
+            Err(_) => s.open_dialog(Dialog::ImportPaths),
+        });
+    }
+
     /// Opens the folder / save dialog of an export and runs it on the answer. Without an OS
     /// dialog the export lands in `<data_dir>/exports/` and the toast says where.
     pub fn begin_export(&mut self, kind: ExportKind, tx: &mut Tx) {
@@ -3933,6 +4003,87 @@ pub(crate) fn eaglepack_destination(picked: &std::path::Path) -> PathBuf {
     let mut os = picked.as_os_str().to_os_string();
     os.push(".eaglepack");
     PathBuf::from(os)
+}
+
+/// Formats a concise user-facing summary toast for one or more imported PureRef `.pur` boards.
+pub(crate) fn format_pureref_import_summary(
+    reports: &[crate::library::PurerefImportReport],
+) -> String {
+    let total_images: usize = reports.iter().map(|r| r.imported_images).sum();
+    let total_reused: usize = reports.iter().map(|r| r.deduplicated_images).sum();
+    let total_notes: usize = reports.iter().map(|r| r.imported_notes).sum();
+    let missing_linked: usize = reports.iter().map(|r| r.missing_linked).sum();
+    let unsafe_linked: usize = reports.iter().map(|r| r.unsafe_linked).sum();
+    let drawings: usize = reports.iter().map(|r| r.unsupported_drawings).sum();
+    let crops: usize = reports.iter().map(|r| r.non_rectangular_crops).sum();
+    let truncated: usize = reports.iter().map(|r| r.truncated_items).sum();
+    let unknown: usize = reports.iter().map(|r| r.unknown_elements).sum();
+    let failed_images: usize = reports.iter().map(|r| r.failed_images).sum();
+
+    let head = if reports.len() == 1 {
+        format!("Imported PureRef board “{}”", reports[0].board_name)
+    } else {
+        format!("Imported {} PureRef boards", reports.len())
+    };
+
+    let mut counts = Vec::new();
+    if total_images > 0 {
+        if total_reused > 0 {
+            counts.push(format!(
+                "{} ({total_reused} reused)",
+                plural(total_images, "image", "images")
+            ));
+        } else {
+            counts.push(plural(total_images, "image", "images"));
+        }
+    }
+    if total_notes > 0 {
+        counts.push(plural(total_notes, "note", "notes"));
+    }
+
+    let mut skips = Vec::new();
+    if missing_linked > 0 {
+        skips.push(format!("{missing_linked} missing linked"));
+    }
+    if unsafe_linked > 0 {
+        skips.push(format!("{unsafe_linked} unsafe linked"));
+    }
+    if drawings > 0 {
+        skips.push(plural(
+            drawings,
+            "unsupported drawing",
+            "unsupported drawings",
+        ));
+    }
+    if truncated > 0 {
+        skips.push(format!("{truncated} past board limit"));
+    }
+    if unknown > 0 {
+        skips.push(plural(unknown, "unknown element", "unknown elements"));
+    }
+    if failed_images > 0 {
+        skips.push(plural(
+            failed_images,
+            "unreadable image",
+            "unreadable images",
+        ));
+    }
+
+    let mut out = if counts.is_empty() {
+        head
+    } else {
+        format!("{head} ({})", counts.join(", "))
+    };
+    if !skips.is_empty() {
+        out.push_str(&format!(" · skipped {}", skips.join(", ")));
+    }
+    if crops > 0 {
+        out.push_str(&format!(
+            " · {} imported uncropped",
+            plural(crops, "non-rectangular crop", "non-rectangular crops")
+        ));
+    }
+    out
 }
 
 /// Where an Eagle export goes: `picked` itself when it is a `*.library` folder, otherwise a new
@@ -6916,6 +7067,190 @@ mod tests {
         s.import_paths(vec![slip_pack]);
         assert_eq!(s.total_items, items_before);
         assert_eq!(s.folders.len(), folders_before);
+
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pureref_import_end_to_end_opens_board_flushes_dirty_edits_handles_mixed_toast_and_read_only()
+    {
+        use phoenix_core::board::{BOARD_NOTE_ITEM_ID, load_boards};
+        use phoenix_eagle::pureref::fixture::{
+            FixtureImage, FixtureNote, build_real_v1, build_real_v2,
+        };
+
+        let (mut s, dir) = live("pureref-e2e");
+        let work = tempfile::tempdir().unwrap();
+
+        let make_png = |rgba: [u8; 4]| {
+            let img = image::RgbaImage::from_pixel(12, 10, image::Rgba(rgba));
+            let mut png = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            png
+        };
+        let png_v2 = make_png([180, 90, 40, 255]);
+        let png_v1 = make_png([40, 120, 210, 255]);
+        let png_loose = make_png([70, 200, 110, 255]);
+
+        // 1. Create an existing board and leave an UNSAVED debounced sticky-note edit on it
+        //    to prove `.pur` import flushes dirty board edits before reloading `boards.json`.
+        let existing_id = s
+            .create_board(Some("Existing Draft".into()), &[])
+            .expect("create existing board");
+        let note_id = s
+            .add_sticky_note_to_active_board("Unsaved note edit", None)
+            .expect("add sticky note");
+        // Mutate the note text directly through board API (which marks the board dirty with debounce).
+        assert!(s.set_board_item_note(&existing_id, &note_id, "Debounced edit preserved"));
+        s.undo.clear();
+
+        // 2. Import a real PureRef 2.x `.pur` board.
+        let pur_bytes = build_real_v2(
+            Some((0x12, 0x16, 0x1C)),
+            &[],
+            &[FixtureImage {
+                name: "portrait".into(),
+                payload: Some(png_v2),
+                x: 10.0,
+                y: 20.0,
+                width: 240,
+                height: 200,
+                flip_h: true,
+                grayscale: true,
+                rotation_deg: 90.0,
+                opacity: 0.8,
+                z_index: 1.0,
+                ..Default::default()
+            }],
+            &[FixtureNote {
+                text: "Warm rim light".into(),
+                x: 280.0,
+                y: 20.0,
+                width: 220.0,
+                height: 120.0,
+                z_index: 2.0,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                parent_group: None,
+            }],
+            1, // 1 skipped drawing
+            false,
+        );
+        let pur_path = work.path().join("Lighting Study.pur");
+        std::fs::write(&pur_path, &pur_bytes).unwrap();
+
+        let items_before = s.total_items;
+        s.import_paths(vec![pur_path.clone()]);
+
+        assert_eq!(s.total_items, items_before + 1);
+        // PureRef `.pur` import must not push a half-broken UndoImport that would orphan board cards.
+        assert!(!s.undo.can_undo());
+        assert_eq!(s.active_view, crate::state::ActiveView::Board);
+        assert_eq!(s.board.boards.len(), 2);
+
+        // Verify the unsaved debounced edit on "Existing Draft" was flushed & preserved!
+        let existing_after = s
+            .board
+            .boards
+            .iter()
+            .find(|b| b.id == existing_id)
+            .expect("existing board kept");
+        assert_eq!(
+            existing_after.items[0].note.as_deref(),
+            Some("Debounced edit preserved"),
+            "unsaved debounced board edit must be flushed before reloading boards.json"
+        );
+
+        let active_id = s.board.active_board_id.clone().expect("opened board");
+        let imported_board = s
+            .board
+            .boards
+            .iter()
+            .find(|b| b.id == active_id)
+            .expect("imported board present");
+        assert_eq!(imported_board.name, "Lighting Study");
+        assert_eq!(imported_board.background_hex.as_deref(), Some("#12161C"));
+        assert_eq!(imported_board.items.len(), 2);
+        assert_eq!(imported_board.items[1].item_id, BOARD_NOTE_ITEM_ID);
+
+        let toast = s.status_toast.as_deref().unwrap_or("");
+        assert!(toast.contains("Lighting Study"), "toast: {toast}");
+        assert!(toast.contains("1 image"), "toast: {toast}");
+        assert!(toast.contains("1 note"), "toast: {toast}");
+        assert!(toast.contains("1 unsupported drawing"), "toast: {toast}");
+
+        let data_dir = s.boards_data_dir().expect("boards data dir");
+        assert_eq!(load_boards(&data_dir).unwrap().len(), 2);
+
+        // 3. Mixed drop (real PureRef 1.x `.pur` + loose new file + loose duplicate file)
+        //    reports BOTH the `.pur` board summary AND loose imported + loose duplicate counts.
+        let loose_dup_path = work.path().join("loose_dup.png");
+        let loose_new_path = work.path().join("loose_new.png");
+        std::fs::write(&loose_dup_path, &png_loose).unwrap();
+        s.import_paths(vec![loose_dup_path.clone()]);
+        std::fs::write(&loose_new_path, make_png([10, 240, 240, 255])).unwrap();
+
+        let v1_bytes = build_real_v1(
+            None,
+            &[FixtureImage {
+                name: "v1_sketch".into(),
+                payload: Some(png_v1),
+                x: 0.0,
+                y: 0.0,
+                ..Default::default()
+            }],
+            &[],
+            0,
+        );
+        let v1_path = work.path().join("Legacy Board.pur");
+        std::fs::write(&v1_path, &v1_bytes).unwrap();
+
+        s.import_paths(vec![v1_path, loose_new_path, loose_dup_path]);
+        let mixed_toast = s.status_toast.as_deref().unwrap_or("");
+        assert!(mixed_toast.contains("Legacy Board"), "toast: {mixed_toast}");
+        assert!(
+            mixed_toast.contains("Imported 1 file"),
+            "mixed toast must report loose new file: {mixed_toast}"
+        );
+        assert!(
+            mixed_toast.contains("1 already in the library"),
+            "mixed toast must report loose duplicate: {mixed_toast}"
+        );
+
+        // 4. With NotifyKind::Import disabled, re-importing a `.pur` whose images already exist
+        //    must NOT fall through to report `.pur`'s internal duplicates as loose duplicates!
+        s.prefs.notifications.import_done = false;
+        s.status_toast = None;
+        s.import_paths(vec![pur_path.clone()]);
+        assert_eq!(
+            s.status_toast, None,
+            "disabled import notifications must not leak .pur internal duplicates as loose duplicates"
+        );
+        s.prefs.notifications.import_done = true;
+
+        // 5. Read-Only Mode blocks `.pur` import leaving library & boards.json untouched.
+        s.prefs.read_only_mode = true;
+        let boards_before_ro = load_boards(&data_dir).unwrap();
+        let count_before_ro = s.total_items;
+        s.import_paths(vec![pur_path]);
+        assert_eq!(s.total_items, count_before_ro);
+        assert_eq!(load_boards(&data_dir).unwrap(), boards_before_ro);
+        s.prefs.read_only_mode = false;
+
+        // 6. Corrupt `.pur` file fails cleanly without creating a board or touching existing ones.
+        let bad_pur = work.path().join("corrupt.pur");
+        std::fs::write(&bad_pur, b"NOT_A_VALID_PUR_FILE").unwrap();
+        s.import_paths(vec![bad_pur]);
+        assert_eq!(load_boards(&data_dir).unwrap(), boards_before_ro);
+        assert!(
+            s.status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("failed")),
+            "toast: {:?}",
+            s.status_toast
+        );
 
         drop(s);
         let _ = std::fs::remove_dir_all(dir);

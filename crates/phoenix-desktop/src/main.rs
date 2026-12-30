@@ -8066,6 +8066,51 @@ mod tests {
     }
 
     #[test]
+    fn app_sources_dialog_exposes_pureref_board_import_alongside_eagle() {
+        let (s, dir) = live_shell("app-sources-pureref");
+        let mut rt = runtime(s);
+        rt.frame(0.0);
+        rt.state.open_dialog(dialogs::Dialog::ImportSources);
+        rt.invalidate();
+        rt.frame(0.0);
+
+        assert!(rt.presented("app-source-eagle").is_some());
+        assert!(rt.presented("app-source-pureref").is_some());
+
+        click(&mut rt, "app-source-pureref");
+        assert!(
+            rt.state.dialog.is_none(),
+            "picking PureRef closes ImportSources dialog"
+        );
+        let (kind, opts) = rt.file_dialog().expect("opens file picker for .pur");
+        assert_eq!(kind, rune::FileDialogKind::Open);
+        assert!(
+            opts.filters
+                .iter()
+                .any(|(_, exts)| exts.iter().any(|e| e == "pur")),
+            "expected .pur filter, got {:?}",
+            opts.filters
+        );
+        rt.resolve_file_dialog(None).unwrap();
+
+        // Read-Only Mode disables the PureRef button visually and prevents opening the picker.
+        rt.state.prefs.read_only_mode = true;
+        rt.state.open_dialog(dialogs::Dialog::ImportSources);
+        rt.invalidate();
+        rt.frame(0.0);
+        click(&mut rt, "app-source-pureref");
+        assert!(rt.file_dialog().is_none(), "blocked in Read-Only Mode");
+        assert_eq!(
+            rt.state.dialog,
+            Some(dialogs::Dialog::ImportSources),
+            "disabled PureRef button does not dismiss dialog on click"
+        );
+
+        drop(rt);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_text_field_key_list_covers_every_text_input_in_the_sources() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut found = 0;
