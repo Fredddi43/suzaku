@@ -361,7 +361,9 @@ fn reject_symlink_ancestors(path: &Path) -> Result<(), LayoutError> {
 ///
 /// Refuses unreachable paths, symlinks (on the directory or its ancestors), non-directories,
 /// the live database path/directory itself, any ancestor containing the live database directly,
-/// and any path inside an adopted Eagle library root.
+/// and any path inside an adopted Eagle library root. Containment and symlink checks run BEFORE
+/// creating missing directories so an invalid path inside a library never creates directories
+/// on disk.
 pub fn validate_backup_destination(
     db_path: &Path,
     dest_dir: &Path,
@@ -375,6 +377,44 @@ pub fn validate_backup_destination(
     }
     let abs_dest = std::path::absolute(dest_dir)?;
     reject_symlink_ancestors(&abs_dest)?;
+
+    let abs_db = std::path::absolute(db_path)?;
+    let db_parent = parent_dir(&abs_db);
+    let canon_db_parent = std::fs::canonicalize(&db_parent).unwrap_or_else(|_| db_parent.clone());
+    let canon_db = std::fs::canonicalize(&abs_db).unwrap_or_else(|_| {
+        abs_db
+            .file_name()
+            .map_or_else(|| abs_db.clone(), |name| canon_db_parent.join(name))
+    });
+    let canon_root =
+        library_root.map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+
+    let check_containment = |resolved_dest: &Path| -> Result<(), LayoutError> {
+        if resolved_dest == canon_db
+            || resolved_dest == canon_db_parent
+            || canon_db.starts_with(resolved_dest)
+        {
+            return Err(LayoutError::Verify(format!(
+                "Backup destination {} cannot point to or contain the live database directory ({}).",
+                abs_dest.display(),
+                db_parent.display()
+            )));
+        }
+        if let (Some(root), Some(c_root)) = (library_root, canon_root.as_deref())
+            && (resolved_dest == c_root || resolved_dest.starts_with(c_root))
+        {
+            return Err(LayoutError::Verify(format!(
+                "Backup destination {} cannot be inside the library folder ({}).",
+                abs_dest.display(),
+                root.display()
+            )));
+        }
+        Ok(())
+    };
+
+    // Pre-check containment on the deepest existing canonical ancestor BEFORE creating anything.
+    let pre_resolved = phoenix_core::atomic_fs::canonicalize_deepest_ancestor(&abs_dest);
+    check_containment(&pre_resolved)?;
 
     match std::fs::symlink_metadata(&abs_dest) {
         Ok(meta) => {
@@ -421,33 +461,7 @@ pub fn validate_backup_destination(
             abs_dest.display()
         ))
     })?;
-    let abs_db = std::path::absolute(db_path)?;
-    let db_parent = parent_dir(&abs_db);
-    let canon_db_parent = std::fs::canonicalize(&db_parent).unwrap_or_else(|_| db_parent.clone());
-    let canon_db = std::fs::canonicalize(&abs_db).unwrap_or_else(|_| {
-        abs_db
-            .file_name()
-            .map_or_else(|| abs_db.clone(), |name| canon_db_parent.join(name))
-    });
-
-    if canon_dest == canon_db || canon_dest == canon_db_parent || canon_db.starts_with(&canon_dest)
-    {
-        return Err(LayoutError::Verify(format!(
-            "Backup destination {} cannot point to or contain the live database directory ({}).",
-            abs_dest.display(),
-            db_parent.display()
-        )));
-    }
-    if let Some(root) = library_root {
-        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        if canon_dest == canon_root || canon_dest.starts_with(&canon_root) {
-            return Err(LayoutError::Verify(format!(
-                "Backup destination {} cannot be inside the library folder ({}).",
-                abs_dest.display(),
-                root.display()
-            )));
-        }
-    }
+    check_containment(&canon_dest)?;
     Ok(canon_dest)
 }
 
@@ -745,40 +759,24 @@ fn prune_backups_locked(
     retention_count: usize,
     protect_id: &str,
 ) -> Result<Vec<PathBuf>, LayoutError> {
+    // PreRestore safety snapshots are never auto-pruned.
+    if created_reason == BackupReason::PreRestore {
+        return Ok(Vec::new());
+    }
     let entries = list_backups_unchecked_dir(canon_dest, Some(library_id))?;
     let keep = retention_count.clamp(MIN_BACKUP_RETENTION_COUNT, MAX_BACKUP_RETENTION_COUNT);
     let mut pruned = Vec::new();
-
-    if created_reason == BackupReason::PreRestore {
-        // Keep PreRestore safety copies generously bounded (at least keep.max(5)) and never prune
-        // regular scheduled/manual snapshots during a restore.
-        let pre_restore_keep = keep.max(5);
-        let mut kept = 0usize;
-        for entry in entries
-            .into_iter()
-            .filter(|e| e.metadata.reason == BackupReason::PreRestore)
-        {
-            if entry.metadata.id == protect_id || kept < pre_restore_keep {
-                kept += 1;
-                continue;
-            }
-            remove_backup_entry(&entry)?;
-            pruned.push(entry.path);
+    let mut kept = 0usize;
+    for entry in entries
+        .into_iter()
+        .filter(|e| e.metadata.reason != BackupReason::PreRestore)
+    {
+        if entry.metadata.id == protect_id || kept < keep {
+            kept += 1;
+            continue;
         }
-    } else {
-        // Normal pruning NEVER deletes PreRestore safety snapshots.
-        let mut kept = 0usize;
-        for entry in entries
-            .into_iter()
-            .filter(|e| e.metadata.reason != BackupReason::PreRestore)
-        {
-            if entry.metadata.id == protect_id || kept < keep {
-                kept += 1;
-                continue;
-            }
-            remove_backup_entry(&entry)?;
-            pruned.push(entry.path);
-        }
+        remove_backup_entry(&entry)?;
+        pruned.push(entry.path);
     }
 
     if !pruned.is_empty() {
@@ -980,9 +978,13 @@ fn list_backups_unchecked_dir(
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(BACKUP_FILE_PREFIX) || !name_str.ends_with(".json") {
+        let Some(stem) = name_str.strip_suffix(".json") else {
+            continue;
+        };
+        if !stem.starts_with(BACKUP_FILE_PREFIX) {
             continue;
         }
+        let expected_db_name = format!("{stem}.db");
         let meta_path = item.path();
         if require_plain(&meta_path).is_err() {
             continue;
@@ -1004,9 +1006,11 @@ fn list_backups_unchecked_dir(
         {
             continue;
         }
-        // Only trust a plain filename inside canon_dest (no path traversal).
-        if Path::new(&metadata.filename).file_name()
-            != Some(std::ffi::OsStr::new(&metadata.filename))
+        // Require the sidecar's `filename` to match its exact `<stem>.db` so a crafted sidecar
+        // in a shared directory can never list or prune an unrelated file.
+        if metadata.filename != expected_db_name
+            || Path::new(&metadata.filename).file_name()
+                != Some(std::ffi::OsStr::new(&metadata.filename))
         {
             continue;
         }
@@ -1161,6 +1165,46 @@ fn restore_backup_with_hook(
 
     let live_info = catalog_info(&abs_db)?;
     let live_root = live_info.as_ref().map(|i| i.root.clone());
+    let (live_library_id, _) = library_identity(&abs_db, live_root.as_deref());
+    if let Some(meta) = verified.metadata.as_ref()
+        && meta.library_id != live_library_id
+    {
+        return Err(LayoutError::Verify(format!(
+            "Cannot restore backup {}: it belongs to a different library ({}, id {}) than the active library (id {}).",
+            abs_backup.display(),
+            meta.library_name,
+            meta.library_id,
+            live_library_id,
+        )));
+    }
+    let backup_info = catalog_info(&abs_backup)?;
+    let backup_root = backup_info.as_ref().map(|i| i.root.as_path());
+    match (live_root.as_deref(), backup_root) {
+        (Some(live_r), Some(bk_r)) if !same_path(live_r, bk_r) => {
+            return Err(LayoutError::Verify(format!(
+                "Cannot restore backup {}: its library root ({}) does not match the active library ({}).",
+                abs_backup.display(),
+                bk_r.display(),
+                live_r.display(),
+            )));
+        }
+        (Some(live_r), None) => {
+            return Err(LayoutError::Verify(format!(
+                "Cannot restore backup {}: it has no library root and cannot overwrite the adopted library at {}.",
+                abs_backup.display(),
+                live_r.display(),
+            )));
+        }
+        (None, Some(bk_r)) => {
+            return Err(LayoutError::Verify(format!(
+                "Cannot restore backup {}: it belongs to the adopted library at {} and cannot overwrite an unlinked database.",
+                abs_backup.display(),
+                bk_r.display(),
+            )));
+        }
+        _ => {}
+    }
+
     let canon_safety =
         validate_backup_destination(&abs_db, safety_backup_dir, live_root.as_deref(), true)?;
 
@@ -1691,5 +1735,181 @@ mod tests {
         // Corrupt JSON or wrong type fails closed.
         assert!(parse_backup_prefs_str("not json").is_err());
         assert!(parse_backup_prefs_str(r#"{"backup": "wrong"}"#).is_err());
+    }
+
+    #[test]
+    fn restore_rejects_cross_library_backups_with_or_without_sidecar() {
+        let temp = tempfile::tempdir().unwrap();
+        let backups = temp.path().join("backups");
+
+        // 1. Two unlinked databases: sidecar library_id mismatch must be rejected without modifying B.
+        let db_a = temp.path().join("a").join("suzaku.db");
+        let db_b = temp.path().join("b").join("suzaku.db");
+        std::fs::create_dir_all(db_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(db_b.parent().unwrap()).unwrap();
+        {
+            let a = PhoenixDb::open(&db_a).unwrap();
+            seed_item(&a, 1, "from-a");
+            let b = PhoenixDb::open(&db_b).unwrap();
+            seed_item(&b, 1, "from-b");
+        }
+        let bk_a = create_backup(&db_a, &backups, BackupOptions::default()).unwrap();
+        let err = restore_backup(&db_b, &bk_a.entry.path, &backups, None).unwrap_err();
+        assert!(
+            err.to_string().contains("different library"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(item_names(&db_b), vec!["from-b"]);
+
+        // 2. Two adopted libraries: even WITHOUT a sidecar JSON, mismatched library_root fails closed.
+        let lib_a = temp.path().join("Alpha.library");
+        let lib_b = temp.path().join("Beta.library");
+        for root in [&lib_a, &lib_b] {
+            std::fs::create_dir_all(root.join("images")).unwrap();
+            std::fs::write(root.join("metadata.json"), b"{}").unwrap();
+        }
+        let adopted_a = temp.path().join("adopted-a").join("suzaku.db");
+        let adopted_b = temp.path().join("adopted-b").join("suzaku.db");
+        std::fs::create_dir_all(adopted_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(adopted_b.parent().unwrap()).unwrap();
+        {
+            let a = PhoenixDb::open(&adopted_a).unwrap();
+            a.conn()
+                .execute(
+                    "INSERT INTO schema_meta(key, value) VALUES('library_root', ?1)",
+                    [lib_a.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            seed_item(&a, 1, "adopted-a-item");
+
+            let b = PhoenixDb::open(&adopted_b).unwrap();
+            b.conn()
+                .execute(
+                    "INSERT INTO schema_meta(key, value) VALUES('library_root', ?1)",
+                    [lib_b.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            seed_item(&b, 1, "adopted-b-item");
+        }
+        let bk_adopted_a = create_backup(&adopted_a, &backups, BackupOptions::default()).unwrap();
+        // Remove the sidecar to verify catalog_info library_root matching still rejects cross-library restore.
+        std::fs::remove_file(&bk_adopted_a.entry.metadata_path).unwrap();
+        let err = restore_backup(&adopted_b, &bk_adopted_a.entry.path, &backups, None).unwrap_err();
+        assert!(
+            err.to_string().contains("library root"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(item_names(&adopted_b), vec!["adopted-b-item"]);
+
+        // Adopted backup cannot overwrite an unlinked DB either.
+        let err = restore_backup(&db_b, &bk_adopted_a.entry.path, &backups, None).unwrap_err();
+        assert!(
+            err.to_string().contains("adopted library"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(item_names(&db_b), vec!["from-b"]);
+
+        // 3. Two portable libraries: restoring portable A's backup over portable B fails closed.
+        let user_dir = temp.path().join("user");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let (port_a, _) =
+            crate::layout::prepare_with(&adopted_a, Some(&user_dir), Some(true), &mut |_| {})
+                .unwrap();
+        let (port_b, _) =
+            crate::layout::prepare_with(&adopted_b, Some(&user_dir), Some(true), &mut |_| {})
+                .unwrap();
+        let bk_port_a = create_backup(&port_a.db_path, &backups, BackupOptions::default()).unwrap();
+        assert!(
+            restore_backup(
+                &port_b.db_path,
+                &bk_port_a.entry.path,
+                &backups,
+                Some(&user_dir)
+            )
+            .is_err()
+        );
+        assert_eq!(item_names(&port_b.db_path), vec!["adopted-b-item"]);
+    }
+
+    #[test]
+    fn destination_inside_adopted_library_is_rejected_without_creating_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib_root = temp.path().join("Gallery.library");
+        std::fs::create_dir_all(lib_root.join("images")).unwrap();
+        std::fs::write(lib_root.join("metadata.json"), b"{}").unwrap();
+        let db_dir = temp.path().join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("suzaku.db");
+        {
+            let db = PhoenixDb::open(&db_path).unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO schema_meta(key, value) VALUES('library_root', ?1)",
+                    [lib_root.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            seed_item(&db, 1, "art");
+        }
+
+        let forbidden_new_dir = lib_root.join("new_backups_dir");
+        assert!(!forbidden_new_dir.exists());
+        assert!(create_backup(&db_path, &forbidden_new_dir, BackupOptions::default()).is_err());
+        assert!(
+            !forbidden_new_dir.exists(),
+            "containment check must fail BEFORE create_dir_all creates an empty directory inside the library"
+        );
+    }
+
+    #[test]
+    fn crafted_sidecar_filename_mismatch_is_ignored_and_never_pruned() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("suzaku.db");
+        let dest = root.path().join("backups");
+        let db = PhoenixDb::open(&db_path).unwrap();
+        seed_item(&db, 1, "item");
+
+        let real = create_backup(
+            &db_path,
+            &dest,
+            BackupOptions {
+                reason: BackupReason::Scheduled,
+                retention_count: Some(1),
+                now_ms: Some(1_700_000_100_000),
+            },
+        )
+        .unwrap();
+
+        // Plant an unrelated file and a crafted older sidecar pointing its filename at it.
+        let unrelated = dest.join("important-unrelated.txt");
+        std::fs::write(&unrelated, b"keep me").unwrap();
+        let mut crafted = real.entry.metadata.clone();
+        crafted.id = "backup-20200101-000000-000-scheduled".into();
+        crafted.filename = "important-unrelated.txt".into();
+        crafted.created_at_ms = 1_577_836_800_000;
+        let crafted_meta_path = dest.join("backup-20200101-000000-000-scheduled.json");
+        write_json_atomic(&crafted_meta_path, &crafted).unwrap();
+
+        // Listing must ignore the crafted sidecar.
+        let listed = list_backups(&dest, Some(&real.entry.metadata.library_id)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].metadata.id, real.entry.metadata.id);
+
+        // Creating a newer backup with keep=1 prunes the older real backup but NEVER deletes the unrelated file.
+        let newer = create_backup(
+            &db_path,
+            &dest,
+            BackupOptions {
+                reason: BackupReason::Scheduled,
+                retention_count: Some(1),
+                now_ms: Some(1_700_000_200_000),
+            },
+        )
+        .unwrap();
+        assert!(newer.entry.path.exists());
+        assert!(
+            unrelated.exists(),
+            "retention pruning must never delete an unrelated file referenced by a crafted sidecar"
+        );
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep me");
     }
 }

@@ -101,23 +101,44 @@ pub fn run_desktop_backup_fallback_tick(
     )
 }
 
+/// Resolves the backup directory for a desktop library given an optional per-user app-data
+/// directory. Never falls back to a path inside `layout.library_root` (such as a portable
+/// `db_in_library` directory), which [`phoenix_db::layout::validate_backup_destination`] rejects.
+fn resolve_desktop_backup_dir(
+    prefs: &phoenix_db::layout::BackupPrefs,
+    user_dir: Option<&Path>,
+    layout: &phoenix_db::layout::Layout,
+) -> Option<PathBuf> {
+    let base_dir = user_dir.map(Path::to_path_buf).or_else(|| {
+        if layout.db_in_library {
+            return None;
+        }
+        let parent = layout
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())?;
+        if let Some(root) = layout.library_root.as_deref()
+            && (parent == root || parent.starts_with(root))
+        {
+            return None;
+        }
+        Some(parent.to_path_buf())
+    });
+    resolve_backup_dir(
+        prefs,
+        base_dir.as_deref(),
+        &layout.db_path,
+        layout.library_root.as_deref(),
+    )
+    .ok()
+}
+
 impl DesktopState {
     /// Pure path computation for the active library's effective backup folder (no disk I/O).
     pub fn resolved_backup_dir(&self) -> Option<PathBuf> {
         let lib = self.live_library.as_ref()?;
-        let base_dir = LiveLibrary::user_dir().or_else(|| {
-            lib.db_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-        });
-        resolve_backup_dir(
-            &self.prefs.backup,
-            base_dir.as_deref(),
-            &lib.db_path,
-            lib.library_root.as_deref(),
-        )
-        .ok()
+        let user_dir = LiveLibrary::user_dir();
+        resolve_desktop_backup_dir(&self.prefs.backup, user_dir.as_deref(), &lib.layout)
     }
 
     /// Scans the active library's backup directory off the UI thread.
@@ -1183,5 +1204,54 @@ mod tests {
             before, after,
             "backup in Read-Only Mode must write zero files into the library directory"
         );
+    }
+
+    #[test]
+    fn resolved_backup_dir_never_falls_back_inside_portable_library_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_root = dir.path().join("Portable.library");
+        std::fs::create_dir_all(lib_root.join("images")).unwrap();
+        std::fs::write(lib_root.join("metadata.json"), b"{}").unwrap();
+        let seed_path = dir.path().join("seed.db");
+        seed_db(&seed_path, &[(1, "one")]);
+        {
+            let db = PhoenixDb::open(&seed_path).unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO schema_meta (key, value) VALUES ('library_root', ?1)",
+                    [lib_root.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+        }
+        let user_dir = dir.path().join("user");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let (layout, _) =
+            phoenix_db::layout::prepare_with(&seed_path, Some(&user_dir), Some(true), &mut |_| {})
+                .unwrap();
+        assert!(layout.portable && layout.db_in_library);
+
+        let lib = Arc::new(LiveLibrary::open(&layout.db_path).unwrap());
+        let boot = lib.bootstrap().unwrap();
+        let mut state = DesktopState::from_library(lib, boot);
+        // When no user_dir is available and no custom destination is set, a portable db_in_library
+        // layout must resolve to None instead of falling back inside Portable.library.
+        assert!(
+            resolve_desktop_backup_dir(&state.prefs.backup, None, &layout).is_none(),
+            "portable db_in_library must not fall back inside library_root"
+        );
+        // With a user_dir, it resolves cleanly under user_dir/backups/<slug> (outside library_root).
+        let with_user =
+            resolve_desktop_backup_dir(&state.prefs.backup, Some(&user_dir), &layout).unwrap();
+        assert!(with_user.starts_with(user_dir.join("backups")));
+        assert!(!with_user.starts_with(&lib_root));
+
+        // Setting an explicit destination works even without user_dir.
+        let custom = dir.path().join("custom-backups");
+        state.prefs.backup.destination = custom.display().to_string();
+        assert_eq!(
+            resolve_desktop_backup_dir(&state.prefs.backup, None, &layout),
+            Some(custom.clone())
+        );
+        assert_eq!(state.resolved_backup_dir(), Some(custom));
     }
 }

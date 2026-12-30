@@ -1350,4 +1350,148 @@ mod tests {
             .unwrap();
         assert_eq!(snap_rating, 0);
     }
+
+    #[test]
+    fn desktop_mcp_mutating_actions_trigger_pre_ai_backup_and_read_only_actions_do_not() {
+        use phoenix_protocol::McpToolCall;
+        use serde_json::json;
+
+        let make_state = |dir: &Path, dest: &Path, read_only: bool, full_control: bool| {
+            let db_path = dir.join("suzaku.db");
+            let settings = dir.join("desktop_settings.json");
+            std::fs::write(
+                &settings,
+                json!({
+                    "mcp_enabled": true,
+                    "mcp_write_mode": if full_control { "DirectControl" } else { "ReadOnly" },
+                    "read_only_mode": read_only,
+                    "backup": {
+                        "destination": dest,
+                        "backup_enabled": false,
+                        "cadence": "Daily",
+                        "retention_count": 14,
+                        "pre_ai_backup_enabled": true
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let state = DaemonState::open(&db_path)
+                .unwrap()
+                .with_data_dir(dir)
+                .with_mcp_settings(&settings);
+            {
+                let mut db = state.db.lock().unwrap();
+                db.upsert_items_batch(&[item(1, None)]).unwrap();
+            }
+            state
+        };
+
+        // Read-only desktop actions must NOT create a pre-AI backup.
+        let d_ro = tempfile::tempdir().unwrap();
+        let dest_ro = d_ro.path().join("backups");
+        let state_ro = make_state(d_ro.path(), &dest_ro, false, true);
+        for call in [
+            McpToolCall {
+                name: "suzaku_viewer_control".into(),
+                arguments: json!({ "action": "zoom", "level": 2.0 }),
+            },
+            McpToolCall {
+                name: "suzaku_plugins".into(),
+                arguments: json!({ "op": "list" }),
+            },
+            McpToolCall {
+                name: "suzaku_run_action".into(),
+                arguments: json!({ "action": { "type": "navigate", "target": "all" } }),
+            },
+        ] {
+            let _ = crate::mcp::dispatch_mcp_tool_with_state(&state_ro, &call);
+        }
+        assert!(
+            phoenix_db::layout::list_backups(&dest_ro, None)
+                .unwrap()
+                .is_empty(),
+            "read-only desktop MCP actions must not trigger a pre-AI backup"
+        );
+
+        // Mutating actions under Read-Only Mode or without DirectControl must NOT trigger backup.
+        let d_guard = tempfile::tempdir().unwrap();
+        let dest_guard = d_guard.path().join("backups");
+        let state_locked = make_state(d_guard.path(), &dest_guard, true, true);
+        let _ = crate::mcp::dispatch_mcp_tool_with_state(
+            &state_locked,
+            &McpToolCall {
+                name: "suzaku_viewer_control".into(),
+                arguments: json!({ "action": "rotate" }),
+            },
+        );
+        let _ = crate::mcp::dispatch_mcp_tool_with_state(
+            &state_locked,
+            &McpToolCall {
+                name: "suzaku_run_action".into(),
+                arguments: json!({ "action": { "type": "mutate_items", "item_ids": [1], "rating": 5 } }),
+            },
+        );
+        assert!(
+            phoenix_db::layout::list_backups(&dest_guard, None)
+                .unwrap()
+                .is_empty(),
+            "read_only_mode must prevent pre-AI backups on blocked desktop writes"
+        );
+
+        // Mutating desktop actions (`suzaku_viewer_control` rotate/flip, `suzaku_plugins` run,
+        // `suzaku_run_action` mutate_items/auto_tag/extract_prompt_tags) DO trigger a PreAi backup.
+        for (label, call) in [
+            (
+                "viewer rotate",
+                McpToolCall {
+                    name: "suzaku_viewer_control".into(),
+                    arguments: json!({ "action": "rotate" }),
+                },
+            ),
+            (
+                "viewer flip",
+                McpToolCall {
+                    name: "suzaku_viewer_control".into(),
+                    arguments: json!({ "action": "flip" }),
+                },
+            ),
+            (
+                "plugins run",
+                McpToolCall {
+                    name: "suzaku_plugins".into(),
+                    arguments: json!({ "op": "run", "plugin_id": "demo", "action_id": "go" }),
+                },
+            ),
+            (
+                "raw mutate_items",
+                McpToolCall {
+                    name: "suzaku_run_action".into(),
+                    arguments: json!({ "action": { "type": "mutate_items", "item_ids": [1], "rating": 5 } }),
+                },
+            ),
+            (
+                "raw extract_prompt_tags",
+                McpToolCall {
+                    name: "suzaku_run_action".into(),
+                    arguments: json!({ "action": { "type": "extract_prompt_tags", "item_ids": [1] } }),
+                },
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("backups");
+            let state = make_state(dir.path(), &dest, false, true);
+            let _ = crate::mcp::dispatch_mcp_tool_with_state(&state, &call);
+            let backups = phoenix_db::layout::list_backups(&dest, None).unwrap();
+            assert_eq!(
+                backups.len(),
+                1,
+                "{label} should create a daily PreAi backup before forwarding"
+            );
+            assert_eq!(
+                backups[0].metadata.reason,
+                phoenix_db::layout::BackupReason::PreAi
+            );
+        }
+    }
 }

@@ -79,8 +79,15 @@ impl LibraryPreparing {
     }
 }
 
-type OpenResult =
-    Result<(Arc<LiveLibrary>, LoadedLibraryBootstrap), (String, Option<Box<SnapshotOffer>>)>;
+struct OpenFailure {
+    message: String,
+    offer: Option<Box<SnapshotOffer>>,
+    /// Set once `restore_backup` has atomically replaced the live database so a subsequent
+    /// open/bootstrap error clears `pending_backup_restore` and Retry only re-opens the DB.
+    backup_restore_completed: bool,
+}
+
+type OpenResult = Result<(Arc<LiveLibrary>, LoadedLibraryBootstrap), OpenFailure>;
 
 /// A running open: the worker's result slot and its live stage text.
 #[derive(Clone)]
@@ -250,6 +257,13 @@ impl DesktopState {
         if self.library_open_job.is_some() || self.reject_if_read_only("restore a backup") {
             return;
         }
+        if self.backup.create_job.is_some() || self.snapshot_job.is_some() {
+            self.status_toast_filter = None;
+            self.status_toast = Some(
+                "Wait for the active backup or snapshot to finish before restoring.".to_string(),
+            );
+            return;
+        }
         let Some(db_path) = self.live_library.as_ref().map(|lib| lib.db_path.clone()) else {
             return;
         };
@@ -278,14 +292,20 @@ impl DesktopState {
         if let Some(handle) = self.eagle_sync_handle.take() {
             handle.cancel_and_detach();
         }
+        // Stop background watchers/reviews/caches that hold strong Arc<LiveLibrary> clones.
+        drop(self.eagle_watcher.take());
+        self.tag_review = None;
+        crate::bookmark_preview::clear_cache();
         self.cancel_board_export();
         self.auto_import.cancel_batch();
         self.query_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Release every Arc<LiveLibrary> held by this window (including UndoStack's Journal)
-        // so the shared `.open.lock` drops before the worker acquires exclusive locks.
+        // and signal background backfill loops to exit so `.open.lock` drops promptly before the
+        // worker acquires exclusive locks.
         self.undo = crate::undo::UndoStack::default();
         if let Some(old_lib) = self.live_library.take() {
+            old_lib.set_read_only_mode(true);
             old_lib.interrupt_running_query();
         }
         self.status_toast = None;
@@ -362,11 +382,21 @@ impl DesktopState {
                 };
                 // A panic must still end the wait: without a result the card would say
                 // "Preparing…" forever.
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let restore_completed =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let restore_completed_flag = Arc::clone(&restore_completed);
+                let panic_path = path.display().to_string();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let fail = |message: String, offer: Option<Box<SnapshotOffer>>| OpenFailure {
+                        message,
+                        offer,
+                        backup_restore_completed: restore_completed_flag
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    };
                     let user = LiveLibrary::user_dir();
                     if let Some(req) = backup_restore {
                         set_stage("Verifying backup and saving a Pre-Restore safety copy…");
-                        // Brief retry loop in case a just-interrupted background query thread in
+                        // Brief retry loop in case a just-interrupted background worker thread in
                         // this process is finishing its Arc<LiveLibrary> drop.
                         let mut attempt = 0u32;
                         loop {
@@ -376,42 +406,53 @@ impl DesktopState {
                                 &req.safety_dir,
                                 user.as_deref(),
                             ) {
-                                Ok(_) => break,
+                                Ok(_) => {
+                                    restore_completed_flag
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    break;
+                                }
                                 Err(phoenix_db::layout::LayoutError::Busy(_)) if attempt < 15 => {
                                     attempt += 1;
                                     std::thread::sleep(std::time::Duration::from_millis(100));
                                 }
                                 Err(e) => {
-                                    return Err((format!("Could not restore backup: {e}"), None));
+                                    return Err(fail(
+                                        format!("Could not restore backup: {e}"),
+                                        None,
+                                    ));
                                 }
                             }
                         }
                     } else if let Some(offer) = restore {
                         set_stage("Verifying and restoring the portable snapshot…");
                         phoenix_db::layout::restore_snapshot(&offer, user.as_deref())
-                            .map_err(|e| (e.to_string(), None))?;
+                            .map_err(|e| fail(e.to_string(), None))?;
                     } else if let Some(offer) =
                         phoenix_db::layout::snapshot_offer(&path, user.as_deref())
-                            .map_err(|e| (e.to_string(), None))?
+                            .map_err(|e| fail(e.to_string(), None))?
                     {
-                        return Err((offer.description(), Some(Box::new(offer))));
+                        return Err(fail(offer.description(), Some(Box::new(offer))));
                     }
                     if needs_migration(&path) {
                         set_stage(STAGE_UPGRADING);
                     }
                     let lib = LiveLibrary::open_prepared(&path, &mut |line| set_stage(line))
-                        .map_err(|e| (format!("Could not open {}: {e}", path.display()), None))?;
+                        .map_err(|e| {
+                            fail(format!("Could not open {}: {e}", path.display()), None)
+                        })?;
                     set_stage(STAGE_READING);
-                    let boot = lib
-                        .bootstrap()
-                        .map_err(|e| (format!("Could not read {}: {e}", path.display()), None))?;
+                    let boot = lib.bootstrap().map_err(|e| {
+                        fail(format!("Could not read {}: {e}", path.display()), None)
+                    })?;
                     Ok((Arc::new(lib), boot))
                 }));
                 let result = outcome.unwrap_or_else(|_| {
-                    Err((
-                        format!("Opening {} stopped unexpectedly", path.display()),
-                        None,
-                    ))
+                    Err(OpenFailure {
+                        message: format!("Opening {panic_path} stopped unexpectedly"),
+                        offer: None,
+                        backup_restore_completed: restore_completed
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    })
                 });
                 if let Ok(mut g) = worker_slot.lock() {
                     *g = Some(result);
@@ -504,6 +545,7 @@ impl DesktopState {
         p.path = path;
         p.error = None;
         p.next_path = None;
+        p.pending_backup_restore = None;
         self.begin_library_open();
     }
 
@@ -592,12 +634,13 @@ impl DesktopState {
             .as_ref()
             .is_some_and(|p| p.back_to_current)
         {
-            if let Err((e, _)) = &result {
-                eprintln!("suzaku: {e}");
+            if let Err(failure) = &result {
+                eprintln!("suzaku: {}", failure.message);
             }
             drop(result);
             // `cancel_library_switch` acts on a failed switch; this one is abandoned on purpose.
             if let Some(p) = self.library_preparing.as_mut() {
+                p.pending_backup_restore = None;
                 p.error = Some("Switch cancelled".to_string());
             }
             self.cancel_library_switch();
@@ -608,12 +651,13 @@ impl DesktopState {
         if let Some(p) = self.library_preparing.as_mut()
             && let Some(next) = p.next_path.take()
         {
-            if let Err((e, _)) = &result {
-                eprintln!("suzaku: {e}");
+            if let Err(failure) = &result {
+                eprintln!("suzaku: {}", failure.message);
             }
             drop(result);
             p.path = next;
             p.error = None;
+            p.pending_backup_restore = None;
             self.begin_library_open();
             return true;
         }
@@ -649,11 +693,16 @@ impl DesktopState {
                     self.reset_server_status_poll();
                 }
             }
-            Err((e, offer)) => {
-                eprintln!("suzaku: {e}");
+            Err(failure) => {
+                eprintln!("suzaku: {}", failure.message);
                 if let Some(p) = self.library_preparing.as_mut() {
-                    p.error = Some(e);
-                    p.restore_offer = offer.map(|value| *value);
+                    if failure.backup_restore_completed {
+                        // The DB file swap already succeeded; a subsequent Retry must only reopen
+                        // the restored database rather than running restore_backup a second time.
+                        p.pending_backup_restore = None;
+                    }
+                    p.error = Some(failure.message);
+                    p.restore_offer = failure.offer.map(|value| *value);
                 }
                 // Started minimized to the tray, nobody is looking at the window: bring it up
                 // so the failure (and the way out) is seen.
@@ -1465,5 +1514,226 @@ mod tests {
         drain_until(&mut state, |s| s.live_library.is_some());
         assert_eq!(state.status_toast.as_deref(), Some("launch notice"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn retarget_and_next_path_clear_pending_backup_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_a = temp.path().join("a").join("suzaku.db");
+        let db_b = temp.path().join("b").join("suzaku.db");
+        let backups = temp.path().join("backups");
+        std::fs::create_dir_all(db_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(db_b.parent().unwrap()).unwrap();
+        {
+            let a = phoenix_db::PhoenixDb::open(&db_a).unwrap();
+            a.conn()
+                .execute(
+                    "INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms, tags_text)
+                     VALUES (1, 'LRT0000001', 'lib-a', 'png', 'image', 1000, 1000, '')",
+                    [],
+                )
+                .unwrap();
+            let b = phoenix_db::PhoenixDb::open(&db_b).unwrap();
+            b.conn()
+                .execute(
+                    "INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms, tags_text)
+                     VALUES (1, 'LRT0000002', 'lib-b', 'png', 'image', 1000, 1000, '')",
+                    [],
+                )
+                .unwrap();
+        }
+        let bk_a = phoenix_db::layout::create_backup(
+            &db_a,
+            &backups,
+            phoenix_db::layout::BackupOptions::default(),
+        )
+        .unwrap();
+
+        // 1. Retargeting from a failed restore card for Library A to Library B clears
+        // pending_backup_restore and opens Library B cleanly without touching Library B.
+        let mut state = DesktopState::preparing_library(db_a.clone());
+        state.waker = Some(Arc::new(|| {}));
+        if let Some(p) = state.library_preparing.as_mut() {
+            p.error = Some("Restore failed: busy".into());
+            p.pending_backup_restore = Some(BackupRestoreRequest {
+                backup_path: bk_a.entry.path.clone(),
+                safety_dir: backups.clone(),
+            });
+        }
+        state.retarget_library_open(db_b.clone());
+        assert!(
+            state
+                .library_preparing
+                .as_ref()
+                .unwrap()
+                .pending_backup_restore
+                .is_none(),
+            "retarget_library_open must clear pending_backup_restore"
+        );
+        drain_until(&mut state, |s| s.live_library.is_some());
+        assert_eq!(state.active_library_path().as_deref(), Some(db_b.as_path()));
+
+        // 2. Queued `next_path` handoff in drain_library_open also clears pending_backup_restore.
+        let mut state2 = DesktopState::preparing_library(db_a.clone());
+        state2.waker = Some(Arc::new(|| {}));
+        if let Some(p) = state2.library_preparing.as_mut() {
+            p.pending_backup_restore = Some(BackupRestoreRequest {
+                backup_path: bk_a.entry.path.clone(),
+                safety_dir: backups.clone(),
+            });
+            p.next_path = Some(db_b.clone());
+        }
+        let slot: JobSlot<OpenResult> = Arc::new(Mutex::new(Some(Err(OpenFailure {
+            message: "simulated failure".into(),
+            offer: None,
+            backup_restore_completed: false,
+        }))));
+        state2.library_open_job = Some(LibraryOpenJob {
+            slot,
+            stage: Arc::new(Mutex::new(String::new())),
+        });
+        assert!(state2.drain_library_open());
+        assert!(
+            state2
+                .library_preparing
+                .as_ref()
+                .unwrap()
+                .pending_backup_restore
+                .is_none(),
+            "next_path handoff must clear pending_backup_restore"
+        );
+        drain_until(&mut state2, |s| s.live_library.is_some());
+        assert_eq!(
+            state2.active_library_path().as_deref(),
+            Some(db_b.as_path())
+        );
+
+        // 3. Post-swap open failure clears pending_backup_restore so Retry only re-opens the DB
+        // and does not run restore_backup a second time.
+        let mut state3 = DesktopState::preparing_library(db_a.clone());
+        state3.waker = Some(Arc::new(|| {}));
+        if let Some(p) = state3.library_preparing.as_mut() {
+            p.pending_backup_restore = Some(BackupRestoreRequest {
+                backup_path: bk_a.entry.path.clone(),
+                safety_dir: backups.clone(),
+            });
+        }
+        let slot: JobSlot<OpenResult> = Arc::new(Mutex::new(Some(Err(OpenFailure {
+            message: "simulated post-swap open failure".into(),
+            offer: None,
+            backup_restore_completed: true,
+        }))));
+        state3.library_open_job = Some(LibraryOpenJob {
+            slot,
+            stage: Arc::new(Mutex::new(String::new())),
+        });
+        assert!(state3.drain_library_open());
+        assert!(
+            state3
+                .library_preparing
+                .as_ref()
+                .unwrap()
+                .pending_backup_restore
+                .is_none(),
+            "post-swap failure must clear pending_backup_restore before Retry"
+        );
+        let backups_before_retry = phoenix_db::layout::list_backups(&backups, None)
+            .unwrap()
+            .len();
+        state3.retry_library_open();
+        drain_until(&mut state3, |s| s.live_library.is_some());
+        assert_eq!(
+            phoenix_db::layout::list_backups(&backups, None)
+                .unwrap()
+                .len(),
+            backups_before_retry,
+            "Retry after post-swap failure must not run restore_backup again"
+        );
+    }
+
+    #[test]
+    fn begin_backup_restore_releases_active_eagle_watcher_and_blocks_concurrent_jobs() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib_root = temp.path().join("Studio.library");
+        std::fs::create_dir_all(lib_root.join("images")).unwrap();
+        std::fs::write(
+            lib_root.join("metadata.json"),
+            r#"{"folders":[],"smartFolders":[],"quickAccess":[],"tagsGroups":[],"modificationTime":1,"applicationVersion":"4.0.0"}"#,
+        )
+        .unwrap();
+        let db_dir = temp.path().join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("suzaku.db");
+        let backups = temp.path().join("backups");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO schema_meta (key, value) VALUES ('library_root', ?1)",
+                    [lib_root.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms, tags_text)
+                     VALUES (1, 'EWR0000001', 'before', 'png', 'image', 1000, 1000, '')",
+                    [],
+                )
+                .unwrap();
+        }
+        let bk = phoenix_db::layout::create_backup(
+            &db_path,
+            &backups,
+            phoenix_db::layout::BackupOptions::default(),
+        )
+        .unwrap();
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms, tags_text)
+                     VALUES (2, 'EWR0000002', 'after', 'png', 'image', 1000, 1000, '')",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let lib = Arc::new(LiveLibrary::open(&db_path).unwrap());
+        let boot = lib.bootstrap().unwrap();
+        let watcher =
+            crate::library::eagle_sync::start_eagle_watcher(Arc::clone(&lib), Arc::new(|_| {}))
+                .expect("eagle watcher starts for adopted library");
+        let mut state = DesktopState::from_library(lib, boot);
+        state.prefs.backup.destination = backups.display().to_string();
+        state.eagle_watcher = Some(Arc::new(watcher));
+
+        // Refuse restore while a backup job or snapshot job is running.
+        state.backup.create_job = Some(Arc::new(Mutex::new(None)));
+        state.begin_backup_restore(bk.entry.clone());
+        assert!(state.library_preparing.is_none());
+        assert!(
+            state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("active backup"))
+        );
+        state.backup.create_job = None;
+
+        state.snapshot_job = Some(Arc::new(Mutex::new(None)));
+        state.begin_backup_restore(bk.entry.clone());
+        assert!(state.library_preparing.is_none());
+        state.snapshot_job = None;
+
+        // Now restore succeeds even though an active EagleWatcherHandle was holding Arc<LiveLibrary>.
+        state.begin_backup_restore(bk.entry);
+        assert!(state.eagle_watcher.is_none());
+        assert!(state.library_preparing.is_some());
+        drain_until(&mut state, |s| s.live_library.is_some());
+        let count: i64 = phoenix_db::PhoenixDb::open_reader(&db_path)
+            .unwrap()
+            .conn()
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

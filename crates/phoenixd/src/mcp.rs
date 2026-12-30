@@ -717,7 +717,7 @@ pub fn dispatch_mcp_tool_with_state(state: &DaemonState, call: &McpToolCall) -> 
         ),
         TOOL_SUZAKU_SET_PANELS => ok_or_error(run_desktop_tagged(state, call, "set_panels")),
         TOOL_SUZAKU_SELECT_ITEMS => ok_or_error(run_desktop_tagged(state, call, "select")),
-        TOOL_SUZAKU_VIEWER_CONTROL => ok_or_error(run_desktop_tagged(state, call, "viewer")),
+        TOOL_SUZAKU_VIEWER_CONTROL => ok_or_error(run_desktop_viewer(state, call)),
         TOOL_SUZAKU_MUTATE_ITEMS => {
             ok_or_error(require_full_control(state, &call.name).and_then(|()| {
                 if !crate::api::read_only_mode(state) {
@@ -1619,8 +1619,53 @@ fn build_desktop_plugin_action(call: &McpToolCall) -> Result<Value, McpToolResul
     Ok(Value::Object(payload))
 }
 
+/// Returns `true` when a desktop bridge `AppAction` JSON payload can mutate library data or item
+/// metadata/edits and therefore qualifies for a daily pre-AI backup checkpoint.
+fn is_mutating_desktop_action(action: &Value) -> bool {
+    let Some(kind) = action.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    match kind {
+        "mutate_items" | "auto_tag" | "extract_prompt_tags" => true,
+        "viewer" => matches!(
+            action.get("action").and_then(Value::as_str),
+            Some("rotate" | "flip" | "crop" | "reset_edits")
+        ),
+        "manage_plugin" => action.get("action").and_then(Value::as_str) == Some("run"),
+        _ => false,
+    }
+}
+
+fn maybe_pre_ai_backup_for_desktop_action(state: &DaemonState, action: &Value) {
+    if is_mutating_desktop_action(action)
+        && read_mcp_policy(state).full_control
+        && !crate::api::read_only_mode(state)
+    {
+        crate::maintenance::maybe_create_pre_ai_backup(state);
+    }
+}
+
+fn run_desktop_viewer(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let mut obj = match &call.arguments {
+        Value::Object(map) => map.clone(),
+        Value::Null => Map::new(),
+        _ => {
+            return Err(tool_error(
+                &call.name,
+                "invalid_arguments",
+                "tool arguments must be a JSON object",
+            ));
+        }
+    };
+    obj.insert("type".to_string(), Value::String("viewer".to_string()));
+    let payload = Value::Object(obj);
+    maybe_pre_ai_backup_for_desktop_action(state, &payload);
+    run_desktop_action(state, &call.name, payload)
+}
+
 fn run_desktop_plugins(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
     let payload = build_desktop_plugin_action(call)?;
+    maybe_pre_ai_backup_for_desktop_action(state, &payload);
     run_desktop_action(state, TOOL_SUZAKU_PLUGINS, payload)
 }
 
@@ -1632,6 +1677,7 @@ fn run_desktop_raw_action(state: &DaemonState, call: &McpToolCall) -> ToolOutcom
             "`action` must be a tagged AppAction JSON object",
         ));
     };
+    maybe_pre_ai_backup_for_desktop_action(state, action);
     run_desktop_action(state, TOOL_SUZAKU_RUN_ACTION, action.clone())
 }
 

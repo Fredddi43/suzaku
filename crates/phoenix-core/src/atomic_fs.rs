@@ -269,7 +269,7 @@ pub fn is_plain_file_name(name: &str) -> bool {
 /// Resolves `path` by canonicalizing its deepest existing ancestor and re-attaching the
 /// remaining (not-yet-created) trailing components, collapsing `.` and `..`. Prevents a
 /// symlinked ancestor from hiding containment when `path` or its parent does not yet exist.
-fn canonicalize_deepest_ancestor(path: &Path) -> PathBuf {
+pub fn canonicalize_deepest_ancestor(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }

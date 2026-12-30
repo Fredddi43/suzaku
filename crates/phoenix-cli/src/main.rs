@@ -861,10 +861,15 @@ fn resolve_cli_backup_dir(
     if let Some(dest) = explicit_dest {
         return Ok(dest.to_path_buf());
     }
-    let prefs = user
-        .map(|u| u.join(phoenix_db::layout::DESKTOP_SETTINGS_FILE))
-        .and_then(|p| phoenix_db::layout::read_backup_prefs(&p).ok())
-        .unwrap_or_default();
+    let prefs = match user {
+        Some(u) => {
+            let settings_path = u.join(phoenix_db::layout::DESKTOP_SETTINGS_FILE);
+            // Fail closed on corrupt or symlinked desktop_settings.json; only a missing file
+            // falls back to BackupPrefs::default().
+            phoenix_db::layout::read_backup_prefs(&settings_path)?
+        }
+        None => phoenix_db::layout::BackupPrefs::default(),
+    };
     Ok(phoenix_db::layout::resolve_backup_dir(
         &prefs,
         user,
@@ -3766,5 +3771,33 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
             .unwrap();
         assert_eq!(safety_count, 2);
+    }
+
+    #[test]
+    fn resolve_cli_backup_dir_fails_closed_on_corrupt_or_symlinked_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("suzaku.db");
+        let user_dir = dir.path().join("user");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let layout = phoenix_db::layout::Layout::legacy(&db_path, None);
+
+        // Missing settings file -> falls back cleanly to default backup dir under user_dir.
+        let default_dir = resolve_cli_backup_dir(&layout, Some(&user_dir), None).unwrap();
+        assert!(default_dir.starts_with(user_dir.join("backups")));
+
+        // Corrupt settings JSON -> must fail closed instead of silently using defaults.
+        let settings_path = user_dir.join(phoenix_db::layout::DESKTOP_SETTINGS_FILE);
+        std::fs::write(&settings_path, "{ not valid json").unwrap();
+        assert!(resolve_cli_backup_dir(&layout, Some(&user_dir), None).is_err());
+
+        // Symlinked settings file -> must fail closed.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&settings_path).unwrap();
+            let target = dir.path().join("real-settings.json");
+            std::fs::write(&target, "{}").unwrap();
+            std::os::unix::fs::symlink(&target, &settings_path).unwrap();
+            assert!(resolve_cli_backup_dir(&layout, Some(&user_dir), None).is_err());
+        }
     }
 }
