@@ -57,6 +57,53 @@ pub struct ImportReport {
     pub auto_filed_tags: bool,
     /// Unlocked folders into which enabled Smart Auto-Filing rules filed newly imported items.
     pub auto_filed_folders: Vec<FolderId>,
+    /// Moodboards created from imported PureRef `.pur` scene files.
+    pub pureref_imports: Vec<PurerefImportReport>,
+}
+
+/// Structured summary of importing one PureRef `.pur` scene file into a Suzaku moodboard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PurerefImportReport {
+    /// Original `.pur` file path.
+    pub source: PathBuf,
+    /// Stable ID of the created moodboard in `boards.json`.
+    pub board_id: String,
+    /// Display name of the created moodboard.
+    pub board_name: String,
+    /// Total image placements added to the created moodboard.
+    pub imported_images: usize,
+    /// Subset of `imported_images` that reused an existing library item via BLAKE3 deduplication.
+    pub deduplicated_images: usize,
+    /// Standalone sticky notes added to the created moodboard.
+    pub imported_notes: usize,
+    /// Linked local image files not found on disk.
+    pub missing_linked: usize,
+    /// Linked local image paths rejected for safety (traversal, NUL, symlink, non-regular file).
+    pub unsafe_linked: usize,
+    /// Unsupported freehand drawings skipped cleanly.
+    pub unsupported_drawings: usize,
+    /// Images with non-rectangular crop masks imported uncropped with a warning.
+    pub non_rectangular_crops: usize,
+    /// Unknown chunk or record types skipped cleanly.
+    pub unknown_elements: usize,
+    /// Items omitted because the board reached `MAX_ITEMS_PER_BOARD`.
+    pub truncated_items: usize,
+    /// Images that failed library ingest or were malformed.
+    pub failed_images: usize,
+    /// Human-readable warnings recorded during parsing/import.
+    pub warnings: Vec<String>,
+}
+
+impl PurerefImportReport {
+    /// Total elements skipped (not placed on the board).
+    pub fn total_skipped(&self) -> usize {
+        self.missing_linked
+            + self.unsafe_linked
+            + self.unsupported_drawings
+            + self.unknown_elements
+            + self.truncated_items
+            + self.failed_images
+    }
 }
 
 /// Disk identity before metadata hydration. Keep the raw digest distinct from SQL NULL.
@@ -316,24 +363,39 @@ impl LiveLibrary {
         watch: Option<&WatchBatch>,
         mut progress: impl FnMut(usize, usize),
     ) -> ImportReport {
+        self.import_files_with_watch_dyn(paths, folder, watch, &mut progress)
+    }
+
+    fn import_files_with_watch_dyn(
+        &self,
+        paths: &[PathBuf],
+        folder: Option<FolderId>,
+        watch: Option<&WatchBatch>,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> ImportReport {
         let mut report = ImportReport::default();
         if let Some(reason) = self.import_blocked_reason() {
             report.failed = paths.iter().map(|p| (p.clone(), reason.clone())).collect();
             return report;
         }
-        // Handle `.eaglepack` archives on manual imports (File -> Import, drag-and-drop,
-        // paste paths) alongside any loose files or folders in the same drop.
+        // Handle `.eaglepack` archives and PureRef `.pur` scenes on manual imports
+        // (File -> Import, drag-and-drop, paste paths) alongside any loose files or folders.
         let non_pack_paths: Vec<PathBuf>;
         let paths = if watch.is_none()
-            && paths
-                .iter()
-                .any(|p| phoenix_eagle::eaglepack::is_eaglepack_path(p))
-        {
+            && paths.iter().any(|p| {
+                phoenix_eagle::eaglepack::is_eaglepack_path(p)
+                    || phoenix_eagle::pureref::is_pureref_path(p)
+            }) {
             let mut rest = Vec::with_capacity(paths.len());
             for path in paths {
                 if phoenix_eagle::eaglepack::is_eaglepack_path(path) {
-                    match self.import_eaglepack(path, folder, &mut progress) {
+                    match self.import_eaglepack(path, folder, &mut *progress) {
                         Ok(pack_report) => merge_import_report(&mut report, pack_report),
+                        Err(e) => report.failed.push((path.clone(), e.to_string())),
+                    }
+                } else if phoenix_eagle::pureref::is_pureref_path(path) {
+                    match self.import_pureref_dyn(path, folder, progress) {
+                        Ok(pur_report) => merge_import_report(&mut report, pur_report),
                         Err(e) => report.failed.push((path.clone(), e.to_string())),
                     }
                 } else {
@@ -2543,6 +2605,251 @@ impl LiveLibrary {
         Ok(report)
     }
 
+    /// Parses a PureRef `.pur` scene file, ingests embedded and valid linked images through
+    /// Suzaku's deduplicating ingest pipeline, and atomically creates a new [`Moodboard`] in
+    /// `boards.json` preserving canvas transforms, background color, and standalone sticky notes.
+    pub fn import_pureref(
+        &self,
+        pur_path: &Path,
+        target_folder: Option<FolderId>,
+        mut progress: impl FnMut(usize, usize),
+    ) -> phoenix_core::Result<ImportReport> {
+        self.import_pureref_dyn(pur_path, target_folder, &mut progress)
+    }
+
+    fn import_pureref_dyn(
+        &self,
+        pur_path: &Path,
+        target_folder: Option<FolderId>,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> phoenix_core::Result<ImportReport> {
+        use phoenix_core::board::{
+            BOARD_NOTE_ITEM_ID, BoardItem, MAX_BOARD_NAME_CHARS, MAX_BOARDS, MAX_COORD_ABS,
+            MAX_ITEM_EXTENT, MAX_ITEMS_PER_BOARD, MIN_ITEM_EXTENT, Moodboard, is_valid_hex_color,
+            mutate_boards, sanitize_board_note,
+        };
+
+        if let Some(reason) = self.import_blocked_reason() {
+            return Err(phoenix_core::PhoenixError::InvalidInput(reason));
+        }
+
+        let extracted = phoenix_eagle::pureref::extract_pureref(pur_path)?;
+
+        // Collect unique source image paths in scene order so shared PureRef 2.x assets are
+        // hashed and ingested once while every placement keeps its own canvas transform.
+        let mut unique_paths: Vec<PathBuf> = Vec::with_capacity(extracted.images.len());
+        let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for img in &extracted.images {
+            let p = img.source.path().to_path_buf();
+            if seen_paths.insert(p.clone()) {
+                unique_paths.push(p);
+            }
+        }
+
+        let mut report = if unique_paths.is_empty() {
+            ImportReport::default()
+        } else {
+            self.import_files_with_watch_dyn(&unique_paths, target_folder, None, progress)
+        };
+
+        // Map each ingested source path -> (ItemId, reused_from_existing_library).
+        let mut ingested_by_path: std::collections::HashMap<PathBuf, (ItemId, bool)> =
+            std::collections::HashMap::with_capacity(
+                report.new_files.len() + report.duplicate_files.len(),
+            );
+        for (path, id) in &report.new_files {
+            ingested_by_path.insert(path.clone(), (*id, false));
+        }
+        for (path, id) in &report.duplicate_files {
+            ingested_by_path.entry(path.clone()).or_insert((*id, true));
+        }
+
+        // Replace temporary extraction paths in the top-level report with the `.pur` source path
+        // so callers never observe paths inside the soon-to-be-dropped private TempDir.
+        let pur_buf = pur_path.to_path_buf();
+        for (path, _) in &mut report.new_files {
+            *path = pur_buf.clone();
+        }
+        for (path, _) in &mut report.duplicate_files {
+            *path = pur_buf.clone();
+        }
+
+        // Resolve external item references (`eagle_id`, or numeric id fallback) once per ItemId.
+        let mut item_ref_cache: std::collections::HashMap<ItemId, String> =
+            std::collections::HashMap::new();
+        let mut resolve_item_ref = |id: ItemId| -> String {
+            item_ref_cache
+                .entry(id)
+                .or_insert_with(|| self.item_eagle_id(id).unwrap_or_else(|| id.0.to_string()))
+                .clone()
+        };
+
+        // Combine images and notes in stable `(z_index, scene_order)` stacking order.
+        enum Placement<'a> {
+            Image(&'a phoenix_eagle::pureref::PurerefImageItem),
+            Note(&'a phoenix_eagle::pureref::PurerefNoteItem),
+        }
+        let mut ordered: Vec<(i32, usize, Placement<'_>)> =
+            Vec::with_capacity(extracted.images.len() + extracted.notes.len());
+        for (idx, img) in extracted.images.iter().enumerate() {
+            ordered.push((img.z_index, idx, Placement::Image(img)));
+        }
+        let note_offset = extracted.images.len();
+        for (idx, note) in extracted.notes.iter().enumerate() {
+            ordered.push((note.z_index, note_offset + idx, Placement::Note(note)));
+        }
+        ordered.sort_by_key(|&(z, ord, _)| (z, ord));
+
+        let mut board_items: Vec<BoardItem> =
+            Vec::with_capacity(ordered.len().min(MAX_ITEMS_PER_BOARD));
+        let mut imported_images = 0usize;
+        let mut deduplicated_images = 0usize;
+        let mut imported_notes = 0usize;
+        let mut failed_images = extracted.skipped.invalid_images;
+        let mut truncated_items = extracted.skipped.truncated_over_limit;
+        let mut next_item_seq = 1usize;
+
+        for (_, _, entry) in ordered {
+            if board_items.len() >= MAX_ITEMS_PER_BOARD {
+                truncated_items += 1;
+                continue;
+            }
+            match entry {
+                Placement::Image(img) => {
+                    let Some(&(item_id, was_duplicate)) = ingested_by_path.get(img.source.path())
+                    else {
+                        failed_images += 1;
+                        continue;
+                    };
+                    let item_ref = resolve_item_ref(item_id);
+                    let z = next_item_seq as i32;
+                    let id = format!("bi-pur-{next_item_seq}");
+                    next_item_seq += 1;
+                    board_items.push(BoardItem {
+                        id,
+                        item_id: item_ref,
+                        x: img.x.clamp(-MAX_COORD_ABS, MAX_COORD_ABS),
+                        y: img.y.clamp(-MAX_COORD_ABS, MAX_COORD_ABS),
+                        width: img.width.clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT),
+                        height: img.height.clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT),
+                        z_index: z,
+                        flip_h: img.flip_h,
+                        grayscale: img.grayscale,
+                        rotation_deg: if img.rotation_deg.is_finite() {
+                            img.rotation_deg.rem_euclid(360.0)
+                        } else {
+                            0.0
+                        },
+                        opacity: img.opacity.clamp(0.05, 1.0),
+                        note: None,
+                    });
+                    imported_images += 1;
+                    if was_duplicate {
+                        deduplicated_images += 1;
+                    }
+                }
+                Placement::Note(note) => {
+                    let Some(clean_text) = sanitize_board_note(&note.text) else {
+                        continue;
+                    };
+                    let z = next_item_seq as i32;
+                    let id = format!("bi-pur-{next_item_seq}");
+                    next_item_seq += 1;
+                    board_items.push(BoardItem {
+                        id,
+                        item_id: BOARD_NOTE_ITEM_ID.to_string(),
+                        x: note.x.clamp(-MAX_COORD_ABS, MAX_COORD_ABS),
+                        y: note.y.clamp(-MAX_COORD_ABS, MAX_COORD_ABS),
+                        width: note.width.clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT),
+                        height: note.height.clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT),
+                        z_index: z,
+                        flip_h: false,
+                        grayscale: false,
+                        rotation_deg: if note.rotation_deg.is_finite() {
+                            note.rotation_deg.rem_euclid(360.0)
+                        } else {
+                            0.0
+                        },
+                        opacity: note.opacity.clamp(0.05, 1.0),
+                        note: Some(clean_text),
+                    });
+                    imported_notes += 1;
+                }
+            }
+        }
+
+        let (viewport_x, viewport_y, viewport_zoom) = match extracted.viewport {
+            Some(vp) => vp,
+            None if !board_items.is_empty() => {
+                crate::board::fit_all_viewport(&board_items, 1200.0, 800.0, 48.0)
+            }
+            None => (0.0, 0.0, 1.0),
+        };
+
+        let base_name = pur_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_BOARD_NAME_CHARS)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "PureRef Board".to_string());
+
+        let background_hex = extracted
+            .background_hex
+            .filter(|hex| is_valid_hex_color(hex));
+        let now = now_ms();
+
+        let (board_id, board_name) = mutate_boards(self.data_dir(), |boards| {
+            if boards.len() >= MAX_BOARDS {
+                return Err(phoenix_core::PhoenixError::InvalidInput(format!(
+                    "moodboard limit ({MAX_BOARDS}) reached"
+                )));
+            }
+            let board_name = unique_board_name(&base_name, boards);
+            let mut seq = 1u64;
+            let board_id = loop {
+                let candidate = format!("board-pur-{now}-{seq}");
+                if !boards.iter().any(|b| b.id == candidate) {
+                    break candidate;
+                }
+                seq += 1;
+            };
+            let mut board = Moodboard::new(board_id.clone(), board_name.clone(), now);
+            board.viewport_x = viewport_x;
+            board.viewport_y = viewport_y;
+            board.viewport_zoom = viewport_zoom;
+            board.background_hex = background_hex;
+            board.items = board_items;
+            board.validate()?;
+            boards.push(board);
+            Ok((board_id, board_name))
+        })?;
+
+        report.pureref_imports.push(PurerefImportReport {
+            source: pur_buf,
+            board_id,
+            board_name,
+            imported_images,
+            deduplicated_images,
+            imported_notes,
+            missing_linked: extracted.skipped.missing_linked,
+            unsafe_linked: extracted.skipped.unsafe_linked,
+            unsupported_drawings: extracted.skipped.unsupported_drawings,
+            non_rectangular_crops: extracted.skipped.non_rectangular_crops,
+            unknown_elements: extracted.skipped.unknown_elements,
+            truncated_items,
+            failed_images,
+            warnings: extracted.warnings,
+        });
+
+        Ok(report)
+    }
+
     fn restore_eaglepack_folders_and_tag_groups(
         &self,
         nodes: &[phoenix_eagle::root_meta::EagleFolderNode],
@@ -3288,6 +3595,32 @@ fn merge_import_report(into: &mut ImportReport, other: ImportReport) {
         if !into.auto_filed_folders.contains(&id) {
             into.auto_filed_folders.push(id);
         }
+    }
+    into.pureref_imports.extend(other.pureref_imports);
+}
+
+fn unique_board_name(base: &str, existing: &[phoenix_core::board::Moodboard]) -> String {
+    let max_chars = phoenix_core::board::MAX_BOARD_NAME_CHARS;
+    let trimmed = base.trim();
+    let base_clean: String = if trimmed.is_empty() {
+        "PureRef Board".to_string()
+    } else {
+        trimmed.chars().take(max_chars).collect()
+    };
+    let taken = |cand: &str| existing.iter().any(|b| b.name.eq_ignore_ascii_case(cand));
+    if !taken(&base_clean) {
+        return base_clean;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let tag = format!(" ({suffix})");
+        let prefix_budget = max_chars.saturating_sub(tag.chars().count());
+        let prefix: String = base_clean.chars().take(prefix_budget).collect();
+        let candidate = format!("{}{tag}", prefix.trim_end());
+        if !taken(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
     }
 }
 
@@ -6205,6 +6538,175 @@ mod tests {
             leftover_pack_tmp.is_empty(),
             "cancelled .eaglepack export must remove staging file: {leftover_pack_tmp:?}"
         );
+
+        drop(lib);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pureref_import_creates_moodboard_deduplicates_images_and_supports_mixed_drop() {
+        use phoenix_core::board::{BOARD_NOTE_ITEM_ID, load_boards};
+        use phoenix_eagle::pureref::fixture::{FixtureImage, FixtureNote, V2ChunkSpec, build_v2};
+
+        let (lib, dir) = seeded_library("pureref-import");
+        let work = tempfile::tempdir().unwrap();
+
+        let make_png = |rgba: [u8; 4]| {
+            let img = image::RgbaImage::from_pixel(16, 12, image::Rgba(rgba));
+            let mut out = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .unwrap();
+            out
+        };
+        let png_a = make_png([210, 40, 60, 255]);
+        let png_b = make_png([40, 180, 90, 255]);
+        let linked_path = work.path().join("linked_ref.png");
+        std::fs::write(&linked_path, make_png([30, 80, 220, 255])).unwrap();
+        let missing_linked = work.path().join("missing_ref.png");
+        let loose_path = work.path().join("loose_photo.png");
+        std::fs::write(&loose_path, make_png([200, 180, 20, 255])).unwrap();
+
+        let pur_bytes = build_v2(
+            Some((0x1E, 0x20, 0x24)),
+            None,
+            &[
+                V2ChunkSpec::SharedAsset {
+                    asset_id: 1,
+                    name: "shared_pose".into(),
+                    bytes: png_a.clone(),
+                    compressed: true,
+                },
+                V2ChunkSpec::ImageFromAsset {
+                    asset_id: 1,
+                    item: FixtureImage {
+                        name: "pose_main".into(),
+                        x: 50.0,
+                        y: 60.0,
+                        base_w: 200.0,
+                        base_h: 150.0,
+                        z_index: 1.0,
+                        opacity: 0.9,
+                        ..Default::default()
+                    },
+                    compressed: false,
+                },
+                V2ChunkSpec::ImageFromAsset {
+                    asset_id: 1,
+                    item: FixtureImage {
+                        name: "pose_flipped".into(),
+                        x: 300.0,
+                        y: 60.0,
+                        base_w: 200.0,
+                        base_h: 150.0,
+                        flip_h: true,
+                        grayscale: true,
+                        rotation_deg: 15.0,
+                        z_index: 2.0,
+                        non_rect_crop: true,
+                        ..Default::default()
+                    },
+                    compressed: false,
+                },
+                V2ChunkSpec::ImageInline {
+                    item: FixtureImage {
+                        name: "inline_b".into(),
+                        payload: Some(png_b),
+                        x: 50.0,
+                        y: 260.0,
+                        base_w: 180.0,
+                        base_h: 120.0,
+                        z_index: 3.0,
+                        ..Default::default()
+                    },
+                    compressed: true,
+                },
+                V2ChunkSpec::ImageLinked {
+                    item: FixtureImage {
+                        name: "linked_ok".into(),
+                        linked_path: linked_path.to_string_lossy().into_owned(),
+                        x: 280.0,
+                        y: 260.0,
+                        base_w: 160.0,
+                        base_h: 120.0,
+                        z_index: 4.0,
+                        ..Default::default()
+                    },
+                    compressed: false,
+                },
+                V2ChunkSpec::ImageLinked {
+                    item: FixtureImage {
+                        name: "linked_missing".into(),
+                        linked_path: missing_linked.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    },
+                    compressed: false,
+                },
+                V2ChunkSpec::Note {
+                    note: FixtureNote {
+                        text: "Key light from upper left".into(),
+                        x: 540.0,
+                        y: 60.0,
+                        width: 240.0,
+                        height: 140.0,
+                        z_index: 5.0,
+                        rotation_deg: 0.0,
+                        opacity: 1.0,
+                    },
+                    compressed: false,
+                },
+                V2ChunkSpec::Drawing {
+                    payload: vec![9, 8, 7, 6],
+                },
+            ],
+        );
+
+        let pur_path = work.path().join("Character Sheet.pur");
+        std::fs::write(&pur_path, &pur_bytes).unwrap();
+
+        // Mixed drop: `.pur` board + loose `.png` in a single `import_files` call.
+        let report = lib.import_files(&[pur_path.clone(), loose_path], None, |_, _| {});
+        assert!(report.failed.is_empty(), "failures: {:?}", report.failed);
+        // 3 unique images from `.pur` (shared_pose + inline_b + linked_ok) + 1 loose file = 4 new items.
+        assert_eq!(report.imported.len(), 4);
+        assert_eq!(report.pureref_imports.len(), 1);
+        let pur_rep = &report.pureref_imports[0];
+        assert_eq!(pur_rep.board_name, "Character Sheet");
+        assert_eq!(pur_rep.imported_images, 4); // 4 placements (shared asset placed twice)
+        assert_eq!(pur_rep.deduplicated_images, 0);
+        assert_eq!(pur_rep.imported_notes, 1);
+        assert_eq!(pur_rep.missing_linked, 1);
+        assert_eq!(pur_rep.unsupported_drawings, 1);
+        assert_eq!(pur_rep.non_rectangular_crops, 1);
+
+        let boards = load_boards(lib.data_dir()).expect("load boards.json");
+        assert_eq!(boards.len(), 1);
+        let board = &boards[0];
+        assert_eq!(board.id, pur_rep.board_id);
+        assert_eq!(board.name, "Character Sheet");
+        assert_eq!(board.background_hex.as_deref(), Some("#1E2024"));
+        assert_eq!(board.items.len(), 5);
+        assert_eq!(board.items[0].item_id, board.items[1].item_id);
+        assert!(board.items[1].flip_h);
+        assert!(board.items[1].grayscale);
+        assert!((board.items[1].rotation_deg - 15.0).abs() < 0.05);
+        let note_item = &board.items[4];
+        assert_eq!(note_item.item_id, BOARD_NOTE_ITEM_ID);
+        assert_eq!(note_item.note.as_deref(), Some("Key light from upper left"));
+
+        // Re-importing the same `.pur` deduplicates every image against the library and picks a unique board name.
+        let second = lib.import_files(&[pur_path], None, |_, _| {});
+        assert!(
+            second.imported.is_empty(),
+            "all images already exist in library"
+        );
+        assert_eq!(second.duplicates.len(), 3);
+        assert_eq!(second.pureref_imports.len(), 1);
+        assert_eq!(second.pureref_imports[0].board_name, "Character Sheet (2)");
+        assert_eq!(second.pureref_imports[0].imported_images, 4);
+        assert_eq!(second.pureref_imports[0].deduplicated_images, 4);
+
+        let boards_after = load_boards(lib.data_dir()).expect("reload boards.json");
+        assert_eq!(boards_after.len(), 2);
 
         drop(lib);
         let _ = std::fs::remove_dir_all(dir);

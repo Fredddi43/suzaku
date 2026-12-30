@@ -3118,6 +3118,12 @@ impl DesktopState {
         }
         let notices = self.prefs.notifications.clone();
         let auto = std::mem::take(&mut self.auto_import.import_in_flight);
+        if !report.pureref_imports.is_empty() {
+            self.load_boards_from_library();
+            if !auto && let Some(last) = report.pureref_imports.last() {
+                self.open_board(&last.board_id);
+            }
+        }
         if auto {
             self.commit_auto_import(&report);
         } else if self.prefs.wd3_review_on_import
@@ -3133,11 +3139,27 @@ impl DesktopState {
             crate::prefs_ext::NotifyKind::Import
         };
         let mut parts = Vec::new();
-        if imported > 0 && notices.allows(done_kind) {
-            parts.push(format!("Imported {}", plural(imported, "file", "files")));
-        }
-        if duplicates > 0 && notices.allows(crate::prefs_ext::NotifyKind::Duplicates) {
-            parts.push(format!("{duplicates} already in the library"));
+        if !report.pureref_imports.is_empty() && notices.allows(done_kind) {
+            parts.push(format_pureref_import_summary(&report.pureref_imports));
+            let pur_new = report
+                .new_files
+                .iter()
+                .filter(|(p, _)| phoenix_eagle::pureref::is_pureref_path(p))
+                .count();
+            let loose_imported = imported.saturating_sub(pur_new);
+            if loose_imported > 0 {
+                parts.push(format!(
+                    "Imported {}",
+                    plural(loose_imported, "file", "files")
+                ));
+            }
+        } else {
+            if imported > 0 && notices.allows(done_kind) {
+                parts.push(format!("Imported {}", plural(imported, "file", "files")));
+            }
+            if duplicates > 0 && notices.allows(crate::prefs_ext::NotifyKind::Duplicates) {
+                parts.push(format!("{duplicates} already in the library"));
+            }
         }
         if !report.folders_created.is_empty() && notices.allows(done_kind) {
             parts.push(format!(
@@ -3156,9 +3178,11 @@ impl DesktopState {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
             parts.push(format!("{} failed ({name}: {reason})", report.failed.len()));
         }
-        let silenced = imported + duplicates > 0 && parts.is_empty();
+        let silenced =
+            (imported + duplicates > 0 || !report.pureref_imports.is_empty()) && parts.is_empty();
         // A watched folder with nothing new is never worth a toast.
-        let nothing_new = auto && imported + duplicates + report.failed.len() == 0;
+        let nothing_new =
+            auto && imported + duplicates + report.failed.len() + report.pureref_imports.len() == 0;
         if silenced || nothing_new {
             return;
         }
@@ -3700,6 +3724,28 @@ impl DesktopState {
         });
     }
 
+    /// Opens the OS file picker filtered to PureRef `.pur` scene files and imports them as
+    /// Suzaku moodboards.
+    pub fn begin_import_pureref(&mut self, tx: &mut Tx) {
+        if self.reject_if_read_only("import PureRef boards") {
+            return;
+        }
+        if self.live_library.is_none() {
+            self.status_toast = Some("Open a Suzaku library to import PureRef boards".to_string());
+            return;
+        }
+        let options = FileDialogOptions {
+            title: "Import PureRef (.pur) board into Suzaku".to_string(),
+            ..FileDialogOptions::default()
+        }
+        .filter("PureRef scene (.pur)", &["pur"]);
+        tx.open_files(options, |s: &mut DesktopState, result, _tx| match result {
+            Ok(Some(paths)) => s.import_paths(paths),
+            Ok(None) => {}
+            Err(_) => s.open_dialog(Dialog::ImportPaths),
+        });
+    }
+
     /// Opens the folder / save dialog of an export and runs it on the answer. Without an OS
     /// dialog the export lands in `<data_dir>/exports/` and the toast says where.
     pub fn begin_export(&mut self, kind: ExportKind, tx: &mut Tx) {
@@ -3933,6 +3979,87 @@ pub(crate) fn eaglepack_destination(picked: &std::path::Path) -> PathBuf {
     let mut os = picked.as_os_str().to_os_string();
     os.push(".eaglepack");
     PathBuf::from(os)
+}
+
+/// Formats a concise user-facing summary toast for one or more imported PureRef `.pur` boards.
+pub(crate) fn format_pureref_import_summary(
+    reports: &[crate::library::PurerefImportReport],
+) -> String {
+    let total_images: usize = reports.iter().map(|r| r.imported_images).sum();
+    let total_reused: usize = reports.iter().map(|r| r.deduplicated_images).sum();
+    let total_notes: usize = reports.iter().map(|r| r.imported_notes).sum();
+    let missing_linked: usize = reports.iter().map(|r| r.missing_linked).sum();
+    let unsafe_linked: usize = reports.iter().map(|r| r.unsafe_linked).sum();
+    let drawings: usize = reports.iter().map(|r| r.unsupported_drawings).sum();
+    let crops: usize = reports.iter().map(|r| r.non_rectangular_crops).sum();
+    let truncated: usize = reports.iter().map(|r| r.truncated_items).sum();
+    let unknown: usize = reports.iter().map(|r| r.unknown_elements).sum();
+    let failed_images: usize = reports.iter().map(|r| r.failed_images).sum();
+
+    let head = if reports.len() == 1 {
+        format!("Imported PureRef board “{}”", reports[0].board_name)
+    } else {
+        format!("Imported {} PureRef boards", reports.len())
+    };
+
+    let mut counts = Vec::new();
+    if total_images > 0 {
+        if total_reused > 0 {
+            counts.push(format!(
+                "{} ({total_reused} reused)",
+                plural(total_images, "image", "images")
+            ));
+        } else {
+            counts.push(plural(total_images, "image", "images"));
+        }
+    }
+    if total_notes > 0 {
+        counts.push(plural(total_notes, "note", "notes"));
+    }
+
+    let mut skips = Vec::new();
+    if missing_linked > 0 {
+        skips.push(format!("{missing_linked} missing linked"));
+    }
+    if unsafe_linked > 0 {
+        skips.push(format!("{unsafe_linked} unsafe linked"));
+    }
+    if drawings > 0 {
+        skips.push(plural(
+            drawings,
+            "unsupported drawing",
+            "unsupported drawings",
+        ));
+    }
+    if truncated > 0 {
+        skips.push(format!("{truncated} past board limit"));
+    }
+    if unknown > 0 {
+        skips.push(plural(unknown, "unknown element", "unknown elements"));
+    }
+    if failed_images > 0 {
+        skips.push(plural(
+            failed_images,
+            "unreadable image",
+            "unreadable images",
+        ));
+    }
+
+    let mut out = if counts.is_empty() {
+        head
+    } else {
+        format!("{head} ({})", counts.join(", "))
+    };
+    if !skips.is_empty() {
+        out.push_str(&format!(" · skipped {}", skips.join(", ")));
+    }
+    if crops > 0 {
+        out.push_str(&format!(
+            " · {} imported uncropped",
+            plural(crops, "non-rectangular crop", "non-rectangular crops")
+        ));
+    }
+    out
 }
 
 /// Where an Eagle export goes: `picked` itself when it is a `*.library` folder, otherwise a new
@@ -6916,6 +7043,101 @@ mod tests {
         s.import_paths(vec![slip_pack]);
         assert_eq!(s.total_items, items_before);
         assert_eq!(s.folders.len(), folders_before);
+
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pureref_import_end_to_end_opens_board_shows_summary_and_blocks_in_read_only_mode() {
+        use phoenix_core::board::{BOARD_NOTE_ITEM_ID, load_boards};
+        use phoenix_eagle::pureref::fixture::{FixtureImage, FixtureNote, build_v1};
+
+        let (mut s, dir) = live("pureref-e2e");
+        let work = tempfile::tempdir().unwrap();
+
+        let img = image::RgbaImage::from_pixel(12, 10, image::Rgba([180, 90, 40, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let pur_bytes = build_v1(
+            true,
+            Some((0x12, 0x16, 0x1C)),
+            None,
+            &[FixtureImage {
+                name: "portrait".into(),
+                payload: Some(png),
+                x: 10.0,
+                y: 20.0,
+                base_w: 240.0,
+                base_h: 200.0,
+                flip_h: true,
+                grayscale: true,
+                rotation_deg: 90.0,
+                opacity: 0.8,
+                z_index: 1.0,
+                ..Default::default()
+            }],
+            &[FixtureNote {
+                text: "Warm rim light".into(),
+                x: 280.0,
+                y: 20.0,
+                width: 220.0,
+                height: 120.0,
+                z_index: 2.0,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+            }],
+            1, // 1 skipped drawing
+            0,
+        );
+        let pur_path = work.path().join("Lighting Study.pur");
+        std::fs::write(&pur_path, &pur_bytes).unwrap();
+
+        let items_before = s.total_items;
+        s.import_paths(vec![pur_path.clone()]);
+
+        assert_eq!(s.total_items, items_before + 1);
+        assert_eq!(s.active_view, crate::state::ActiveView::Board);
+        assert_eq!(s.board.boards.len(), 1);
+        let active_id = s.board.active_board_id.clone().expect("opened board");
+        assert_eq!(s.board.boards[0].id, active_id);
+        assert_eq!(s.board.boards[0].name, "Lighting Study");
+        assert_eq!(s.board.boards[0].background_hex.as_deref(), Some("#12161C"));
+        assert_eq!(s.board.boards[0].items.len(), 2);
+        assert_eq!(s.board.boards[0].items[1].item_id, BOARD_NOTE_ITEM_ID);
+
+        let toast = s.status_toast.as_deref().unwrap_or("");
+        assert!(toast.contains("Lighting Study"), "toast: {toast}");
+        assert!(toast.contains("1 image"), "toast: {toast}");
+        assert!(toast.contains("1 note"), "toast: {toast}");
+        assert!(toast.contains("1 unsupported drawing"), "toast: {toast}");
+
+        let data_dir = s.boards_data_dir().expect("boards data dir");
+        assert_eq!(load_boards(&data_dir).unwrap().len(), 1);
+
+        // Read-Only Mode blocks `.pur` import leaving library & boards.json untouched.
+        s.prefs.read_only_mode = true;
+        let boards_before_ro = load_boards(&data_dir).unwrap();
+        let count_before_ro = s.total_items;
+        s.import_paths(vec![pur_path]);
+        assert_eq!(s.total_items, count_before_ro);
+        assert_eq!(load_boards(&data_dir).unwrap(), boards_before_ro);
+        s.prefs.read_only_mode = false;
+
+        // Corrupt `.pur` file fails cleanly without creating a board or touching existing ones.
+        let bad_pur = work.path().join("corrupt.pur");
+        std::fs::write(&bad_pur, b"NOT_A_VALID_PUR_FILE").unwrap();
+        s.import_paths(vec![bad_pur]);
+        assert_eq!(load_boards(&data_dir).unwrap(), boards_before_ro);
+        assert!(
+            s.status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("failed")),
+            "toast: {:?}",
+            s.status_toast
+        );
 
         drop(s);
         let _ = std::fs::remove_dir_all(dir);

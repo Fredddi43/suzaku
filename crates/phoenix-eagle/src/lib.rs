@@ -13,6 +13,8 @@ pub use audit::{
 pub mod eaglepack;
 pub mod exporter;
 pub mod parser;
+#[forbid(unsafe_code)]
+pub mod pureref;
 pub mod root_meta;
 pub mod scanner;
 pub mod smart_folders;

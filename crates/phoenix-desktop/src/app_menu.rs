@@ -122,6 +122,7 @@ pub enum MenuAction {
     RevealLibrary,
     ImportFolder,
     ImportEaglePack,
+    ImportPureRef,
     ExportEaglePack,
     PasteImport,
     SelectAll,
@@ -306,6 +307,8 @@ pub fn section_entries(state: &DesktopState, section: MenuSection) -> Vec<MenuEn
                 .enabled(has_library && writable),
             E::item("Import Folder…", MenuAction::ImportFolder).enabled(has_library && writable),
             E::item("Import .eaglepack…", MenuAction::ImportEaglePack)
+                .enabled(has_library && writable),
+            E::item("Import PureRef (.pur)…", MenuAction::ImportPureRef)
                 .enabled(has_library && writable),
             E::item("Import from Clipboard", MenuAction::PasteImport)
                 .hint(primary_hint("V", false))
@@ -676,6 +679,7 @@ pub fn run_menu_action(state: &mut DesktopState, action: MenuAction, tx: &mut Tx
             );
         }
         MenuAction::ImportEaglePack => state.begin_import_eaglepack(tx),
+        MenuAction::ImportPureRef => state.begin_import_pureref(tx),
         MenuAction::ExportEaglePack => {
             state.begin_export(crate::ops::ExportKind::EaglePack, tx);
         }
@@ -1082,4 +1086,56 @@ pub fn about_view(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 .on_background_press(|s: &mut DesktopState| s.app_menu.about_open = false),
         )
         .child(card)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_menu_file_section_exposes_pureref_import_and_respects_read_only() {
+        let mut s = DesktopState {
+            live_library: Some(crate::state::test_adopted_eagle_library("menu-pureref")),
+            ..Default::default()
+        };
+
+        let entries = section_entries(&s, MenuSection::File);
+        let pur_entry = entries.iter().find(|e| {
+            matches!(
+                e,
+                MenuEntry::Item {
+                    action: MenuAction::ImportPureRef,
+                    ..
+                }
+            )
+        });
+        assert!(
+            matches!(
+                pur_entry,
+                Some(MenuEntry::Item {
+                    label,
+                    enabled: true,
+                    ..
+                }) if label.contains("PureRef") && label.contains(".pur")
+            ),
+            "expected enabled Import PureRef (.pur) entry in File menu, got {pur_entry:?}"
+        );
+
+        // Read-Only Mode disables the PureRef import entry.
+        s.prefs.read_only_mode = true;
+        let ro_entries = section_entries(&s, MenuSection::File);
+        let ro_pur = ro_entries.iter().find(|e| {
+            matches!(
+                e,
+                MenuEntry::Item {
+                    action: MenuAction::ImportPureRef,
+                    ..
+                }
+            )
+        });
+        assert!(
+            matches!(ro_pur, Some(MenuEntry::Item { enabled: false, .. })),
+            "expected Import PureRef (.pur) disabled in Read-Only Mode, got {ro_pur:?}"
+        );
+    }
 }

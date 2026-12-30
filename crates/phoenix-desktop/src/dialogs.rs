@@ -2362,6 +2362,18 @@ fn app_sources_dialog(state: &DesktopState, theme: &PhoenixTheme, dialog: Dialog
     {
         actions = actions.child(source);
     }
+    if dialog == Dialog::ImportSources {
+        actions = actions.child(modal_button(
+            "app-source-pureref",
+            "PureRef board (.pur)…",
+            false,
+            theme,
+            |s: &mut DesktopState, tx: &mut Tx| {
+                s.close_dialog();
+                s.begin_import_pureref(tx);
+            },
+        ));
+    }
     col()
         .key("dialog-body")
         .w_full()
