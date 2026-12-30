@@ -5954,6 +5954,7 @@ impl DesktopState {
             return;
         };
         self.push_nav_history();
+        self.cancel_board_crop();
         self.reset_folder_unlock_prompt();
         self.active_folder = None;
         self.clear_filter_criteria();
@@ -6341,6 +6342,8 @@ impl DesktopState {
         self.save_prefs();
         if self.prefs.read_only_mode {
             // No database write may follow: stop the running sync too, not only the watcher.
+            self.cancel_active_board_drag();
+            self.cancel_board_crop();
             self.cancel_originals();
             self.auto_import.cancel_batch();
             self.cancel_eagle_sync();
@@ -7070,6 +7073,7 @@ impl DesktopState {
             phoenix_core::TagPredicate::Has(id)
         };
         self.push_nav_history();
+        self.cancel_board_crop();
         self.reset_folder_unlock_prompt();
         self.active_folder = None;
         self.clear_filter_criteria();
@@ -7133,6 +7137,7 @@ impl DesktopState {
             })
             .collect();
         self.filter.tags.push(pred);
+        self.cancel_board_crop();
         self.tags_browser_open = false;
         self.active_view = ActiveView::AllItems;
         self.reset_scroll();
@@ -7173,6 +7178,8 @@ impl DesktopState {
         self.library_switcher_open = false;
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
+        self.cancel_active_board_drag();
+        self.cancel_board_crop();
         self.cancel_board_export();
         self.auto_import.cancel_batch();
         self.library_preparing = Some(crate::library_launch::LibraryPreparing::switching_to(
@@ -7193,6 +7200,8 @@ impl DesktopState {
         self.board_hydration_req.fetch_add(1, Ordering::SeqCst);
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
+        self.cancel_active_board_drag();
+        self.cancel_board_crop();
         self.cancel_board_export();
         self.auto_import.cancel_batch();
         // Process-wide: the generation plugin hooks compare against (see its doc).
@@ -8708,6 +8717,7 @@ impl DesktopState {
         self.extra.scope = scope;
         self.active_smart_folder = Some(preset.id);
         self.active_tag_group = None;
+        self.cancel_board_crop();
         self.active_view = ActiveView::AllItems;
         self.active_folder = None;
         self.trash_view = false;
@@ -8763,6 +8773,7 @@ impl DesktopState {
         self.active_smart_folder = None;
         self.active_tag_group = None;
         if matches!(self.active_view, ActiveView::Duplicates | ActiveView::Board) {
+            self.cancel_board_crop();
             self.active_view = ActiveView::AllItems;
         }
         self.last_query = None;

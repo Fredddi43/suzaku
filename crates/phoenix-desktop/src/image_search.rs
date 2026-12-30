@@ -350,6 +350,7 @@ impl DesktopState {
                         self.filter_ui.image_prev_view =
                             Some((self.active_view, self.active_folder));
                     }
+                    self.cancel_board_crop();
                     self.active_view = crate::state::ActiveView::AllItems;
                     self.active_folder = None;
                     self.filter_popover_open = false;
@@ -383,6 +384,7 @@ impl DesktopState {
             && self.active_view == crate::state::ActiveView::AllItems
             && self.active_folder.is_none()
         {
+            self.cancel_board_crop();
             self.active_view = view;
             self.active_folder = folder;
             self.last_query = None;

@@ -4863,7 +4863,9 @@ async fn board_api_crud_auth_read_only_validation_and_locked_folder_redaction() 
     assert_eq!(status, StatusCode::OK, "{empty}");
     assert_eq!(empty["data"], json!([]));
 
-    // 3. Create a moodboard via POST /api/board/save (without explicit id -> server generates one).
+    // 3. Create a moodboard via POST /api/board/save (without explicit id -> server generates one),
+    // including a non-destructive crop rectangle that must round-trip through GET /api/board/list.
+    let expected_crop = json!({ "x": 8192, "y": 4096, "w": 32768, "h": 49152 });
     let (status, created) = post_as(
         addr,
         "/api/board/save",
@@ -4886,7 +4888,8 @@ async fn board_api_crud_auth_read_only_validation_and_locked_folder_redaction() 
                 "grayscale": false,
                 "rotation_deg": 0.0,
                 "opacity": 1.0,
-                "note": "Front pose"
+                "note": "Front pose",
+                "crop": expected_crop
             }]
         }),
     )
@@ -4897,8 +4900,80 @@ async fn board_api_crud_auth_read_only_validation_and_locked_folder_redaction() 
         .expect("generated board id")
         .to_string();
     assert!(!board_id.is_empty());
+    assert_eq!(created["data"]["board"]["items"][0]["crop"], expected_crop);
 
-    // 4. Validation rejects invalid zoom, unsafe IDs, and locked item injection.
+    let (status, listed_with_crop) = get_authed_json(addr, "/api/board/list", PHONE).await;
+    assert_eq!(status, StatusCode::OK, "{listed_with_crop}");
+    assert_eq!(
+        listed_with_crop["data"][0]["items"][0]["crop"],
+        expected_crop
+    );
+
+    // 4. Validation rejects invalid zoom, unsafe IDs, invalid crops, sticky-note crops, and locked item injection.
+    let (status, bad_crop_zero) = post_as(
+        addr,
+        "/api/board/save",
+        LOCAL,
+        json!({
+            "id": "ok-crop-zero",
+            "name": "Bad Crop Zero",
+            "items": [{
+                "id": "bi-1",
+                "item_id": "PUB00001",
+                "x": 0.0,
+                "y": 0.0,
+                "width": 100.0,
+                "height": 100.0,
+                "crop": { "x": 0, "y": 0, "w": 0, "h": 1000 }
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_crop_zero}");
+
+    let (status, bad_crop_oob) = post_as(
+        addr,
+        "/api/board/save",
+        LOCAL,
+        json!({
+            "id": "ok-crop-oob",
+            "name": "Bad Crop OOB",
+            "items": [{
+                "id": "bi-1",
+                "item_id": "PUB00001",
+                "x": 0.0,
+                "y": 0.0,
+                "width": 100.0,
+                "height": 100.0,
+                "crop": { "x": 40000, "y": 0, "w": 30000, "h": 1000 }
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_crop_oob}");
+
+    let (status, bad_crop_sticky) = post_as(
+        addr,
+        "/api/board/save",
+        LOCAL,
+        json!({
+            "id": "ok-crop-sticky",
+            "name": "Bad Crop Sticky",
+            "items": [{
+                "id": "bi-note",
+                "item_id": "board-note",
+                "x": 0.0,
+                "y": 0.0,
+                "width": 240.0,
+                "height": 160.0,
+                "note": "Sticky",
+                "crop": { "x": 0, "y": 0, "w": 32768, "h": 32768 }
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_crop_sticky}");
+
     let (status, bad_zoom) = post_as(
         addr,
         "/api/board/save",

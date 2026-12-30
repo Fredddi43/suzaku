@@ -123,12 +123,33 @@ impl CropHandle {
     }
 
     fn cursor(self) -> Cursor {
-        match self {
-            Self::Nw | Self::Se => Cursor::ResizeNwse,
-            Self::Ne | Self::Sw => Cursor::ResizeNesw,
-            Self::N | Self::S => Cursor::ResizeRow,
-            Self::E | Self::W => Cursor::ResizeColumn,
-            Self::Move => Cursor::Move,
+        self.cursor_for_rotation(0.0)
+    }
+
+    /// Maps this crop handle to an intuitive screen-space resize cursor by rotating its compass
+    /// direction by `rotation_deg` quantized to 45° increments.
+    pub fn cursor_for_rotation(self, rotation_deg: f32) -> Cursor {
+        let base_idx = match self {
+            Self::N => 0_i32,
+            Self::Ne => 1,
+            Self::E => 2,
+            Self::Se => 3,
+            Self::S => 4,
+            Self::Sw => 5,
+            Self::W => 6,
+            Self::Nw => 7,
+            Self::Move => return Cursor::Move,
+        };
+        let steps = if rotation_deg.is_finite() {
+            (rotation_deg / 45.0).round() as i32
+        } else {
+            0
+        };
+        match (base_idx + steps).rem_euclid(8) {
+            0 | 4 => Cursor::ResizeRow,
+            1 | 5 => Cursor::ResizeNesw,
+            2 | 6 => Cursor::ResizeColumn,
+            _ => Cursor::ResizeNwse,
         }
     }
 }
@@ -725,6 +746,35 @@ pub fn apply_corner_resize(
     )
 }
 
+/// Clamps `(raw_w, raw_h)` into `[min_extent, max_extent]` using uniform aspect-preserving
+/// scaling (matching `apply_corner_resize`). Only falls back to independent-axis clamping if
+/// the ratio itself exceeds `max_extent / min_extent`.
+fn clamp_extents_uniform(raw_w: f32, raw_h: f32, min_extent: f32, max_extent: f32) -> (f32, f32) {
+    let w = if raw_w.is_finite() && raw_w > 0.0 {
+        raw_w
+    } else {
+        min_extent
+    };
+    let h = if raw_h.is_finite() && raw_h > 0.0 {
+        raw_h
+    } else {
+        min_extent
+    };
+    let mut scale = 1.0_f32;
+    let min_side = w.min(h);
+    if min_side < min_extent {
+        scale = min_extent / min_side;
+    }
+    let max_side = (w * scale).max(h * scale);
+    if max_side > max_extent {
+        scale = max_extent / w.max(h);
+    }
+    (
+        (w * scale).clamp(min_extent, max_extent),
+        (h * scale).clamp(min_extent, max_extent),
+    )
+}
+
 /// Reconstructs the uncropped full-frame world rect `(x, y, width, height)` for `item` so that
 /// its currently visible cropped region stays visually anchored at the exact same position and
 /// rotation on the canvas.
@@ -740,8 +790,12 @@ pub fn uncropped_world_rect(item: &BoardItem) -> (f32, f32, f32, f32) {
     }
     let (ox, oy, ow, oh) = oriented.to_norm();
     let min_frac = 1.0 / CROP_UNIT as f32;
-    let full_w = (item.width / ow.max(min_frac)).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT * 16.0);
-    let full_h = (item.height / oh.max(min_frac)).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT * 16.0);
+    let (full_w, full_h) = clamp_extents_uniform(
+        item.width / ow.max(min_frac),
+        item.height / oh.max(min_frac),
+        MIN_ITEM_EXTENT,
+        MAX_ITEM_EXTENT * 16.0,
+    );
     let crop_cx = item.x + item.width * 0.5;
     let crop_cy = item.y + item.height * 0.5;
     let local_dx = (ox + ow * 0.5 - 0.5) * full_w;
@@ -759,7 +813,7 @@ pub fn uncropped_world_rect(item: &BoardItem) -> (f32, f32, f32, f32) {
 
 /// Computes the clamped card world rect `(x, y, width, height)` for `crop` (in source-image
 /// coordinates) relative to `full_rect`, keeping the cropped region visually locked in place
-/// under both `flip_h` and `rotation_deg`.
+/// under both `flip_h` and `rotation_deg` while preserving aspect ratio via uniform scaling.
 pub fn cropped_world_rect(
     full_rect: (f32, f32, f32, f32),
     crop: Option<CropRect>,
@@ -773,8 +827,8 @@ pub fn cropped_world_rect(
         .unwrap_or(CropRect::FULL)
         .to_oriented(0, flip_h);
     let (nx, ny, nw, nh) = oriented.to_norm();
-    let new_w = (full_w * nw).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
-    let new_h = (full_h * nh).clamp(MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
+    let (new_w, new_h) =
+        clamp_extents_uniform(full_w * nw, full_h * nh, MIN_ITEM_EXTENT, MAX_ITEM_EXTENT);
     let full_cx = full_x + full_w * 0.5;
     let full_cy = full_y + full_h * 0.5;
     let local_dx = (nx + nw * 0.5 - 0.5) * full_w;
@@ -2406,6 +2460,10 @@ impl DesktopState {
                         && it.crop == session.original_crop
                         && it.flip_h == session.flip_h
                         && (it.rotation_deg - session.rotation_deg).abs() < 1e-4
+                        && (it.x - session.original_rect.0).abs() < 1e-3
+                        && (it.y - session.original_rect.1).abs() < 1e-3
+                        && (it.width - session.original_rect.2).abs() < 1e-3
+                        && (it.height - session.original_rect.3).abs() < 1e-3
                 });
             if !still_valid {
                 self.cancel_board_crop();
@@ -5176,6 +5234,7 @@ fn render_board_item(
                 s.commit_board_crop();
                 return;
             }
+            s.cancel_board_crop();
             if is_sticky {
                 s.open_edit_board_note(&item_id_for_dbl);
             } else if let Some(id) = local_id
@@ -5188,6 +5247,13 @@ fn render_board_item(
         .on_secondary_press(
             move |s: &mut DesktopState, press: PointerPress, tx: &mut Tx| {
                 s.board.close_popovers();
+                if s.board
+                    .crop_session
+                    .as_ref()
+                    .is_some_and(|c| c.card_id != item_id_for_menu)
+                {
+                    s.cancel_board_crop();
+                }
                 if !s.board.is_selected(&item_id_for_menu) {
                     s.board.select_single(item_id_for_menu.clone());
                 } else {
@@ -5360,6 +5426,7 @@ fn render_board_item(
                             s.send_selected_board_item_to_back();
                         }
                         "open-viewer" => {
+                            s.cancel_board_crop();
                             if let Some(id) = local_id
                                 && s.store.get_by_id(id).is_some()
                             {
@@ -5604,6 +5671,7 @@ fn append_crop_overlay(
             ch,
             sw,
             sh,
+            session.rotation_deg,
             theme,
         ));
     }
@@ -5693,6 +5761,7 @@ fn crop_handle(
     ch: f32,
     sw: f32,
     sh: f32,
+    rotation_deg: f32,
     theme: &PhoenixTheme,
 ) -> El {
     let (hw, hh, left, top, radius) = match handle {
@@ -5777,7 +5846,7 @@ fn crop_handle(
         .radius(radius)
         .fill(theme.accent)
         .border(1.5, rgba(255, 255, 255, 0.95))
-        .cursor(handle.cursor())
+        .cursor(handle.cursor_for_rotation(rotation_deg))
         .instant_changes()
         .on_drag(move |s: &mut DesktopState, drag: &mut Drag, tx: &mut Tx| {
             handle_crop_handle_drag(s, &card_id, handle, drag, tx);
@@ -6139,6 +6208,7 @@ fn floating_board_toolbar(
             has_sel && writable,
             theme,
             |s| {
+                s.cancel_board_crop();
                 let next = !s.board.opacity_menu_open;
                 s.board.close_popovers();
                 s.board.opacity_menu_open = next;
@@ -6168,6 +6238,7 @@ fn floating_board_toolbar(
             can_align,
             theme,
             |s| {
+                s.cancel_board_crop();
                 let next = !s.board.arrange_menu_open;
                 s.board.close_popovers();
                 s.board.arrange_menu_open = next;
@@ -6234,6 +6305,7 @@ fn floating_board_toolbar(
             has_visible || state.board.is_exporting(),
             theme,
             |s| {
+                s.cancel_board_crop();
                 let next = !s.board.export_menu_open;
                 s.board.close_popovers();
                 s.board.export_menu_open = next;
@@ -11744,5 +11816,228 @@ mod tests {
         );
         rt.frame(0.0);
         assert!(rt.state.board.crop_session.is_some());
+    }
+
+    #[test]
+    fn crop_review_regressions_read_only_view_switches_reconcile_aspect_clamp_popovers_and_cursors()
+    {
+        use rune::{Env, Runtime};
+
+        // 1. Uniform aspect-ratio clamping on narrow crops & Reset Crop (no distortion!).
+        let mut sq_state = crate::demo_state(true, ActiveView::Board);
+        let mut sq_board = Moodboard::new("b-aspect", "Aspect", 1);
+        sq_board.items = vec![item("sq", 100.0, 100.0, 100.0, 100.0, 1)];
+        sq_state.board.boards = vec![sq_board];
+        sq_state.open_board("b-aspect");
+        sq_state.board.select_single("sq".into());
+        assert!(sq_state.begin_board_crop());
+        // Crop to 10% width × 50% height (raw 10 × 50, aspect 1:5). Uniform clamp scales by 1.6x -> 16 × 80!
+        let narrow_crop = CropRect::from_norm(0.25, 0.25, 0.10, 0.50);
+        let (_, _, expected_nw, expected_nh) = narrow_crop.to_norm();
+        let expected_aspect = expected_nw / expected_nh;
+        sq_state.board.crop_session.as_mut().unwrap().working_crop = narrow_crop;
+        assert!(sq_state.commit_board_crop());
+        let cropped_sq = sq_state.active_board().unwrap().items[0].clone();
+        assert!(cropped_sq.width >= MIN_ITEM_EXTENT && cropped_sq.height >= MIN_ITEM_EXTENT);
+        assert!(
+            ((cropped_sq.width / cropped_sq.height) - expected_aspect).abs() < 1e-3,
+            "cropped aspect ratio must be preserved: {} / {} vs {}",
+            cropped_sq.width,
+            cropped_sq.height,
+            expected_aspect
+        );
+        // Reset Crop restores a 1:1 square (NOT a stretched rectangle)!
+        assert!(sq_state.reset_selected_board_item_crop());
+        let reset_sq = sq_state.active_board().unwrap().items[0].clone();
+        assert_eq!(reset_sq.crop, None);
+        assert!(
+            (reset_sq.width - reset_sq.height).abs() < 1e-2,
+            "reset crop must preserve 1:1 square aspect ratio: {} × {}",
+            reset_sq.width,
+            reset_sq.height
+        );
+
+        // Max-extent uniform clamping also preserves aspect ratio (e.g. 2:1 -> 100_000 × 50_000).
+        let (_, _, max_w, max_h) =
+            cropped_world_rect((0.0, 0.0, 120_000.0, 60_000.0), None, false, 0.0);
+        assert!((max_w - MAX_ITEM_EXTENT).abs() < 1e-2);
+        assert!((max_h - MAX_ITEM_EXTENT * 0.5).abs() < 1e-2);
+
+        // 2. Rotated crop handle cursors map through 45° increments cleanly.
+        assert_eq!(CropHandle::N.cursor_for_rotation(0.0), Cursor::ResizeRow);
+        assert_eq!(CropHandle::N.cursor_for_rotation(45.0), Cursor::ResizeNesw);
+        assert_eq!(
+            CropHandle::N.cursor_for_rotation(90.0),
+            Cursor::ResizeColumn
+        );
+        assert_eq!(CropHandle::E.cursor_for_rotation(90.0), Cursor::ResizeRow);
+        assert_eq!(CropHandle::Nw.cursor_for_rotation(90.0), Cursor::ResizeNesw);
+        assert_eq!(CropHandle::Move.cursor_for_rotation(90.0), Cursor::Move);
+
+        // 3. Enabling Read-Only Mode cancels active crop_session and active crop drag immediately.
+        let mut state = crate::demo_state(true, ActiveView::Board);
+        let first_id = state.store.id_at(0).expect("demo item 0");
+        let second_id = state.store.id_at(1).expect("demo item 1");
+        let mut board = Moodboard::new("b-reg", "Regressions", 1);
+        let mut card_a = item("card-a", 40.0, 40.0, 200.0, 160.0, 1);
+        card_a.item_id = first_id.0.to_string();
+        let mut card_b = item("card-b", 320.0, 40.0, 200.0, 160.0, 2);
+        card_b.item_id = second_id.0.to_string();
+        board.items = vec![card_a.clone(), card_b.clone()];
+        state.board.boards = vec![board];
+        state.open_board("b-reg");
+        state.board.select_single("card-a".into());
+        assert!(state.begin_board_crop());
+        state.board.drag = Some(BoardDrag::CropHandle {
+            card_id: "card-a".into(),
+            handle: CropHandle::E,
+            start_crop: CropRect::FULL,
+        });
+        state.toggle_read_only_mode();
+        assert!(state.prefs.read_only_mode);
+        assert!(state.board.crop_session.is_none());
+        assert!(state.board.drag.is_none());
+        // Disable read-only mode again for remaining checks.
+        state.toggle_read_only_mode();
+        assert!(!state.prefs.read_only_mode);
+
+        // 4. All view-switch & library-switch paths cancel crop_session.
+        state.open_board("b-reg");
+        state.board.select_single("card-a".into());
+        assert!(state.begin_board_crop());
+        crate::sidebar::open_all_items(&mut state);
+        assert!(state.board.crop_session.is_none());
+        assert_eq!(state.active_view, ActiveView::AllItems);
+
+        state.open_board("b-reg");
+        state.board.select_single("card-a".into());
+        assert!(state.begin_board_crop());
+        state.clear_all_filters();
+        assert!(state.board.crop_session.is_none());
+        assert_eq!(state.active_view, ActiveView::AllItems);
+
+        state.open_board("b-reg");
+        state.board.select_single("card-a".into());
+        assert!(state.begin_board_crop());
+        crate::command_palette::apply_palette_action(
+            &mut state,
+            crate::command_palette::PaletteAction::Item(first_id),
+        );
+        assert!(state.board.crop_session.is_none());
+        assert_eq!(state.active_view, ActiveView::AllItems);
+
+        state.open_board("b-reg");
+        state.board.select_single("card-a".into());
+        assert!(state.begin_board_crop());
+        state.begin_library_switch(PathBuf::from("/tmp/suzaku-nonexistent-switch-test.db"));
+        assert!(state.board.crop_session.is_none());
+        state.library_preparing = None;
+
+        // 5. `reconcile_saved_boards` cancels stale crop_session when remote moves/resizes card.
+        state.open_board("b-reg");
+        state.board.select_single("card-a".into());
+        assert!(state.begin_board_crop());
+        let mut drifted_board = state.active_board().unwrap().clone();
+        drifted_board.items[0].x += 25.0;
+        let meta_gen = state.board.meta_generation;
+        state.reconcile_saved_boards(
+            vec![drifted_board],
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            meta_gen,
+            Some("b-reg".into()),
+        );
+        assert!(
+            state.board.crop_session.is_none(),
+            "remote original_rect drift must cancel active crop_session immediately"
+        );
+
+        // Reset card-a back to (40, 40) for Rune interactive tests.
+        state.active_board_mut().unwrap().items[0].x = 40.0;
+
+        // 6. Right-clicking Card B while cropping Card A cancels Card A's crop, selects Card B,
+        //    and picking "crop" starts cropping Card B; "open-viewer" cancels crop; toolbar
+        //    popovers (Opacity / Align / Export) cancel crop cleanly.
+        state.board.select_single("card-a".into());
+        assert!(state.begin_board_crop());
+        assert_eq!(
+            state
+                .board
+                .crop_session
+                .as_ref()
+                .map(|s| s.card_id.as_str()),
+            Some("card-a")
+        );
+
+        let mut rt = Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                let theme = PhoenixTheme::from_state(s);
+                board_canvas_view(s, &theme, cx)
+            },
+            (1200.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let (bx, by) = rt.find("board-item-card-b").expect("card-b mounted");
+        rt.secondary_down(bx, by);
+        rt.secondary_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.board.crop_session.is_none(),
+            "right-clicking Card B must cancel Card A's crop session"
+        );
+        assert!(rt.state.board.is_selected("card-b"));
+        rt.resolve_popup(Some("crop")).expect("pick crop on card-b");
+        rt.frame(2.0 / 60.0);
+        assert_eq!(
+            rt.state
+                .board
+                .crop_session
+                .as_ref()
+                .map(|s| s.card_id.as_str()),
+            Some("card-b")
+        );
+
+        // Picking "open-viewer" from context menu cancels active crop session.
+        let (bx2, by2) = rt.find("board-item-card-b").expect("card-b mounted");
+        rt.secondary_down(bx2, by2);
+        rt.secondary_up(bx2, by2);
+        rt.frame(3.0 / 60.0);
+        rt.resolve_popup(Some("open-viewer"))
+            .expect("pick open-viewer on card-b");
+        rt.frame(4.0 / 60.0);
+        assert!(rt.state.board.crop_session.is_none());
+        assert!(rt.state.viewer_open);
+        rt.state.viewer_open = false;
+
+        // Clicking Opacity, Align, and Export toolbar buttons while cropping cancels crop_session
+        // so popovers open cleanly instead of hiding behind the crop pill.
+        type PopoverCheck = (&'static str, fn(&DesktopState) -> bool);
+        let popover_checks: [PopoverCheck; 3] = [
+            ("board-tool-opacity", |s| s.board.opacity_menu_open),
+            ("board-tool-arrange-menu", |s| s.board.arrange_menu_open),
+            ("board-tool-export", |s| s.board.export_menu_open),
+        ];
+        for (i, (btn_key, check_open)) in popover_checks.into_iter().enumerate() {
+            rt.state.board.close_popovers();
+            rt.state.board.select_single("card-a".into());
+            assert!(rt.state.begin_board_crop());
+            rt.invalidate();
+            rt.frame((5 + i * 2) as f64 / 60.0);
+            let (tx, ty) = rt
+                .find(btn_key)
+                .unwrap_or_else(|| panic!("missing {btn_key}"));
+            rt.pointer_down(tx, ty);
+            rt.pointer_up(tx, ty);
+            rt.frame((6 + i * 2) as f64 / 60.0);
+            assert!(
+                rt.state.board.crop_session.is_none(),
+                "clicking {btn_key} must cancel active crop_session"
+            );
+            assert!(check_open(&rt.state), "{btn_key} popover should be open");
+        }
     }
 }
