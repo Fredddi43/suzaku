@@ -162,67 +162,64 @@ pub fn flatten_root_metadata(root: &EagleLibraryMetadata) -> FlattenedEagleRoot 
     }
 
     let mut next_id: u32 = 1;
-    for (i, node) in root.folders.iter().enumerate() {
-        flatten_folder_node(node, None, i as i32, &mut next_id, &mut flat);
+    let mut stack: Vec<(&EagleFolderNode, Option<FolderId>, i32)> = root
+        .folders
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, node)| (node, None, i as i32))
+        .collect();
+    while let Some((node, parent, sibling_index)) = stack.pop() {
+        let id = FolderId(next_id);
+        next_id += 1;
+        flat.eagle_folder_id_to.insert(node.id.clone(), id);
+
+        let mut extra = node.extra.clone();
+        if let Some(cover) = &node.cover_id {
+            extra.insert("coverId".to_string(), Value::String(cover.clone()));
+        }
+        if let Some(icon) = node
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            extra.insert("icon".to_string(), Value::String(icon.to_string()));
+        }
+        if let Some(password) = &node.password {
+            extra.insert("password".to_string(), Value::String(password.clone()));
+        }
+        if let Some(tips) = &node.password_tips {
+            extra.insert("passwordTips".to_string(), Value::String(tips.clone()));
+        }
+        let eagle_extra_json = if extra.is_empty() {
+            None
+        } else {
+            // `serde_json::Value` maps always serialize; this cannot fail.
+            Some(serde_json::to_string(&extra).expect("folder extra serializes to JSON"))
+        };
+
+        flat.folders.push(Folder {
+            id,
+            eagle_id: Some(EagleId(node.id.clone())),
+            parent_id: parent,
+            name: node.name.clone(),
+            description: (!node.description.is_empty()).then(|| node.description.clone()),
+            tags: node.tags.clone(),
+            modified_at_ms: node.modification_time,
+            sort_order: sibling_index,
+            cover_item_id: None,
+            pinned: false,
+            unseen_count: 0,
+            item_count: 0,
+            eagle_extra_json,
+        });
+
+        for (i, child) in node.children.iter().enumerate().rev() {
+            stack.push((child, Some(id), i as i32));
+        }
     }
     flat
-}
-
-fn flatten_folder_node(
-    node: &EagleFolderNode,
-    parent: Option<FolderId>,
-    sibling_index: i32,
-    next_id: &mut u32,
-    flat: &mut FlattenedEagleRoot,
-) {
-    let id = FolderId(*next_id);
-    *next_id += 1;
-    flat.eagle_folder_id_to.insert(node.id.clone(), id);
-
-    let mut extra = node.extra.clone();
-    if let Some(cover) = &node.cover_id {
-        extra.insert("coverId".to_string(), Value::String(cover.clone()));
-    }
-    if let Some(icon) = node
-        .icon
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        extra.insert("icon".to_string(), Value::String(icon.to_string()));
-    }
-    if let Some(password) = &node.password {
-        extra.insert("password".to_string(), Value::String(password.clone()));
-    }
-    if let Some(tips) = &node.password_tips {
-        extra.insert("passwordTips".to_string(), Value::String(tips.clone()));
-    }
-    let eagle_extra_json = if extra.is_empty() {
-        None
-    } else {
-        // `serde_json::Value` maps always serialize; this cannot fail.
-        Some(serde_json::to_string(&extra).expect("folder extra serializes to JSON"))
-    };
-
-    flat.folders.push(Folder {
-        id,
-        eagle_id: Some(EagleId(node.id.clone())),
-        parent_id: parent,
-        name: node.name.clone(),
-        description: (!node.description.is_empty()).then(|| node.description.clone()),
-        tags: node.tags.clone(),
-        modified_at_ms: node.modification_time,
-        sort_order: sibling_index,
-        cover_item_id: None,
-        pinned: false,
-        unseen_count: 0,
-        item_count: 0,
-        eagle_extra_json,
-    });
-
-    for (i, child) in node.children.iter().enumerate() {
-        flatten_folder_node(child, Some(id), i as i32, next_id, flat);
-    }
 }
 
 /// Reconstructs the nested `EagleFolderNode` tree from flat `Folder` rows, ordering every
@@ -236,16 +233,50 @@ pub fn unflatten_folders_to_eagle(folders: &[Folder]) -> Vec<EagleFolderNode> {
 
     let mut roots = children.remove(&None).unwrap_or_default();
     roots.sort_by_key(|f| f.sort_order);
-    roots
-        .iter()
-        .map(|folder| build_folder_node(folder, &mut children))
-        .collect()
+
+    struct BuildFrame<'a> {
+        node: EagleFolderNode,
+        remaining_children: Vec<&'a Folder>,
+    }
+
+    fn take_children_rev<'a>(
+        children: &mut HashMap<Option<FolderId>, Vec<&'a Folder>>,
+        parent_id: FolderId,
+    ) -> Vec<&'a Folder> {
+        let mut rows = children.remove(&Some(parent_id)).unwrap_or_default();
+        rows.sort_by_key(|f| f.sort_order);
+        rows.reverse();
+        rows
+    }
+
+    let mut out = Vec::with_capacity(roots.len());
+    let mut stack: Vec<BuildFrame<'_>> = Vec::new();
+    for root in roots {
+        stack.push(BuildFrame {
+            node: init_folder_node(root),
+            remaining_children: take_children_rev(&mut children, root.id),
+        });
+        while let Some(top) = stack.last_mut() {
+            if let Some(child) = top.remaining_children.pop() {
+                let child_frame = BuildFrame {
+                    node: init_folder_node(child),
+                    remaining_children: take_children_rev(&mut children, child.id),
+                };
+                stack.push(child_frame);
+            } else {
+                let completed = stack.pop().expect("non-empty stack").node;
+                if let Some(parent) = stack.last_mut() {
+                    parent.node.children.push(completed);
+                } else {
+                    out.push(completed);
+                }
+            }
+        }
+    }
+    out
 }
 
-fn build_folder_node(
-    folder: &Folder,
-    children: &mut HashMap<Option<FolderId>, Vec<&Folder>>,
-) -> EagleFolderNode {
+fn init_folder_node(folder: &Folder) -> EagleFolderNode {
     let id = folder
         .eagle_id
         .as_ref()
@@ -277,7 +308,7 @@ fn build_folder_node(
         .remove("passwordTips")
         .and_then(|v| v.as_str().map(str::to_string));
 
-    let mut node = EagleFolderNode {
+    EagleFolderNode {
         id,
         name: folder.name.clone(),
         description: folder.description.clone().unwrap_or_default(),
@@ -289,14 +320,7 @@ fn build_folder_node(
         password,
         password_tips,
         extra,
-    };
-
-    let mut rows = children.remove(&Some(folder.id)).unwrap_or_default();
-    rows.sort_by_key(|f| f.sort_order);
-    for child in rows {
-        node.children.push(build_folder_node(child, children));
     }
-    node
 }
 
 /// Normalizes an Eagle colour token (`"blue"`, `"teal"`, `"#00BCD4"`, `"00bcd4"`, `"#abc"`)

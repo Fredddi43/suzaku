@@ -818,12 +818,13 @@ fn prune_folder_hierarchy(
 }
 
 fn strip_folder_passwords(nodes: &mut [EagleFolderNode]) {
-    for node in nodes {
+    let mut stack: Vec<&mut EagleFolderNode> = nodes.iter_mut().collect();
+    while let Some(node) = stack.pop() {
         node.password = None;
         node.password_tips = None;
         node.extra.remove("password");
         node.extra.remove("passwordTips");
-        strip_folder_passwords(&mut node.children);
+        stack.extend(node.children.iter_mut());
     }
 }
 

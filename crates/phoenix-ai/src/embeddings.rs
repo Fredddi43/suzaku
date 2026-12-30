@@ -1,17 +1,21 @@
-//! SigLIP2 multimodal embeddings + HNSW approximate nearest-neighbour index (D10, D11, D18).
+//! SigLIP2 multimodal embeddings and exact in-memory cosine similarity index (D10, D11, D18).
 //!
 //! [`InMemoryEmbeddingIndex`] stores L2-normalized vectors in one flat `f32` buffer so cosine
-//! similarity is a single dot product per candidate, and offers an exact brute-force scan for
-//! top-k queries (fast enough for library-sized sets) plus compact binary persistence with an
-//! atomic temp-file + rename write.
+//! similarity is a single dot product per candidate, maintains only a bounded top-k heap during
+//! search (`O(k)` scratch memory), and streams compact binary persistence directly through
+//! `BufWriter` / `BufReader` with an atomic temp-file + rename write.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{BinaryHeap, HashMap};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use phoenix_core::atomic_fs::{self, WriteOptions};
 use phoenix_core::{ItemId, PhoenixError, Result};
+
+/// Streaming I/O buffer size used for embedding index save/load (256 KiB).
+const IO_BUF_BYTES: usize = 256 * 1024;
 
 /// File magic written ahead of every persisted index (`PHXEMBED`, 8 ASCII bytes).
 const MAGIC: [u8; 8] = *b"PHXEMBED";
@@ -78,7 +82,8 @@ impl InMemoryEmbeddingIndex {
     }
 
     /// Persists the index as `magic | version | dim | count` followed by one
-    /// `(u32 item_id, [f32; dim])` record per vector, all little-endian.
+    /// `(u32 item_id, [f32; dim])` record per vector, all little-endian, streamed directly
+    /// through a [`BufWriter`] so saving multi-GB indexes never doubles memory usage.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         let dim = u32::try_from(self.dim).map_err(|_| {
             PhoenixError::InvalidInput(format!(
@@ -96,51 +101,65 @@ impl InMemoryEmbeddingIndex {
                     .ok_or_else(|| PhoenixError::InvalidInput("embedding size overflow".into()))?,
             )
             .ok_or_else(|| PhoenixError::InvalidInput("embedding size overflow".into()))?;
-        let capacity = HEADER_LEN
-            .checked_add(record.saturating_mul(self.ids.len()))
-            .ok_or_else(|| PhoenixError::InvalidInput("embedding file size overflow".into()))?;
+        let _total =
+            HEADER_LEN
+                .checked_add(record.checked_mul(self.ids.len()).ok_or_else(|| {
+                    PhoenixError::InvalidInput("embedding file size overflow".into())
+                })?)
+                .ok_or_else(|| PhoenixError::InvalidInput("embedding file size overflow".into()))?;
 
-        let mut bytes = Vec::with_capacity(capacity);
-        bytes.extend_from_slice(&MAGIC);
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(&dim.to_le_bytes());
-        bytes.extend_from_slice(&count.to_le_bytes());
-        for (id, vector) in self.rows() {
-            bytes.extend_from_slice(&id.0.to_le_bytes());
-            for &value in vector {
-                bytes.extend_from_slice(&value.to_le_bytes());
+        atomic_fs::write_with(path, WriteOptions::FILE_SYNCED.create_parent(), |file| {
+            let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, file);
+            writer.write_all(&MAGIC)?;
+            writer.write_all(&VERSION.to_le_bytes())?;
+            writer.write_all(&dim.to_le_bytes())?;
+            writer.write_all(&count.to_le_bytes())?;
+            for (id, vector) in self.rows() {
+                writer.write_all(&id.0.to_le_bytes())?;
+                for &value in vector {
+                    writer.write_all(&value.to_le_bytes())?;
+                }
             }
-        }
-        write_atomic(path, &bytes)
+            writer.flush()
+        })?;
+        Ok(())
     }
 
-    /// Reads an index written by [`Self::save_to_file`]. Rejects truncated, foreign, or
-    /// non-finite payloads and re-normalizes every vector on the way in.
+    /// Reads an index written by [`Self::save_to_file`], streaming records through a
+    /// [`BufReader`] to avoid loading a duplicate copy of the file into RAM. Rejects truncated,
+    /// foreign, or non-finite payloads and re-normalizes every vector on the way in.
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path)?;
-        Self::from_bytes(&bytes)
+        let file = File::open(path)?;
+        let total_len = file.metadata()?.len();
+        let reader = BufReader::with_capacity(IO_BUF_BYTES, file);
+        Self::from_reader(reader, total_len)
     }
 
-    fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let mut reader = Reader::new(bytes);
-        if reader.take(8)? != MAGIC {
+    fn from_reader<R: Read>(mut reader: R, total_len: u64) -> Result<Self> {
+        let mut header = [0u8; HEADER_LEN];
+        read_exact_checked(&mut reader, &mut header)?;
+        if header[0..8] != MAGIC {
             return Err(PhoenixError::InvalidInput(
                 "not a phoenix embedding index (bad magic)".into(),
             ));
         }
-        let version = reader.u32()?;
+        let version = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
         if version != VERSION {
             return Err(PhoenixError::Unsupported(format!(
                 "embedding index version {version} is not supported (expected {VERSION})"
             )));
         }
-        let dim = reader.u32()? as usize;
+        let dim = u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as usize;
         if dim == 0 {
             return Err(PhoenixError::InvalidInput(
                 "embedding index declares dimension 0".into(),
             ));
         }
-        let count = usize::try_from(reader.u64()?)
+        let count_u64 = u64::from_le_bytes([
+            header[16], header[17], header[18], header[19], header[20], header[21], header[22],
+            header[23],
+        ]);
+        let count = usize::try_from(count_u64)
             .map_err(|_| PhoenixError::InvalidInput("embedding count is too large".into()))?;
         let record = 4usize
             .checked_add(dim.checked_mul(4).ok_or_else(|| {
@@ -148,13 +167,16 @@ impl InMemoryEmbeddingIndex {
             })?)
             .ok_or_else(|| PhoenixError::InvalidInput("embedding dimension is too large".into()))?;
         let file_overflow = || PhoenixError::InvalidInput("embedding file size overflow".into());
-        let expected = HEADER_LEN
-            .checked_add(record.checked_mul(count).ok_or_else(file_overflow)?)
+        let expected = (HEADER_LEN as u64)
+            .checked_add(
+                (record as u64)
+                    .checked_mul(count_u64)
+                    .ok_or_else(file_overflow)?,
+            )
             .ok_or_else(file_overflow)?;
-        if bytes.len() != expected {
+        if total_len != expected {
             return Err(PhoenixError::InvalidInput(format!(
-                "embedding index length mismatch: expected {expected} bytes, found {}",
-                bytes.len()
+                "embedding index length mismatch: expected {expected} bytes, found {total_len}"
             )));
         }
 
@@ -162,17 +184,25 @@ impl InMemoryEmbeddingIndex {
         index.ids.reserve(count);
         index.vectors.reserve(count.saturating_mul(dim));
         index.slots.reserve(count);
+
+        let mut record_buf = vec![0u8; record];
+        let mut vector = vec![0.0f32; dim];
         for _ in 0..count {
-            let item_id = ItemId(reader.u32()?);
+            read_exact_checked(&mut reader, &mut record_buf)?;
+            let item_id = ItemId(u32::from_le_bytes([
+                record_buf[0],
+                record_buf[1],
+                record_buf[2],
+                record_buf[3],
+            ]));
             if index.slots.contains_key(&item_id) {
                 return Err(PhoenixError::InvalidInput(format!(
                     "embedding index contains duplicate item {}",
                     item_id.0
                 )));
             }
-            let mut vector = Vec::with_capacity(dim);
-            for _ in 0..dim {
-                vector.push(reader.f32()?);
+            for (dst, chunk) in vector.iter_mut().zip(record_buf[4..].as_chunks::<4>().0) {
+                *dst = f32::from_bits(u32::from_le_bytes(*chunk));
             }
             let row = index.ids.len();
             normalize_into(&vector, &mut index.vectors)?;
@@ -273,45 +303,14 @@ impl EmbeddingIndex for InMemoryEmbeddingIndex {
     }
 }
 
-/// Reads little-endian fields out of a byte slice without panicking on short input.
-struct Reader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| PhoenixError::InvalidInput("embedding index is truncated".into()))?;
-        let slice = self
-            .bytes
-            .get(self.pos..end)
-            .ok_or_else(|| PhoenixError::InvalidInput("embedding index is truncated".into()))?;
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn u32(&mut self) -> Result<u32> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn u64(&mut self) -> Result<u64> {
-        let bytes = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
-    }
-
-    fn f32(&mut self) -> Result<f32> {
-        Ok(f32::from_bits(self.u32()?))
-    }
+fn read_exact_checked<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
+    reader.read_exact(buf).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            PhoenixError::InvalidInput("embedding index is truncated".into())
+        } else {
+            PhoenixError::Io(err)
+        }
+    })
 }
 
 fn normalize_into(vector: &[f32], out: &mut Vec<f32>) -> Result<()> {
@@ -344,17 +343,57 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     (sum as f32).clamp(-1.0, 1.0)
 }
 
-/// Keeps the `top_k` highest scores, ordering ties by ascending [`ItemId`] so repeated queries
-/// over an unchanged index always return the same sequence.
+/// Heap entry ordered so the *worst* retained candidate (lowest score, or highest [`ItemId`] on
+/// tie) sits at the top of a max-heap, letting [`select_top_k`] evict it in `O(log k)`.
+#[derive(Debug, Clone, Copy)]
+struct TopKEntry {
+    id: ItemId,
+    score: f32,
+}
+
+impl PartialEq for TopKEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.score.to_bits() == other.score.to_bits()
+    }
+}
+
+impl Eq for TopKEntry {}
+
+impl Ord for TopKEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse of `compare_ranked` so `BinaryHeap::peek()` returns the worst kept match.
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for TopKEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Keeps the `top_k` highest scores in a bounded heap (`O(k)` memory), ordering ties by
+/// ascending [`ItemId`] so repeated queries over an unchanged index always return the same
+/// sequence.
 fn select_top_k(scored: impl Iterator<Item = (ItemId, f32)>, top_k: usize) -> Vec<(ItemId, f32)> {
-    let mut ranked: Vec<(ItemId, f32)> = scored.collect();
-    if top_k == 0 || ranked.is_empty() {
+    if top_k == 0 {
         return Vec::new();
     }
-    if ranked.len() > top_k {
-        ranked.select_nth_unstable_by(top_k, compare_ranked);
-        ranked.truncate(top_k);
+    let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(top_k.min(1024));
+    for (id, score) in scored {
+        let entry = TopKEntry { id, score };
+        if heap.len() < top_k {
+            heap.push(entry);
+        } else if let Some(mut worst) = heap.peek_mut()
+            && entry < *worst
+        {
+            *worst = entry;
+        }
     }
+    let mut ranked: Vec<(ItemId, f32)> = heap.into_iter().map(|e| (e.id, e.score)).collect();
     ranked.sort_unstable_by(compare_ranked);
     ranked
 }
@@ -363,13 +402,9 @@ fn compare_ranked(a: &(ItemId, f32), b: &(ItemId, f32)) -> Ordering {
     b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    atomic_fs::write(path, bytes, WriteOptions::FILE_SYNCED.create_parent())?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::time::{Duration, Instant};
 
     use tempfile::tempdir;

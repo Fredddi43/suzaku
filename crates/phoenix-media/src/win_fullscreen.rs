@@ -32,11 +32,13 @@ mod imp {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{GetLastError, HWND, SetLastError};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW,
         GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, SWP_FRAMECHANGED,
@@ -69,9 +71,22 @@ mod imp {
     }
 
     fn hwnd_of(raw: isize) -> Option<HWND> {
+        if raw == 0 {
+            return None;
+        }
         let hwnd = raw as HWND;
-        // SAFETY: `IsWindow` only validates a handle value.
-        (raw != 0 && unsafe { IsWindow(hwnd) } != 0).then_some(hwnd)
+        // SAFETY: `IsWindow` and `GetWindowThreadProcessId` only inspect the handle value.
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+            if tid == 0 || pid != GetCurrentProcessId() {
+                return None;
+            }
+        }
+        Some(hwnd)
     }
 
     /// Brings `hwnd` to the foreground even when Windows' foreground lock would refuse a plain
@@ -101,7 +116,12 @@ mod imp {
     fn cover_monitor(hwnd: HWND) {
         // SAFETY: `hwnd` is a live window of this process (validated by the caller).
         unsafe {
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            SetLastError(0);
+            let raw_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            if raw_style == 0 && GetLastError() != 0 {
+                return;
+            }
+            let style = raw_style as u32;
             let stripped =
                 style & !(WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME);
             if stripped != style {

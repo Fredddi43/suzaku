@@ -4,6 +4,8 @@
 //! Pure functions over bytes and JSON, so every family is tested against recorded streams with
 //! no network. The client in [`crate::client`] feeds them as chunks arrive.
 
+use std::collections::HashMap;
+
 use phoenix_core::{PhoenixError, Result};
 use serde_json::Value;
 
@@ -117,6 +119,9 @@ pub struct StreamAccumulator {
     family: ApiFamily,
     text: String,
     tools: Vec<PartialTool>,
+    /// Maps Anthropic's global `content_block` index (shared across thinking/text/tool_use
+    /// blocks) to the dense tool slot inside `self.tools`.
+    anthropic_tool_slots: HashMap<usize, usize>,
     done: bool,
 }
 
@@ -126,6 +131,7 @@ impl StreamAccumulator {
             family,
             text: String::new(),
             tools: Vec::new(),
+            anthropic_tool_slots: HashMap::new(),
             done: false,
         }
     }
@@ -226,19 +232,23 @@ impl StreamAccumulator {
                 let block = &value["content_block"];
                 match block["type"].as_str() {
                     Some("tool_use") => {
-                        if index >= MAX_TOOL_CALLS {
-                            return Err(PhoenixError::Protocol(
-                                "the reply stream sent too many tool calls".into(),
-                            ));
-                        }
-                        if self.tools.len() <= index {
-                            self.tools.resize(index + 1, PartialTool::default());
-                        }
-                        self.tools[index] = PartialTool {
+                        let tool = PartialTool {
                             id: block["id"].as_str().unwrap_or_default().to_string(),
                             name: block["name"].as_str().unwrap_or_default().to_string(),
                             arguments: String::new(),
                         };
+                        if let Some(&slot) = self.anthropic_tool_slots.get(&index) {
+                            self.tools[slot] = tool;
+                        } else {
+                            if self.tools.len() >= MAX_TOOL_CALLS {
+                                return Err(PhoenixError::Protocol(
+                                    "the reply stream sent too many tool calls".into(),
+                                ));
+                            }
+                            let slot = self.tools.len();
+                            self.tools.push(tool);
+                            self.anthropic_tool_slots.insert(index, slot);
+                        }
                         Ok(None)
                     }
                     Some("text") => Ok(self.push_text(block["text"].as_str())),
@@ -251,7 +261,9 @@ impl StreamAccumulator {
                 match delta["type"].as_str() {
                     Some("text_delta") => Ok(self.push_text(delta["text"].as_str())),
                     Some("input_json_delta") => {
-                        if let Some(tool) = self.tools.get_mut(index) {
+                        if let Some(&slot) = self.anthropic_tool_slots.get(&index)
+                            && let Some(tool) = self.tools.get_mut(slot)
+                        {
                             tool.arguments
                                 .push_str(delta["partial_json"].as_str().unwrap_or_default());
                         }
@@ -375,16 +387,76 @@ mod tests {
                 .contains("too many tool calls")
         );
         let mut acc = StreamAccumulator::new(ApiFamily::Anthropic);
+        for i in 0..MAX_TOOL_CALLS {
+            let data = format!(
+                r#"{{"type":"content_block_start","index":{i},"content_block":{{"type":"tool_use","id":"c{i}","name":"f{i}"}}}}"#
+            );
+            acc.feed(&SseEvent {
+                event: Some("content_block_start".into()),
+                data,
+            })
+            .unwrap();
+        }
         let data = format!(
-            r#"{{"type":"content_block_start","index":{MAX_TOOL_CALLS},"content_block":{{"type":"tool_use","id":"c","name":"f"}}}}"#
+            r#"{{"type":"content_block_start","index":{MAX_TOOL_CALLS},"content_block":{{"type":"tool_use","id":"overflow","name":"f"}}}}"#
         );
         assert!(
             acc.feed(&SseEvent {
                 event: Some("content_block_start".into()),
                 data
             })
-            .is_err()
+            .unwrap_err()
+            .to_string()
+            .contains("too many tool calls")
         );
+    }
+
+    #[test]
+    fn anthropic_allows_tool_call_after_many_thinking_and_text_blocks() {
+        let mut acc = StreamAccumulator::new(ApiFamily::Anthropic);
+        // Emit 20 alternating thinking and text blocks (indices 0..20) before a tool_use block.
+        for i in 0..20 {
+            if i % 2 == 0 {
+                acc.feed(&SseEvent {
+                    event: Some("content_block_start".into()),
+                    data: format!(
+                        r#"{{"type":"content_block_start","index":{i},"content_block":{{"type":"thinking","thinking":""}}}}"#
+                    ),
+                })
+                .unwrap();
+            } else {
+                acc.feed(&SseEvent {
+                    event: Some("content_block_start".into()),
+                    data: format!(
+                        r#"{{"type":"content_block_start","index":{i},"content_block":{{"type":"text","text":"step "}}}}"#
+                    ),
+                })
+                .unwrap();
+            }
+        }
+        acc.feed(&SseEvent {
+            event: Some("content_block_start".into()),
+            data: r#"{"type":"content_block_start","index":20,"content_block":{"type":"tool_use","id":"toolu_20","name":"find_similar"}}"#.into(),
+        })
+        .unwrap();
+        acc.feed(&SseEvent {
+            event: Some("content_block_delta".into()),
+            data: r#"{"type":"content_block_delta","index":20,"delta":{"type":"input_json_delta","partial_json":"{\"id\":42}"}}"#.into(),
+        })
+        .unwrap();
+        acc.feed(&SseEvent {
+            event: Some("message_stop".into()),
+            data: r#"{"type":"message_stop"}"#.into(),
+        })
+        .unwrap();
+
+        assert!(acc.is_done());
+        let msg = acc.finish();
+        assert_eq!(msg.content, "step ".repeat(10));
+        assert_eq!(msg.tool_calls.len(), 1);
+        assert_eq!(msg.tool_calls[0].id, "toolu_20");
+        assert_eq!(msg.tool_calls[0].name, "find_similar");
+        assert_eq!(msg.tool_calls[0].arguments, json!({"id": 42}));
     }
 
     #[test]

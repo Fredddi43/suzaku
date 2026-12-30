@@ -52,6 +52,127 @@ fn dominant_oklab_bin(item: &Item) -> Option<u8> {
         .map(|swatch| swatch.oklab_bin)
 }
 
+struct RecursiveBitmaps<K> {
+    recursive: HashMap<K, RoaringBitmap>,
+    parent: HashMap<K, K>,
+    children: HashMap<K, Vec<K>>,
+}
+
+/// Iteratively computes bottom-up recursive bitmap unions over a parent-pointer forest.
+///
+/// Runs leaf-peeling topological folding followed by a cycle-collapsing pass over any remaining
+/// directed cycles, so arbitrarily deep chains never overflow the call stack while malformed
+/// parent cycles still fold to the exact union of their connected component (`O(V + E)`).
+fn compute_recursive_bitmaps<K>(
+    links: &[(K, Option<K>)],
+    direct: &HashMap<K, RoaringBitmap>,
+    keep_empty: bool,
+) -> RecursiveBitmaps<K>
+where
+    K: Copy + Eq + std::hash::Hash + Ord,
+{
+    let mut parent_map: HashMap<K, K> = HashMap::new();
+    for &(id, parent_id) in links {
+        match parent_id {
+            Some(parent) => {
+                parent_map.insert(id, parent);
+            }
+            None => {
+                parent_map.remove(&id);
+            }
+        }
+    }
+    let mut children: HashMap<K, Vec<K>> = HashMap::new();
+    for (&id, &parent) in &parent_map {
+        children.entry(parent).or_default().push(id);
+    }
+
+    let mut ids: Vec<K> = direct.keys().copied().collect();
+    for &(id, parent_id) in links {
+        ids.push(id);
+        if let Some(parent) = parent_id {
+            ids.push(parent);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+
+    let n = ids.len();
+    let index: HashMap<K, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let parent_idx: Vec<Option<usize>> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            parent_map
+                .get(id)
+                .and_then(|pid| index.get(pid).copied())
+                .filter(|&pi| pi != i)
+        })
+        .collect();
+    let mut pending = vec![0u32; n];
+    for p in parent_idx.iter().flatten() {
+        pending[*p] += 1;
+    }
+    let mut bitmaps: Vec<RoaringBitmap> = ids
+        .iter()
+        .map(|id| direct.get(id).cloned().unwrap_or_default())
+        .collect();
+
+    // Bottom-up iterative fold from leaves toward roots.
+    let mut ready: Vec<usize> = (0..n).filter(|&i| pending[i] == 0).collect();
+    while let Some(i) = ready.pop() {
+        if let Some(p) = parent_idx[i] {
+            if !bitmaps[i].is_empty() {
+                let child_bm = bitmaps[i].clone();
+                bitmaps[p] |= &child_bm;
+            }
+            pending[p] -= 1;
+            if pending[p] == 0 {
+                ready.push(p);
+            }
+        }
+    }
+
+    // Because every node has at most one parent, every node left with `pending > 0` lies on a
+    // malformed directed cycle (with any tree branches already folded into its cycle nodes).
+    let mut cycle_done = vec![false; n];
+    for start in 0..n {
+        if pending[start] == 0 || cycle_done[start] {
+            continue;
+        }
+        let mut members = Vec::new();
+        let mut cur = Some(start);
+        let mut seen = HashSet::new();
+        while let Some(node) = cur {
+            if !seen.insert(node) {
+                break;
+            }
+            members.push(node);
+            cur = parent_idx[node];
+        }
+        let mut union = RoaringBitmap::new();
+        for &m in &members {
+            union |= &bitmaps[m];
+        }
+        for &m in &members {
+            bitmaps[m] = union.clone();
+            cycle_done[m] = true;
+        }
+    }
+
+    let mut out = HashMap::with_capacity(n);
+    for (i, bm) in bitmaps.into_iter().enumerate() {
+        if keep_empty || !bm.is_empty() {
+            out.insert(ids[i], bm);
+        }
+    }
+    RecursiveBitmaps {
+        recursive: out,
+        parent: parent_map,
+        children,
+    }
+}
+
 impl BitmapStore {
     pub fn insert_rating(&mut self, item_id: ItemId, rating: u8) {
         let clamped = clamp_rating(rating) as usize;
@@ -212,118 +333,14 @@ impl BitmapStore {
 
     /// Same as [`BitmapStore::rebuild_recursive_folders`], taking only `(folder_id, parent_id)`
     /// links so streaming hydration does not have to materialize full [`Folder`] rows.
+    ///
+    /// Runs iteratively (leaf-peeling topological fold + cycle-collapsing pass) so arbitrarily
+    /// deep parent chains never overflow the call stack while malformed cycles still produce the
+    /// exact union of their connected component.
     pub fn rebuild_recursive_folder_links(&mut self, folders: &[(FolderId, Option<FolderId>)]) {
-        #[allow(clippy::too_many_arguments)]
-        fn visit(
-            id: FolderId,
-            children: &HashMap<FolderId, Vec<FolderId>>,
-            index: &mut HashMap<FolderId, u32>,
-            low: &mut HashMap<FolderId, u32>,
-            on_stack: &mut HashSet<FolderId>,
-            stack: &mut Vec<FolderId>,
-            next_index: &mut u32,
-            scc_of: &mut HashMap<FolderId, u32>,
-            scc_totals: &mut Vec<RoaringBitmap>,
-            direct: &HashMap<FolderId, RoaringBitmap>,
-            out: &mut HashMap<FolderId, RoaringBitmap>,
-        ) {
-            let idx = *next_index;
-            *next_index += 1;
-            index.insert(id, idx);
-            low.insert(id, idx);
-            stack.push(id);
-            on_stack.insert(id);
-
-            if let Some(kids) = children.get(&id) {
-                for &kid in kids {
-                    if !index.contains_key(&kid) {
-                        visit(
-                            kid, children, index, low, on_stack, stack, next_index, scc_of,
-                            scc_totals, direct, out,
-                        );
-                        let smallest = low[&id].min(low[&kid]);
-                        low.insert(id, smallest);
-                    } else if on_stack.contains(&kid) {
-                        let smallest = low[&id].min(index[&kid]);
-                        low.insert(id, smallest);
-                    }
-                }
-            }
-
-            if low[&id] == index[&id] {
-                // Tarjan pops SCCs sink-first, so every child SCC is already folded and stored.
-                let scc_id = scc_totals.len() as u32;
-                let mut total = RoaringBitmap::new();
-                let mut members = Vec::new();
-                loop {
-                    let member = stack.pop().expect("tarjan stack underflow");
-                    on_stack.remove(&member);
-                    scc_of.insert(member, scc_id);
-                    members.push(member);
-                    if let Some(bitmap) = direct.get(&member) {
-                        total |= bitmap;
-                    }
-                    if let Some(kids) = children.get(&member) {
-                        for &kid in kids {
-                            if let Some(&child_scc) = scc_of.get(&kid)
-                                && child_scc != scc_id
-                            {
-                                total |= &scc_totals[child_scc as usize];
-                            }
-                        }
-                    }
-                    if member == id {
-                        break;
-                    }
-                }
-                scc_totals.push(total.clone());
-                for member in members {
-                    out.insert(member, total.clone());
-                }
-            }
-        }
-
-        let mut folder_parent: HashMap<FolderId, FolderId> = HashMap::new();
-        let mut children: HashMap<FolderId, Vec<FolderId>> = HashMap::new();
-        for &(id, parent_id) in folders {
-            if let Some(parent) = parent_id {
-                folder_parent.insert(id, parent);
-                children.entry(parent).or_default().push(id);
-            }
-        }
-
-        let mut folder_ids: Vec<FolderId> = self.by_folder_direct.keys().copied().collect();
-        folder_ids.extend(folders.iter().map(|&(id, _)| id));
-        folder_ids.sort_unstable();
-        folder_ids.dedup();
-
-        let mut index = HashMap::new();
-        let mut low = HashMap::new();
-        let mut on_stack = HashSet::new();
-        let mut stack = Vec::new();
-        let mut next_index = 0u32;
-        let mut scc_of = HashMap::new();
-        let mut scc_totals = Vec::new();
-        let mut out = HashMap::with_capacity(folder_ids.len());
-        for id in folder_ids {
-            if !index.contains_key(&id) {
-                visit(
-                    id,
-                    &children,
-                    &mut index,
-                    &mut low,
-                    &mut on_stack,
-                    &mut stack,
-                    &mut next_index,
-                    &mut scc_of,
-                    &mut scc_totals,
-                    &self.by_folder_direct,
-                    &mut out,
-                );
-            }
-        }
-        self.by_folder_recursive = out;
-        self.folder_parent = folder_parent;
+        let computed = compute_recursive_bitmaps(folders, &self.by_folder_direct, true);
+        self.by_folder_recursive = computed.recursive;
+        self.folder_parent = computed.parent;
     }
 
     /// Rebuilds `by_tag_recursive` bottom-up: every tag's bitmap is the union of its direct
@@ -342,105 +359,10 @@ impl BitmapStore {
     /// deep parent chains never overflow the call stack while malformed cycles still produce the
     /// exact union of their connected component.
     pub fn rebuild_recursive_tag_links(&mut self, tags: &[(TagId, Option<TagId>)]) {
-        let mut tag_parent: HashMap<TagId, TagId> = HashMap::new();
-        for &(id, parent_id) in tags {
-            match parent_id {
-                Some(parent) => {
-                    tag_parent.insert(id, parent);
-                }
-                None => {
-                    tag_parent.remove(&id);
-                }
-            }
-        }
-        let mut children: HashMap<TagId, Vec<TagId>> = HashMap::new();
-        for (&id, &parent) in &tag_parent {
-            children.entry(parent).or_default().push(id);
-        }
-
-        let mut tag_ids: Vec<TagId> = self.by_tag.keys().copied().collect();
-        for &(id, parent_id) in tags {
-            tag_ids.push(id);
-            if let Some(parent) = parent_id {
-                tag_ids.push(parent);
-            }
-        }
-        tag_ids.sort_unstable();
-        tag_ids.dedup();
-
-        let n = tag_ids.len();
-        let index: HashMap<TagId, usize> =
-            tag_ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-        let parent_idx: Vec<Option<usize>> = tag_ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| {
-                tag_parent
-                    .get(id)
-                    .and_then(|pid| index.get(pid).copied())
-                    .filter(|&pi| pi != i)
-            })
-            .collect();
-        let mut pending = vec![0u32; n];
-        for p in parent_idx.iter().flatten() {
-            pending[*p] += 1;
-        }
-        let mut bitmaps: Vec<RoaringBitmap> = tag_ids
-            .iter()
-            .map(|id| self.by_tag.get(id).cloned().unwrap_or_default())
-            .collect();
-
-        // Bottom-up iterative fold from leaves toward roots.
-        let mut ready: Vec<usize> = (0..n).filter(|&i| pending[i] == 0).collect();
-        while let Some(i) = ready.pop() {
-            if let Some(p) = parent_idx[i] {
-                if !bitmaps[i].is_empty() {
-                    let child_bm = bitmaps[i].clone();
-                    bitmaps[p] |= &child_bm;
-                }
-                pending[p] -= 1;
-                if pending[p] == 0 {
-                    ready.push(p);
-                }
-            }
-        }
-
-        // Because every tag has at most one parent, every node left with `pending > 0` lies on a
-        // malformed directed cycle (with any tree branches already folded into its cycle nodes).
-        let mut cycle_done = vec![false; n];
-        for start in 0..n {
-            if pending[start] == 0 || cycle_done[start] {
-                continue;
-            }
-            let mut members = Vec::new();
-            let mut cur = Some(start);
-            let mut seen = HashSet::new();
-            while let Some(node) = cur {
-                if !seen.insert(node) {
-                    break;
-                }
-                members.push(node);
-                cur = parent_idx[node];
-            }
-            let mut union = RoaringBitmap::new();
-            for &m in &members {
-                union |= &bitmaps[m];
-            }
-            for &m in &members {
-                bitmaps[m] = union.clone();
-                cycle_done[m] = true;
-            }
-        }
-
-        let mut out = HashMap::with_capacity(n);
-        for (i, bm) in bitmaps.into_iter().enumerate() {
-            if !bm.is_empty() {
-                out.insert(tag_ids[i], bm);
-            }
-        }
-        self.by_tag_recursive = out;
-        self.tag_parent = tag_parent;
-        self.tag_children = children;
+        let computed = compute_recursive_bitmaps(tags, &self.by_tag, false);
+        self.by_tag_recursive = computed.recursive;
+        self.tag_parent = computed.parent;
+        self.tag_children = computed.children;
     }
 
     /// Inserts `item_id` into `by_tag_recursive` for `start` and every ancestor tag.
@@ -1315,5 +1237,25 @@ mod tests {
         assert!(store.by_tag_recursive[&TagId(DEPTH / 2)].contains(42));
         assert!(store.by_tag_recursive[&TagId(DEPTH)].contains(42));
         assert_eq!(store.by_tag_recursive.len(), DEPTH as usize);
+    }
+
+    #[test]
+    fn rebuild_recursive_folder_links_handles_deep_chain_and_parent_only_ids() {
+        const DEPTH: u32 = 15_000;
+        let mut store = BitmapStore::default();
+        let mut leaf_item = item(99);
+        leaf_item.folders = vec![FolderId(DEPTH)];
+        store.upsert_item(&leaf_item);
+
+        // Omit folder 1 as its own entry so it is referenced ONLY via `parent_id`.
+        let links: Vec<(FolderId, Option<FolderId>)> = (2..=DEPTH)
+            .map(|id| (FolderId(id), Some(FolderId(id - 1))))
+            .collect();
+        store.rebuild_recursive_folder_links(&links);
+
+        assert!(store.by_folder_recursive[&FolderId(1)].contains(99));
+        assert!(store.by_folder_recursive[&FolderId(DEPTH / 2)].contains(99));
+        assert!(store.by_folder_recursive[&FolderId(DEPTH)].contains(99));
+        assert_eq!(store.by_folder_recursive.len(), DEPTH as usize);
     }
 }

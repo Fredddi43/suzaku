@@ -365,14 +365,16 @@ INSERT INTO item_exif (
     exposure_secs, exposure_label, taken_at,
     gps_lat, gps_lon, gps_alt_m, gps_probed,
     indexed_at_ms, catalog_size
-) VALUES (
+)
+SELECT
     ?1, ?2, ?3, ?4,
     ?5, ?6, ?7, ?8,
     ?9, ?10, ?11, ?12,
     ?13, ?14, ?15,
     ?16, ?17, ?18, ?19,
-    ?20, (SELECT size_bytes FROM items WHERE id = ?1)
-)
+    ?20, i.size_bytes
+FROM items i
+WHERE i.id = ?1
 ON CONFLICT(item_id) DO UPDATE SET
     file_mtime_ns     = excluded.file_mtime_ns,
     file_size         = excluded.file_size,
@@ -805,5 +807,72 @@ mod tests {
         }
         assert!(!is_exif_capable_ext("mp4"));
         assert!(!is_exif_capable_ext("zip"));
+    }
+
+    #[test]
+    fn upsert_item_exif_batch_skips_deleted_items_without_fk_rollback() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        crate::schema::run_migrations(&mut conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, created_at_ms, modified_at_ms)
+             VALUES (1, 'E1', 'a', 'jpg', 'image', 1000, 1, 1),
+                    (2, 'E2', 'b', 'jpg', 'image', 2000, 2, 2);",
+        )
+        .unwrap();
+
+        let make_row = |id: u32, model: &str| ItemExifRow {
+            item_id: ItemId(id),
+            file_mtime_ns: 100,
+            file_size: 1000,
+            has_exif: true,
+            camera_make: Some("Sony".into()),
+            camera_model: Some(model.into()),
+            camera_label: None,
+            lens_model: None,
+            iso: Some(400),
+            aperture: None,
+            focal_length_mm: None,
+            focal_length_35mm: None,
+            exposure_secs: None,
+            exposure_label: None,
+            taken_at: None,
+            gps_lat: None,
+            gps_lon: None,
+            gps_alt_m: None,
+            gps_probed: true,
+            indexed_at_ms: 500,
+        };
+
+        let tx = conn.transaction().unwrap();
+        let written = upsert_item_exif_batch(
+            &tx,
+            &[
+                make_row(1, "A7IV"),
+                make_row(999, "DeletedCamera"),
+                make_row(2, "A7CII"),
+            ],
+        )
+        .expect("missing/deleted item must be skipped instead of raising FK error");
+        tx.commit().unwrap();
+
+        assert_eq!(written, 2);
+        assert_eq!(
+            get_item_exif(&conn, ItemId(1))
+                .unwrap()
+                .unwrap()
+                .camera_model
+                .as_deref(),
+            Some("A7IV")
+        );
+        assert_eq!(get_item_exif(&conn, ItemId(999)).unwrap(), None);
+        assert_eq!(
+            get_item_exif(&conn, ItemId(2))
+                .unwrap()
+                .unwrap()
+                .camera_model
+                .as_deref(),
+            Some("A7CII")
+        );
     }
 }

@@ -5,9 +5,10 @@
 //! boards outside SQLite keeps persistence conflict-free and trivial to inspect, back up, or sync.
 
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -380,8 +381,17 @@ pub fn boards_lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join(BOARDS_LOCK_FILENAME)
 }
 
-/// Acquires an exclusive cross-process file lock on `<data_dir>/.boards.json.lock`.
+/// Maximum wall-clock wait when acquiring `<data_dir>/.boards.json.lock`.
+const BOARDS_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Acquires an exclusive cross-process file lock on `<data_dir>/.boards.json.lock` within
+/// [`BOARDS_LOCK_TIMEOUT`], returning an error instead of blocking indefinitely if another
+/// process holds the lock.
 fn acquire_boards_lock(data_dir: &Path) -> Result<File> {
+    acquire_boards_lock_with_timeout(data_dir, BOARDS_LOCK_TIMEOUT)
+}
+
+fn acquire_boards_lock_with_timeout(data_dir: &Path, timeout: Duration) -> Result<File> {
     fs::create_dir_all(data_dir)
         .map_err(|e| PhoenixError::Storage(format!("create {}: {e}", data_dir.display())))?;
     let lock_path = boards_lock_path(data_dir);
@@ -392,9 +402,35 @@ fn acquire_boards_lock(data_dir: &Path) -> Result<File> {
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| PhoenixError::Storage(format!("open {}: {e}", lock_path.display())))?;
-    file.lock()
-        .map_err(|e| PhoenixError::Storage(format!("lock {}: {e}", lock_path.display())))?;
-    Ok(file)
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_millis(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(PhoenixError::Storage(format!(
+                        "timed out after {timeout:?} waiting for lock {}",
+                        lock_path.display()
+                    )));
+                };
+                if remaining.is_zero() {
+                    return Err(PhoenixError::Storage(format!(
+                        "timed out after {timeout:?} waiting for lock {}",
+                        lock_path.display()
+                    )));
+                }
+                std::thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(Duration::from_millis(25));
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(PhoenixError::Storage(format!(
+                    "lock {}: {e}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
 }
 
 /// Loads all moodboards from `<data_dir>/boards.json`.
@@ -764,5 +800,23 @@ mod tests {
         let reloaded = load_boards(&dir.0).expect("reload sticky board");
         assert_eq!(reloaded, vec![board]);
         assert!(reloaded[0].items[1].is_sticky_note());
+    }
+
+    #[test]
+    fn acquire_boards_lock_times_out_cleanly_when_contended() {
+        let dir = TestDir::new("lock-timeout");
+        let _held = acquire_boards_lock_with_timeout(&dir.0, Duration::from_secs(1))
+            .expect("initial lock acquisition");
+        let started = Instant::now();
+        let err = acquire_boards_lock_with_timeout(&dir.0, Duration::from_millis(60))
+            .expect_err("second lock must time out while first is held");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected timeout error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "lock timeout should return promptly"
+        );
     }
 }

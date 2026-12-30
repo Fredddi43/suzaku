@@ -610,7 +610,7 @@ impl LibraryIndex {
                     sizes.insert(id);
                 }
                 let renamed = !known || self.columns.name_lower[at] != item.name.to_lowercase();
-                let rerated = !known || self.columns.rating[at] != item.rating;
+                let rerated = !known || self.columns.rating[at] != clamp_rating(item.rating);
                 self.columns.upsert_item(item);
                 self.bitmaps.upsert_item(item);
                 self.sync_all_manual_orders(item.id);
