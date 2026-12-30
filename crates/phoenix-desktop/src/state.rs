@@ -2238,6 +2238,16 @@ pub struct DesktopState {
     pub filter_ui: crate::filter_ui::FilterUi,
     /// Token of the newest image search (older finished searches are dropped).
     pub image_search_token: u64,
+    /// Generation guard for off-thread SigLIP2 `Visual meaning` text encoding.
+    pub semantic_query_generation: u64,
+    /// Natural-language text of the active/in-flight `Visual meaning` query.
+    pub semantic_query_text: String,
+    /// `true` while an off-thread SigLIP2 text-encoding job is running.
+    pub semantic_busy: bool,
+    /// Non-blocking status/setup hint displayed when `Visual meaning` needs setup or has no index.
+    pub semantic_note: Option<String>,
+    /// Inline confirmation toggle for clearing the SigLIP2 embedding index in AI Settings.
+    pub siglip2_clear_confirm: bool,
     /// Notes under tiles (View → Annotation), fetched in batches off the UI thread.
     pub annotations: Arc<crate::annotation_cache::AnnotationCache>,
     pub duplicate_groups: Vec<DuplicateGroup>,
@@ -4124,6 +4134,11 @@ impl Default for DesktopState {
             extra: crate::filters::ExtraQuery::default(),
             filter_ui: crate::filter_ui::FilterUi::new(),
             image_search_token: 0,
+            semantic_query_generation: 0,
+            semantic_query_text: String::new(),
+            semantic_busy: false,
+            semantic_note: None,
+            siglip2_clear_confirm: false,
             annotations: Arc::default(),
             duplicate_groups: Vec::new(),
             smart_folder_editor_open: false,
@@ -4292,6 +4307,7 @@ impl DesktopState {
         self.multi_selection.insert(id);
         self.selected_item = Some(id);
         self.sync_selected_detail();
+        self.enqueue_siglip2_viewport_and_folder();
     }
 
     /// Adds or removes `id` from the multi-selection (Ctrl/Cmd+click, Space).
@@ -4308,6 +4324,7 @@ impl DesktopState {
             self.selected_item = self.multi_selection.iter().copied().min();
         }
         self.sync_selected_detail();
+        self.enqueue_siglip2_viewport_and_folder();
     }
 
     /// Multi-selects every item between `from` and `to` inclusive (Shift+click / Shift+arrows).
@@ -4331,6 +4348,7 @@ impl DesktopState {
         self.multi_selection = self.store.ids_in(lo, hi).collect();
         self.selected_item = Some(to);
         self.sync_selected_detail();
+        self.enqueue_siglip2_viewport_and_folder();
     }
 
     /// Selects every item of the current list (Ctrl+A) straight from the snapshot: no chunk
@@ -4346,6 +4364,7 @@ impl DesktopState {
             self.selected_item = self.store.first_id();
         }
         self.sync_selected_detail();
+        self.enqueue_siglip2_viewport_and_folder();
     }
 
     /// Replaces the item list with `items`, all resident (demo libraries and unit tests).
@@ -5263,6 +5282,7 @@ impl DesktopState {
         let valid_unlocked = self.valid_unlocked_folders();
         if lib.set_exif_unlocked_folders(&valid_unlocked) {
             self.spawn_ocr_backfill_if_allowed();
+            self.spawn_siglip2_backfill_if_allowed();
         }
         // A new view is being requested: decodes queued for the old one are stale.
         assets::bump_decode_generation();
@@ -5569,6 +5589,7 @@ impl DesktopState {
             self.multi_selection.clear();
         }
         self.sync_selected_detail();
+        self.enqueue_siglip2_viewport_and_folder();
     }
 
     /// Independent of the current filters. Poll while the catalogue is cold:
@@ -8738,6 +8759,7 @@ impl DesktopState {
         self.cancel_image_search();
         self.filter_ui.image_prev_view = None;
         self.extra.clear_predicates();
+        self.cancel_semantic_search();
         self.untagged_only = false;
         self.unsorted_only = false;
         self.active_tag_group = None;
@@ -9628,11 +9650,18 @@ impl DesktopState {
             && self.ai_ui.section == crate::ai_settings::AiSection::Local
         {
             self.refresh_ai_disk();
+            self.refresh_siglip2();
         }
     }
 
     /// Opens Settings directly on AI Models → Local (where Image Text OCR controls live).
     pub fn open_ocr_settings(&mut self) {
+        self.ai_ui.section = crate::ai_settings::AiSection::Local;
+        self.open_settings(SettingsTab::AiModels);
+    }
+
+    /// Opens Settings directly on AI Models → Local (where Visual Search / SigLIP2 lives).
+    pub fn open_siglip2_settings(&mut self) {
         self.ai_ui.section = crate::ai_settings::AiSection::Local;
         self.open_settings(SettingsTab::AiModels);
     }
@@ -9743,6 +9772,119 @@ impl DesktopState {
             }
         }
         self.spawn_ocr_backfill_if_allowed();
+        self.spawn_siglip2_backfill_if_allowed();
+    }
+
+    /// Starts background SigLIP2 embedding backfill when the library is writable and SigLIP2 is ready.
+    pub fn spawn_siglip2_backfill_if_allowed(&self) {
+        if !cfg!(test)
+            && !self.is_read_only()
+            && self.siglip2_ready()
+            && let Some(lib) = &self.live_library
+        {
+            let ai_rt = self.ai_rt.clone();
+            let install = self.siglip2_install();
+            let notify_rt = self.ai_rt.clone();
+            let waker = self.waker.clone();
+            LiveLibrary::spawn_siglip2_backfill(
+                lib,
+                true,
+                move || Self::load_or_get_siglip2_engine(&ai_rt, install.clone()),
+                move || {
+                    notify_rt.lock().siglip2.backfill_dirty = true;
+                    if let Some(w) = &waker {
+                        w();
+                    }
+                },
+            );
+        }
+    }
+
+    /// Promotes visible viewport items (`ViewportNow`) and active folder items (`CurrentFolder`)
+    /// ahead of background-idle items in the SigLIP2 embedding queue.
+    pub fn enqueue_siglip2_viewport_and_folder(&self) {
+        if self.is_read_only() || !self.siglip2_ready() {
+            return;
+        }
+        let Some(lib) = &self.live_library else {
+            return;
+        };
+        let snap = self.store.snapshot();
+        if snap.ids.is_empty() {
+            return;
+        }
+        let viewport_ids: Vec<ItemId> = snap.ids.iter().take(48).copied().map(ItemId).collect();
+        if !viewport_ids.is_empty() {
+            lib.enqueue_siglip2_items(
+                &viewport_ids,
+                phoenix_ai::scheduler::BackfillPriority::ViewportNow,
+            );
+        }
+        if self.active_folder.is_some() && snap.ids.len() > 48 {
+            let folder_ids: Vec<ItemId> = snap
+                .ids
+                .iter()
+                .skip(48)
+                .take(256)
+                .copied()
+                .map(ItemId)
+                .collect();
+            if !folder_ids.is_empty() {
+                lib.enqueue_siglip2_items(
+                    &folder_ids,
+                    phoenix_ai::scheduler::BackfillPriority::CurrentFolder,
+                );
+            }
+        }
+        self.spawn_siglip2_backfill_if_allowed();
+    }
+
+    /// Current SigLIP2 indexing snapshot for AI Settings UI.
+    pub fn siglip2_backfill_status(&self) -> crate::siglip2::backfill::Siglip2BackfillStatus {
+        self.live_library
+            .as_ref()
+            .map(|lib| lib.siglip2_status())
+            .unwrap_or_default()
+    }
+
+    /// Pauses or resumes background SigLIP2 embedding indexing.
+    pub fn toggle_siglip2_paused(&mut self) {
+        let Some(lib) = &self.live_library else {
+            return;
+        };
+        let paused = !lib.siglip2_status().paused;
+        lib.set_siglip2_paused(paused);
+        if !paused {
+            self.spawn_siglip2_backfill_if_allowed();
+        }
+    }
+
+    /// Clears the library's SigLIP2 embedding index off the UI thread (blocked in Read-Only Mode).
+    pub fn confirm_clear_siglip2_index(&mut self) {
+        self.siglip2_clear_confirm = false;
+        if self.is_locked() || self.reject_if_read_only("clear the visual search index") {
+            return;
+        }
+        let Some(lib) = self.live_library.clone() else {
+            return;
+        };
+        self.cancel_semantic_search();
+        let ai_rt = self.ai_rt.clone();
+        let waker = self.waker.clone();
+        let job = move || {
+            let _ = lib.clear_siglip2_index();
+            ai_rt.lock().siglip2.backfill_dirty = true;
+            if let Some(w) = waker {
+                w();
+            }
+        };
+        if self.waker.is_none() {
+            job();
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("siglip2-clear-index".into())
+                .spawn(job);
+        }
     }
 
     /// Starts background OCR backfill when the library is writable and automatic OCR is enabled.

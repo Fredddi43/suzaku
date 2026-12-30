@@ -103,6 +103,7 @@ mod settings;
 mod settings_sections;
 mod shortcut_registry;
 mod sidebar;
+mod siglip2;
 mod state;
 mod tag_review;
 mod tag_suggest;
@@ -4018,6 +4019,7 @@ fn on_setup(state: &mut DesktopState, waker: Waker) {
             state.apply_loaded_prefs(crate::state::DesktopPreferences::load());
             state.prefs.save_if_missing();
             state.refresh_wd3();
+            state.refresh_siglip2();
             plugins::setup_discovery(state, waker.clone());
             plugin_jobs::global().set_waker(waker.clone());
             // A library password locks the window from the first frame.
@@ -4295,7 +4297,7 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     let actions_ran = actions::drain_action_results(state);
     // At most one overlay at a time: the newest opener wins.
     let overlay_closed = state.arbitrate_overlays();
-    let autotag_ran = state.drain_auto_tag() | state.poll_wd3(tx);
+    let autotag_ran = state.drain_auto_tag() | state.poll_wd3(tx) | state.poll_siglip2(tx);
     // Batch commands and plugins can request setup without a window handle.
     if state.viewer_open
         && state.settings_open

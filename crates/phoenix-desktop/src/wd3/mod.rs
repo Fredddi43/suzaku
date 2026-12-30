@@ -3,7 +3,7 @@
 //! All disk access, downloads and inference happen on workers.
 
 mod inference;
-mod runtime;
+pub(crate) mod runtime;
 mod setup;
 mod ui;
 
@@ -21,7 +21,8 @@ use phoenix_ai::local_models::{
 
 pub const MODEL_ID: &str = "wd-eva02-large-tagger-v3";
 const MODEL_BASE: &str = "https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/resolve/b25b82a03f7282e41aa2f257a52c7583b710bd1c";
-const ORT_BASE: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2";
+pub(crate) const ORT_BASE: &str =
+    "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2";
 const MODEL: Artifact = Artifact {
     name: "model.onnx",
     bytes: 1_260_435_999,
@@ -32,24 +33,24 @@ const VOCAB: Artifact = Artifact {
     bytes: 308_468,
     sha: "298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217",
 };
-const NOTICES: [&str; 2] = ["LICENSE", "ThirdPartyNotices.txt"];
+pub(crate) const NOTICES: [&str; 2] = ["LICENSE", "ThirdPartyNotices.txt"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Artifact {
-    name: &'static str,
-    bytes: u64,
-    sha: &'static str,
+pub(crate) struct Artifact {
+    pub(crate) name: &'static str,
+    pub(crate) bytes: u64,
+    pub(crate) sha: &'static str,
 }
 
 impl Artifact {
-    fn present(self, dir: &Path) -> bool {
+    pub(crate) fn present(self, dir: &Path) -> bool {
         let p = dir.join(self.name);
         regular_file(&p, self.bytes) && is_marked_verified(&p, self.sha)
     }
 
     /// Always rehash before loading a model or native library. The sidecar only
     /// speeds up the status check, never the decision to execute native code.
-    fn verify(self, dir: &Path) -> Result<PathBuf, String> {
+    pub(crate) fn verify(self, dir: &Path) -> Result<PathBuf, String> {
         let p = dir.join(self.name);
         if regular_file(&p, self.bytes)
             && sha256_file(&p, None).map_err(err)?.as_deref() == Some(self.sha)
@@ -63,9 +64,18 @@ impl Artifact {
         }
     }
 
-    fn fetch(
+    pub(crate) fn fetch(
         self,
         base: &str,
+        dir: &Path,
+        control: &DownloadControl,
+    ) -> Result<DownloadOutcome, String> {
+        self.fetch_url(&format!("{base}/{}", self.name), dir, control)
+    }
+
+    pub(crate) fn fetch_url(
+        self,
+        url: &str,
         dir: &Path,
         control: &DownloadControl,
     ) -> Result<DownloadOutcome, String> {
@@ -81,27 +91,21 @@ impl Artifact {
             }
         }
         remove_if_present(&verified_marker(&path)).map_err(err)?;
-        download_file(
-            &format!("{base}/{}", self.name),
-            &path,
-            self.bytes,
-            self.sha,
-            control,
-        )
-        .map_err(|e| format!("Could not download {}. {e}", self.name))
+        download_file(url, &path, self.bytes, self.sha, control)
+            .map_err(|e| format!("Could not download {}. {e}", self.name))
     }
 }
 
-fn regular_file(path: &Path, len: u64) -> bool {
+pub(crate) fn regular_file(path: &Path, len: u64) -> bool {
     path.symlink_metadata()
         .is_ok_and(|m| m.is_file() && m.len() == len)
 }
 
-fn err(e: impl std::fmt::Display) -> String {
+pub(crate) fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn remove_if_present(p: &Path) -> io::Result<()> {
+pub(crate) fn remove_if_present(p: &Path) -> io::Result<()> {
     match fs::remove_file(p) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r,
@@ -213,16 +217,9 @@ impl Install {
         self.prepare(protected)?;
         let platform = self.platform;
         progress(Stage::Runtime);
-        if platform.library.verify(&self.runtime).is_err()
-            || !NOTICES.iter().all(|n| self.runtime.join(n).is_file())
-        {
-            let archive = match platform.archive.fetch(ORT_BASE, &self.runtime, control)? {
-                DownloadOutcome::Completed(p) => p,
-                other => return Ok(other),
-            };
-            self.extract_runtime(&archive)?;
-            let _ = fs::remove_file(&archive);
-            let _ = fs::remove_file(verified_marker(&archive));
+        match runtime::ensure_runtime(&self.runtime, platform, control)? {
+            DownloadOutcome::Completed(_) => {}
+            other => return Ok(other),
         }
         for (stage, f) in [(Stage::Vocabulary, VOCAB), (Stage::Model, MODEL)] {
             progress(stage);
@@ -243,69 +240,78 @@ impl Install {
         write_atomic(&self.runtime, "wd3-ready", MODEL.sha.as_bytes(), 64).map_err(err)?;
         Ok(DownloadOutcome::Completed(self.model.clone()))
     }
+}
 
-    fn extract_runtime(&self, archive: &Path) -> Result<(), String> {
-        let root = archive
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or("Invalid runtime archive name")?;
-        let lib = self.platform.library;
-        let wanted = [
-            (format!("{root}/lib/{}", lib.name), lib.name, lib.bytes),
-            (format!("{root}/LICENSE"), NOTICES[0], 64 * 1024),
-            (
-                format!("{root}/ThirdPartyNotices.txt"),
-                NOTICES[1],
-                2 * 1024 * 1024,
-            ),
-        ];
-        let file = File::open(archive).map_err(err)?;
-        let scratch = tempfile::tempdir_in(&self.runtime).map_err(err)?;
-        // Neither links nor paths supplied by the archive are installed.
-        #[cfg(windows)]
-        {
-            let mut zip = zip::ZipArchive::new(file).map_err(err)?;
-            for (path, name, cap) in &wanted {
-                let entry = zip.by_name(path).map_err(err)?;
-                if !entry.is_file() || entry.is_symlink() {
-                    return Err("Unexpected link in the ONNX Runtime package".into());
-                }
+pub(crate) fn extract_runtime_archive(
+    runtime_dir: &Path,
+    platform: runtime::Runtime,
+    archive: &Path,
+) -> Result<(), String> {
+    let root = archive
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid runtime archive name")?;
+    let lib = platform.library;
+    let wanted = [
+        (format!("{root}/lib/{}", lib.name), lib.name, lib.bytes),
+        (format!("{root}/LICENSE"), NOTICES[0], 64 * 1024),
+        (
+            format!("{root}/ThirdPartyNotices.txt"),
+            NOTICES[1],
+            2 * 1024 * 1024,
+        ),
+    ];
+    let file = File::open(archive).map_err(err)?;
+    let scratch = tempfile::tempdir_in(runtime_dir).map_err(err)?;
+    // Neither links nor paths supplied by the archive are installed.
+    #[cfg(windows)]
+    {
+        let mut zip = zip::ZipArchive::new(file).map_err(err)?;
+        for (path, name, cap) in &wanted {
+            let entry = zip.by_name(path).map_err(err)?;
+            if !entry.is_file() || entry.is_symlink() {
+                return Err("Unexpected link in the ONNX Runtime package".into());
+            }
+            write_atomic(scratch.path(), name, entry, *cap).map_err(err)?;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        for entry in tar.entries().map_err(err)? {
+            let entry = entry.map_err(err)?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry.path().map_err(err)?;
+            let path = path.strip_prefix(".").unwrap_or(&path);
+            if let Some((_, name, cap)) = wanted.iter().find(|(p, _, _)| path == Path::new(p)) {
                 write_atomic(scratch.path(), name, entry, *cap).map_err(err)?;
             }
         }
-        #[cfg(not(windows))]
-        {
-            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
-            for entry in tar.entries().map_err(err)? {
-                let entry = entry.map_err(err)?;
-                if !entry.header().entry_type().is_file() {
-                    continue;
-                }
-                let path = entry.path().map_err(err)?;
-                let path = path.strip_prefix(".").unwrap_or(&path);
-                if let Some((_, name, cap)) = wanted.iter().find(|(p, _, _)| path == Path::new(p)) {
-                    write_atomic(scratch.path(), name, entry, *cap).map_err(err)?;
-                }
-            }
-        }
-        lib.verify(scratch.path())?;
-        for (_, name, cap) in wanted {
-            if name == lib.name && lib.verify(&self.runtime).is_ok() {
-                continue; // Windows holds loaded libraries open.
-            }
-            write_atomic(
-                &self.runtime,
-                name,
-                File::open(scratch.path().join(name)).map_err(err)?,
-                cap,
-            )
-            .map_err(err)?;
-        }
-        Ok(())
     }
+    lib.verify(scratch.path())?;
+    for (_, name, cap) in wanted {
+        if name == lib.name && lib.verify(runtime_dir).is_ok() {
+            continue; // Windows holds loaded libraries open.
+        }
+        write_atomic(
+            runtime_dir,
+            name,
+            File::open(scratch.path().join(name)).map_err(err)?,
+            cap,
+        )
+        .map_err(err)?;
+    }
+    Ok(())
 }
 
-fn write_atomic(dir: &Path, name: &str, reader: impl Read, limit: u64) -> io::Result<()> {
+pub(crate) fn write_atomic(
+    dir: &Path,
+    name: &str,
+    reader: impl Read,
+    limit: u64,
+) -> io::Result<()> {
     let options = phoenix_core::atomic_fs::WriteOptions::CACHE;
     phoenix_core::atomic_fs::write_with(&dir.join(name), options, |file| {
         let size = io::copy(&mut reader.take(limit + 1), file)?;

@@ -239,6 +239,7 @@ pub enum LocalSelection {
 #[derive(Default)]
 pub struct AiShared {
     pub(crate) wd3: crate::wd3::Setup,
+    pub(crate) siglip2: crate::siglip2::Setup,
     events: VecDeque<AiEvent>,
     pub downloads: HashMap<String, DownloadEntry>,
     pub pending_delete_model: Option<String>,
@@ -536,6 +537,7 @@ impl DesktopState {
         self.ai_ui.section = section;
         if section == AiSection::Local {
             self.refresh_ai_disk();
+            self.refresh_siglip2();
         }
     }
 
@@ -549,6 +551,7 @@ impl DesktopState {
     pub fn clear_ai_confirmations(&mut self) {
         self.ai_ui.pending_delete = None;
         self.ai_ui.ocr_reindex_confirm = false;
+        self.siglip2_clear_confirm = false;
         self.clear_local_pending_deletes();
     }
 
@@ -1045,14 +1048,15 @@ impl DesktopState {
                 }
                 AiEvent::RefreshDisk => self.refresh_ai_disk(),
                 AiEvent::ModelsDirChecked(result) => match result {
-                    Ok(_) if self.wd3_running() => {
+                    Ok(_) if self.wd3_running() || self.siglip2_running() => {
                         self.quick_toast(
-                            "Finish or cancel WD3 setup before changing the models folder",
+                            "Finish or cancel local model setup before changing the models folder",
                         );
                     }
                     Ok(dir) => {
                         self.prefs.ai_models.local.models_dir = dir.to_string_lossy().into_owned();
                         self.refresh_wd3();
+                        self.refresh_siglip2();
                         self.save_prefs();
                         self.refresh_ai_disk();
                     }
@@ -1351,13 +1355,14 @@ impl DesktopState {
     }
 
     pub fn reset_ai_models_dir(&mut self) {
-        if self.wd3_running() {
+        if self.wd3_running() || self.siglip2_running() {
             self.status_toast =
-                Some("Finish or cancel WD3 setup before changing the models folder".into());
+                Some("Finish or cancel local model setup before changing the models folder".into());
             return;
         }
         self.prefs.ai_models.local.models_dir.clear();
         self.refresh_wd3();
+        self.refresh_siglip2();
         self.save_prefs();
         self.refresh_ai_disk();
     }

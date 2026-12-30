@@ -1222,6 +1222,7 @@ pub fn ai_models_tab(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
             .child(ai_ui::form_card(state, theme)),
         AiSection::Tasks => body.child(ai_ui::tasks_card(state, theme)),
         AiSection::Local => body
+            .child(crate::siglip2::visual_search_card(state, theme))
             .child(ai_ui::ocr_card(state, theme))
             .child(ai_ui::local_models_card(state, theme)),
         AiSection::Files => ai_ui::files_cards(state, theme)

@@ -1725,6 +1725,7 @@ mod tests {
                 notes: false,
                 url: false,
                 ocr_text: true,
+                visual_meaning: false,
             };
             assert!(only_ocr.get(ScopeField::OcrText));
             assert_eq!(

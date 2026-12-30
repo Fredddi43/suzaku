@@ -208,6 +208,19 @@ fn run_search_cancellable(
     source: &ImageSource,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<Result<Vec<u32>, String>> {
+    // When "Find similar" is triggered on a library item that already has a stored SigLIP2
+    // embedding, rank conceptually similar images by cosine similarity (excluding trashed and
+    // locked-folder items). Otherwise fall back seamlessly to palette / pHash / 8x8 color-grid.
+    if let ImageSource::Item(item_id) = source {
+        if cancelled() {
+            return None;
+        }
+        match lib.find_similar_by_siglip2(*item_id, 240) {
+            Ok(Some(ids)) => return (!cancelled()).then_some(Ok(ids)),
+            Ok(None) => {}
+            Err(_) => {}
+        }
+    }
     let prepared = decode_source(lib, source).and_then(|(img, exclude)| {
         Descriptor::from_image(&img)
             .map(|desc| (desc, exclude))

@@ -26,6 +26,11 @@ const VERSION: u32 = 1;
 /// `magic(8) + version(4) + dim(4) + count(8)`, all little-endian.
 const HEADER_LEN: usize = 8 + 4 + 4 + 8;
 
+/// Default upper bound on indexed items per library to keep in-memory f32 embedding storage
+/// bounded (~300 MB for 768-dimensional f32 SigLIP2 vectors; switching to f16 in a future
+/// revision would halve that footprint).
+pub const MAX_EMBEDDING_ITEMS: usize = 100_000;
+
 pub trait EmbeddingIndex: Send + Sync {
     fn dimension(&self) -> usize;
     fn len(&self) -> usize;
@@ -47,6 +52,7 @@ pub struct InMemoryEmbeddingIndex {
     ids: Vec<ItemId>,
     vectors: Vec<f32>,
     slots: HashMap<ItemId, usize>,
+    max_items: Option<usize>,
 }
 
 impl InMemoryEmbeddingIndex {
@@ -56,15 +62,75 @@ impl InMemoryEmbeddingIndex {
             ids: Vec::new(),
             vectors: Vec::new(),
             slots: HashMap::new(),
+            max_items: None,
         }
     }
 
-    /// Top-k cosine matches for an already-stored item, excluding the item itself (D34
-    /// inspector "Similar" strip). Errors when the item has no embedding.
-    pub fn find_similar_to_item(
+    /// Creates an index enforcing a hard upper bound on distinct indexed items (e.g.
+    /// [`MAX_EMBEDDING_ITEMS`]) so memory usage remains bounded. Updating an already-indexed item
+    /// in place is always permitted.
+    pub fn with_max_items(dim: usize, max_items: usize) -> Self {
+        Self {
+            max_items: Some(max_items),
+            ..Self::new(dim)
+        }
+    }
+
+    pub fn max_items(&self) -> Option<usize> {
+        self.max_items
+    }
+
+    pub fn set_max_items(&mut self, max_items: Option<usize>) {
+        self.max_items = max_items;
+    }
+
+    pub fn is_at_capacity(&self) -> bool {
+        self.max_items.is_some_and(|cap| self.ids.len() >= cap)
+    }
+
+    pub fn contains(&self, item_id: ItemId) -> bool {
+        self.slots.contains_key(&item_id)
+    }
+
+    pub fn ids(&self) -> &[ItemId] {
+        &self.ids
+    }
+
+    pub fn clear(&mut self) {
+        self.ids.clear();
+        self.vectors.clear();
+        self.slots.clear();
+    }
+
+    /// Top-k cosine matches for `query`, considering only items for which `allow(id)` returns
+    /// `true`. Filtering happens before top-k truncation so excluded items (trashed or locked)
+    /// can never displace valid matches or leak into results.
+    pub fn search_where(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        allow: impl Fn(ItemId) -> bool,
+    ) -> Result<Vec<(ItemId, f32)>> {
+        self.validate(query)?;
+        let mut normalized = Vec::with_capacity(self.dim);
+        normalize_into(query, &mut normalized)?;
+        if top_k == 0 || self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scored = self
+            .rows()
+            .filter(|(id, _)| allow(*id))
+            .map(|(id, vector)| (id, cosine(&normalized, vector)));
+        Ok(select_top_k(scored, top_k))
+    }
+
+    /// Top-k cosine matches for an already-stored item, excluding the item itself and any item
+    /// rejected by `allow`. Errors when `item_id` has no stored embedding.
+    pub fn find_similar_to_item_where(
         &self,
         item_id: ItemId,
         top_k: usize,
+        allow: impl Fn(ItemId) -> bool,
     ) -> Result<Vec<(ItemId, f32)>> {
         let slot = self.slots.get(&item_id).copied().ok_or_else(|| {
             PhoenixError::NotFound(format!("item {} has no embedding", item_id.0))
@@ -76,9 +142,19 @@ impl InMemoryEmbeddingIndex {
         let scored = self
             .rows()
             .enumerate()
-            .filter(|(row, _)| *row != slot)
+            .filter(|(row, (id, _))| *row != slot && allow(*id))
             .map(|(_, (id, vector))| (id, cosine(query, vector)));
         Ok(select_top_k(scored, top_k))
+    }
+
+    /// Top-k cosine matches for an already-stored item, excluding the item itself (D34
+    /// inspector "Similar" strip). Errors when the item has no embedding.
+    pub fn find_similar_to_item(
+        &self,
+        item_id: ItemId,
+        top_k: usize,
+    ) -> Result<Vec<(ItemId, f32)>> {
+        self.find_similar_to_item_where(item_id, top_k, |_| true)
     }
 
     /// Persists the index as `magic | version | dim | count` followed by one
@@ -265,6 +341,13 @@ impl EmbeddingIndex for InMemoryEmbeddingIndex {
                 self.vectors[start..start + self.dim].copy_from_slice(&normalized);
             }
             None => {
+                if let Some(cap) = self.max_items
+                    && self.ids.len() >= cap
+                {
+                    return Err(PhoenixError::InvalidInput(format!(
+                        "embedding index capacity reached ({cap} items)"
+                    )));
+                }
                 let slot = self.ids.len();
                 self.ids.push(item_id);
                 self.vectors.extend_from_slice(&normalized);
@@ -290,16 +373,7 @@ impl EmbeddingIndex for InMemoryEmbeddingIndex {
     }
 
     fn search(&self, query: &[f32], top_k: usize) -> Result<Vec<(ItemId, f32)>> {
-        self.validate(query)?;
-        let mut normalized = Vec::with_capacity(self.dim);
-        normalize_into(query, &mut normalized)?;
-        if top_k == 0 || self.is_empty() {
-            return Ok(Vec::new());
-        }
-        let scored = self
-            .rows()
-            .map(|(id, vector)| (id, cosine(&normalized, vector)));
-        Ok(select_top_k(scored, top_k))
+        self.search_where(query, top_k, |_| true)
     }
 }
 
@@ -801,5 +875,46 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "5,000-vector search took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn capacity_cap_and_filtered_search_helpers_work() {
+        let mut index = InMemoryEmbeddingIndex::with_max_items(2, 2);
+        assert_eq!(index.max_items(), Some(2));
+        assert!(!index.is_at_capacity());
+        index.upsert(ItemId(1), &[1.0, 0.0]).unwrap();
+        index.upsert(ItemId(2), &[0.8, 0.6]).unwrap();
+        assert!(index.is_at_capacity());
+        assert!(index.contains(ItemId(1)));
+        assert!(!index.contains(ItemId(3)));
+        assert_eq!(index.ids().len(), 2);
+
+        // Updating an existing item in place succeeds even at capacity.
+        index.upsert(ItemId(2), &[0.0, 1.0]).unwrap();
+        // Inserting a brand-new item past the cap is rejected.
+        expect_invalid(index.upsert(ItemId(3), &[1.0, 1.0]));
+        assert_eq!(index.len(), 2);
+
+        // Filtered search excludes blocked items before top-k truncation.
+        let hits = index
+            .search_where(&[1.0, 0.0], 1, |id| id != ItemId(1))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, ItemId(2));
+
+        let similar = index
+            .find_similar_to_item_where(ItemId(1), 5, |id| id != ItemId(2))
+            .unwrap();
+        assert!(similar.is_empty());
+
+        // Removing frees a slot; clearing empties the index.
+        assert!(index.remove(ItemId(1)).unwrap());
+        assert!(!index.is_at_capacity());
+        index.upsert(ItemId(3), &[1.0, 1.0]).unwrap();
+        assert_eq!(index.len(), 2);
+        index.clear();
+        assert!(index.is_empty());
+        assert!(!index.contains(ItemId(2)));
+        assert!(!index.is_at_capacity());
     }
 }

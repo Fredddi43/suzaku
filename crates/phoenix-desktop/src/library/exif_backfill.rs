@@ -200,7 +200,7 @@ fn row_matches_filter(row: &ItemExifRow, filter: &ExifFilter) -> bool {
     filter.matches(&meta)
 }
 
-pub(super) fn locked_folders_clause(
+pub(crate) fn locked_folders_clause(
     locked: &HashSet<FolderId>,
     binds: &mut Vec<Value>,
 ) -> Option<String> {
