@@ -8093,20 +8093,17 @@ mod tests {
         );
         rt.resolve_file_dialog(None).unwrap();
 
-        // Read-Only Mode blocks the PureRef file picker.
+        // Read-Only Mode disables the PureRef button visually and prevents opening the picker.
         rt.state.prefs.read_only_mode = true;
         rt.state.open_dialog(dialogs::Dialog::ImportSources);
         rt.invalidate();
         rt.frame(0.0);
         click(&mut rt, "app-source-pureref");
         assert!(rt.file_dialog().is_none(), "blocked in Read-Only Mode");
-        assert!(
-            rt.state
-                .status_toast
-                .as_deref()
-                .is_some_and(|t| t.to_ascii_lowercase().contains("read-only")),
-            "toast: {:?}",
-            rt.state.status_toast
+        assert_eq!(
+            rt.state.dialog,
+            Some(dialogs::Dialog::ImportSources),
+            "disabled PureRef button does not dismiss dialog on click"
         );
 
         drop(rt);

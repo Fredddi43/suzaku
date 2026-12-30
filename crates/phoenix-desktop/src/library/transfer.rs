@@ -380,36 +380,109 @@ impl LiveLibrary {
         }
         // Handle `.eaglepack` archives and PureRef `.pur` scenes on manual imports
         // (File -> Import, drag-and-drop, paste paths) alongside any loose files or folders.
-        let non_pack_paths: Vec<PathBuf>;
-        let paths = if watch.is_none()
+        if watch.is_none()
             && paths.iter().any(|p| {
                 phoenix_eagle::eaglepack::is_eaglepack_path(p)
                     || phoenix_eagle::pureref::is_pureref_path(p)
-            }) {
+            })
+        {
+            let mut special_paths = Vec::new();
             let mut rest = Vec::with_capacity(paths.len());
             for path in paths {
-                if phoenix_eagle::eaglepack::is_eaglepack_path(path) {
-                    match self.import_eaglepack(path, folder, &mut *progress) {
-                        Ok(pack_report) => merge_import_report(&mut report, pack_report),
-                        Err(e) => report.failed.push((path.clone(), e.to_string())),
-                    }
-                } else if phoenix_eagle::pureref::is_pureref_path(path) {
-                    match self.import_pureref_dyn(path, folder, progress) {
-                        Ok(pur_report) => merge_import_report(&mut report, pur_report),
-                        Err(e) => report.failed.push((path.clone(), e.to_string())),
-                    }
+                if phoenix_eagle::eaglepack::is_eaglepack_path(path)
+                    || phoenix_eagle::pureref::is_pureref_path(path)
+                {
+                    special_paths.push(path);
                 } else {
                     rest.push(path.clone());
                 }
             }
-            if rest.is_empty() {
+            let total_phases = special_paths.len() + usize::from(!rest.is_empty());
+            if total_phases == 1 && rest.is_empty() {
+                // Single `.eaglepack` or `.pur` import: forward exact per-item progress.
+                let path = special_paths[0];
+                let res = if phoenix_eagle::eaglepack::is_eaglepack_path(path) {
+                    self.import_eaglepack(path, folder, &mut *progress)
+                } else {
+                    self.import_pureref_dyn(path, folder, progress)
+                };
+                match res {
+                    Ok(sub) => merge_import_report(&mut report, sub),
+                    Err(e) => report.failed.push((path.clone(), e.to_string())),
+                }
                 return report;
             }
-            non_pack_paths = rest;
-            non_pack_paths.as_slice()
-        } else {
-            paths
-        };
+
+            // Multi-phase drop (e.g. `.pur` + loose files or multiple archives): keep progress
+            // strictly monotonic across phases so the banner never resets backwards.
+            const PHASE_SCALE: usize = 100;
+            let scaled_total = total_phases * PHASE_SCALE;
+            let mut max_done = 0usize;
+            for (phase_idx, path) in special_paths.into_iter().enumerate() {
+                let base = phase_idx * PHASE_SCALE;
+                let mut phase_progress = |done: usize, total: usize| {
+                    let frac = (done.min(total) * PHASE_SCALE)
+                        .checked_div(total)
+                        .unwrap_or(PHASE_SCALE);
+                    let next = (base + frac).min(scaled_total);
+                    if next > max_done {
+                        max_done = next;
+                        progress(max_done, scaled_total);
+                    }
+                };
+                let res = if phoenix_eagle::eaglepack::is_eaglepack_path(path) {
+                    self.import_eaglepack(path, folder, &mut phase_progress)
+                } else {
+                    self.import_pureref_dyn(path, folder, &mut phase_progress)
+                };
+                match res {
+                    Ok(sub) => merge_import_report(&mut report, sub),
+                    Err(e) => report.failed.push((path.clone(), e.to_string())),
+                }
+                let phase_end = (base + PHASE_SCALE).min(scaled_total);
+                if phase_end > max_done {
+                    max_done = phase_end;
+                    progress(max_done, scaled_total);
+                }
+            }
+            if !rest.is_empty() {
+                let base = (total_phases - 1) * PHASE_SCALE;
+                let mut phase_progress = |done: usize, total: usize| {
+                    let frac = (done.min(total) * PHASE_SCALE)
+                        .checked_div(total)
+                        .unwrap_or(PHASE_SCALE);
+                    let next = (base + frac).min(scaled_total);
+                    if next > max_done {
+                        max_done = next;
+                        progress(max_done, scaled_total);
+                    }
+                };
+                let loose_report =
+                    self.import_plain_files_dyn(&rest, folder, None, &mut phase_progress);
+                merge_import_report(&mut report, loose_report);
+                if scaled_total > max_done {
+                    progress(scaled_total, scaled_total);
+                }
+            }
+            return report;
+        }
+        self.import_plain_files_dyn(paths, folder, watch, progress)
+    }
+
+    /// Non-recursive plain-file/folder import pipeline. Never dispatches `.pur` or `.eaglepack`
+    /// containers, making it safe to call from container importers like [`Self::import_pureref`].
+    fn import_plain_files_dyn(
+        &self,
+        paths: &[PathBuf],
+        folder: Option<FolderId>,
+        watch: Option<&WatchBatch>,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> ImportReport {
+        let mut report = ImportReport::default();
+        if let Some(reason) = self.import_blocked_reason() {
+            report.failed = paths.iter().map(|p| (p.clone(), reason.clone())).collect();
+            return report;
+        }
         let mut root = PathBuf::new();
         let plan = if let Some(job) = watch {
             if !job.source.enabled
@@ -2626,16 +2699,26 @@ impl LiveLibrary {
         use phoenix_core::board::{
             BOARD_NOTE_ITEM_ID, BoardItem, MAX_BOARD_NAME_CHARS, MAX_BOARDS, MAX_COORD_ABS,
             MAX_ITEM_EXTENT, MAX_ITEMS_PER_BOARD, MIN_ITEM_EXTENT, Moodboard, is_valid_hex_color,
-            mutate_boards, sanitize_board_note,
+            load_boards, mutate_boards, sanitize_board_note,
         };
 
         if let Some(reason) = self.import_blocked_reason() {
             return Err(phoenix_core::PhoenixError::InvalidInput(reason));
         }
 
+        // Pre-check `boards.json` readability and `MAX_BOARDS` capacity BEFORE ingesting any
+        // images into SQLite or `uploads/`, so a full/unreadable boards store never leaves
+        // orphaned ingested files behind.
+        let existing_boards = load_boards(self.data_dir())?;
+        if existing_boards.len() >= MAX_BOARDS {
+            return Err(phoenix_core::PhoenixError::InvalidInput(format!(
+                "moodboard limit ({MAX_BOARDS}) reached"
+            )));
+        }
+
         let extracted = phoenix_eagle::pureref::extract_pureref(pur_path)?;
 
-        // Collect unique source image paths in scene order so shared PureRef 2.x assets are
+        // Collect unique source image paths in scene order so shared PureRef assets are
         // hashed and ingested once while every placement keeps its own canvas transform.
         let mut unique_paths: Vec<PathBuf> = Vec::with_capacity(extracted.images.len());
         let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -2646,10 +2729,12 @@ impl LiveLibrary {
             }
         }
 
+        // Use the non-recursive plain-file import helper so extracted/linked paths can NEVER
+        // re-enter `.pur` or `.eaglepack` dispatch.
         let mut report = if unique_paths.is_empty() {
             ImportReport::default()
         } else {
-            self.import_files_with_watch_dyn(&unique_paths, target_folder, None, progress)
+            self.import_plain_files_dyn(&unique_paths, target_folder, None, progress)
         };
 
         // Map each ingested source path -> (ItemId, reused_from_existing_library).
@@ -2741,6 +2826,7 @@ impl LiveLibrary {
                             0.0
                         },
                         opacity: img.opacity.clamp(0.05, 1.0),
+                        crop: None,
                         note: None,
                     });
                     imported_images += 1;
@@ -2771,6 +2857,7 @@ impl LiveLibrary {
                             0.0
                         },
                         opacity: note.opacity.clamp(0.05, 1.0),
+                        crop: None,
                         note: Some(clean_text),
                     });
                     imported_notes += 1;
@@ -6545,8 +6632,10 @@ mod tests {
 
     #[test]
     fn pureref_import_creates_moodboard_deduplicates_images_and_supports_mixed_drop() {
-        use phoenix_core::board::{BOARD_NOTE_ITEM_ID, load_boards};
-        use phoenix_eagle::pureref::fixture::{FixtureImage, FixtureNote, V2ChunkSpec, build_v2};
+        use phoenix_core::board::{
+            BOARD_NOTE_ITEM_ID, MAX_BOARDS, Moodboard, load_boards, save_boards,
+        };
+        use phoenix_eagle::pureref::fixture::{FixtureImage, FixtureNote, build_real_v2};
 
         let (lib, dir) = seeded_library("pureref-import");
         let work = tempfile::tempdir().unwrap();
@@ -6566,106 +6655,98 @@ mod tests {
         let loose_path = work.path().join("loose_photo.png");
         std::fs::write(&loose_path, make_png([200, 180, 20, 255])).unwrap();
 
-        let pur_bytes = build_v2(
+        let pur_bytes = build_real_v2(
             Some((0x1E, 0x20, 0x24)),
-            None,
+            &[],
             &[
-                V2ChunkSpec::SharedAsset {
-                    asset_id: 1,
-                    name: "shared_pose".into(),
-                    bytes: png_a.clone(),
-                    compressed: true,
+                FixtureImage {
+                    name: "pose_main".into(),
+                    payload: Some(png_a),
+                    shared_asset_id: Some(1),
+                    x: 50.0,
+                    y: 60.0,
+                    width: 200,
+                    height: 150,
+                    z_index: 1.0,
+                    opacity: 0.9,
+                    ..Default::default()
                 },
-                V2ChunkSpec::ImageFromAsset {
-                    asset_id: 1,
-                    item: FixtureImage {
-                        name: "pose_main".into(),
-                        x: 50.0,
-                        y: 60.0,
-                        base_w: 200.0,
-                        base_h: 150.0,
-                        z_index: 1.0,
-                        opacity: 0.9,
-                        ..Default::default()
-                    },
-                    compressed: false,
+                FixtureImage {
+                    name: "pose_flipped".into(),
+                    shared_asset_id: Some(1),
+                    x: 300.0,
+                    y: 60.0,
+                    width: 200,
+                    height: 150,
+                    flip_h: true,
+                    grayscale: true,
+                    rotation_deg: 15.0,
+                    z_index: 2.0,
+                    non_rect_crop: true,
+                    ..Default::default()
                 },
-                V2ChunkSpec::ImageFromAsset {
-                    asset_id: 1,
-                    item: FixtureImage {
-                        name: "pose_flipped".into(),
-                        x: 300.0,
-                        y: 60.0,
-                        base_w: 200.0,
-                        base_h: 150.0,
-                        flip_h: true,
-                        grayscale: true,
-                        rotation_deg: 15.0,
-                        z_index: 2.0,
-                        non_rect_crop: true,
-                        ..Default::default()
-                    },
-                    compressed: false,
+                FixtureImage {
+                    name: "inline_b".into(),
+                    payload: Some(png_b),
+                    x: 50.0,
+                    y: 260.0,
+                    width: 180,
+                    height: 120,
+                    z_index: 3.0,
+                    ..Default::default()
                 },
-                V2ChunkSpec::ImageInline {
-                    item: FixtureImage {
-                        name: "inline_b".into(),
-                        payload: Some(png_b),
-                        x: 50.0,
-                        y: 260.0,
-                        base_w: 180.0,
-                        base_h: 120.0,
-                        z_index: 3.0,
-                        ..Default::default()
-                    },
-                    compressed: true,
+                FixtureImage {
+                    name: "linked_ok".into(),
+                    linked_path: linked_path.to_string_lossy().into_owned(),
+                    x: 280.0,
+                    y: 260.0,
+                    width: 160,
+                    height: 120,
+                    z_index: 4.0,
+                    ..Default::default()
                 },
-                V2ChunkSpec::ImageLinked {
-                    item: FixtureImage {
-                        name: "linked_ok".into(),
-                        linked_path: linked_path.to_string_lossy().into_owned(),
-                        x: 280.0,
-                        y: 260.0,
-                        base_w: 160.0,
-                        base_h: 120.0,
-                        z_index: 4.0,
-                        ..Default::default()
-                    },
-                    compressed: false,
-                },
-                V2ChunkSpec::ImageLinked {
-                    item: FixtureImage {
-                        name: "linked_missing".into(),
-                        linked_path: missing_linked.to_string_lossy().into_owned(),
-                        ..Default::default()
-                    },
-                    compressed: false,
-                },
-                V2ChunkSpec::Note {
-                    note: FixtureNote {
-                        text: "Key light from upper left".into(),
-                        x: 540.0,
-                        y: 60.0,
-                        width: 240.0,
-                        height: 140.0,
-                        z_index: 5.0,
-                        rotation_deg: 0.0,
-                        opacity: 1.0,
-                    },
-                    compressed: false,
-                },
-                V2ChunkSpec::Drawing {
-                    payload: vec![9, 8, 7, 6],
+                FixtureImage {
+                    name: "linked_missing".into(),
+                    linked_path: missing_linked.to_string_lossy().into_owned(),
+                    z_index: 5.0,
+                    ..Default::default()
                 },
             ],
+            &[FixtureNote {
+                text: "Key light from upper left".into(),
+                x: 540.0,
+                y: 60.0,
+                width: 240.0,
+                height: 140.0,
+                z_index: 6.0,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+                parent_group: None,
+            }],
+            1, // 1 unsupported drawing
+            false,
         );
 
         let pur_path = work.path().join("Character Sheet.pur");
         std::fs::write(&pur_path, &pur_bytes).unwrap();
 
         // Mixed drop: `.pur` board + loose `.png` in a single `import_files` call.
-        let report = lib.import_files(&[pur_path.clone(), loose_path], None, |_, _| {});
+        // Also verify progress stays strictly monotonic across phases.
+        let mut progress_samples: Vec<(usize, usize)> = Vec::new();
+        let report = lib.import_files(&[pur_path.clone(), loose_path], None, |done, total| {
+            progress_samples.push((done, total));
+        });
         assert!(report.failed.is_empty(), "failures: {:?}", report.failed);
+        assert!(!progress_samples.is_empty());
+        for pair in progress_samples.windows(2) {
+            let prev = pair[0].0 as f64 / pair[0].1.max(1) as f64;
+            let next = pair[1].0 as f64 / pair[1].1.max(1) as f64;
+            assert!(
+                next + 1e-9 >= prev,
+                "mixed drop progress must never go backwards: {progress_samples:?}"
+            );
+        }
+
         // 3 unique images from `.pur` (shared_pose + inline_b + linked_ok) + 1 loose file = 4 new items.
         assert_eq!(report.imported.len(), 4);
         assert_eq!(report.pureref_imports.len(), 1);
@@ -6707,6 +6788,47 @@ mod tests {
 
         let boards_after = load_boards(lib.data_dir()).expect("reload boards.json");
         assert_eq!(boards_after.len(), 2);
+
+        // Pre-check `MAX_BOARDS` BEFORE ingesting any new images: no orphaned items or uploads!
+        let mut full_boards = boards_after;
+        while full_boards.len() < MAX_BOARDS {
+            let idx = full_boards.len();
+            full_boards.push(Moodboard::new(
+                format!("seed-{idx}"),
+                format!("Seed {idx}"),
+                1,
+            ));
+        }
+        save_boards(lib.data_dir(), &full_boards).expect("seed MAX_BOARDS");
+
+        let fresh_pur_bytes = build_real_v2(
+            None,
+            &[],
+            &[FixtureImage {
+                name: "orphan_guard".into(),
+                payload: Some(make_png([99, 11, 222, 255])),
+                ..Default::default()
+            }],
+            &[],
+            0,
+            false,
+        );
+        let fresh_pur = work.path().join("Over Limit.pur");
+        std::fs::write(&fresh_pur, &fresh_pur_bytes).unwrap();
+
+        let uploads_before = std::fs::read_dir(lib.uploads_dir()).unwrap().count();
+        let err = lib
+            .import_pureref(&fresh_pur, None, |_, _| {})
+            .expect_err("must reject when MAX_BOARDS is already reached");
+        assert!(
+            err.to_string().contains("moodboard limit"),
+            "unexpected error: {err}"
+        );
+        let uploads_after = std::fs::read_dir(lib.uploads_dir()).unwrap().count();
+        assert_eq!(
+            uploads_after, uploads_before,
+            "MAX_BOARDS pre-check must not leave orphaned uploads behind"
+        );
 
         drop(lib);
         let _ = std::fs::remove_dir_all(dir);
