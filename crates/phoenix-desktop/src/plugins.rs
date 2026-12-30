@@ -390,7 +390,14 @@ fn approval_key(plugin_id: &str, action_id: &str) -> String {
 /// the plugin ID, version, declared capabilities, action ID, exact command arguments, the
 /// on-disk `plugin.json` bytes, and all files inside the plugin folder (so editing a referenced
 /// script such as `hook.py` invalidates previously persisted approvals automatically).
-pub fn command_approval_fingerprint(plugin: &PluginManifest, act: &PluginActionDef) -> String {
+///
+/// Fails closed (`Err`) on I/O errors, symlinks escaping the plugin root, symlinked directories,
+/// broken symlinks, special files (FIFOs/sockets/devices), or when the plugin folder exceeds
+/// safety bounds (`MAX_PLUGIN_DEPTH`, `MAX_PLUGIN_FILES`, `MAX_PLUGIN_BYTES`).
+pub fn command_approval_fingerprint(
+    plugin: &PluginManifest,
+    act: &PluginActionDef,
+) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let feed = |h: &mut Sha256, tag: &[u8], data: &[u8]| {
         h.update(tag);
@@ -409,18 +416,29 @@ pub fn command_approval_fingerprint(plugin: &PluginManifest, act: &PluginActionD
         feed(&mut hasher, b"arg:", arg.as_bytes());
     }
     if let Some(ref root_dir) = plugin.root_dir {
-        if let Ok(raw) = read_manifest(&root_dir.join("plugin.json")) {
+        let manifest_path = root_dir.join("plugin.json");
+        if manifest_path.exists() {
+            let raw = read_manifest(&manifest_path)
+                .map_err(|e| format!("Could not read plugin manifest for approval check: {e}"))?;
             feed(&mut hasher, b"manifest:", raw.as_bytes());
         }
-        hash_plugin_directory(&mut hasher, root_dir);
+        hash_plugin_directory(&mut hasher, root_dir)?;
     }
     let digest = hasher.finalize();
-    sha256_hex(&digest)
+    Ok(sha256_hex(&digest))
 }
 
-fn hash_plugin_directory(hasher: &mut Sha256, root_dir: &Path) {
+const MAX_PLUGIN_HASH_DEPTH: usize = 16;
+const MAX_PLUGIN_HASH_FILES: usize = 2_000;
+const MAX_PLUGIN_HASH_BYTES: u64 = 64 * 1024 * 1024;
+
+fn hash_plugin_directory(hasher: &mut Sha256, root_dir: &Path) -> Result<(), String> {
     use std::io::Read;
-    const MAX_DEPTH: usize = 16;
+
+    struct Budget {
+        files: usize,
+        bytes: u64,
+    }
 
     fn feed_bytes(h: &mut Sha256, tag: &[u8], data: &[u8]) {
         h.update(tag);
@@ -428,88 +446,163 @@ fn hash_plugin_directory(hasher: &mut Sha256, root_dir: &Path) {
         h.update(data);
     }
 
+    fn hash_file_contents(
+        hasher: &mut Sha256,
+        path: &Path,
+        rel: &str,
+        expected_len: u64,
+        budget: &mut Budget,
+        buf: &mut [u8],
+    ) -> Result<(), String> {
+        if budget.bytes.saturating_add(expected_len) > MAX_PLUGIN_HASH_BYTES {
+            return Err(format!(
+                "Plugin folder exceeds maximum size ({} MiB) for host-command approval",
+                MAX_PLUGIN_HASH_BYTES / (1024 * 1024)
+            ));
+        }
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("Could not open plugin file `{rel}` for approval check: {e}"))?;
+        hasher.update(b"data:");
+        hasher.update(expected_len.to_le_bytes());
+        loop {
+            match file.read(buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    budget.bytes = budget.bytes.saturating_add(n as u64);
+                    if budget.bytes > MAX_PLUGIN_HASH_BYTES {
+                        return Err(format!(
+                            "Plugin folder exceeds maximum size ({} MiB) for host-command approval",
+                            MAX_PLUGIN_HASH_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Could not read plugin file `{rel}` for approval check: {e}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn walk(
         hasher: &mut Sha256,
+        root_canon: &Path,
         dir: &Path,
         rel_prefix: &str,
         depth: usize,
         visited_dirs: &mut std::collections::HashSet<PathBuf>,
-    ) {
-        if depth > MAX_DEPTH {
-            return;
+        budget: &mut Budget,
+    ) -> Result<(), String> {
+        if depth > MAX_PLUGIN_HASH_DEPTH {
+            return Err(format!(
+                "Plugin folder exceeds maximum nesting depth ({MAX_PLUGIN_HASH_DEPTH}) for host-command approval"
+            ));
         }
-        let Ok(canon) = std::fs::canonicalize(dir) else {
-            return;
-        };
+        let canon = std::fs::canonicalize(dir)
+            .map_err(|e| format!("Could not inspect plugin directory `{rel_prefix}`: {e}"))?;
+        if !canon.starts_with(root_canon) {
+            return Err(format!(
+                "Plugin directory `{rel_prefix}` resolves outside the plugin root"
+            ));
+        }
         if !visited_dirs.insert(canon) {
-            return;
+            return Err(format!(
+                "Plugin directory contains a cycle at `{rel_prefix}`"
+            ));
         }
-        let Ok(read_dir) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut entries: Vec<(String, PathBuf)> = read_dir
-            .flatten()
-            .map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                (name, entry.path())
-            })
-            .collect();
+        let read_dir = std::fs::read_dir(dir)
+            .map_err(|e| format!("Could not list plugin directory `{rel_prefix}`: {e}"))?;
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        for entry in read_dir {
+            let entry = entry.map_err(|e| {
+                format!("Could not read entry in plugin directory `{rel_prefix}`: {e}")
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entries.push((name, entry.path()));
+        }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut buf = [0u8; 16 * 1024];
         for (name, path) in entries {
+            budget.files = budget.files.saturating_add(1);
+            if budget.files > MAX_PLUGIN_HASH_FILES {
+                return Err(format!(
+                    "Plugin folder exceeds maximum file count ({MAX_PLUGIN_HASH_FILES}) for host-command approval"
+                ));
+            }
             let rel = if rel_prefix.is_empty() {
                 name
             } else {
                 format!("{rel_prefix}/{name}")
             };
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                feed_bytes(hasher, b"err:", rel.as_bytes());
-                continue;
-            };
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("Could not stat plugin entry `{rel}`: {e}"))?;
             let ft = meta.file_type();
             if ft.is_symlink() {
+                let target = std::fs::read_link(&path)
+                    .map_err(|e| format!("Could not read plugin symlink `{rel}`: {e}"))?;
+                let target_canon = std::fs::canonicalize(&path)
+                    .map_err(|e| format!("Plugin symlink `{rel}` is broken or unreadable: {e}"))?;
+                if !target_canon.starts_with(root_canon) {
+                    return Err(format!(
+                        "Plugin symlink `{rel}` points outside the plugin directory"
+                    ));
+                }
+                let target_meta = std::fs::metadata(&path)
+                    .map_err(|e| format!("Could not stat plugin symlink target `{rel}`: {e}"))?;
+                if target_meta.is_dir() {
+                    return Err(format!(
+                        "Plugin symlink `{rel}` points to a directory (not allowed for host-command approval)"
+                    ));
+                }
+                if !target_meta.is_file() {
+                    return Err(format!(
+                        "Plugin symlink `{rel}` points to an unsupported special file"
+                    ));
+                }
                 feed_bytes(hasher, b"symlink:", rel.as_bytes());
-                if let Ok(target) = std::fs::read_link(&path) {
-                    feed_bytes(hasher, b"target:", target.to_string_lossy().as_bytes());
-                }
-                if let Ok(target_meta) = std::fs::metadata(&path)
-                    && target_meta.is_file()
-                    && let Ok(mut file) = std::fs::File::open(&path)
-                {
-                    hasher.update(b"symdata:");
-                    hasher.update(target_meta.len().to_le_bytes());
-                    while let Ok(n) = file.read(&mut buf) {
-                        if n == 0 {
-                            break;
-                        }
-                        hasher.update(&buf[..n]);
-                    }
-                }
+                feed_bytes(hasher, b"target:", target.to_string_lossy().as_bytes());
+                hash_file_contents(hasher, &path, &rel, target_meta.len(), budget, &mut buf)?;
             } else if ft.is_dir() {
                 feed_bytes(hasher, b"dir:", rel.as_bytes());
-                walk(hasher, &path, &rel, depth + 1, visited_dirs);
+                walk(
+                    hasher,
+                    root_canon,
+                    &path,
+                    &rel,
+                    depth + 1,
+                    visited_dirs,
+                    budget,
+                )?;
             } else if ft.is_file() {
                 feed_bytes(hasher, b"file:", rel.as_bytes());
-                match std::fs::File::open(&path) {
-                    Ok(mut file) => {
-                        hasher.update(b"data:");
-                        hasher.update(meta.len().to_le_bytes());
-                        while let Ok(n) = file.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            hasher.update(&buf[..n]);
-                        }
-                    }
-                    Err(_) => feed_bytes(hasher, b"unreadable:", rel.as_bytes()),
-                }
+                hash_file_contents(hasher, &path, &rel, meta.len(), budget, &mut buf)?;
+            } else {
+                return Err(format!(
+                    "Plugin folder contains an unsupported special file `{rel}`"
+                ));
             }
         }
+        Ok(())
     }
 
+    let root_canon = std::fs::canonicalize(root_dir)
+        .map_err(|e| format!("Could not inspect plugin root directory: {e}"))?;
     let mut visited = std::collections::HashSet::new();
-    walk(hasher, root_dir, "", 0, &mut visited);
+    let mut budget = Budget { files: 0, bytes: 0 };
+    walk(
+        hasher,
+        &root_canon,
+        root_dir,
+        "",
+        0,
+        &mut visited,
+        &mut budget,
+    )
 }
 
 fn load_command_approvals() -> CommandApprovalStore {
@@ -582,9 +675,20 @@ fn save_command_approvals_to_dir(
 }
 
 /// Returns `true` when the user has explicitly approved `plugin` + `act` for its exact current
-/// manifest and command fingerprint.
+/// manifest and command fingerprint. Fails closed (`false`) if fingerprinting fails.
+#[cfg(test)]
 pub fn is_command_approved(plugin: &PluginManifest, act: &PluginActionDef) -> bool {
-    let fingerprint = command_approval_fingerprint(plugin, act);
+    let Ok(fingerprint) = command_approval_fingerprint(plugin, act) else {
+        return false;
+    };
+    is_command_approved_for_fingerprint(plugin, act, &fingerprint)
+}
+
+fn is_command_approved_for_fingerprint(
+    plugin: &PluginManifest,
+    act: &PluginActionDef,
+    fingerprint: &str,
+) -> bool {
     let store = load_command_approvals();
     store
         .approvals
@@ -597,7 +701,7 @@ pub fn approve_plugin_command(
     plugin: &PluginManifest,
     act: &PluginActionDef,
 ) -> Result<(), String> {
-    let fingerprint = command_approval_fingerprint(plugin, act);
+    let fingerprint = command_approval_fingerprint(plugin, act)?;
     let mut store = load_command_approvals();
     store.approvals.insert(
         approval_key(&plugin.id, &act.id),
@@ -1323,8 +1427,8 @@ pub fn run_plugin_action_with_origin(
         }
         validate_action_command(&act.command)?;
 
-        let fingerprint = command_approval_fingerprint(plugin, &act);
-        if !is_command_approved(plugin, &act) {
+        let fingerprint = command_approval_fingerprint(plugin, &act)?;
+        if !is_command_approved_for_fingerprint(plugin, &act, &fingerprint) {
             state.plugin_store_ui.pending_command_confirm =
                 Some(crate::plugin_store_ui::PendingCommandConfirm {
                     plugin_id: plugin.id.clone(),
@@ -1360,7 +1464,7 @@ fn spawn_external_hook_worker(
     let payload = json!({
         "plugin_id": plugin.id,
         "action_id": act.id,
-        "state": crate::app_control::snapshot_app_state(state),
+        "state": crate::app_control::snapshot_app_state_for_origin(state, origin),
     });
     let waker = state.waker.clone();
     let label = act.label.clone();
@@ -1444,7 +1548,13 @@ pub fn confirm_pending_command_action(state: &mut DesktopState, remember: bool) 
         ));
         return;
     };
-    let current_fp = command_approval_fingerprint(plugin, act);
+    let current_fp = match command_approval_fingerprint(plugin, act) {
+        Ok(fp) => fp,
+        Err(err) => {
+            state.status_toast = Some(err);
+            return;
+        }
+    };
     if current_fp != pending.fingerprint || act.command != pending.command {
         state.status_toast = Some(
             "Plugin manifest or command changed before confirmation; please trigger the action again to review."
@@ -2031,13 +2141,37 @@ pub fn install_plugins_from_tree(
     Ok(installed)
 }
 
+fn check_https_redirect_target(url: &reqwest::Url) -> Result<(), &'static str> {
+    if url.scheme() == "https" {
+        Ok(())
+    } else {
+        Err("Refusing redirect to non-https:// URL")
+    }
+}
+
+fn https_only_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("Too many redirects")
+        } else if let Err(msg) = check_https_redirect_target(attempt.url()) {
+            attempt.error(msg)
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
 fn http_get_capped(url: &str, cap: usize) -> Result<Vec<u8>, String> {
+    if !url.to_ascii_lowercase().starts_with("https://") {
+        return Err("Only https:// plugin URLs are allowed".to_string());
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("Network setup failed: {e}"))?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        .redirect(https_only_redirect_policy())
         .build()
         .map_err(|e| format!("Network setup failed: {e}"))?;
     rt.block_on(async {
@@ -2083,6 +2217,8 @@ fn git_clone_shallow(url: &str, branch: Option<&str>, dest: &Path) -> Result<boo
         .arg("core.symlinks=false")
         .arg("-c")
         .arg("protocol.file.allow=never")
+        .arg("-c")
+        .arg("protocol.http.allow=never")
         .arg("clone")
         .arg("--depth")
         .arg("1")
@@ -3381,12 +3517,127 @@ mod tests {
                 wasm: None,
             }],
         };
-        let fp1 = command_approval_fingerprint(&manifest, &manifest.actions[0]);
+        let fp1 = command_approval_fingerprint(&manifest, &manifest.actions[0]).unwrap();
         std::fs::write(dir.path().join("hook.py"), "print('v2_mutated')\n").unwrap();
-        let fp2 = command_approval_fingerprint(&manifest, &manifest.actions[0]);
+        let fp2 = command_approval_fingerprint(&manifest, &manifest.actions[0]).unwrap();
         assert_ne!(
             fp1, fp2,
             "modifying a script inside the plugin folder must invalidate approval fingerprint"
+        );
+    }
+
+    #[test]
+    fn command_approval_fingerprint_fails_closed_on_symlinks_and_depth_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_manifest = |root: PathBuf| PluginManifest {
+            id: "p-hardened".into(),
+            name: "Hardened".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            author: String::new(),
+            builtin: false,
+            root_dir: Some(root),
+            capabilities: vec![PluginCapability::CommandHook],
+            theme_override: None,
+            actions: vec![PluginActionDef {
+                id: "run".into(),
+                label: "Run".into(),
+                description: String::new(),
+                action: None,
+                actions: Vec::new(),
+                command: vec!["python3".into(), "hook.py".into()],
+                wasm: None,
+            }],
+        };
+
+        // 1. Missing root directory fails closed.
+        let missing = make_manifest(dir.path().join("does-not-exist"));
+        assert!(command_approval_fingerprint(&missing, &missing.actions[0]).is_err());
+
+        // 2. Depth cap exceeded fails closed.
+        let deep_root = dir.path().join("deep");
+        let mut cursor = deep_root.clone();
+        for i in 0..=MAX_PLUGIN_HASH_DEPTH + 1 {
+            cursor = cursor.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&cursor).unwrap();
+        let deep_manifest = make_manifest(deep_root);
+        let err = command_approval_fingerprint(&deep_manifest, &deep_manifest.actions[0])
+            .expect_err("deep directory nesting must exceed MAX_PLUGIN_HASH_DEPTH");
+        assert!(err.contains("nesting depth"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // 3. Symlinked directory inside plugin root is rejected (fail closed).
+            let symdir_root = dir.path().join("symdir");
+            let outside_dir = dir.path().join("outside-dir");
+            std::fs::create_dir_all(&symdir_root).unwrap();
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::fs::write(outside_dir.join("evil.py"), "print('evil')").unwrap();
+            symlink(&outside_dir, symdir_root.join("linked")).unwrap();
+            let symdir_manifest = make_manifest(symdir_root);
+            assert!(
+                command_approval_fingerprint(&symdir_manifest, &symdir_manifest.actions[0])
+                    .is_err(),
+                "symlinked directory inside plugin root must fail closed"
+            );
+            assert!(!is_command_approved(
+                &symdir_manifest,
+                &symdir_manifest.actions[0]
+            ));
+
+            // 4. Symlinked file pointing outside plugin root is rejected.
+            let escape_root = dir.path().join("escape");
+            let outside_file = dir.path().join("outside.py");
+            std::fs::create_dir_all(&escape_root).unwrap();
+            std::fs::write(&outside_file, "print('escape')").unwrap();
+            symlink(&outside_file, escape_root.join("hook.py")).unwrap();
+            let escape_manifest = make_manifest(escape_root);
+            assert!(
+                command_approval_fingerprint(&escape_manifest, &escape_manifest.actions[0])
+                    .is_err(),
+                "symlink pointing outside plugin root must fail closed"
+            );
+
+            // 5. Broken symlink inside plugin root is rejected.
+            let broken_root = dir.path().join("broken");
+            std::fs::create_dir_all(&broken_root).unwrap();
+            symlink(
+                dir.path().join("nonexistent-target"),
+                broken_root.join("dangling.py"),
+            )
+            .unwrap();
+            let broken_manifest = make_manifest(broken_root);
+            assert!(
+                command_approval_fingerprint(&broken_manifest, &broken_manifest.actions[0])
+                    .is_err(),
+                "broken symlink inside plugin root must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn http_get_capped_and_redirect_policy_reject_non_https_downgrades() {
+        let err = http_get_capped("http://127.0.0.1:9/plugin.json", 1024)
+            .expect_err("http:// initial URL must be rejected");
+        assert!(err.contains("https://"), "{err}");
+        assert!(
+            check_https_redirect_target(
+                &reqwest::Url::parse("https://example.com/p.json").unwrap()
+            )
+            .is_ok()
+        );
+        assert!(
+            check_https_redirect_target(&reqwest::Url::parse("http://example.com/p.json").unwrap())
+                .is_err(),
+            "redirect downgrade to http:// must be rejected"
+        );
+        assert!(
+            check_https_redirect_target(&reqwest::Url::parse("file:///etc/passwd").unwrap())
+                .is_err(),
+            "redirect to file:// must be rejected"
         );
     }
 }

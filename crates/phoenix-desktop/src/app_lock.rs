@@ -462,6 +462,8 @@ impl DesktopState {
                 self.refresh_board_visible_counts();
                 if self.active_view == crate::state::ActiveView::Board {
                     self.ensure_active_board_cache();
+                } else if self.active_view == crate::state::ActiveView::Duplicates {
+                    self.reload_duplicates();
                 }
                 // Launch or background notices (unreadable settings, update alerts) waited for this.
                 self.show_next_pending_notice();
@@ -960,6 +962,9 @@ impl DesktopState {
         self.touch_folder_tree();
         self.refresh_counts();
         self.refresh_live_query();
+        if self.active_view == crate::state::ActiveView::Duplicates && !self.lock.locked {
+            self.reload_duplicates();
+        }
         self.status_toast = Some(format!("Unlocked “{name}”"));
         true
     }
@@ -1165,6 +1170,9 @@ impl DesktopState {
         self.touch_folder_tree();
         self.refresh_counts();
         self.refresh_live_query();
+        if self.active_view == crate::state::ActiveView::Duplicates && !self.lock.locked {
+            self.reload_duplicates();
+        }
         if self.lock.locked {
             self.clear_selection();
             self.selected_item_detail = None;
@@ -2505,6 +2513,132 @@ mod tests {
         s.select_single(ItemId(2));
         assert_eq!(s.selected_item, None);
         assert!(s.selected_item_detail.is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cold_launch_from_library_excludes_locked_folder_counts_without_refresh() {
+        let dir = std::env::temp_dir().join(format!(
+            "phoenix-cold-launch-counts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).expect("open");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO folders (id, parent_id, name, modified_at_ms, eagle_extra_json)
+                     VALUES (1, NULL, 'Public', 1, NULL),
+                            (2, NULL, 'Vault', 1, '{\"password\":\"pw\"}'),
+                            (3, 2, 'NestedVault', 1, NULL);
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, favourite, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES (1, 'e1', 'pub-a', 'jpg', 'image', 100, 1, 1, 1, NULL),
+                            (2, 'e2', 'pub-trash', 'jpg', 'image', 100, 0, 2, 2, 100),
+                            (3, 'e3', 'vault-direct', 'jpg', 'image', 100, 1, 3, 3, NULL),
+                            (4, 'e4', 'vault-nested', 'jpg', 'image', 100, 1, 4, 4, NULL),
+                            (5, 'e5', 'vault-trash', 'jpg', 'image', 100, 0, 5, 5, 200);
+                     INSERT INTO item_folders (item_id, folder_id)
+                     VALUES (1, 1), (2, 1), (3, 2), (4, 3), (5, 2);",
+                )
+                .unwrap();
+        }
+        let lib = crate::library::LiveLibrary::open(&db_path).expect("live");
+        let boot = lib.bootstrap().expect("bootstrap");
+        // Do NOT call refresh_counts(): bootstrap() itself must already exclude locked folders
+        // and their descendants from every sidebar counter.
+        let s = DesktopState::from_library(Arc::new(lib), boot);
+        assert_eq!(s.total_items, 1, "cold launch total_items leaks locked");
+        assert_eq!(s.recent_count, 1, "cold launch recent_count leaks locked");
+        assert_eq!(
+            s.favourites_count, 1,
+            "cold launch favourites_count leaks locked"
+        );
+        assert_eq!(
+            s.untagged_count, 1,
+            "cold launch untagged_count leaks locked"
+        );
+        assert_eq!(s.trash_count, 1, "cold launch trash_count leaks locked");
+        assert_eq!(s.unsorted_count, 0);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicates_view_refreshes_on_folder_unlock_relock_and_app_lock_unlock() {
+        use phoenix_core::FolderId;
+        let dir = std::env::temp_dir().join(format!(
+            "phoenix-dup-lock-refresh-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.db");
+        {
+            let db = phoenix_db::PhoenixDb::open(&db_path).expect("open");
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO folders (id, name, modified_at_ms, eagle_extra_json)
+                     VALUES (1, 'Public', 1, NULL),
+                            (2, 'Vault', 1, '{\"password\":\"vaultpw\"}');
+                     INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, blake3_hash, created_at_ms, modified_at_ms, trashed_at_ms)
+                     VALUES (1, 'e1', 'pub-1', 'jpg', 'image', 100, X'01010101', 1, 1, NULL),
+                            (2, 'e2', 'pub-2', 'jpg', 'image', 100, X'01010101', 2, 2, NULL),
+                            (3, 'e3', 'vault-1', 'jpg', 'image', 100, X'02020202', 3, 3, NULL),
+                            (4, 'e4', 'vault-2', 'jpg', 'image', 100, X'02020202', 4, 4, NULL);
+                     INSERT INTO item_folders (item_id, folder_id)
+                     VALUES (1, 1), (2, 1), (3, 2), (4, 2);",
+                )
+                .unwrap();
+        }
+        let lib = crate::library::LiveLibrary::open(&db_path).expect("live");
+        let boot = lib.bootstrap().expect("bootstrap");
+        let mut s = DesktopState::from_library(Arc::new(lib), boot);
+        s.active_view = crate::state::ActiveView::Duplicates;
+        s.reload_duplicates();
+        assert_eq!(
+            s.duplicate_groups.len(),
+            1,
+            "initially only public duplicate group is visible"
+        );
+
+        // Unlocking vault refreshes ActiveView::Duplicates automatically.
+        assert!(s.try_unlock_folder(FolderId(2), "vaultpw"));
+        assert_eq!(
+            s.duplicate_groups.len(),
+            2,
+            "unlocking vault folder must refresh Duplicates view"
+        );
+
+        // Re-locking vault refreshes ActiveView::Duplicates back to public-only.
+        s.lock_folder_again(FolderId(2));
+        assert_eq!(
+            s.duplicate_groups.len(),
+            1,
+            "re-locking vault folder must refresh Duplicates view to public items"
+        );
+
+        // Re-unlock vault, engage App Lock, then unlock App Lock via drain_lock_job.
+        assert!(s.try_unlock_folder(FolderId(2), "vaultpw"));
+        assert_eq!(s.duplicate_groups.len(), 2);
+        s.engage_lock_for_tests();
+        assert!(s.lock.locked);
+        assert!(s.duplicate_groups.is_empty());
+
+        *s.lock.job.lock().unwrap() = Some(LockJobResult::Unlock(true));
+        assert!(s.drain_lock_job());
+        assert!(!s.lock.locked);
+        assert_eq!(
+            s.duplicate_groups.len(),
+            1,
+            "App Lock unlock must repopulate Duplicates view with public groups only"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

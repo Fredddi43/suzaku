@@ -877,6 +877,8 @@ impl DesktopState {
         self.board.autosave_store_epoch = self.board.autosave_store_epoch.wrapping_add(1);
         self.board.autosave_job = None;
         self.board.dirty_since_s = None;
+        self.board.autosave_retry_count = 0;
+        self.board.autosave_retry_after_s = None;
         self.board.dirty_board_ids.clear();
         self.board.dirty_board_epochs.clear();
         self.board.pending_item_bases.clear();
@@ -1623,6 +1625,7 @@ impl DesktopState {
             self.board.dirty_board_ids.insert(id.clone());
             self.board.dirty_board_epochs.insert(id, epoch);
             self.board.dirty_since_s = Some(crate::tap_debounce::mono_s());
+            self.board.autosave_retry_count = 0;
             self.board.autosave_retry_after_s = None;
         }
     }
@@ -1894,8 +1897,14 @@ impl DesktopState {
         {
             return;
         }
+        const MAX_BOARD_AUTOSAVE_RETRIES: u32 = 6;
         const AUTOSAVE_RETRY_BASE_S: f64 = 2.0;
         const AUTOSAVE_RETRY_MAX_S: f64 = 60.0;
+        if self.board.autosave_retry_count >= MAX_BOARD_AUTOSAVE_RETRIES {
+            self.board.dirty_since_s = None;
+            self.board.autosave_retry_after_s = None;
+            return;
+        }
         self.board.autosave_retry_count = self.board.autosave_retry_count.saturating_add(1);
         let exp = (self.board.autosave_retry_count - 1).min(5);
         let delay = (AUTOSAVE_RETRY_BASE_S * f64::from(1u32 << exp)).min(AUTOSAVE_RETRY_MAX_S);
@@ -9697,5 +9706,70 @@ mod tests {
             future_stamp + 1,
             "merged save must strictly advance updated_at_ms past disk timestamp"
         );
+    }
+
+    #[test]
+    fn autosave_retry_cap_reset_and_read_only_abort_on_flush_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = DesktopState::default();
+        state.board.data_dir_override = Some(dir.path().to_path_buf());
+        let _board_id = state
+            .create_board(Some("Cap Board".into()), &[ItemId(1)])
+            .expect("board");
+        let item_id = state.active_board().unwrap().items[0].id.clone();
+        state.board.select_single(item_id);
+
+        // Make the save target unwritable (a regular file instead of a directory).
+        let blocker = dir.path().join("unwritable");
+        std::fs::write(&blocker, b"x").unwrap();
+        state.board.data_dir_override = Some(blocker);
+        assert!(state.toggle_selected_board_item_flip_h());
+        assert!(!state.board.dirty_board_ids.is_empty());
+
+        // 1. Enabling Read-Only Mode MUST abort when flush_dirty_boards_save fails, keeping
+        // read_only_mode == false and preserving the failure toast.
+        state.toggle_read_only_mode();
+        assert!(
+            !state.prefs.read_only_mode,
+            "Read-Only Mode must not enable if dirty moodboard flush fails"
+        );
+        assert!(
+            state
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("Could not save moodboards")),
+            "expected failure toast to be preserved, got {:?}",
+            state.status_toast
+        );
+        assert_eq!(state.board.autosave_retry_count, 1);
+
+        // 2. Repeated retries stop arming after MAX_BOARD_AUTOSAVE_RETRIES (6), while keeping
+        // dirty_board_ids intact for the next user edit or manual save.
+        for _ in 0..10 {
+            state.arm_board_autosave_retry();
+        }
+        assert_eq!(state.board.autosave_retry_count, 6);
+        assert!(
+            state.board.dirty_since_s.is_none(),
+            "capped retries must stop background polling"
+        );
+        assert!(state.board.autosave_retry_after_s.is_none());
+        assert!(
+            !state.board.dirty_board_ids.is_empty(),
+            "dirty_board_ids stay intact for future edit/manual save"
+        );
+
+        // 3. A new user edit resets autosave_retry_count and re-arms autosave.
+        state.mark_boards_dirty();
+        assert_eq!(state.board.autosave_retry_count, 0);
+        assert!(state.board.dirty_since_s.is_some());
+
+        // 4. Library switch (reset_board_store_state) resets retry state cleanly.
+        state.arm_board_autosave_retry();
+        assert!(state.board.autosave_retry_count > 0);
+        assert!(state.board.autosave_retry_after_s.is_some());
+        state.reset_board_store_state();
+        assert_eq!(state.board.autosave_retry_count, 0);
+        assert!(state.board.autosave_retry_after_s.is_none());
     }
 }

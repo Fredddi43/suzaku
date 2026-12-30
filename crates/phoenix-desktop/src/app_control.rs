@@ -196,11 +196,6 @@ impl AppActionResult {
     }
 }
 
-/// Captures a complete, JSON-serializable snapshot of Suzaku Desktop's live state.
-pub fn snapshot_app_state(state: &DesktopState) -> Value {
-    snapshot_app_state_for_origin(state, ActionOrigin::User)
-}
-
 /// Captures a JSON-serializable snapshot of Suzaku Desktop's live state, applying MCP-strict
 /// folder-lock redaction when `origin == ActionOrigin::Mcp` (treating every password-protected
 /// folder and its descendants as locked regardless of desktop's interactive `unlocked_folders`).

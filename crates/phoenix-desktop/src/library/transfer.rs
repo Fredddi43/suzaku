@@ -1879,6 +1879,30 @@ impl LiveLibrary {
             }
         }
 
+        // Stage into a sibling temporary directory so cancelling or failing mid-export never
+        // leaves behind a partial or corrupt `.library` folder at `dest`.
+        struct StagingDirGuard(Option<PathBuf>);
+        impl Drop for StagingDirGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            }
+        }
+        let parent_dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent_dir).map_err(storage_err)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let staging_dir = parent_dir.join(format!(
+            ".suzaku-library-export-{}-{stamp}.tmp",
+            std::process::id()
+        ));
+        let mut staging_guard = StagingDirGuard(Some(staging_dir.clone()));
+
         struct CopySpec {
             eagle_id: String,
             name: String,
@@ -1918,7 +1942,7 @@ impl LiveLibrary {
                 root_metadata: None,
             };
             let images_dir =
-                exporter.prepare_destination(dest, ExportMode::NewFolderCopy, &folders)?;
+                exporter.prepare_destination(&staging_dir, ExportMode::NewFolderCopy, &folders)?;
 
             let mut specs = Vec::with_capacity(ids.len());
             for chunk in ids.chunks(EXPORT_CHUNK) {
@@ -1980,7 +2004,7 @@ impl LiveLibrary {
                 ));
             }
             let eagle_id = spec.eagle_id.as_str();
-            let dest_info = dest.join("images").join(format!("{eagle_id}.info"));
+            let dest_info = staging_dir.join("images").join(format!("{eagle_id}.info"));
             // Resolve only the true original asset (never falling back to a thumbnail sidecar),
             // while still supporting legitimate originals whose own name ends in `_thumbnail`.
             let original = super::originals::export_original(
@@ -2088,6 +2112,23 @@ impl LiveLibrary {
             }
         }
         copy_specs.clear();
+        if is_cancelled() {
+            return Err(phoenix_core::PhoenixError::InvalidInput(
+                "Export cancelled".into(),
+            ));
+        }
+        if dest.exists() {
+            // If the caller pre-created an empty directory at `dest`, remove it so atomic rename
+            // succeeds; non-empty existing directories fail cleanly without clobbering user data.
+            std::fs::remove_dir(dest).map_err(|e| {
+                storage_err(format!(
+                    "destination {} already exists and is not empty: {e}",
+                    dest.display()
+                ))
+            })?;
+        }
+        std::fs::rename(&staging_dir, dest).map_err(storage_err)?;
+        staging_guard.0 = None;
         Ok(report)
     }
 
@@ -2299,15 +2340,54 @@ impl LiveLibrary {
                 "Export cancelled".into(),
             ));
         }
-        write_eaglepack(
-            dest,
+        struct StagingFileGuard(Option<PathBuf>);
+        impl Drop for StagingFileGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let parent_dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent_dir).map_err(storage_err)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let staging_file = parent_dir.join(format!(
+            ".suzaku-eaglepack-export-{}-{stamp}.tmp",
+            std::process::id()
+        ));
+        let mut staging_guard = StagingFileGuard(Some(staging_file.clone()));
+        let mut progress = progress;
+        let mut report = write_eaglepack(
+            &staging_file,
             &folders,
             &tag_names,
             &tag_group_nodes,
             &pack_items,
             &blocked,
-            progress,
-        )
+            |done, total| {
+                if !is_cancelled() {
+                    progress(done, total);
+                }
+            },
+        )?;
+        if is_cancelled() {
+            return Err(phoenix_core::PhoenixError::InvalidInput(
+                "Export cancelled".into(),
+            ));
+        }
+        #[cfg(windows)]
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        std::fs::rename(&staging_file, dest).map_err(storage_err)?;
+        staging_guard.0 = None;
+        report.archive = dest.to_path_buf();
+        Ok(report)
     }
 
     /// Imports a validated `.eaglepack` archive into this library, restoring original files,
@@ -3923,13 +4003,25 @@ mod tests {
         let mut ids = metadata_only_items(&lib, EXPORT_CHUNK);
         ids.extend([ItemId(404), ItemId(2), ItemId(1)]);
         let mut steps = Vec::new();
-        let blocked = dest.join("images/EAGLE00000002.info/item2.jpg");
+        let mut staging_seen: Option<PathBuf> = None;
         let err = lib
             .export_eagle_library(&ids, &dest, |done, total| {
                 steps.push((done, total));
                 if done == EXPORT_CHUNK {
-                    // A directory in the way makes copy fail even as a privileged user.
+                    // Locate the sibling staging directory and place a directory in the way
+                    // so copying item2.jpg fails even as a privileged user.
+                    let staging = std::fs::read_dir(&dir)
+                        .unwrap()
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .find(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with(".suzaku-library-export-"))
+                        })
+                        .expect("sibling staging dir present mid-export");
+                    let blocked = staging.join("images/EAGLE00000002.info/item2.jpg");
                     std::fs::create_dir(&blocked).unwrap();
+                    staging_seen = Some(staging);
                 }
             })
             .unwrap_err();
@@ -3939,8 +4031,14 @@ mod tests {
         );
         let total = EXPORT_CHUNK + 3;
         assert_eq!(steps, [(1, total), (EXPORT_CHUNK, total)]);
-        assert!(blocked.is_dir());
-        assert!(!dest.join("images/EAGLE00000001.info/item1.jpg").exists());
+        assert!(
+            !dest.exists(),
+            "failed staged export must not leave partial dest behind"
+        );
+        assert!(
+            !staging_seen.expect("staging dir").exists(),
+            "failed staged export must clean up its staging directory"
+        );
         for source in sources {
             assert_eq!(std::fs::read(source).unwrap(), b"original");
         }
@@ -6024,6 +6122,93 @@ mod tests {
         assert_eq!(shared_tag_links, 20);
 
         drop(aux);
+        drop(lib);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_library_and_eaglepack_exports_clean_up_staging_and_leave_no_partial_dest() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (lib, dir) = seeded_library("export-cancel-cleanup");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let p1 = src.join("one.png");
+        let p2 = src.join("two.png");
+        write_png(&p1, 12, 12, 40);
+        write_png(&p2, 12, 12, 180);
+        let imp = lib.import_files(&[p1, p2], None, |_, _| {});
+        assert_eq!(imp.imported.len(), 2);
+
+        let out_dir = dir.join("exports");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let empty_locked = std::collections::HashSet::new();
+
+        // 1. `.library` export cancelled mid-run removes staging dir and creates no `dest`.
+        let lib_dest = out_dir.join("cancelled.library");
+        let lib_cancel = AtomicBool::new(false);
+        let lib_err = lib
+            .export_eagle_library_cancellable(
+                &imp.imported,
+                &lib_dest,
+                Some(&lib_cancel),
+                |done, _| {
+                    if done >= 1 {
+                        lib_cancel.store(true, Ordering::Release);
+                    }
+                },
+            )
+            .expect_err("cancelled .library export must return Err");
+        assert!(
+            lib_err.to_string().to_ascii_lowercase().contains("cancel"),
+            "{lib_err}"
+        );
+        assert!(
+            !lib_dest.exists(),
+            "cancelled .library export must not leave a partial folder at dest"
+        );
+        let leftover_lib_tmp: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            leftover_lib_tmp.is_empty(),
+            "cancelled .library export must remove staging dir: {leftover_lib_tmp:?}"
+        );
+
+        // 2. `.eaglepack` export cancelled during archive writing removes staging file and leaves no `dest`.
+        let pack_dest = out_dir.join("cancelled.eaglepack");
+        let pack_cancel = AtomicBool::new(false);
+        let pack_err = lib
+            .export_eaglepack_cancellable(
+                &imp.imported,
+                &pack_dest,
+                &empty_locked,
+                Some(&pack_cancel),
+                |done, _| {
+                    if done >= 1 {
+                        pack_cancel.store(true, Ordering::Release);
+                    }
+                },
+            )
+            .expect_err("cancelled .eaglepack export must return Err");
+        assert!(
+            pack_err.to_string().to_ascii_lowercase().contains("cancel"),
+            "{pack_err}"
+        );
+        assert!(
+            !pack_dest.exists(),
+            "cancelled .eaglepack export must not leave an archive at dest"
+        );
+        let leftover_pack_tmp: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            leftover_pack_tmp.is_empty(),
+            "cancelled .eaglepack export must remove staging file: {leftover_pack_tmp:?}"
+        );
+
         drop(lib);
         let _ = std::fs::remove_dir_all(dir);
     }

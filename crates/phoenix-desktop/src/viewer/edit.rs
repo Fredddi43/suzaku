@@ -835,13 +835,19 @@ impl DesktopState {
             return;
         }
         let source_id = item.id;
-        let fallback_folders = item.folders.clone();
         let locked_folders: std::collections::HashSet<phoenix_core::FolderId> =
             self.locked_folder_ids_set().into_iter().collect();
         let protected_folders = self.all_protected_folder_ids();
         let (name, ext) = (item.name.clone(), item.ext.clone());
         self.run_busy_task("Saving edited copy…", move |lib, _import_folder| {
-            let source_folders = lib.item_folder_ids(source_id).unwrap_or(fallback_folders);
+            let source_folders = match lib.item_folder_ids(source_id) {
+                Ok(folders) => folders,
+                Err(e) => {
+                    return TaskDone::Aborted {
+                        message: format!("Could not verify item folders: {e}"),
+                    };
+                }
+            };
             if source_folders
                 .iter()
                 .any(|fid| locked_folders.contains(fid))

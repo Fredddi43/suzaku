@@ -3351,6 +3351,19 @@ fn can_drop_tag_onto(state: &DesktopState, dragged: TagId, target: Option<TagId>
 /// when a sidebar folder tree row (`folder-row-<id>`) or tag tree row (`tag-tree-row-<id>`) has
 /// keyboard focus. Returns `true` when the key was consumed.
 pub(crate) fn handle_tree_key(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.lock.locked
+        || state.library_preparing.is_some()
+        || state.capturing_shortcut.is_some()
+        || state.viewer_open
+        || state.dialog.is_some()
+        || state.modal_overlay_open()
+        || state.smart_folder_editor_open
+        || state.filter_popover_open
+        || state.app_menu.open
+        || state.sidebar_collapsed
+    {
+        return false;
+    }
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
         return false;
     }
@@ -7643,5 +7656,65 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.active_folder, Some(FolderId(1)));
+    }
+
+    #[test]
+    fn sidebar_tree_keys_ignored_when_viewer_dialog_lock_or_capture_active() {
+        use rune::Mods;
+        let mut rt = runtime(vec![
+            folder(1, None, "Alpha", 1, 0),
+            folder(2, Some(1), "Child", 1, 0),
+            folder(3, None, "Beta", 1, 1),
+        ]);
+        rt.state.sidebar_expanded.insert(FolderId(1));
+        rt.state.touch_folder_rows();
+        rt.frame(0.0);
+        click(&mut rt, "folder-row-1");
+        let focused = |rt: &Runtime<DesktopState>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key)
+        };
+        assert_eq!(focused(&rt).as_deref(), Some("folder-row-1"));
+
+        type GuardToggle = (&'static str, fn(&mut DesktopState, bool));
+        let cases: &[GuardToggle] = &[
+            ("viewer_open", |s, on| s.viewer_open = on),
+            ("dialog", |s, on| {
+                s.dialog = on.then_some(crate::dialogs::Dialog::RenameFolder(FolderId(1)));
+            }),
+            ("lock.locked", |s, on| s.lock.locked = on),
+            ("capturing_shortcut", |s, on| {
+                s.capturing_shortcut = on.then_some(crate::state::ShortcutAction::OpenViewer);
+            }),
+            ("filter_popover_open", |s, on| s.filter_popover_open = on),
+            ("app_menu.open", |s, on| s.app_menu.open = on),
+            ("smart_folder_editor_open", |s, on| {
+                s.smart_folder_editor_open = on
+            }),
+        ];
+
+        for &(label, toggle) in cases {
+            toggle(&mut rt.state, true);
+            rt.key(KeyEvent {
+                key: Key::Down,
+                mods: Mods::default(),
+            });
+            rt.key(KeyEvent {
+                key: Key::Left,
+                mods: Mods::default(),
+            });
+            assert_eq!(
+                focused(&rt).as_deref(),
+                Some("folder-row-1"),
+                "focused sidebar row must ignore Down while {label} is active"
+            );
+            assert!(
+                rt.state.sidebar_expanded.contains(&FolderId(1)),
+                "focused sidebar row must ignore Left collapse while {label} is active"
+            );
+            toggle(&mut rt.state, false);
+        }
     }
 }

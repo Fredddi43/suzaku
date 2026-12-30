@@ -976,6 +976,7 @@ pub enum AuxDelivery {
     /// from the direct counts in `snapshot` (see [`DesktopState::reload_library_metadata_async`]).
     FolderTree {
         generation: u64,
+        tag_catalog_generation: u64,
         snapshot: HashMap<u32, u32>,
         result: Box<Result<crate::library::FolderTree, String>>,
     },
@@ -4603,7 +4604,7 @@ impl DesktopState {
                     self.inspector_extra = Some(extra);
                     return;
                 }
-                Ok(None) if !locked_folders.is_empty() => {
+                Ok(None) | Err(_) if !locked_folders.is_empty() => {
                     self.selected_item = None;
                     self.multi_selection.remove(&id);
                     self.selected_item_detail = None;
@@ -4783,7 +4784,7 @@ impl DesktopState {
                             self.inspector_extra = Some(extra);
                             changed = true;
                         }
-                        Ok(None) if !self.locked_folder_ids_set().is_empty() => {
+                        Ok(None) | Err(_) if !self.locked_folder_ids_set().is_empty() => {
                             self.selected_item = None;
                             self.multi_selection.remove(&id);
                             self.selected_item_detail = None;
@@ -4823,10 +4824,16 @@ impl DesktopState {
                 }
                 AuxDelivery::FolderTree {
                     generation,
+                    tag_catalog_generation,
                     snapshot,
                     result,
                 } => {
-                    self.apply_folder_tree_delivery(generation, snapshot, *result);
+                    self.apply_folder_tree_delivery(
+                        generation,
+                        tag_catalog_generation,
+                        snapshot,
+                        *result,
+                    );
                     changed = true;
                 }
                 AuxDelivery::TagCatalog {
@@ -5020,7 +5027,7 @@ impl DesktopState {
                     }
                 }
                 AuxDelivery::Progress { label, fraction } => {
-                    if self.task_busy {
+                    if self.task_busy && !self.export_cancel.load(Ordering::Acquire) {
                         self.progress_banner = Some((label, fraction));
                         changed = true;
                     }
@@ -6237,9 +6244,10 @@ impl DesktopState {
     /// Toggles Read-Only Mode, persists the preference, and announces the new state.
     pub fn toggle_read_only_mode(&mut self) {
         let enabling = !self.prefs.read_only_mode;
-        if enabling {
-            // Persist any dirty moodboards before locking out writes.
-            self.flush_dirty_boards_save();
+        if enabling && !self.flush_dirty_boards_save() {
+            // Preserve the failure toast from `flush_dirty_boards_save` and keep writes unlocked
+            // so pending moodboard edits are not trapped in memory.
+            return;
         }
         self.prefs.read_only_mode = enabling;
         if let Some(lib) = &self.live_library {
@@ -7024,6 +7032,7 @@ impl DesktopState {
         let Some(name) = self.tag_catalog.get(&id).map(|t| t.name.clone()) else {
             return;
         };
+        self.push_nav_history();
         let pred = if exact {
             phoenix_core::TagPredicate::NotExact(id)
         } else {
@@ -7792,6 +7801,7 @@ impl DesktopState {
             return false;
         }
         let Some(lib) = self.live_library.clone() else {
+            self.remember_saved_smart_folders();
             return true;
         };
         let stored = lib.load_smart_folders();
@@ -15132,6 +15142,116 @@ mod tests {
         assert!(
             s.tags_browser_loading,
             "stale TagsBrowser result must not clear tags_browser_loading"
+        );
+    }
+
+    #[test]
+    fn cancel_export_preserves_cancelling_banner_and_detail_err_fails_closed_when_locked() {
+        // 1. Queued AuxDelivery::Progress must not overwrite "Cancelling export…".
+        let mut s = DesktopState {
+            task_busy: true,
+            progress_cancellable: true,
+            progress_banner: Some(("Exporting 1 of 10…".into(), 0.1)),
+            ..DesktopState::default()
+        };
+        s.cancel_active_export();
+        assert_eq!(
+            s.progress_banner.as_ref().map(|(l, _)| l.as_str()),
+            Some("Cancelling export…")
+        );
+        s.aux_inbox.lock().unwrap().push(AuxDelivery::Progress {
+            label: "Exporting 2 of 10…".into(),
+            fraction: 0.2,
+        });
+        s.drain_aux();
+        assert_eq!(
+            s.progress_banner.as_ref().map(|(l, _)| l.as_str()),
+            Some("Cancelling export…"),
+            "queued progress updates must not clobber Cancelling export banner"
+        );
+
+        // 2. AuxDelivery::Detail Err fails closed when locked folders exist.
+        s.folders = vec![phoenix_core::Folder {
+            id: FolderId(10),
+            eagle_id: Some(phoenix_core::EagleId("F10".into())),
+            parent_id: None,
+            name: "Vault".into(),
+            description: None,
+            tags: Vec::new(),
+            cover_item_id: None,
+            pinned: false,
+            sort_order: 0,
+            modified_at_ms: 1,
+            unseen_count: 0,
+            item_count: 0,
+            eagle_extra_json: Some(r#"{"password":"secret"}"#.into()),
+        }];
+        s.touch_folder_tree();
+        s.selected_item = Some(ItemId(5));
+        s.multi_selection.insert(ItemId(5));
+        s.inspector_extra = Some(InspectorExtraMeta::default());
+        s.detail_generation.store(7, Ordering::SeqCst);
+        s.aux_inbox.lock().unwrap().push(AuxDelivery::Detail {
+            generation: 7,
+            id: ItemId(5),
+            result: Box::new(Err("db busy".into())),
+        });
+        s.drain_aux();
+        assert_eq!(
+            s.selected_item, None,
+            "Detail Err must clear selection when locked folders exist"
+        );
+        assert!(s.selected_item_detail.is_none());
+        assert!(s.inspector_extra.is_none());
+        assert!(!s.multi_selection.contains(&ItemId(5)));
+
+        // 3. Low 10: save_smart_folders_to_library bumps smart_folders_rev in demo/in-memory mode.
+        let rev_before = s.smart_folders_rev;
+        assert!(s.save_smart_folders_to_library());
+        assert!(s.smart_folders_rev > rev_before);
+
+        // 4. Low 11: Back undoes exclude_sidebar_tag_filter.
+        s.tag_catalog.insert(
+            TagId(7),
+            TagDisplayInfo {
+                name: "Draft".into(),
+                group: "General".into(),
+            },
+        );
+        s.filter.tags.clear();
+        s.exclude_sidebar_tag_filter(TagId(7), false);
+        assert_eq!(
+            s.filter.tags,
+            vec![phoenix_core::TagPredicate::Not(TagId(7))]
+        );
+        assert!(s.can_navigate_back());
+        s.navigate_back();
+        assert!(
+            s.filter.tags.is_empty(),
+            "Back must undo exclude_sidebar_tag_filter"
+        );
+
+        // 5. Low 12: In-flight FolderTree with stale tag_catalog_generation keeps newer tag catalog.
+        s.tree_generation = 2;
+        s.tag_catalog_generation = 10;
+        let stale_tree = crate::library::FolderTree {
+            folders: s.folders.clone(),
+            folder_meta: HashMap::new(),
+            tag_catalog: HashMap::new(),
+            tag_groups: Vec::new(),
+            tag_group_members: HashMap::new(),
+            tag_parents: HashMap::new(),
+        };
+        s.aux_inbox.lock().unwrap().push(AuxDelivery::FolderTree {
+            generation: 2,
+            tag_catalog_generation: 9,
+            snapshot: HashMap::new(),
+            result: Box::new(Ok(stale_tree)),
+        });
+        s.drain_aux();
+        assert!(
+            s.tag_catalog.contains_key(&TagId(7)),
+            "in-flight FolderTree must not clobber a newer TagCatalog"
         );
     }
 }

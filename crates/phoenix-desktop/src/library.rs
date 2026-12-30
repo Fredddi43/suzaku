@@ -2749,7 +2749,8 @@ impl LiveLibrary {
                 }
             }
             let tree = self.load_folder_tree_on(&tx, &counts)?;
-            let totals = manage::count_all(&tx);
+            let locked = all_protected_folder_ids(&tree.folders);
+            let totals = manage::count_all_excluding(&tx, &locked);
             (tree, totals)
         };
         let recent_count = totals.total_items.min(5_000);
@@ -6725,13 +6726,25 @@ impl LiveLibrary {
         if missing.is_empty() || cancelled() {
             return out;
         }
-        out.extend(self.resolve_uncached_folder_covers(&missing, excluded_folders, cancelled));
+        let persist_covers = excluded_folders.is_empty() && {
+            let db = self.aux();
+            matches!(
+                phoenix_db::folders::all_protected_folder_ids_in_conn(db.conn()),
+                Ok(ids) if ids.is_empty()
+            )
+        };
+        out.extend(self.resolve_uncached_folder_covers(
+            &missing,
+            excluded_folders,
+            persist_covers,
+            cancelled,
+        ));
         out
     }
 
     /// Re-resolves covers for `ids` bypassing the read-only `cached_folder_covers` shortcut,
-    /// persisting newly resolved covers to `resolved_folder_covers` + `folder_covers.idx` and
-    /// removing stale entries for folders that no longer have a cover.
+    /// persisting newly resolved non-locked covers to `resolved_folder_covers` +
+    /// `folder_covers.idx` and removing stale entries for folders that no longer have a cover.
     pub(crate) fn refresh_folder_covers_and_persist(&self, ids: &[FolderId]) {
         let mut seen = HashSet::new();
         let wanted: Vec<FolderId> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
@@ -6747,7 +6760,26 @@ impl LiveLibrary {
                 cached.remove(fid);
             }
         }
-        let resolved = self.resolve_uncached_folder_covers(&wanted, &[], &|| false);
+        let protected: Vec<FolderId> = {
+            let db = self.aux();
+            match phoenix_db::folders::all_protected_folder_ids_in_conn(db.conn()) {
+                Ok(ids) => ids.into_iter().collect(),
+                Err(_) => {
+                    // Fail closed on storage error: do not persist any cover entries.
+                    return;
+                }
+            }
+        };
+        let public_wanted: Vec<FolderId> = wanted
+            .iter()
+            .copied()
+            .filter(|fid| !protected.contains(fid))
+            .collect();
+        let resolved = if public_wanted.is_empty() {
+            HashMap::new()
+        } else {
+            self.resolve_uncached_folder_covers(&public_wanted, &protected, true, &|| false)
+        };
         let cleared: Vec<FolderId> = wanted
             .into_iter()
             .filter(|fid| !resolved.contains_key(fid))
@@ -6763,6 +6795,7 @@ impl LiveLibrary {
         &self,
         missing: &[FolderId],
         excluded_folders: &[FolderId],
+        persist_covers: bool,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> HashMap<FolderId, PathBuf> {
         let mut out = HashMap::new();
@@ -6860,7 +6893,9 @@ impl LiveLibrary {
                     thumbs.insert(id, p);
                 }
             }
-            self.record_folder_covers(&new_covers);
+            if persist_covers {
+                self.record_folder_covers(&new_covers);
+            }
             return out;
         }
 
@@ -6900,9 +6935,34 @@ impl LiveLibrary {
                 out.insert(fid, p);
             }
         }
-        self.record_folder_covers(&new_covers);
+        if persist_covers {
+            self.record_folder_covers(&new_covers);
+        }
         out
     }
+}
+
+/// Sorted IDs of every password-protected folder and all of its descendants.
+fn all_protected_folder_ids(folders: &[Folder]) -> Vec<FolderId> {
+    let mut direct_protected = HashSet::new();
+    let mut id_set = HashSet::with_capacity(folders.len());
+    for f in folders {
+        id_set.insert(f.id);
+        if f.is_password_protected() {
+            direct_protected.insert(f.id);
+        }
+    }
+    if direct_protected.is_empty() {
+        return Vec::new();
+    }
+    let parents: HashMap<FolderId, Option<FolderId>> = folders
+        .iter()
+        .map(|f| (f.id, f.parent_id.filter(|pid| id_set.contains(pid))))
+        .collect();
+    let chains = phoenix_core::folder_lock::build_protected_chains(&parents, &direct_protected);
+    let mut out: Vec<FolderId> = chains.keys().copied().collect();
+    out.sort_unstable_by_key(|f| f.0);
+    out
 }
 
 /// The per-user directory the layout resolves against (none under test, so a test never reads

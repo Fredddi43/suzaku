@@ -2691,7 +2691,10 @@ impl DesktopState {
     /// Swaps a freshly loaded folder tree and tag catalog in (keeping resolved covers) and
     /// refreshes everything derived from them.
     fn apply_folder_tree(&mut self, tree: crate::library::FolderTree) {
-        self.tag_catalog_generation = self.tag_catalog_generation.wrapping_add(1);
+        self.apply_folder_tree_inner(tree, false);
+    }
+
+    fn apply_folder_tree_inner(&mut self, tree: crate::library::FolderTree, preserve_tags: bool) {
         let covers: HashMap<FolderId, PathBuf> = self
             .folder_meta
             .iter()
@@ -2704,14 +2707,17 @@ impl DesktopState {
                 meta.cover_path = Some(path);
             }
         }
-        self.tag_catalog = tree.tag_catalog;
-        self.tag_groups = tree.tag_groups;
-        self.tag_group_members = tree.tag_group_members;
-        self.tag_parents = tree.tag_parents;
-        self.touch_tag_tree();
-        self.invalidate_tags_browser();
-        if self.tags_browser_open {
-            self.ensure_tags_browser_loaded();
+        if !preserve_tags {
+            self.tag_catalog_generation = self.tag_catalog_generation.wrapping_add(1);
+            self.tag_catalog = tree.tag_catalog;
+            self.tag_groups = tree.tag_groups;
+            self.tag_group_members = tree.tag_group_members;
+            self.tag_parents = tree.tag_parents;
+            self.touch_tag_tree();
+            self.invalidate_tags_browser();
+            if self.tags_browser_open {
+                self.ensure_tags_browser_loaded();
+            }
         }
         self.touch_folder_tree();
         self.refresh_subfolder_bar_pub();
@@ -2733,6 +2739,7 @@ impl DesktopState {
         };
         self.tree_generation += 1;
         let generation = self.tree_generation;
+        let tag_catalog_generation = self.tag_catalog_generation;
         let snapshot: HashMap<u32, u32> = self
             .folder_meta
             .iter()
@@ -2748,6 +2755,7 @@ impl DesktopState {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(AuxDelivery::FolderTree {
                     generation,
+                    tag_catalog_generation,
                     snapshot,
                     result: Box::new(result),
                 });
@@ -2799,6 +2807,7 @@ impl DesktopState {
     pub(crate) fn apply_folder_tree_delivery(
         &mut self,
         generation: u64,
+        tag_catalog_generation: u64,
         snapshot: HashMap<u32, u32>,
         result: Result<crate::library::FolderTree, String>,
     ) {
@@ -2821,7 +2830,10 @@ impl DesktopState {
             .map(|(id, meta)| (*id, meta.direct_item_count))
             .collect();
         let pending = std::mem::take(&mut self.tree_pending_counts);
-        self.apply_folder_tree(tree);
+        // If a tag-only mutation or reload advanced `tag_catalog_generation` while the folder
+        // tree was loading off-thread, keep the newer tag catalog instead of clobbering it.
+        let preserve_tags = tag_catalog_generation != self.tag_catalog_generation;
+        self.apply_folder_tree_inner(tree, preserve_tags);
         for (folder, count) in overrides {
             if self.folder_meta.contains_key(&folder) {
                 self.set_direct_count(folder, count);
@@ -2976,6 +2988,8 @@ impl DesktopState {
         };
         self.task_busy = true;
         self.progress_banner = Some(("Importing…".to_string(), 0.0));
+        self.progress_cancellable = false;
+        self.export_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let inbox = Arc::clone(&self.aux_inbox);
         std::thread::spawn(move || {
             let guard = TaskGuard::new(Arc::clone(&inbox), Arc::clone(&waker));
@@ -3023,6 +3037,8 @@ impl DesktopState {
         };
         self.task_busy = true;
         self.progress_banner = Some((banner.to_string(), 0.0));
+        self.progress_cancellable = false;
+        self.export_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let inbox = Arc::clone(&self.aux_inbox);
         std::thread::spawn(move || {
             let guard = TaskGuard::new(inbox, waker);
@@ -3341,6 +3357,7 @@ impl DesktopState {
 
     /// Applies a finished background task (see [`AuxDelivery::Task`]).
     pub(crate) fn finish_task(&mut self, done: TaskDone) {
+        self.export_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         match done {
             TaskDone::Import { report, folder } => {
                 self.progress_cancellable = false;
