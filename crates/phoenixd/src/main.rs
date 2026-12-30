@@ -504,6 +504,11 @@ async fn run_daemon(
         phoenix_db::layout::SNAPSHOT_CHECK_INTERVAL,
         quit_rx.clone(),
     ));
+    tokio::spawn(maintenance::run_backup_loop(
+        app_state.clone(),
+        phoenix_db::layout::BACKUP_CHECK_INTERVAL,
+        quit_rx.clone(),
+    ));
     let tray_handle = if tray_mode {
         let tray_quit = Arc::clone(&quit_tx);
         tray::start(tray::TrayActions {

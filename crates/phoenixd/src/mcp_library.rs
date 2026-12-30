@@ -476,6 +476,8 @@ fn snake_case_undo_handle(mut payload: Value) -> Value {
 fn run(state: &DaemonState, call: &McpToolCall) -> Result<Value, McpToolResult> {
     let tool = call.name.as_str();
     require_full_control(state, tool)?;
+    crate::api::require_writable(state).map_err(|error| api_error(tool, error))?;
+    crate::maintenance::maybe_create_pre_ai_backup(state);
     let outcome = match tool {
         TOOL_MOVE_TO_TRASH | TOOL_RESTORE_FROM_TRASH => {
             let ids = item_ids(call)?;

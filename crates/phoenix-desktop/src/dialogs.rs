@@ -98,6 +98,8 @@ pub enum Dialog {
     SyncToEagle,
     /// Local predictions or positive prompt tags, before any changes are saved.
     ReviewTags,
+    /// Confirm restoring a versioned SQLite library backup (saves a Pre-Restore safety copy first).
+    RestoreBackup,
 }
 
 /// What a picker row stands for.
@@ -238,6 +240,9 @@ impl DesktopState {
                 return;
             }
             self.tag_review = None;
+        }
+        if self.dialog == Some(Dialog::RestoreBackup) {
+            self.backup.pending_restore = None;
         }
         self.dialog = None;
         self.dialog_smart_folder = None;
@@ -606,6 +611,10 @@ impl DesktopState {
                 crate::grid::keep_first_in_all_groups(self);
                 true
             }
+            Dialog::RestoreBackup => {
+                self.confirm_restore_backup();
+                true
+            }
             Dialog::RenameTag(id) => self.rename_tag_now(id, &text),
             Dialog::CreateTag(parent) => self.create_tag_now(&text, parent),
             Dialog::ReparentTag(id) => match picked.map(|r| r.target) {
@@ -930,6 +939,7 @@ fn dialog_title(dialog: Dialog) -> (&'static rune::Icon, &'static str) {
         Dialog::AddTag => (&assets::TAG_ICON, "Add Tag"),
         Dialog::SyncToEagle => (&assets::REFRESH, "Sync to Eagle"),
         Dialog::ReviewTags => (&assets::SPARKLE, "Review tags"),
+        Dialog::RestoreBackup => (&assets::REFRESH, "Restore Library Backup"),
     }
 }
 
@@ -1193,6 +1203,15 @@ fn dialog_body(state: &DesktopState, theme: &PhoenixTheme, dialog: Dialog) -> El
         Dialog::Shortcuts => shortcuts_sheet(state, theme),
         Dialog::SyncToEagle => sync_to_eagle_dialog(state, theme),
         Dialog::ReviewTags => el(), // Has its own fixed footer in dialog_view.
+        Dialog::RestoreBackup => confirm_dialog(
+            theme,
+            &crate::backup_ui::restore_backup_dialog_message(state),
+            "Restore Backup",
+            |s: &mut DesktopState, _tx: &mut Tx| {
+                s.dialog_confirm();
+            },
+            None,
+        ),
     }
 }
 

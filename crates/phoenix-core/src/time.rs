@@ -20,6 +20,27 @@ fn duration_to_ms(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// UTC calendar day key (`YYYY-MM-DD`) for `ms` since the Unix epoch.
+pub fn utc_day_key(ms: i64) -> String {
+    let dt =
+        chrono::DateTime::from_timestamp_millis(ms.max(0)).unwrap_or(chrono::DateTime::UNIX_EPOCH);
+    dt.format("%Y-%m-%d").to_string()
+}
+
+/// Lexicographically sortable UTC timestamp (`YYYYMMDD-HHMMSS-mmm`) suitable for filenames.
+pub fn format_utc_compact(ms: i64) -> String {
+    let dt =
+        chrono::DateTime::from_timestamp_millis(ms.max(0)).unwrap_or(chrono::DateTime::UNIX_EPOCH);
+    dt.format("%Y%m%d-%H%M%S-%3f").to_string()
+}
+
+/// Human-readable UTC timestamp (`YYYY-MM-DD HH:MM UTC`) for UI and CLI tables.
+pub fn format_utc_display(ms: i64) -> String {
+    let dt =
+        chrono::DateTime::from_timestamp_millis(ms.max(0)).unwrap_or(chrono::DateTime::UNIX_EPOCH);
+    dt.format("%Y-%m-%d %H:%M UTC").to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

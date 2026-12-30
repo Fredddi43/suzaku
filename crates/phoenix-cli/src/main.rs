@@ -40,7 +40,7 @@ struct Cli {
     #[arg(long)]
     daemon_url: Option<String>,
     /// Emit machine-readable JSON instead of human text.
-    #[arg(long)]
+    #[arg(long, global = true)]
     json: bool,
     /// Include items, folders, and tags inside password-protected folders (excluded by default).
     #[arg(long, global = true)]
@@ -75,6 +75,59 @@ enum StorageAction {
     /// Make the snapshot active on this computer. Quit the previous server
     /// and desktop first. Pass the missing <library>/suzaku/suzaku.db as --db.
     RestoreSnapshot,
+    /// Create, list, or restore versioned SQLite library backups.
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BackupReasonCli {
+    Manual,
+    Scheduled,
+    #[value(name = "pre-ai", alias = "pre_ai")]
+    PreAi,
+}
+
+impl BackupReasonCli {
+    fn to_reason(self) -> phoenix_db::layout::BackupReason {
+        match self {
+            Self::Manual => phoenix_db::layout::BackupReason::Manual,
+            Self::Scheduled => phoenix_db::layout::BackupReason::Scheduled,
+            Self::PreAi => phoenix_db::layout::BackupReason::PreAi,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupAction {
+    /// Create a verified versioned SQLite backup now.
+    Create {
+        /// Destination folder for backups (defaults to `<app_data_dir>/backups/<library-slug>`).
+        #[arg(long)]
+        dest: Option<PathBuf>,
+        /// Trigger reason recorded in the backup metadata.
+        #[arg(long, value_enum, default_value_t = BackupReasonCli::Manual)]
+        reason: BackupReasonCli,
+        /// Retain at most this many recent backups after verified creation.
+        #[arg(long)]
+        keep: Option<usize>,
+    },
+    /// List versioned backups saved for this library.
+    List {
+        /// Backup folder to inspect (defaults to `<app_data_dir>/backups/<library-slug>`).
+        #[arg(long)]
+        dest: Option<PathBuf>,
+    },
+    /// Verify a backup, save a Pre-Restore safety copy of the live database, and restore it.
+    Restore {
+        /// Path to the `.db` backup file to restore.
+        snapshot: PathBuf,
+        /// Folder where the Pre-Restore safety copy is stored (defaults to the snapshot's folder or default backup dir).
+        #[arg(long)]
+        dest: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -795,6 +848,127 @@ fn run_storage(db_path: &Path, action: &StorageAction) -> anyhow::Result<(String
                 format!("Restored {}", layout.db_path.display()),
                 layout_json(&layout),
             ))
+        }
+        StorageAction::Backup { action } => run_storage_backup(db_path, user.as_deref(), action),
+    }
+}
+
+fn resolve_cli_backup_dir(
+    layout: &phoenix_db::layout::Layout,
+    user: Option<&Path>,
+    explicit_dest: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(dest) = explicit_dest {
+        return Ok(dest.to_path_buf());
+    }
+    let prefs = match user {
+        Some(u) => {
+            let settings_path = u.join(phoenix_db::layout::DESKTOP_SETTINGS_FILE);
+            // Fail closed on corrupt or symlinked desktop_settings.json; only a missing file
+            // falls back to BackupPrefs::default().
+            phoenix_db::layout::read_backup_prefs(&settings_path)?
+        }
+        None => phoenix_db::layout::BackupPrefs::default(),
+    };
+    Ok(phoenix_db::layout::resolve_backup_dir(
+        &prefs,
+        user,
+        &layout.db_path,
+        layout.library_root.as_deref(),
+    )?)
+}
+
+fn run_storage_backup(
+    db_path: &Path,
+    user: Option<&Path>,
+    action: &BackupAction,
+) -> anyhow::Result<(String, Value)> {
+    use phoenix_db::layout as layout_mod;
+    let layout = layout_mod::inspect(db_path, user)?;
+    match action {
+        BackupAction::Create { dest, reason, keep } => {
+            let dest_dir = resolve_cli_backup_dir(&layout, user, dest.as_deref())?;
+            let report = layout_mod::create_backup(
+                &layout.db_path,
+                &dest_dir,
+                layout_mod::BackupOptions {
+                    reason: reason.to_reason(),
+                    retention_count: *keep,
+                    now_ms: None,
+                },
+            )?;
+            let human = format!(
+                "Created {} backup {} ({} items, {} bytes{}; pruned {})",
+                report.entry.metadata.reason.label(),
+                report.entry.path.display(),
+                report.entry.metadata.item_count,
+                report.entry.metadata.size_bytes,
+                report
+                    .entry
+                    .metadata
+                    .sha256
+                    .as_deref()
+                    .map(|h| format!(", sha256 {}", &h[..12.min(h.len())]))
+                    .unwrap_or_default(),
+                report.pruned.len(),
+            );
+            let machine = json!({
+                "backup": report.entry,
+                "pruned": report.pruned.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            });
+            Ok((human, machine))
+        }
+        BackupAction::List { dest } => {
+            let dest_dir = resolve_cli_backup_dir(&layout, user, dest.as_deref())?;
+            let (library_id, _) =
+                layout_mod::library_identity(&layout.db_path, layout.library_root.as_deref());
+            let entries = layout_mod::list_backups(&dest_dir, Some(&library_id))?;
+            let human = if entries.is_empty() {
+                format!("No backups found in {}", dest_dir.display())
+            } else {
+                entries
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{}  {:11}  {:>6} items  {:>9} bytes  {}",
+                            phoenix_core::time::format_utc_display(e.metadata.created_at_ms),
+                            e.metadata.reason.label(),
+                            e.metadata.item_count,
+                            e.metadata.size_bytes,
+                            e.path.display()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let machine = json!({
+                "destination": dest_dir.display().to_string(),
+                "count": entries.len(),
+                "backups": entries,
+            });
+            Ok((human, machine))
+        }
+        BackupAction::Restore { snapshot, dest } => {
+            let safety_dir = match dest.as_deref() {
+                Some(d) => d.to_path_buf(),
+                None => snapshot
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .map_or_else(|| resolve_cli_backup_dir(&layout, user, None), Ok)?,
+            };
+            let report = layout_mod::restore_backup(&layout.db_path, snapshot, &safety_dir, user)?;
+            let human = format!(
+                "Restored {} from {} ({} items). Pre-Restore safety backup saved to {}",
+                report.restored_db.display(),
+                report.source_backup.display(),
+                report.item_count,
+                report.pre_restore_backup.path.display(),
+            );
+            let machine = json!({
+                "restored": report,
+            });
+            Ok((human, machine))
         }
     }
 }
@@ -3501,5 +3675,129 @@ mod tests {
         let q_vault_gp = run_query_with_locked(&db_path, "tag:VaultGrandparent", 20, true).unwrap();
         assert_eq!(q_vault_gp["total"], 1);
         assert_eq!(q_vault_gp["items"][0]["id"], 2);
+    }
+
+    #[tokio::test]
+    async fn storage_backup_create_list_and_restore_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("suzaku.db");
+        let dest = dir.path().join("backups");
+
+        {
+            let mut db = PhoenixDb::open(&db_path).unwrap();
+            db.upsert_items_batch(&[seed_item(1, "CLIBK0000001", "before")])
+                .unwrap();
+        }
+
+        // Create backup via CLI parsing + dispatch.
+        let create_cli = Cli::try_parse_from([
+            "suzaku-cli",
+            "--db",
+            db_path.to_str().unwrap(),
+            "storage",
+            "backup",
+            "create",
+            "--dest",
+            dest.to_str().unwrap(),
+            "--reason",
+            "manual",
+            "--keep",
+            "5",
+            "--json",
+        ])
+        .unwrap();
+        assert!(create_cli.json);
+        let (_, created_json) = dispatch(&create_cli).await.unwrap();
+        let backup_path = PathBuf::from(created_json["backup"]["path"].as_str().unwrap());
+        assert!(backup_path.is_file());
+        assert_eq!(created_json["backup"]["metadata"]["item_count"], 1);
+
+        // List backups via CLI (`--json` after subcommand works because global = true).
+        let list_cli = Cli::try_parse_from([
+            "suzaku-cli",
+            "--db",
+            db_path.to_str().unwrap(),
+            "storage",
+            "backup",
+            "list",
+            "--dest",
+            dest.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        let (_, list_json) = dispatch(&list_cli).await.unwrap();
+        assert_eq!(list_json["count"], 1);
+
+        // Mutate live DB by adding a second item.
+        {
+            let mut db = PhoenixDb::open(&db_path).unwrap();
+            db.upsert_items_batch(&[seed_item(2, "CLIBK0000002", "after")])
+                .unwrap();
+        }
+
+        // Restore first backup via CLI.
+        let restore_cli = Cli::try_parse_from([
+            "suzaku-cli",
+            "--db",
+            db_path.to_str().unwrap(),
+            "storage",
+            "backup",
+            "restore",
+            backup_path.to_str().unwrap(),
+            "--dest",
+            dest.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        let (_, restored_json) = dispatch(&restore_cli).await.unwrap();
+        assert_eq!(restored_json["restored"]["item_count"], 1);
+        let safety_path = PathBuf::from(
+            restored_json["restored"]["pre_restore_backup"]["path"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(safety_path.is_file());
+
+        // Live DB now has 1 item ("before"), while Pre-Restore safety backup has 2 items.
+        let live_db = PhoenixDb::open(&db_path).unwrap();
+        let live_count: i64 = live_db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(live_count, 1);
+        let safety_db = PhoenixDb::open(&safety_path).unwrap();
+        let safety_count: i64 = safety_db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(safety_count, 2);
+    }
+
+    #[test]
+    fn resolve_cli_backup_dir_fails_closed_on_corrupt_or_symlinked_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("suzaku.db");
+        let user_dir = dir.path().join("user");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let layout = phoenix_db::layout::Layout::legacy(&db_path, None);
+
+        // Missing settings file -> falls back cleanly to default backup dir under user_dir.
+        let default_dir = resolve_cli_backup_dir(&layout, Some(&user_dir), None).unwrap();
+        assert!(default_dir.starts_with(user_dir.join("backups")));
+
+        // Corrupt settings JSON -> must fail closed instead of silently using defaults.
+        let settings_path = user_dir.join(phoenix_db::layout::DESKTOP_SETTINGS_FILE);
+        std::fs::write(&settings_path, "{ not valid json").unwrap();
+        assert!(resolve_cli_backup_dir(&layout, Some(&user_dir), None).is_err());
+
+        // Symlinked settings file -> must fail closed.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&settings_path).unwrap();
+            let target = dir.path().join("real-settings.json");
+            std::fs::write(&target, "{}").unwrap();
+            std::os::unix::fs::symlink(&target, &settings_path).unwrap();
+            assert!(resolve_cli_backup_dir(&layout, Some(&user_dir), None).is_err());
+        }
     }
 }

@@ -120,6 +120,8 @@ pub enum MenuAction {
     ImportFromApp,
     RecentLibrary(PathBuf),
     RevealLibrary,
+    BackupLibraryNow,
+    RestoreFromBackup,
     ImportFolder,
     ImportEaglePack,
     ImportPureRef,
@@ -288,6 +290,15 @@ pub fn section_entries(state: &DesktopState, section: MenuSection) -> Vec<MenuEn
             entries.push(
                 E::item("Reveal in File Manager", MenuAction::RevealLibrary)
                     .enabled(active.is_some()),
+            );
+            entries.push(E::Separator);
+            entries.push(
+                E::item("Back Up Library Now", MenuAction::BackupLibraryNow)
+                    .enabled(has_library && state.backup.create_job.is_none()),
+            );
+            entries.push(
+                E::item("Restore from Backup…", MenuAction::RestoreFromBackup)
+                    .enabled(has_library && writable),
             );
             if state.has_adopted_eagle_library() {
                 entries.push(E::item(
@@ -662,6 +673,8 @@ pub fn run_menu_action(state: &mut DesktopState, action: MenuAction, tx: &mut Tx
             }
             None => state.status_toast = Some("No library is open".to_string()),
         },
+        MenuAction::BackupLibraryNow => state.run_backup_now(),
+        MenuAction::RestoreFromBackup => state.open_settings(SettingsTab::Backup),
         MenuAction::ImportFolder => {
             if state.reject_if_read_only("import a folder") {
                 return;

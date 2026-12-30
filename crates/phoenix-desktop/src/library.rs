@@ -367,6 +367,9 @@ pub struct LiveLibrary {
     /// Disconnecting this channel stops the fallback worker on a library switch.
     #[cfg(not(test))]
     _snapshot_worker: Option<std::sync::mpsc::Sender<()>>,
+    /// Disconnecting this channel stops the standalone scheduled-backup fallback worker.
+    #[cfg(not(test))]
+    _backup_worker: Option<std::sync::mpsc::Sender<()>>,
     /// The kind of disk the Eagle library is on (read once at open; `None` without a library and
     /// under test).
     pub drive: Option<phoenix_db::layout::DriveInfo>,
@@ -1149,6 +1152,8 @@ impl LiveLibrary {
             eagle_sync_gate: eagle_sync::gate_for(db_path),
             #[cfg(not(test))]
             _snapshot_worker: Self::snapshot_fallback(&layout),
+            #[cfg(not(test))]
+            _backup_worker: Self::backup_fallback(&layout),
             layout,
             drive,
             uploads_present: std::sync::atomic::AtomicBool::new(uploads_present),
@@ -5977,6 +5982,36 @@ impl LiveLibrary {
                         .and_then(|owner| owner.map(|schedule| schedule.run_if_due()).transpose());
                     if let Err(error) = result {
                         eprintln!("suzaku: could not update the library snapshot: {error}");
+                    }
+                }
+            })
+            .ok()?;
+        Some(stop)
+    }
+
+    /// Standalone desktop scheduled-backup fallback timer: runs while Suzaku Desktop is open and
+    /// deduplicates cleanly against `suzakud` via the shared `.suzaku-backup.lock` and cadence
+    /// check. Disconnecting the channel wakes and exits the worker on close or library switch.
+    #[cfg(not(test))]
+    fn backup_fallback(layout: &phoenix_db::layout::Layout) -> Option<std::sync::mpsc::Sender<()>> {
+        use phoenix_db::layout::{BACKUP_CHECK_INTERVAL, DESKTOP_SETTINGS_FILE};
+        let user_dir = Self::user_dir()?;
+        let settings_path = user_dir.join(DESKTOP_SETTINGS_FILE);
+        let db_path = layout.db_path.clone();
+        let (stop, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("suzaku-backup-fallback".into())
+            .spawn(move || {
+                let mut delay = std::time::Duration::from_secs(120);
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(delay) {
+                    delay = BACKUP_CHECK_INTERVAL;
+                    if let Err(error) = crate::backup_ui::run_desktop_backup_fallback_tick(
+                        &db_path,
+                        &settings_path,
+                        &user_dir,
+                        phoenix_core::now_ms(),
+                    ) {
+                        eprintln!("suzaku: scheduled library backup failed: {error}");
                     }
                 }
             })

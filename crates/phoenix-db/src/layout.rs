@@ -22,6 +22,7 @@
 //! layout), keeps everything beside the database exactly as before. [`prepare`] additionally
 //! migrates a legacy layout ([`migrate`]) and applies a pending database move.
 
+mod backup;
 mod drive;
 mod handoff;
 mod migrate;
@@ -31,6 +32,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use backup::{
+    BACKUP_CHECK_INTERVAL, BACKUP_METADATA_VERSION, BackupCadence, BackupEntry, BackupMetadata,
+    BackupOptions, BackupPrefs, BackupReason, BackupReport, DEFAULT_BACKUP_RETENTION_COUNT,
+    MAX_BACKUP_RETENTION_COUNT, MIN_BACKUP_RETENTION_COUNT, RestoreReport, VerifiedBackup,
+    create_backup, default_backup_dir, ensure_pre_ai_backup_for_day, library_identity,
+    list_backups, parse_backup_prefs_str, read_backup_prefs, resolve_backup_dir, restore_backup,
+    run_scheduled_backup_if_due, validate_backup_destination, verify_backup,
+};
 pub use drive::{DriveInfo, DriveKind, drive_info, recommends_local_database};
 pub(crate) use handoff::pin_catalog;
 pub use handoff::{SnapshotOffer, restore_snapshot, snapshot_offer};

@@ -48,6 +48,7 @@ mod assistant_llm;
 mod auto_filing_ui;
 mod auto_import;
 mod autotagger;
+mod backup_ui;
 mod board;
 mod board_export;
 mod bookmark_preview;
@@ -4397,7 +4398,7 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     let packed = state.drain_layout();
     // An adopted library finished in the background: switch to it.
     let switched = state.drain_library_job() | state.drain_library_open();
-    let snapshot_saved = state.drain_library_snapshot();
+    let snapshot_saved = state.drain_library_snapshot() | state.drain_backup_jobs();
     let eagle_synced = state.drain_eagle_sync_job() | state.drain_eagle_writeback();
     let login_item = state.drain_login_item_job();
     let lock_job = state.drain_lock_job() | state.drain_folder_unlock_job();
@@ -6322,6 +6323,7 @@ mod tests {
             SettingsTab::Password,
             SettingsTab::AutoImport,
             SettingsTab::AutoFiling,
+            SettingsTab::Backup,
             SettingsTab::AiModels,
             SettingsTab::Developer,
         ];
