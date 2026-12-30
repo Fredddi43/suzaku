@@ -1603,5 +1603,20 @@
   "backup.reason_network": "Desktop konnte über das Netzwerk nicht erreicht werden",
   "backup.reason_server_rejected": "Desktop hat den Upload abgelehnt",
   "backup.reason_unknown": "Upload fehlgeschlagen",
-  "backup.reason_storage_full": "Nicht genügend freier Speicherplatz auf dem Gerät"
+  "backup.reason_storage_full": "Nicht genügend freier Speicherplatz auf dem Gerät",
+  "tagsui.move_tag": "Unter Schlagwort verschieben…",
+  "tagsui.move_to_root": "Auf oberste Ebene verschieben",
+  "tagsui.choose_parent_tag": "Übergeordnetes Schlagwort für {tag}",
+  "tagsui.tag_moved": "{tag} unter {parent} verschoben",
+  "tagsui.tag_moved_to_root": "{tag} auf oberste Ebene verschoben",
+  "tagsui.reparent_requires_desktop": "Kopple einen Desktop, um Schlagwörter zu ordnen.",
+  "tagsui.reparent_offline": "Verbinde dich mit deinem Desktop, um Schlagwörter zu verschieben.",
+  "tagsui.reparent_failed": "Schlagwort konnte nicht verschoben werden.",
+  "tagsui.expand_tag": "{tag} aufklappen",
+  "tagsui.collapse_tag": "{tag} einklappen",
+  "settings.strip_gps_on_share": "GPS beim Teilen entfernen",
+  "viewerui.strip_gps_on_share": "GPS beim Teilen entfernen",
+  "viewerui.strip_location_unsupported": "Das Entfernen von Standortdaten wird für dieses Bildformat nicht unterstützt.",
+  "viewerui.strip_location_offline": "Verbinde dich mit deinem Desktop, um GPS vor dem Teilen zu entfernen.",
+  "viewerui.strip_location_update_desktop": "Aktualisiere Suzaku Desktop, um GPS beim Teilen zu entfernen."
 }

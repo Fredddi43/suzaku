@@ -30,6 +30,12 @@ import type {
   SmartFolderPreset,
 } from "../studioContracts.ts";
 import type { Scope } from "../batch.ts";
+import type { TagParentsMap } from "../tagHierarchy.ts";
+
+function exactTagDslToken(tag: string, negated = false): string {
+  const value = /\s/.test(tag) ? '"' + tag.replaceAll('"', "") + '"' : tag;
+  return (negated ? "-exact_tag:" : "exact_tag:") + value;
+}
 
 const SEARCH_FIELD_TO_REFINE: Record<SearchField, FieldName> = {
   name: "name",
@@ -89,12 +95,27 @@ function normalizeTagFilter(filter: TagFilter | undefined): TagFilter | undefine
   const excludedLower = new Set(exclude.map((t) => t.toLowerCase()));
   const include = (dedupeSorted(filter.include) ?? []).filter((t) => !excludedLower.has(t.toLowerCase()));
   const required = (dedupeSorted(filter.required) ?? []).filter((t) => !excludedLower.has(t.toLowerCase()));
-  if (include.length === 0 && exclude.length === 0 && required.length === 0) return undefined;
+  const exactExclude = dedupeSorted(filter.exactExclude) ?? [];
+  const exactExcludedLower = new Set(exactExclude.map((t) => t.toLowerCase()));
+  const exactInclude = (dedupeSorted(filter.exactInclude) ?? []).filter(
+    (t) => !excludedLower.has(t.toLowerCase()) && !exactExcludedLower.has(t.toLowerCase()),
+  );
+  if (
+    include.length === 0 &&
+    exclude.length === 0 &&
+    required.length === 0 &&
+    exactInclude.length === 0 &&
+    exactExclude.length === 0
+  ) {
+    return undefined;
+  }
   return {
     include,
     exclude,
     rule: filter.rule === "or" ? "or" : "and",
     ...(required.length > 0 ? { required } : {}),
+    ...(exactInclude.length > 0 ? { exactInclude } : {}),
+    ...(exactExclude.length > 0 ? { exactExclude } : {}),
   };
 }
 
@@ -231,11 +252,22 @@ export function mergeCollectionQueries(
   const overlayInc = (overlayTag?.include ?? []).map((t) => t.trim()).filter(Boolean);
   const baseReq = (baseTag?.required ?? []).map((t) => t.trim()).filter(Boolean);
   const overlayReq = (overlayTag?.required ?? []).map((t) => t.trim()).filter(Boolean);
+  const baseExactInc = (baseTag?.exactInclude ?? []).map((t) => t.trim()).filter(Boolean);
+  const overlayExactInc = (overlayTag?.exactInclude ?? []).map((t) => t.trim()).filter(Boolean);
+  const rawExactExc = [
+    ...(baseTag?.exactExclude ?? []),
+    ...(overlayTag?.exactExclude ?? []),
+  ];
+  const exactExcLower = new Set(rawExactExc.map((t) => t.trim().toLowerCase()).filter(Boolean));
+  const combinedExactInc = [...baseExactInc, ...overlayExactInc];
   const baseRule = baseTag?.rule === "or" ? "or" : "and";
   const overlayRule = overlayTag?.rule === "or" ? "or" : "and";
 
-  // Check each tag filter side and all explicit required tags independently against the combined exclude set.
+  // Check each tag filter side and all explicit required/exact tags independently against the combined exclude set.
   if ([...baseReq, ...overlayReq].some((t) => excLower.has(t.toLowerCase()))) impossible = true;
+  if (combinedExactInc.some((t) => excLower.has(t.toLowerCase()) || exactExcLower.has(t.toLowerCase()))) {
+    impossible = true;
+  }
   if (baseInc.length > 0 && excLower.size > 0) {
     if (baseRule === "and") {
       if (baseInc.some((t) => excLower.has(t.toLowerCase()))) impossible = true;
@@ -252,7 +284,7 @@ export function mergeCollectionQueries(
   }
   if (
     baseQuery.base.kind === "untagged" &&
-    (baseInc.length > 0 || overlayInc.length > 0 || baseReq.length > 0 || overlayReq.length > 0)
+    (baseInc.length > 0 || overlayInc.length > 0 || baseReq.length > 0 || overlayReq.length > 0 || combinedExactInc.length > 0)
   ) {
     impossible = true;
   }
@@ -260,11 +292,15 @@ export function mergeCollectionQueries(
   // Preserve exact AND/OR semantics AND literal characters (such as quotes) via `TagFilter.required`:
   // never serialize required tags through `tagToken()` into `searchText`.
   let mergedTagFilter: TagFilter | undefined;
+  const exactExtras = {
+    ...(combinedExactInc.length > 0 ? { exactInclude: combinedExactInc } : {}),
+    ...(rawExactExc.length > 0 ? { exactExclude: rawExactExc } : {}),
+  };
   if (baseInc.length > 0 && overlayInc.length > 0 && baseRule !== overlayRule) {
     const andInc = baseRule === "and" ? baseInc : overlayInc;
     const orInc = baseRule === "or" ? baseInc : overlayInc;
     const required = [...baseReq, ...overlayReq, ...andInc];
-    mergedTagFilter = { include: orInc, exclude: rawExc, rule: "or", required };
+    mergedTagFilter = { include: orInc, exclude: rawExc, rule: "or", required, ...exactExtras };
   } else {
     const combinedInc = [...baseInc, ...overlayInc];
     const combinedRule =
@@ -279,17 +315,18 @@ export function mergeCollectionQueries(
     if (combinedRule === "and") {
       const allAnd = [...combinedInc, ...combinedReq];
       mergedTagFilter =
-        allAnd.length > 0 || rawExc.length > 0
-          ? { include: allAnd, exclude: rawExc, rule: "and" }
+        allAnd.length > 0 || rawExc.length > 0 || combinedExactInc.length > 0 || rawExactExc.length > 0
+          ? { include: allAnd, exclude: rawExc, rule: "and", ...exactExtras }
           : undefined;
     } else {
       mergedTagFilter =
-        combinedInc.length > 0 || rawExc.length > 0 || combinedReq.length > 0
+        combinedInc.length > 0 || rawExc.length > 0 || combinedReq.length > 0 || combinedExactInc.length > 0 || rawExactExc.length > 0
           ? {
               include: combinedInc,
               exclude: rawExc,
               rule: "or",
               ...(combinedReq.length > 0 ? { required: combinedReq } : {}),
+              ...exactExtras,
             }
           : undefined;
     }
@@ -411,6 +448,7 @@ export function compileCollectionQuery(
   folders: readonly PhoenixFolder[],
   presets: readonly SmartFolderPreset[] = [],
   now = Date.now(),
+  tagParents?: TagParentsMap,
 ): CompiledCollectionQuery {
   const normalized = normalizeCollectionQuery(input);
 
@@ -479,7 +517,7 @@ export function compileCollectionQuery(
   // When explicit searchFields are chosen, treat terms literally against those fields
   // (using compileSearch's refine scope path) rather than dropping terms.
   const compiledSearch = rawSearch
-    ? compileSearch(rawSearch, folders, now, refine)
+    ? compileSearch(rawSearch, folders, now, refine, tagParents)
     : undefined;
   if (compiledSearch?.serverOnly) {
     return unsupportedQuery(
@@ -508,6 +546,7 @@ export function compileCollectionQuery(
     orientation: searchOrientation ?? null,
     rating,
     tagFilter: resolved.tagFilter,
+    ...(tagParents ? { tagParents } : {}),
     kinds: resolved.kinds,
     formats: resolved.extensions,
     favourite: favoritesOnly ? true : undefined,
@@ -520,6 +559,8 @@ export function compileCollectionQuery(
         : searchConstraints?.refine,
       include: searchConstraints?.include ?? [],
       exclude: searchConstraints?.exclude ?? [],
+      exactInclude: searchConstraints?.exactInclude ?? [],
+      exactExclude: searchConstraints?.exactExclude ?? [],
       kinds: searchConstraints?.kinds ?? [],
       extensions: searchConstraints?.extensions ?? [],
       terms: searchConstraints?.terms ?? [],
@@ -543,6 +584,8 @@ export function compileCollectionQuery(
         ...resolved.tagFilter.include,
         ...resolved.tagFilter.exclude,
         ...(resolved.tagFilter.required ?? []),
+        ...(resolved.tagFilter.exactInclude ?? []),
+        ...(resolved.tagFilter.exactExclude ?? []),
       ].some((t) => t.includes('"')),
   );
   const hasMultipleKinds = (resolved.kinds?.length ?? 0) > 1;
@@ -567,7 +610,10 @@ export function compileCollectionQuery(
     (resolved.dateFromMs !== undefined &&
       resolved.dateToMs !== undefined &&
       resolved.dateFromMs > resolved.dateToMs) ||
-    (untagged && ((resolved.tagFilter?.include.length ?? 0) > 0 || (resolved.tagFilter?.required?.length ?? 0) > 0));
+    (untagged &&
+      ((resolved.tagFilter?.include.length ?? 0) > 0 ||
+        (resolved.tagFilter?.required?.length ?? 0) > 0 ||
+        (resolved.tagFilter?.exactInclude?.length ?? 0) > 0));
 
   function matches(item: PhoenixItem): boolean {
     if (empty) return false;
@@ -582,7 +628,7 @@ export function compileCollectionQuery(
     if (!matchesRating(item, rating)) return false;
     if (resolved.kinds?.length && !resolved.kinds.includes(item.kind)) return false;
     if (resolved.extensions?.length && !resolved.extensions.includes(item.ext.toLowerCase())) return false;
-    if (resolved.tagFilter && !matchesTagFilter(item, resolved.tagFilter)) return false;
+    if (resolved.tagFilter && !matchesTagFilter(item, resolved.tagFilter, tagParents)) return false;
     if (resolved.colorFamily && !item.palettes.some((p) => colorFamilyFor(p.color) === resolved.colorFamily)) {
       return false;
     }
@@ -618,10 +664,16 @@ export function compileCollectionQuery(
       for (const t of resolved.tagFilter.required ?? []) parts.push(tagToken(t));
       for (const t of resolved.tagFilter.include) parts.push(tagToken(t));
       for (const t of resolved.tagFilter.exclude) parts.push(`-${tagToken(t)}`);
+      for (const t of resolved.tagFilter.exactInclude ?? []) parts.push(exactTagDslToken(t, false));
+      for (const t of resolved.tagFilter.exactExclude ?? []) parts.push(exactTagDslToken(t, true));
     }
     return parts;
   }
 
+  const hasExactTags = Boolean(
+    (resolved.tagFilter?.exactInclude?.length ?? 0) > 0 ||
+      (resolved.tagFilter?.exactExclude?.length ?? 0) > 0,
+  );
   function toItemListQuery(offset: number, limit: number, mobileSearchVersion = 0): ItemListQuery | null {
     if (empty || localOnlyReason !== null) return null;
     const dslParts = buildDslParts();
@@ -630,6 +682,7 @@ export function compileCollectionQuery(
       (hasMultipleKinds ||
         hasMultipleExts ||
         hasExactRating ||
+        hasExactTags ||
         unsorted ||
         Boolean(resolved.tagFilter?.exclude.length) ||
         (resolved.tagFilter?.include.length ?? 0) > 1 ||
@@ -641,6 +694,7 @@ export function compileCollectionQuery(
         hasMultipleKinds ||
         hasMultipleExts ||
         hasExactRating ||
+        hasExactTags ||
         unsorted ||
         Boolean(resolved.tagFilter?.exclude.length) ||
         (resolved.tagFilter?.include.length ?? 0) > 1
@@ -666,7 +720,7 @@ export function compileCollectionQuery(
       };
     }
 
-    if (hasExactRating || hasMultipleKinds || hasMultipleExts || unsorted || Boolean(resolved.tagFilter?.exclude.length)) {
+    if (hasExactRating || hasExactTags || hasMultipleKinds || hasMultipleExts || unsorted || Boolean(resolved.tagFilter?.exclude.length)) {
       return null;
     }
 
@@ -766,7 +820,9 @@ export function countActiveQueryFilters(query: CollectionQuery): number {
     query.tagFilter &&
     (query.tagFilter.include.length > 0 ||
       query.tagFilter.exclude.length > 0 ||
-      (query.tagFilter.required?.length ?? 0) > 0)
+      (query.tagFilter.required?.length ?? 0) > 0 ||
+      (query.tagFilter.exactInclude?.length ?? 0) > 0 ||
+      (query.tagFilter.exactExclude?.length ?? 0) > 0)
   )
     count += 1;
   if (query.shape) count += 1;

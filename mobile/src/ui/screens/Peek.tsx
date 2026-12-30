@@ -17,8 +17,8 @@ export function Peek({item,close,add,width}:{item:PhoenixItem;close:()=>void;add
   const height=Math.min(254,Math.max(84,viewportH-500));
   const folder=store.folders.find(f=>item.folders.includes(f.id));
   const share=async()=>{
-    const src=await store.mediaSource(item.id,"original");
-    if(src)await presentShareSheet(src.url,src.bearerToken,item.name);
+    const res=await store.shareMediaSource(item);
+    if(res.ok)await presentShareSheet(res.source.url,res.source.bearerToken,item.name);
   };
   const actions:[IconName,string,()=>void][]=[
     ["grid",t("info.select_item"),()=>store.toggleSelectItem(item.id)],

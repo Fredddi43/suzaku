@@ -42,6 +42,9 @@ struct Cli {
     /// Emit machine-readable JSON instead of human text.
     #[arg(long)]
     json: bool,
+    /// Include items, folders, and tags inside password-protected folders (excluded by default).
+    #[arg(long, global = true)]
+    include_locked: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -294,7 +297,7 @@ async fn dispatch(cli: &Cli) -> anyhow::Result<(String, Value)> {
                 }
                 (None, Some(db_path)) => {
                     let db_path = active_layout(db_path)?.db_path;
-                    let machine = run_status_local(&db_path)?;
+                    let machine = run_status_local_with_locked(&db_path, cli.include_locked)?;
                     let human = format!(
                         "library {}: {} items, {} folders, {} tags",
                         db_path.display(),
@@ -312,7 +315,12 @@ async fn dispatch(cli: &Cli) -> anyhow::Result<(String, Value)> {
         }
         Command::Query { expr, limit } => {
             let db_path = require_db(&cli.db, "query")?;
-            let machine = run_query(&active_layout(db_path)?.db_path, expr, *limit)?;
+            let machine = run_query_with_locked(
+                &active_layout(db_path)?.db_path,
+                expr,
+                *limit,
+                cli.include_locked,
+            )?;
             let total = machine["total"].as_u64().unwrap_or(0);
             let shown = machine["items"].as_array().map(|a| a.len()).unwrap_or(0);
             let mut lines = vec![format!("{total} matches (showing {shown}):")];
@@ -328,7 +336,11 @@ async fn dispatch(cli: &Cli) -> anyhow::Result<(String, Value)> {
         }
         Command::Dedupe { max_hamming } => {
             let db_path = require_db(&cli.db, "dedupe")?;
-            let machine = run_dedupe(&active_layout(db_path)?.db_path, *max_hamming)?;
+            let machine = run_dedupe_with_locked(
+                &active_layout(db_path)?.db_path,
+                *max_hamming,
+                cli.include_locked,
+            )?;
             let exact = machine["exact_clusters"]
                 .as_array()
                 .map(|a| a.len())
@@ -1162,25 +1174,141 @@ async fn daemon_status(base_url: &str) -> Result<Value> {
     }))
 }
 
+/// Returns tag ids whose ONLY item assignments reside in `locked_folders` (vault-only tags).
+fn hidden_vault_tag_ids(
+    db: &PhoenixDb,
+    locked_folders: &HashSet<FolderId>,
+) -> Result<HashSet<TagId>> {
+    if locked_folders.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let locked_json =
+        serde_json::to_string(&locked_folders.iter().map(|f| f.0).collect::<Vec<_>>())
+            .map_err(|e| storage_error("encode locked folder ids", e))?;
+    let mut stmt = db
+        .conn()
+        .prepare(
+            "SELECT t.id FROM tags t
+             WHERE EXISTS (
+                 SELECT 1 FROM item_tags it
+                 WHERE it.tag_id = t.id
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM item_tags it
+                 WHERE it.tag_id = t.id
+                   AND NOT EXISTS (
+                       SELECT 1 FROM item_folders lf
+                       WHERE lf.item_id = it.item_id
+                         AND lf.folder_id IN (SELECT value FROM json_each(?1))
+                   )
+             )",
+        )
+        .map_err(|e| storage_error("prepare hidden vault tag query", e))?;
+    let rows = stmt
+        .query_map([locked_json], |row| row.get::<_, u32>(0))
+        .map_err(|e| storage_error("query hidden vault tags", e))?;
+    let mut hidden = HashSet::new();
+    for row in rows {
+        hidden.insert(TagId(
+            row.map_err(|e| storage_error("read hidden vault tag id", e))?,
+        ));
+    }
+    Ok(hidden)
+}
+
+#[cfg(test)]
 fn run_status_local(db_path: &Path) -> Result<Value> {
+    run_status_local_with_locked(db_path, false)
+}
+
+fn run_status_local_with_locked(db_path: &Path, include_locked: bool) -> Result<Value> {
     let db = PhoenixDb::open(db_path)?;
+    let locked_set = if include_locked {
+        HashSet::new()
+    } else {
+        phoenix_db::folders::all_protected_folder_ids_in_conn(db.conn())?
+    };
+    let (items, folders, tags) = if locked_set.is_empty() {
+        (
+            db.count_items(false)?,
+            db.list_folders()?.len(),
+            db.list_tags()?.len(),
+        )
+    } else {
+        let locked_json =
+            serde_json::to_string(&locked_set.iter().map(|f| f.0).collect::<Vec<_>>())
+                .map_err(|e| storage_error("encode locked folder ids", e))?;
+        let visible_items: u64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM items i
+                 WHERE i.trashed_at_ms IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM item_folders lf
+                       WHERE lf.item_id = i.id
+                         AND lf.folder_id IN (SELECT value FROM json_each(?1))
+                   )",
+                [locked_json],
+                |row| row.get(0),
+            )
+            .map_err(|e| storage_error("count unlocked items", e))?;
+        let visible_folders = db
+            .list_folders()?
+            .into_iter()
+            .filter(|f| !locked_set.contains(&f.id))
+            .count();
+        let hidden_tags = hidden_vault_tag_ids(&db, &locked_set)?;
+        let visible_tags = db
+            .list_tags()?
+            .into_iter()
+            .filter(|t| !hidden_tags.contains(&t.id))
+            .count();
+        (visible_items, visible_folders, visible_tags)
+    };
     Ok(json!({
         "ok": true,
         "service": "suzaku-cli (local db)",
         "version": env!("CARGO_PKG_VERSION"),
-        "items": db.count_items(false)?,
-        "folders": db.list_folders()?.len(),
-        "tags": db.list_tags()?.len(),
+        "items": items,
+        "folders": folders,
+        "tags": tags,
     }))
 }
 
 /// Runs a DSL query against the local DB: hydrates a `LibraryIndex`, evaluates the
 /// structural filters in memory, and intersects with FTS5 hits for the free-text part.
+#[cfg(test)]
 fn run_query(db_path: &Path, expr: &str, limit: usize) -> Result<Value> {
+    run_query_with_locked(db_path, expr, limit, false)
+}
+
+fn run_query_with_locked(
+    db_path: &Path,
+    expr: &str,
+    limit: usize,
+    include_locked: bool,
+) -> Result<Value> {
     let db = PhoenixDb::open(db_path)?;
-    let folders = db.list_folders()?;
-    let tags = db.list_tags()?;
-    let items = load_all_items(&db)?;
+    let locked_set = if include_locked {
+        HashSet::new()
+    } else {
+        phoenix_db::folders::all_protected_folder_ids_in_conn(db.conn())?
+    };
+    let hidden_tags = hidden_vault_tag_ids(&db, &locked_set)?;
+    let folders: Vec<_> = db
+        .list_folders()?
+        .into_iter()
+        .filter(|f| !locked_set.contains(&f.id))
+        .collect();
+    let tags: Vec<_> = db
+        .list_tags()?
+        .into_iter()
+        .filter(|t| !hidden_tags.contains(&t.id))
+        .collect();
+    let items: Vec<_> = load_all_items(&db)?
+        .into_iter()
+        .filter(|item| !item.folders.iter().any(|fid| locked_set.contains(fid)))
+        .collect();
     let index = LibraryIndex::build_from_items_with_tags(&items, &folders, &tags);
 
     let tag_lookup: HashMap<String, TagId> = tags.iter().map(|t| (t.name.clone(), t.id)).collect();
@@ -1236,9 +1364,7 @@ fn run_query(db_path: &Path, expr: &str, limit: usize) -> Result<Value> {
                 parsed.rating_matches(item.rating)
                     && (!parsed.unsorted_only || item.folders.is_empty())
                     && parsed.date_matches(item.created_at_ms)
-                    && parsed
-                        .shape
-                        .is_none_or(|shape| shape.matches(item.width, item.height))
+                    && parsed.shape_matches(item.width, item.height)
             }),
         }
     };
@@ -1297,9 +1423,24 @@ fn item_to_json(item: &Item) -> Value {
 
 /// Scans the DB's stored content hashes and prints duplicate clusters: exact groups by
 /// BLAKE3, near groups by perceptual hash within `max_hamming` bits.
+#[cfg(test)]
 fn run_dedupe(db_path: &Path, max_hamming: u32) -> Result<Value> {
+    run_dedupe_with_locked(db_path, max_hamming, false)
+}
+
+fn run_dedupe_with_locked(db_path: &Path, max_hamming: u32, include_locked: bool) -> Result<Value> {
     let db = PhoenixDb::open(db_path)?;
-    let items = load_all_items(&db)?;
+    let locked_set: HashSet<FolderId> = if include_locked {
+        HashSet::new()
+    } else {
+        phoenix_db::folders::all_protected_folder_ids_in_conn(db.conn())?
+            .into_iter()
+            .collect()
+    };
+    let items: Vec<_> = load_all_items(&db)?
+        .into_iter()
+        .filter(|item| !item.folders.iter().any(|fid| locked_set.contains(fid)))
+        .collect();
 
     let mut by_blake3: BTreeMap<[u8; 32], Vec<ItemId>> = BTreeMap::new();
     let mut near_index = MihIndex::default();
@@ -3068,5 +3209,143 @@ mod tests {
 
         let neg_exact = run_query(&db_path, "-exact_tag:lighting", 50).unwrap();
         assert_eq!(ids_of(&neg_exact), vec![2, 3]);
+    }
+
+    #[test]
+    fn cli_excludes_locked_folders_by_default_and_respects_include_locked_flag() {
+        let cli_default = parse(&["suzaku", "query", "sort:newest"]);
+        assert!(!cli_default.include_locked);
+        let cli_global = parse(&["suzaku", "--include-locked", "query", "sort:newest"]);
+        assert!(cli_global.include_locked);
+        let cli_trailing = parse(&["suzaku", "query", "sort:newest", "--include-locked"]);
+        assert!(cli_trailing.include_locked);
+        let cli_status = parse(&["suzaku", "status", "--include-locked"]);
+        assert!(cli_status.include_locked);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("locked.db");
+        {
+            let mut db = PhoenixDb::open(&db_path).unwrap();
+            let folder = |id: u32, parent: Option<u32>, name: &str| phoenix_core::Folder {
+                id: FolderId(id),
+                eagle_id: None,
+                parent_id: parent.map(FolderId),
+                name: name.into(),
+                description: None,
+                tags: Vec::new(),
+                modified_at_ms: 1,
+                sort_order: id as i32,
+                cover_item_id: None,
+                pinned: false,
+                item_count: 0,
+                unseen_count: 0,
+                eagle_extra_json: None,
+            };
+            let mut vault = folder(2, None, "Vault");
+            vault.eagle_extra_json = Some(r#"{"password":"secret"}"#.into());
+            db.upsert_folders_batch(&[
+                folder(1, None, "Public"),
+                vault,
+                folder(3, Some(2), "VaultChild"),
+            ])
+            .unwrap();
+
+            let public_tag = phoenix_db::manage::create_tag(db.conn(), "public_tag", None, None)
+                .unwrap()
+                .id;
+            let secret_tag = phoenix_db::manage::create_tag(db.conn(), "secret_tag", None, None)
+                .unwrap()
+                .id;
+
+            let mut pub_item = seed_item(1, "PUB0000000001", "sunshine panorama");
+            pub_item.folders = vec![FolderId(1)];
+            pub_item.width = 4000;
+            pub_item.height = 1000;
+            pub_item.blake3_hash = Some([0xAA; 32]);
+            pub_item.tags = vec![TagAssignment {
+                tag_id: public_tag,
+                suggested: false,
+                provenance: Provenance {
+                    source: "user".into(),
+                    updated_at_ms: 1,
+                    confidence_bps: None,
+                },
+            }];
+
+            let mut vault_item = seed_item(2, "VLT0000000002", "vault direct");
+            vault_item.folders = vec![FolderId(2)];
+            vault_item.width = 3000;
+            vault_item.height = 1000;
+            vault_item.blake3_hash = Some([0xAA; 32]);
+            vault_item.tags = vec![TagAssignment {
+                tag_id: secret_tag,
+                suggested: false,
+                provenance: Provenance {
+                    source: "user".into(),
+                    updated_at_ms: 1,
+                    confidence_bps: None,
+                },
+            }];
+
+            let mut nested_item = seed_item(3, "VLT0000000003", "vault child");
+            nested_item.folders = vec![FolderId(3)];
+            nested_item.width = 2000;
+            nested_item.height = 1000;
+
+            let mut multi_item = seed_item(4, "MLT0000000004", "shared and vault");
+            multi_item.folders = vec![FolderId(1), FolderId(2)];
+            multi_item.width = 1920;
+            multi_item.height = 1080;
+
+            db.upsert_items_batch(&[pub_item, vault_item, nested_item, multi_item])
+                .unwrap();
+        }
+
+        // Default status excludes Vault, VaultChild, their items (including multi-folder item 4),
+        // and vault-only tag `secret_tag`.
+        let status_default = run_status_local_with_locked(&db_path, false).unwrap();
+        assert_eq!(status_default["items"], 1);
+        assert_eq!(status_default["folders"], 1);
+        assert_eq!(status_default["tags"], 1);
+
+        let status_all = run_status_local_with_locked(&db_path, true).unwrap();
+        assert_eq!(status_all["items"], 4);
+        assert_eq!(status_all["folders"], 3);
+        assert_eq!(status_all["tags"], 2);
+
+        // Default query excludes locked items, locked folder names, and vault-only tags.
+        let q_default = run_query_with_locked(&db_path, "sort:newest", 50, false).unwrap();
+        assert_eq!(q_default["total"], 1);
+        assert_eq!(q_default["items"][0]["id"], 1);
+        assert!(run_query_with_locked(&db_path, "folder:Vault", 50, false).is_err());
+        assert!(run_query_with_locked(&db_path, "tag:secret_tag", 50, false).is_err());
+
+        // `shape:panoramic` works via `shape_matches` and respects locked exclusion.
+        let q_pano_default = run_query_with_locked(&db_path, "shape:panoramic", 50, false).unwrap();
+        assert_eq!(q_pano_default["total"], 1);
+        assert_eq!(q_pano_default["items"][0]["id"], 1);
+
+        let q_pano_all = run_query_with_locked(&db_path, "shape:pano", 50, true).unwrap();
+        assert_eq!(q_pano_all["total"], 3);
+
+        // With `--include-locked`, all 4 items and `folder:Vault` / `tag:secret_tag` are visible.
+        let q_all = run_query_with_locked(&db_path, "sort:newest", 50, true).unwrap();
+        assert_eq!(q_all["total"], 4);
+        let q_vault = run_query_with_locked(&db_path, "folder:Vault", 50, true).unwrap();
+        assert_eq!(q_vault["total"], 2); // direct members 2 and 4
+        let q_secret = run_query_with_locked(&db_path, "tag:secret_tag", 50, true).unwrap();
+        assert_eq!(q_secret["total"], 1);
+
+        // Default dedupe never pairs a public item with a locked duplicate.
+        let dedupe_default = run_dedupe_with_locked(&db_path, 4, false).unwrap();
+        assert_eq!(dedupe_default["items_scanned"], 1);
+        assert_eq!(
+            dedupe_default["exact_clusters"].as_array().unwrap().len(),
+            0
+        );
+
+        let dedupe_all = run_dedupe_with_locked(&db_path, 4, true).unwrap();
+        assert_eq!(dedupe_all["items_scanned"], 4);
+        assert_eq!(dedupe_all["exact_clusters"].as_array().unwrap().len(), 1);
     }
 }

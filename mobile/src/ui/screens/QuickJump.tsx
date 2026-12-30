@@ -141,7 +141,7 @@ export function QuickJump({ assign = false }: { assign?: boolean } = {}) {
   }, [debounced, byId, store.folders, store.pinnedFolderIds, assign]);
 
   const rankedTags = useMemo(
-    () => rankQuickJumpMatches(tagEntries, debounced, (t) => t.name, (t) => t.group ?? "", 30),
+    () => rankQuickJumpMatches(tagEntries, debounced, (t) => t.name, (t) => [t.parent ?? "", t.group ?? ""].filter(Boolean).join(" "), 30),
     [tagEntries, debounced],
   );
 
@@ -291,7 +291,7 @@ export function QuickJump({ assign = false }: { assign?: boolean } = {}) {
             <Row
               key={`${entry.group ?? "u"}:${entry.name}`}
               title={entry.name}
-              detail={[entry.group, t("count.items", { count: formatCount(entry.count) })].filter(Boolean).join(" · ")}
+              detail={[entry.parent ? `${entry.parent} ›` : null, entry.group, t("count.items", { count: formatCount(entry.count) })].filter(Boolean).join(" · ")}
               leading={
                 entry.color ? (
                   <View layout={{ width: 13, height: 13 }} style={{ background: entry.color, cornerRadius: 7 }} />

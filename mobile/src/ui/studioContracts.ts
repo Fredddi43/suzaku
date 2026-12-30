@@ -55,6 +55,7 @@ export interface StudioPreferences {
   readonly videoLoop: boolean;
   readonly videoRate: number;
   readonly viewerSwipeRtl: boolean;
+  readonly stripLocationOnShare: boolean;
   readonly wideSidebarCollapsed: boolean;
 }
 
@@ -134,6 +135,8 @@ export interface TagSummaryEntry {
   readonly group: string | null;
   readonly color: string | null;
   readonly count: number;
+  readonly parent?: string | null;
+  readonly hasChildren?: boolean;
 }
 
 export interface DuplicateCluster {

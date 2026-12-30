@@ -1603,5 +1603,20 @@
   "backup.reason_network": "No se pudo conectar con el escritorio en la red",
   "backup.reason_server_rejected": "El escritorio rechazó la subida",
   "backup.reason_unknown": "Error al subir",
-  "backup.reason_storage_full": "No hay suficiente espacio libre en el dispositivo"
+  "backup.reason_storage_full": "No hay suficiente espacio libre en el dispositivo",
+  "tagsui.move_tag": "Mover bajo etiqueta…",
+  "tagsui.move_to_root": "Mover al nivel superior",
+  "tagsui.choose_parent_tag": "Etiqueta superior para {tag}",
+  "tagsui.tag_moved": "Se movió {tag} bajo {parent}",
+  "tagsui.tag_moved_to_root": "Se movió {tag} al nivel superior",
+  "tagsui.reparent_requires_desktop": "Vincula un escritorio para organizar etiquetas.",
+  "tagsui.reparent_offline": "Conéctate a tu escritorio para mover etiquetas.",
+  "tagsui.reparent_failed": "No se pudo mover la etiqueta.",
+  "tagsui.expand_tag": "Expandir {tag}",
+  "tagsui.collapse_tag": "Contraer {tag}",
+  "settings.strip_gps_on_share": "Quitar GPS al compartir",
+  "viewerui.strip_gps_on_share": "Quitar GPS al compartir",
+  "viewerui.strip_location_unsupported": "No se admite quitar la ubicación en este formato de imagen.",
+  "viewerui.strip_location_offline": "Conéctate a tu escritorio para quitar el GPS antes de compartir.",
+  "viewerui.strip_location_update_desktop": "Actualiza Suzaku Desktop para quitar el GPS al compartir."
 }

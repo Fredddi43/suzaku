@@ -1603,5 +1603,20 @@
   "backup.reason_network": "Не удалось связаться с компьютером по сети",
   "backup.reason_server_rejected": "Компьютер отклонил загрузку",
   "backup.reason_unknown": "Ошибка загрузки",
-  "backup.reason_storage_full": "Недостаточно свободного места на устройстве"
+  "backup.reason_storage_full": "Недостаточно свободного места на устройстве",
+  "tagsui.move_tag": "Переместить под тег…",
+  "tagsui.move_to_root": "Переместить на верхний уровень",
+  "tagsui.choose_parent_tag": "Родительский тег для {tag}",
+  "tagsui.tag_moved": "Тег {tag} перемещён в {parent}",
+  "tagsui.tag_moved_to_root": "Тег {tag} перемещён на верхний уровень",
+  "tagsui.reparent_requires_desktop": "Подключите компьютер для организации тегов.",
+  "tagsui.reparent_offline": "Подключитесь к компьютеру, чтобы перемещать теги.",
+  "tagsui.reparent_failed": "Не удалось переместить тег.",
+  "tagsui.expand_tag": "Развернуть {tag}",
+  "tagsui.collapse_tag": "Свернуть {tag}",
+  "settings.strip_gps_on_share": "Удалять GPS при отправке",
+  "viewerui.strip_gps_on_share": "Удалять GPS при отправке",
+  "viewerui.strip_location_unsupported": "Удаление геолокации не поддерживается для этого формата изображения.",
+  "viewerui.strip_location_offline": "Подключитесь к компьютеру, чтобы удалить GPS перед отправкой.",
+  "viewerui.strip_location_update_desktop": "Обновите Suzaku Desktop, чтобы удалять GPS при отправке."
 }

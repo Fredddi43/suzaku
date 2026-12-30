@@ -5,6 +5,7 @@ import { FONT_EXTENSIONS, MODEL_3D_EXTENSIONS, activeRefine, isOcrOnlyScope, isV
 import { isFavourite, SORTS, type BrowseOptions, type Orientation, type SortId } from "./logic.ts";
 import type { MediaKind, PhoenixFolder, PhoenixItem } from "./protocol.ts";
 import type { ShapeFilter } from "./studioContracts.ts";
+import { tagHierarchyIndex, type TagParentsMap } from "./tagHierarchy.ts";
 
 function calendarDay(input: string): number | undefined {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(input);
@@ -36,8 +37,8 @@ function folderScope(folders: readonly PhoenixFolder[], name: string): Set<strin
   return scope;
 }
 
-export function compileSearch(input: string, folders: readonly PhoenixFolder[], now = Date.now(), extra:Refine={}) {
-  const include: string[] = [], exclude: string[] = [], words: string[] = [];
+export function compileSearch(input: string, folders: readonly PhoenixFolder[], now = Date.now(), extra:Refine={}, tagParents?: TagParentsMap) {
+  const include: string[] = [], exclude: string[] = [], exactInclude: string[] = [], exactExclude: string[] = [], words: string[] = [];
   const kinds = new Set<MediaKind>(), extensions = new Set<string>();
   let min = 0, max = 5, fav = false, unseen = false, untagged = false, unsorted = false;
   let after = -Infinity, before = Infinity;
@@ -54,10 +55,8 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
     switch (match[1]!.toLowerCase()) {
       case "#": case "tag:": include.push(value); break;
       case "-#": case "-tag:": exclude.push(value); break;
-      case "exact_tag:": case "-exact_tag:":
-        serverOnly = true;
-        serverOnlyTerms.push(raw);
-        break;
+      case "exact_tag:": exactInclude.push(value); break;
+      case "-exact_tag:": exactExclude.push(value); break;
       case "ext:": {
         const ext = value.replace(/^\.+/, "");
         if (!ext) return false;
@@ -152,6 +151,7 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
   if (terms.length > 0 && isOcrOnlyScope(extra.scope)) {
     serverOnly = true;
   }
+  const hierarchy = tagHierarchyIndex(tagParents);
   const refine=activeRefine(extra)?resolveRefine(extra,folders,terms,now):undefined;
   function matches(item: PhoenixItem) {
     if(refine && !refine.matches(item))return false;
@@ -165,8 +165,16 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
       const time = item.createdAt ?? item.modifiedAt;
       if (time == null || time < after || time >= before) return false;
     }
-    const hasTag = (tag: string) => item.tags.some(t => t.toLowerCase() === tag);
-    if (!include.every(hasTag) || exclude.some(hasTag)) return false;
+    const own = new Set(item.tags.map(t => t.toLowerCase()));
+    const hasExact = (tag: string) => own.has(tag);
+    const hasRecursive = (tag: string) => {
+      for (const candidate of hierarchy.descendants(tag)) {
+        if (own.has(candidate)) return true;
+      }
+      return false;
+    };
+    if (!include.every(hasRecursive) || exclude.some(hasRecursive)) return false;
+    if (!exactInclude.every(hasExact) || exactExclude.some(hasExact)) return false;
     if (!terms.length || extra.scope) return true;
     const text = [item.name, item.url, item.annotation, ...item.tags].join(" ").toLowerCase();
     return terms.every(t => text.includes(t));
@@ -175,8 +183,9 @@ export function compileSearch(input: string, folders: readonly PhoenixFolder[], 
     sort,
     orientation,
     ...(panoramic ? { shape: "panoramic" as const } : {}),
+    ...(tagParents ? { tagParents } : {}),
     matches,
-    constraints: { refine, include, exclude, kinds: [...kinds], extensions: [...extensions], terms, min, max, fav, unseen, untagged, unsorted, scope, after, before },
+    constraints: { refine, include, exclude, exactInclude, exactExclude, kinds: [...kinds], extensions: [...extensions], terms, min, max, fav, unseen, untagged, unsorted, scope, after, before },
   };
   return { options, keyword: words.join(" "), serverOnly, serverOnlyTerms };
 }
@@ -398,6 +407,8 @@ export function humanQuery(query: string) {
       case "folder": return tr("searchui.in", { name: value });
       case "-tag": return tr("searchui.without", { name: value });
       case "tag": return value;
+      case "-exact_tag": return tr("searchui.without", { name: value });
+      case "exact_tag": return value;
       case "is":
         return cls?.kind === "status" ? tr(STATUS_KEYS[cls.flag]) : clean;
       case "shape":

@@ -891,8 +891,8 @@ export function ItemGrid({ batchScope, onBatch, archive, items, paged = false, h
       else if(name==="Add to folder"){storeRef.current.selectAllVisible([cell.id]);requestFolder(n=>n+1);}
       else if(name==="Clear rating")storeRef.current.setRating(cell.id,0);
       else if(name==="1 star" || name.endsWith(" stars"))storeRef.current.setRating(cell.id,Number(name[0]));
-      else if(name==="Share")void storeRef.current.mediaSource(cell.id).then(async src=>{
-        if(src)await presentShareSheet(src.url,src.bearerToken,cell.name);
+      else if(name==="Share")void storeRef.current.shareMediaSource(cell).then(async res=>{
+        if(res.ok)await presentShareSheet(res.source.url,res.source.bearerToken,cell.name);
         else setPeek(cell);
       }).catch(()=>setPeek(cell));
       else setPeek(cell);

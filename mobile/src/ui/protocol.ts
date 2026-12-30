@@ -1,6 +1,7 @@
 import {readEdit,type ItemEdit} from "./imageEdit.ts";
 import type { TranslationKey, TranslationParams } from "../i18n/core.ts";
 import { localizedError } from "./errorText.ts";
+import { normalizeTagParents, type TagListEntry, type TagParentsMap } from "./tagHierarchy.ts";
 // Suzaku mobile HTTP protocol. Kept free of native dependencies for offline use.
 
 export const DEFAULT_SERVER_URL = "";
@@ -125,6 +126,8 @@ export interface LibraryStats {
   readonly mobileSearchVersion?: number;
   readonly totalTags?:number;
   readonly tagGroups?: readonly TagGroup[];
+  /** Compact child-tag -> parent-tag map emitted by `/api/library/info?mobile=1` (or derived from `/api/tag/list`). */
+  readonly tagParents?: TagParentsMap;
   readonly totalItems: number;
   readonly folderCount: number;
   readonly tagGroupCount: number;
@@ -884,6 +887,8 @@ export function normalizeLibraryInfo(data: Json): LibraryStats {
       pluginCapabilities[key] = Math.trunc(value);
     }
   }
+  const hasTagParents = isRecord(record["tagParents"]);
+  const tagParents = hasTagParents ? normalizeTagParents(record["tagParents"]) : undefined;
   return {
     totalItems: Math.max(0, Math.round(num(record["totalItems"]))),
     folderCount: Array.isArray(record["folders"]) ? record["folders"].length : 0,
@@ -902,6 +907,7 @@ export function normalizeLibraryInfo(data: Json): LibraryStats {
     ...(record.imageEditVersion===1?{imageEditVersion:1}:{}),
     ...(num(record["mobileSearchVersion"]) > 0 ? {mobileSearchVersion:num(record["mobileSearchVersion"])} : {}),
     ...(groups.length ? { tagGroups: groups } : {}),
+    ...(tagParents !== undefined ? { tagParents } : {}),
     ...(lockGeneration ? { lockGeneration } : {}),
     ...(typeof record["backupLibraryId"] === "string" && /^[0-9a-f]{64}$/.test(record["backupLibraryId"])
       ? { backupLibraryId: record["backupLibraryId"] } : {}),
@@ -946,7 +952,38 @@ export function formatCount(value: number): string {
   return String(whole).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
-export const originalUrl = (base: string, id: string) => buildApiUrl(base, "/api/item/original", { id });
+/** Normalizes `GET /api/tag/list` (`{ tags: [{ id, name, group, groupId, parentId }] }`). */
+export function normalizeTagList(data: unknown): TagListEntry[] {
+  const list = Array.isArray(data)
+    ? data
+    : isRecord(data) && Array.isArray(data["tags"])
+      ? data["tags"]
+      : [];
+  const out: TagListEntry[] = [];
+  for (const raw of list) {
+    if (!isRecord(raw)) continue;
+    const id = optionalNumber(raw["id"]);
+    const name = str(raw["name"]).trim();
+    if (id === undefined || !Number.isSafeInteger(id) || !name) continue;
+    const group = typeof raw["group"] === "string" && raw["group"].trim() ? raw["group"].trim() : null;
+    const groupId = optionalNumber(raw["groupId"]);
+    const parentId = optionalNumber(raw["parentId"]);
+    out.push({
+      id,
+      name,
+      group,
+      groupId: groupId !== undefined && Number.isSafeInteger(groupId) ? groupId : null,
+      parentId: parentId !== undefined && Number.isSafeInteger(parentId) ? parentId : null,
+    });
+  }
+  return out;
+}
+
+export const originalUrl = (base: string, id: string, removeLocation = false) =>
+  buildApiUrl(base, "/api/item/original", {
+    id,
+    ...(removeLocation ? { removeLocation: 1 } : {}),
+  });
 export const pdfInfoUrl = (base: string, id: string) => buildApiUrl(base, "/api/item/pdf-info", { id });
 export const pdfPageUrl = (base: string, id: string, page: number) => buildApiUrl(base, "/api/item/pdf-page", { id, page });
 /** `checkTombstones` asks phoenixd for 410 Gone when deletions after `since` may have been

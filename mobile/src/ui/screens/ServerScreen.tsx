@@ -280,7 +280,7 @@ const settingTerms = {
   library:"library desktop profiles desktop sync status pairing pair address manual nearby qr code connection upload inbox edits queued retry sample desktop name performance",
   appearance:"appearance theme system obsidian dark light language locale translation english chinese japanese korean spanish german french portuguese russian italian",
   display:"grid display layout default size columns compact wide uniform justified masonry list aspect thumbnails names captions metadata extension badges subfolders folders",
-  viewer:"viewer video autoplay mute muted sound loop playback speed rate filmstrip swipe right left rtl direction gesture help pinch zoom rating",
+  viewer:"viewer video autoplay mute muted sound loop playback speed rate filmstrip swipe right left rtl direction gesture help pinch zoom rating gps location strip share privacy exif",
   offline:"offline cache storage disk limit clear wi-fi wifi transfers pinned download folders uploads edits queue sync history recent changes",
   backup:"camera backup auto automatic photos videos albums roll charging power wifi wi-fi folder tags blake3 deduplication",
   plugins: pluginSearchTerms,
@@ -290,7 +290,7 @@ const settingTitles:Record<keyof typeof settingTerms,readonly TranslationKey[]> 
   library:["nav.desktop_sync","sync.connection","sync.sync_now","sync.reconnect","sync.desktop_name","sync.measure_performance","sync.pair_another_desktop","sync.switch_to_sample","settings.pair_a_desktop","settings.scan_qr_code","settings.pairing_link","settings.nearby_desktops","settings.connect_manually"],
   appearance:["settings.appearance","settings.theme","settings.system","settings.obsidian","settings.light","settings.language"],
   display:["settings.grid_display","settings.layout","settings.phone_columns","settings.wide_columns","settings.thumbnail_shape","settings.filenames","settings.extensions","settings.dimensions_and_size","settings.ratings_and_badges","settings.subfolder_strip","settings.include_subfolders"],
-  viewer:["settings.viewer_and_video","viewer.filmstrip","settings.swipe_rtl","settings.autoplay_videos","settings.start_muted","settings.loop_videos","viewer.playback_speed","viewer.gestures_help"],
+  viewer:["settings.viewer_and_video","viewer.filmstrip","settings.swipe_rtl","settings.strip_gps_on_share","settings.autoplay_videos","settings.start_muted","settings.loop_videos","viewer.playback_speed","viewer.gestures_help"],
   offline:["sync.offline_cache_transfers","sync.pinned_folders","sync.uploads_and_edits","sync.wifi_only","sync.offline_storage_limit","sync.clear_disk_cache"],
   backup:["backup.section_title","backup.enable","backup.albums","sync.wifi_only","backup.charging_only","backup.destination_folder","backup.tags","backup.scan_now","backup.diagnostics_title","backup.open_settings"],
   plugins:["settings.plugins"],
@@ -346,6 +346,7 @@ function Preferences({match}:{match:(key:keyof typeof settingTerms)=>boolean}) {
         <Choice title={t("viewer.filmstrip")} names={[t("sync.automatic"),t("settings.open"),t("settings.closed")]} index={strips.indexOf(value.filmstripOpen)}
           select={i=>save({filmstripOpen:strips[i]})}/>
         <SettingToggle title={t("settings.swipe_rtl")} value={value.viewerSwipeRtl} change={viewerSwipeRtl=>save({viewerSwipeRtl})}/>
+        <SettingToggle title={t("settings.strip_gps_on_share")} value={value.stripLocationOnShare} change={stripLocationOnShare=>save({stripLocationOnShare})}/>
         <SettingToggle title={t("settings.autoplay_videos")} value={value.videoAutoplay} change={videoAutoplay=>save({videoAutoplay})}/>
         <SettingToggle title={t("settings.start_muted")} value={value.videoMuted} change={videoMuted=>save({videoMuted})}/>
         <SettingToggle title={t("settings.loop_videos")} value={value.videoLoop} change={videoLoop=>save({videoLoop})}/>

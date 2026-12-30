@@ -1603,5 +1603,20 @@
   "backup.reason_network": "네트워크를 통해 데스크톱에 연결할 수 없습니다",
   "backup.reason_server_rejected": "데스크톱에서 업로드를 거부했습니다",
   "backup.reason_unknown": "업로드 실패",
-  "backup.reason_storage_full": "기기의 저장 공간이 부족합니다"
+  "backup.reason_storage_full": "기기의 저장 공간이 부족합니다",
+  "tagsui.move_tag": "태그 아래로 이동…",
+  "tagsui.move_to_root": "최상위로 이동",
+  "tagsui.choose_parent_tag": "{tag}의 상위 태그",
+  "tagsui.tag_moved": "{tag}을(를) {parent} 아래로 이동했습니다",
+  "tagsui.tag_moved_to_root": "{tag}을(를) 최상위로 이동했습니다",
+  "tagsui.reparent_requires_desktop": "태그를 정리하려면 데스크톱과 페어링하세요.",
+  "tagsui.reparent_offline": "태그를 이동하려면 데스크톱에 연결하세요.",
+  "tagsui.reparent_failed": "태그를 이동하지 못했습니다.",
+  "tagsui.expand_tag": "{tag} 펼치기",
+  "tagsui.collapse_tag": "{tag} 접기",
+  "settings.strip_gps_on_share": "공유 시 GPS 제거",
+  "viewerui.strip_gps_on_share": "공유 시 GPS 제거",
+  "viewerui.strip_location_unsupported": "이 이미지 형식에서는 위치 정보 제거가 지원되지 않습니다.",
+  "viewerui.strip_location_offline": "공유 전에 GPS를 제거하려면 데스크톱에 연결하세요.",
+  "viewerui.strip_location_update_desktop": "공유 시 GPS를 제거하려면 Suzaku Desktop을 업데이트하세요."
 }

@@ -1603,5 +1603,20 @@
   "backup.reason_network": "Impossibile raggiungere il desktop in rete",
   "backup.reason_server_rejected": "Il desktop ha rifiutato il caricamento",
   "backup.reason_unknown": "Caricamento non riuscito",
-  "backup.reason_storage_full": "Spazio di archiviazione insufficiente sul dispositivo"
+  "backup.reason_storage_full": "Spazio di archiviazione insufficiente sul dispositivo",
+  "tagsui.move_tag": "Sposta sotto tag…",
+  "tagsui.move_to_root": "Sposta al livello principale",
+  "tagsui.choose_parent_tag": "Tag padre per {tag}",
+  "tagsui.tag_moved": "{tag} spostato sotto {parent}",
+  "tagsui.tag_moved_to_root": "{tag} spostato al livello principale",
+  "tagsui.reparent_requires_desktop": "Abbina un desktop per organizzare i tag.",
+  "tagsui.reparent_offline": "Connettiti al desktop per spostare i tag.",
+  "tagsui.reparent_failed": "Impossibile spostare il tag.",
+  "tagsui.expand_tag": "Espandi {tag}",
+  "tagsui.collapse_tag": "Comprimi {tag}",
+  "settings.strip_gps_on_share": "Rimuovi GPS alla condivisione",
+  "viewerui.strip_gps_on_share": "Rimuovi GPS alla condivisione",
+  "viewerui.strip_location_unsupported": "La rimozione della posizione non è supportata per questo formato di immagine.",
+  "viewerui.strip_location_offline": "Connettiti al desktop per rimuovere il GPS prima di condividere.",
+  "viewerui.strip_location_update_desktop": "Aggiorna Suzaku Desktop per rimuovere il GPS alla condivisione."
 }

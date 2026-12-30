@@ -7,12 +7,13 @@ import { archiveBoundary, colorFamilyFor, isFavourite, shuffleKey, type BrowseOp
 import { randomSeedParams } from "./collections/query.ts";
 import type { PhoenixItem } from "./protocol.ts";
 import type { CollectionSort } from "./studioContracts.ts";
+import { tagHierarchyIndex, type TagParentsMap } from "./tagHierarchy.ts";
 
 export type Bind = string | number;
 export type Statement = [string, Bind[][]?];
 export interface Constraints {
   refine?:ReturnType<typeof import("./refine.ts").resolveRefine>;
-  include: string[]; exclude: string[]; kinds: string[]; extensions: string[]; terms: string[];
+  include: string[]; exclude: string[]; exactInclude?: string[]; exactExclude?: string[]; kinds: string[]; extensions: string[]; terms: string[];
   min: number; max: number; fav: boolean; unseen: boolean; untagged: boolean; unsorted: boolean;
   scope?: Set<string>; after: number; before: number;
 }
@@ -183,10 +184,33 @@ function buildWhere(o: BrowseOptions, trash: boolean, scope?: ReadonlySet<string
   any("ext", c?.extensions);
   any("ext", o.formats);
   const group = o.tagFilter;
+  const hierarchy = tagHierarchyIndex(o.tagParents);
   const all = [...(c?.include ?? []),...(o.tags ?? []),...(group?.required ?? []),...(group?.rule === "and" ? group.include : [])];
-  for (const tag of all) add("id IN (SELECT item FROM tags WHERE tag=?)",tag.toLowerCase());
-  if (group?.rule === "or" && group.include.length) add("id IN (SELECT item FROM tags WHERE tag IN (SELECT value FROM json_each(?)))",JSON.stringify(group.include.map(t => t.toLowerCase())));
-  for (const tag of [...(c?.exclude ?? []),...(group?.exclude ?? [])]) add("NOT EXISTS(SELECT 1 FROM tags WHERE item=media.id AND tag=?)",tag.toLowerCase());
+  for (const tag of all) {
+    const expanded = [...hierarchy.descendants(tag)];
+    if (expanded.length === 1) add("id IN (SELECT item FROM tags WHERE tag=?)", expanded[0]!);
+    else if (expanded.length > 1) add("id IN (SELECT item FROM tags WHERE tag IN (SELECT value FROM json_each(?)))", JSON.stringify(expanded));
+  }
+  if (group?.rule === "or" && group.include.length) {
+    const expandedOr = new Set<string>();
+    for (const tag of group.include) {
+      for (const desc of hierarchy.descendants(tag)) expandedOr.add(desc);
+    }
+    if (expandedOr.size > 0) {
+      add("id IN (SELECT item FROM tags WHERE tag IN (SELECT value FROM json_each(?)))", JSON.stringify([...expandedOr]));
+    }
+  }
+  for (const tag of [...(c?.exclude ?? []),...(group?.exclude ?? [])]) {
+    const expanded = [...hierarchy.descendants(tag)];
+    if (expanded.length === 1) add("NOT EXISTS(SELECT 1 FROM tags WHERE item=media.id AND tag=?)", expanded[0]!);
+    else if (expanded.length > 1) add("NOT EXISTS(SELECT 1 FROM tags WHERE item=media.id AND tag IN (SELECT value FROM json_each(?)))", JSON.stringify(expanded));
+  }
+  for (const tag of [...(c?.exactInclude ?? []),...(group?.exactInclude ?? [])]) {
+    add("id IN (SELECT item FROM tags WHERE tag=?)", tag.toLowerCase());
+  }
+  for (const tag of [...(c?.exactExclude ?? []),...(group?.exactExclude ?? [])]) {
+    add("NOT EXISTS(SELECT 1 FROM tags WHERE item=media.id AND tag=?)", tag.toLowerCase());
+  }
   if(c?.refine){
     const {x,bounds,scoped,subtree}=c.refine;
     if(x.folders?.length)inFolders([...subtree]);
@@ -347,6 +371,39 @@ export const sidebarCountsSql: Statement = [`
 export const assignedTagsSql: Statement = [
   "SELECT json_array(tag, count(*)) FROM tags WHERE active=1 AND tag<>'favourite' GROUP BY tag",
 ];
+
+/**
+ * Deduplicated active-item subtree counts for every parent tag referenced in `tagParents`,
+ * returning column-0 `json_array(parentLower, distinctItemCount)` strings.
+ * Runs against the existing `tags(tag, item)` table with zero schema changes (`CATALOG_FORMAT = 4`)
+ * and terminates safely even when `tagParents` contains cycles (`UNION` deduplication).
+ */
+export function subtreeTagCountsSql(tagParents?: TagParentsMap): Statement | null {
+  const { edges } = tagHierarchyIndex(tagParents);
+  if (edges.length === 0) return null;
+  return [
+    `WITH RECURSIVE
+       edges(child, parent) AS (
+         SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+         FROM json_each(?)
+       ),
+       closure(tag, ancestor) AS (
+         SELECT child, parent FROM edges
+         UNION
+         SELECT c.tag, e.parent FROM closure c JOIN edges e ON c.ancestor = e.child
+       ),
+       ancestors(tag) AS (
+         SELECT DISTINCT ancestor FROM closure
+       ),
+       expanded(ancestor, item) AS (
+         SELECT a.tag, t.item FROM ancestors a JOIN tags t ON t.tag = a.tag AND t.active = 1
+         UNION
+         SELECT c.ancestor, t.item FROM closure c JOIN tags t ON t.tag = c.tag AND t.active = 1
+       )
+     SELECT json_array(ancestor, count(*)) FROM expanded GROUP BY ancestor`,
+    [[JSON.stringify(edges)]],
+  ];
+}
 
 /** Exact BLAKE3 duplicate clusters returning column-0 `json_array(digest, count)` strings. */
 export function duplicateClustersSql(limit: number, offset = 0): Statement {

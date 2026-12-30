@@ -1603,5 +1603,20 @@
   "backup.reason_network": "無法透過網路連線至桌面端",
   "backup.reason_server_rejected": "桌面端拒絕了上傳",
   "backup.reason_unknown": "上傳失敗",
-  "backup.reason_storage_full": "裝置可用儲存空間不足"
+  "backup.reason_storage_full": "裝置可用儲存空間不足",
+  "tagsui.move_tag": "移到標籤下…",
+  "tagsui.move_to_root": "移到頂層",
+  "tagsui.choose_parent_tag": "{tag} 的父標籤",
+  "tagsui.tag_moved": "已將 {tag} 移至 {parent} 下",
+  "tagsui.tag_moved_to_root": "已將 {tag} 移至頂層",
+  "tagsui.reparent_requires_desktop": "配對桌面端後即可整理標籤。",
+  "tagsui.reparent_offline": "請連線至桌面端以移動標籤。",
+  "tagsui.reparent_failed": "無法移動標籤。",
+  "tagsui.expand_tag": "展開 {tag}",
+  "tagsui.collapse_tag": "摺疊 {tag}",
+  "settings.strip_gps_on_share": "分享時移除 GPS",
+  "viewerui.strip_gps_on_share": "分享時移除 GPS",
+  "viewerui.strip_location_unsupported": "此圖片格式不支援移除位置資訊。",
+  "viewerui.strip_location_offline": "請連線至桌面端以在分享前移除 GPS。",
+  "viewerui.strip_location_update_desktop": "請更新 Suzaku Desktop 以在分享時移除 GPS。"
 }

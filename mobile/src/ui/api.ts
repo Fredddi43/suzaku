@@ -18,6 +18,7 @@ import {
   normalizeItems,
   normalizeItemListPage,
   normalizeLibraryInfo,
+  normalizeTagList,
   originalUrl, pdfInfoUrl, pdfPageUrl, syncDeltaUrl, uploadUrl, assistantChatUrl, changesetApplyUrl, changesetUndoUrl,
   changesetStatusUrl, changesetHistoryUrl, normalizeChangeSetStatus,
   normalizeDelta, normalizeAssistant,
@@ -54,6 +55,7 @@ import { deviceIdentityHeaders } from "./deviceIdentity.ts";
 import { listPage } from "./listPaging.ts";
 import { storage, type KeyValueStore } from "./storage.ts";
 import { buildCaptureFramePayload, scrubPreviewUrl as buildScrubPreviewUrl, type CaptureFrameMode } from "./videoPowerTools.ts";
+import { tagParentsFromTagList, type TagListEntry } from "./tagHierarchy.ts";
 declare function require(name: string): typeof import("nitro-ui-renderer/hybrids");
 
 export interface PendingUpload {
@@ -844,9 +846,43 @@ export class PhoenixClient {
     return {item,duplicate:!!(data as {duplicate?:boolean}).duplicate};
   }
 
-  originalUrl(id: string) { return originalUrl(this.baseUrl, id); }
+  originalUrl(id: string, removeLocation = false) { return originalUrl(this.baseUrl, id, removeLocation); }
   originalLoader(id: string) {
     return imageLoaderFor(this.originalUrl(id), this.token, mediaPath(this.baseUrl, id, "original"), false, "original", id);
+  }
+  /** Probes `GET /api/item/original?id=...&removeLocation=1` with a 1-byte Range request so unsupported formats (e.g. APNG) surface clear feedback before invoking the native share sheet. */
+  async probeOriginalRemoveLocation(
+    id: string,
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly status: number; readonly message: string }> {
+    try {
+      await send(
+        this.originalUrl(id, true),
+        this.token,
+        async () => undefined,
+        { headers: { Range: "bytes=0-0" }, timeoutMs: 15_000 },
+      );
+      return { ok: true };
+    } catch (error) {
+      if (error instanceof NetworkError) {
+        return { ok: false, status: 0, message: error.message };
+      }
+      if (error instanceof SuzakuApiError) {
+        return { ok: false, status: error.status, message: error.message };
+      }
+      return { ok: false, status: 0, message: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  /** `GET /api/tag/list`: returns every visible tag with its `id`, `name`, `group`, `groupId`, and `parentId`. */
+  async tagList(signal?: AbortSignal): Promise<TagListEntry[]> {
+    const data = unwrapEnvelope(await this.getJson("/api/tag/list", {}, { signal }));
+    return normalizeTagList(data);
+  }
+  /** `POST /api/tag/parent`: sets or clears a tag's parent (`null` promotes to root). */
+  async setTagParent(name: string, parent: string | null): Promise<void> {
+    await this.post(buildApiUrl(this.baseUrl, "/api/tag/parent"), {
+      name,
+      parentId: parent,
+    });
   }
   thumbnailLoader(id: string, cache = true, revision?: number) {
     return imageLoaderFor(
@@ -1070,7 +1106,19 @@ export class PhoenixClient {
         signal,
       },
     );
-    const { stats, mobileFolders } = directory;
+    const { stats: rawStats, mobileFolders } = directory;
+    let stats = rawStats;
+    if (stats.tagParents === undefined) {
+      // Older daemon that did not emit compact `tagParents` in `/api/library/info?mobile=1`:
+      // try `GET /api/tag/list` and degrade cleanly to flat tags when unsupported.
+      const tags = await this.tagList(signal).catch(() => null);
+      if (tags && tags.length > 0) {
+        const derived = tagParentsFromTagList(tags);
+        if (Object.keys(derived).length > 0) {
+          stats = { ...stats, tagParents: derived };
+        }
+      }
+    }
     this.listDelta=(stats.listDeltaVersion??0)>=1;
     this.batchStatus=(stats.batchStatusVersion??0)>=1;
     this.batchUpdateMax=stats.itemBatchUpdateMax??0;

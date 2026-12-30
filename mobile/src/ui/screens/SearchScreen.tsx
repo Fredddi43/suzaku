@@ -124,8 +124,9 @@ export function SearchWorkspaceBody() {
     /\bkind:other\b/i.test(query);
   const remoteQuery = useMemo(()=>any ? lex(query).filter(t=>!fields.tags.test(t)).join(" ") : query,[any,query]);
   const hasExplicitSort = useMemo(() => lex(remoteQuery).some((t) => /^sort:/i.test(t)), [remoteQuery]);
+  const tagParents = store.libraryStats.tagParents;
   const { options, serverOnly } = useMemo(() => {
-    const compiled = compileSearch(remoteQuery, folders, Date.now(), fallback?.filters ?? extra);
+    const compiled = compileSearch(remoteQuery, folders, Date.now(), fallback?.filters ?? extra, tagParents);
     const merged: BrowseOptions = {
       ...compiled.options,
       ...(hasExplicitSort ? {} : { sort: store.sort, sortSpec: store.sortSpec }),
@@ -135,10 +136,11 @@ export function SearchWorkspaceBody() {
       shape: filters.shape ?? compiled.options.shape ?? undefined,
       colorFamily: colorFamily ?? fallback?.colorFamily,
       ...(fallback ? { kind: "image" as const } : {}),
+      ...(tagParents ? { tagParents } : {}),
       tagFilter: any ? filters.tagFilter : undefined,
     };
     return { options: merged, serverOnly: compiled.serverOnly };
-  }, [remoteQuery, hasExplicitSort, store.sort, store.sortSpec, folders, scopedFolderId, scopedFolderIds, store.includeSubfolders, filters.shape, colorFamily, any, filters.tagFilter, extra, fallback]);
+  }, [remoteQuery, hasExplicitSort, store.sort, store.sortSpec, folders, scopedFolderId, scopedFolderIds, store.includeSubfolders, filters.shape, colorFamily, any, filters.tagFilter, extra, fallback, tagParents]);
   const remoteSortSpec = useMemo(
     () => options.sortSpec ?? sortFromLegacy(options.sort ?? "newest"),
     [options.sortSpec, options.sort],
@@ -216,7 +218,7 @@ export function SearchWorkspaceBody() {
   }, [folders, query]);
   const matchingFolders = matches?.folders === folders && matches.query === query ? matches.rows : NO_FOLDERS;
   const covers = useMemo(() => folderCovers(items, matchingFolders), [items, matchingFolders]);
-  const popularTags = useMemo(() => tagCounts(items).slice(0, 14), [items]);
+  const popularTags = useMemo(() => tagCounts(items, tagParents).slice(0, 14), [items, tagParents]);
 
   const open = useCallback(
     (index: number) => {

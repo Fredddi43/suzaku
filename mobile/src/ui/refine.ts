@@ -299,21 +299,14 @@ export function hasServerOnlyGpsOperator(query: string): boolean {
   return false;
 }
 
-/** True when `query` contains any server-only search operator (`has:gps`, `bbox:`, `exact_tag:`, `-exact_tag:`). */
+/** True when `query` contains any server-only search operator (`has:gps`, `-has:gps`, `bbox:`). */
 export function hasServerOnlySearchOperator(query: string): boolean {
-  const tokens = query.match(/(?:[^"\s]+|"[^"]*"?)+/g) ?? [];
-  for (const raw of tokens) {
-    const token = raw.replace(/"/g, "");
-    const match = /^(-?#|[^:]+:)(.+)$/.exec(token);
-    if (!match) continue;
-    const key = match[1]!.toLowerCase();
-    const value = match[2]!.trim().toLowerCase();
-    if (!value) continue;
-    if ((key === "has:" || key === "-has:") && value === "gps") return true;
-    if (key === "bbox:" && isValidBboxValue(value)) return true;
-    if (key === "exact_tag:" || key === "-exact_tag:") return true;
-  }
-  return false;
+  return hasServerOnlyGpsOperator(query);
+}
+
+function exactTagToken(tag: string, negated = false): string {
+  const value = /\s/.test(tag) ? '"' + tag.replaceAll('"', "") + '"' : tag;
+  return (negated ? "-exact_tag:" : "exact_tag:") + value;
 }
 
 // Desktop SmartFolderPreset::to_json. Keep definitions read-only, and never
@@ -337,7 +330,7 @@ export function smartFolder(raw: unknown): Saved | undefined {
     Array.isArray(value) && value.every((v) => typeof v === "string") ? value : [];
   if (
     !validRefine(extra) ||
-    [p.tags, p.excluded_tags, p.extensions, p.kinds].some(
+    [p.tags, p.excluded_tags, p.exact_tags, p.exact_excluded_tags, p.extensions, p.kinds].some(
       (v) => v != null && (!Array.isArray(v) || v.length !== strings(v).length),
     )
   )
@@ -345,8 +338,6 @@ export function smartFolder(raw: unknown): Saved | undefined {
   if (p.min_rating != null && (!Number.isInteger(p.min_rating) || Number(p.min_rating)<0 || Number(p.min_rating)>5)) return;
   if (p.search_query != null && typeof p.search_query !== "string") return;
   if (typeof p.search_query === "string" && hasServerOnlySearchOperator(p.search_query)) return;
-  if (Array.isArray(p.exact_tags) && p.exact_tags.length > 0) return;
-  if (Array.isArray(p.exact_excluded_tags) && p.exact_excluded_tags.length > 0) return;
   if (p.orientation != null && !["square", "landscape", "portrait"].includes(String(p.orientation))) return;
   if (
     p.color != null &&
@@ -364,7 +355,7 @@ export function smartFolder(raw: unknown): Saved | undefined {
     (Array.isArray(p.oklab_bins) && p.oklab_bins.length) ||
     mediaKinds.some((k) => !validMediaKinds.has(k)) ||
     (hasFontKind && mediaKinds.length > 0) ||
-    [...strings(p.tags), ...strings(p.excluded_tags)].some((t) => t.includes('"'))
+    [...strings(p.tags), ...strings(p.excluded_tags), ...strings(p.exact_tags), ...strings(p.exact_excluded_tags)].some((t) => t.includes('"'))
   )
     return;
   let extensions = strings(p.extensions).map((e) => e.trim().replace(/^\.+/, "").toLowerCase()).filter(Boolean);
@@ -381,6 +372,8 @@ export function smartFolder(raw: unknown): Saved | undefined {
     p.search_query,
     ...strings(p.tags).map(tagToken),
     ...strings(p.excluded_tags).map((t) => "-" + tagToken(t)),
+    ...strings(p.exact_tags).map((t) => exactTagToken(t, false)),
+    ...strings(p.exact_excluded_tags).map((t) => exactTagToken(t, true)),
     p.tag_untagged || p.untagged_only ? "is:untagged" : "",
     p.unsorted_only ? "is:unsorted" : "",
     p.favourites_only ? "is:fav" : "",

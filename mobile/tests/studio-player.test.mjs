@@ -29,7 +29,7 @@ function rig(options = prefs) {
 test("initial prefs validate values and never serialize a media position or credentials",()=>{
   let json="{}";
   const kv={getString:()=>json,set:(_,s)=>{json=s;}};
-  assert.deepEqual(videoPreferences({},kv),{videoAutoplay:true,videoMuted:true,videoLoop:true,videoRate:1,scheme:"system",filmstripOpen:undefined,viewerSwipeRtl:false});
+  assert.deepEqual(videoPreferences({},kv),{videoAutoplay:true,videoMuted:true,videoLoop:true,videoRate:1,scheme:"system",filmstripOpen:undefined,viewerSwipeRtl:false,stripLocationOnShare:false});
   json='{"videoRate":12,"videoAutoplay":"no","startMs":10,"extra":true}';
   saveVideoPreferences({videoMuted:false,videoLoop:false},{},kv);
   assert.equal(videoPreferences({},kv).videoRate,1);
