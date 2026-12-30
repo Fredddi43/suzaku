@@ -1211,7 +1211,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-        // 2. Locked video -> 403 Forbidden with paired mobile token on both routes.
+        // 2. Locked video -> uniform 404 on scrubPreview & captureFrame (no 403-vs-404 oracle).
         let (st, _, _) = send(
             addr,
             "GET",
@@ -1221,7 +1221,7 @@ mod tests {
             &[],
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::NOT_FOUND);
         let (st, _, _) = send(
             addr,
             "POST",
@@ -1231,7 +1231,7 @@ mod tests {
             &[],
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::NOT_FOUND);
 
         // 3. Non-video item -> 400 Bad Request.
         let (st, _, _) = send(
@@ -1464,7 +1464,7 @@ mod tests {
             .collect();
         assert_eq!(files_in_locked, vec!["vault_clip.mp4".to_string()]);
 
-        // Re-locking SEC002 immediately blocks the mobile session again (403).
+        // Re-locking SEC002 immediately blocks the mobile session again (uniform 404).
         let (st, _, _) = send(
             addr,
             "POST",
@@ -1484,9 +1484,9 @@ mod tests {
             &[],
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::NOT_FOUND);
 
-        // Another token (desktop primary) that has NOT unlocked SEC002 still gets 403!
+        // Another token (desktop primary) that has NOT unlocked SEC002 still gets uniform 404!
         let (st, _, _) = send(
             addr,
             "GET",
@@ -1496,7 +1496,7 @@ mod tests {
             &[],
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::NOT_FOUND);
 
         // --- C. captureFrame mode="thumbnail" writes custom poster without touching adopted lib ---
         let (st, _, body_thumb) = send(

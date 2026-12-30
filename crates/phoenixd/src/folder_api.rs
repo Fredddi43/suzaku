@@ -316,6 +316,51 @@ fn rename(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
     })
 }
 
+/// Collects `(item_id, now_ms, eagle_id)` for items in `folder_id`'s subtree that are currently
+/// public (not already in any password-protected folder) when `folder_id` is about to be moved
+/// under a password-protected parent.
+fn collect_subtree_vault_evictions(
+    tx: &rusqlite::Transaction<'_>,
+    folder_id: FolderId,
+    new_parent: Option<FolderId>,
+    all_protected: &[FolderId],
+) -> Result<Vec<(u32, i64, String)>, ApiError> {
+    let Some(parent_id) = new_parent else {
+        return Ok(Vec::new());
+    };
+    if !all_protected.contains(&parent_id) || all_protected.contains(&folder_id) {
+        return Ok(Vec::new());
+    }
+    let mut sql = String::from(
+        "WITH RECURSIVE sub(id) AS (
+             SELECT ?1
+             UNION ALL
+             SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+         )
+         SELECT DISTINCT i.id, i.eagle_id
+         FROM items i
+         JOIN item_folders ifr ON ifr.item_id = i.id
+         WHERE ifr.folder_id IN (SELECT id FROM sub)",
+    );
+    let mut args = vec![rusqlite::types::Value::Integer(i64::from(folder_id.0))];
+    crate::api::append_excluded_folders_clause(&mut sql, &mut args, "i.id", all_protected);
+    let evicted_at =
+        phoenix_db::items::next_item_stamp(tx, crate::api::now_ms()).map_err(storage)?;
+    let mut stmt = tx
+        .prepare(&sql)
+        .map_err(sql_err("prepare folder move evictions"))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((r.get::<_, u32>(0)?, evicted_at, r.get::<_, String>(1)?))
+        })
+        .map_err(sql_err("query folder move evictions"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(sql_err("read folder move eviction"))?);
+    }
+    Ok(out)
+}
+
 fn update(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
     let name = json_string_raw(body, &["newName"])?;
     let description = json_string_raw(body, &["newDescription"])?;
@@ -337,7 +382,8 @@ fn update(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
         ));
     }
     let session_id = current_session_id();
-    write_folder(state, |db, tx| {
+    let mut evictions = Vec::new();
+    let res = write_folder(state, |db, tx| {
         let id = target(db, body)?;
         ensure_folder_unlocked(state, db, session_id, id)?;
         if let Some(name) = &name {
@@ -357,10 +403,17 @@ fn update(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
             if let Some(parent_id) = parent {
                 ensure_folder_unlocked(state, db, session_id, parent_id)?;
             }
+            let lock_snap = state.folder_lock_snapshot(db).map_err(storage)?;
+            evictions =
+                collect_subtree_vault_evictions(tx, id, parent, &lock_snap.all_protected_ids)?;
             manage::move_folder_in_tx(tx, id, parent, index).map_err(storage)?;
         }
         Ok(Some(id))
-    })
+    })?;
+    if !evictions.is_empty() {
+        state.record_vault_evictions(evictions);
+    }
+    Ok(res)
 }
 
 /// `index`: a sort position among the new siblings (`None` = last).
@@ -381,16 +434,23 @@ fn move_folder(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
     })?;
     let index = index(body)?;
     let session_id = current_session_id();
-    write_folder(state, |db, tx| {
+    let mut evictions = Vec::new();
+    let res = write_folder(state, |db, tx| {
         let id = target(db, body)?;
         ensure_folder_unlocked(state, db, session_id, id)?;
         let parent = parent.as_deref().map(|raw| resolve(db, raw)).transpose()?;
         if let Some(parent_id) = parent {
             ensure_folder_unlocked(state, db, session_id, parent_id)?;
         }
+        let lock_snap = state.folder_lock_snapshot(db).map_err(storage)?;
+        evictions = collect_subtree_vault_evictions(tx, id, parent, &lock_snap.all_protected_ids)?;
         manage::move_folder_in_tx(tx, id, parent, index).map_err(storage)?;
         Ok(Some(id))
-    })
+    })?;
+    if !evictions.is_empty() {
+        state.record_vault_evictions(evictions);
+    }
+    Ok(res)
 }
 
 fn delete(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
@@ -502,9 +562,10 @@ fn delete(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
 fn list_recent(state: &DaemonState) -> Result<Value, ApiError> {
     let session_id = current_session_id();
     let db = read_db(state)?;
-    let locked_set = state
-        .locked_folder_set_for(&db, session_id)
+    let locked_ids = state
+        .locked_folder_ids_for(&db, session_id)
         .map_err(storage)?;
+    let locked_set: HashSet<FolderId> = locked_ids.iter().copied().collect();
     let _view = snapshot(&db)?;
     let conn = db.conn();
     let rows: Vec<FolderRow> = conn
@@ -537,15 +598,25 @@ fn list_recent(state: &DaemonState) -> Result<Value, ApiError> {
 
     let mut counts: HashMap<u32, i64> = HashMap::with_capacity(ids.len());
     {
+        let mut count_sql = String::from(
+            "SELECT ifr.folder_id, COUNT(*) FROM item_folders ifr
+             JOIN items i ON i.id = ifr.item_id
+             WHERE ifr.folder_id IN (SELECT value FROM json_each(?1))
+               AND i.trashed_at_ms IS NULL",
+        );
+        let mut count_args = vec![rusqlite::types::Value::Text(ids_json.clone())];
+        crate::api::append_excluded_folders_clause(
+            &mut count_sql,
+            &mut count_args,
+            "ifr.item_id",
+            &locked_ids,
+        );
+        count_sql.push_str(" GROUP BY ifr.folder_id");
         let mut stmt = conn
-            .prepare_cached(
-                "SELECT folder_id, COUNT(*) FROM item_folders
-                 WHERE folder_id IN (SELECT value FROM json_each(?1))
-                 GROUP BY folder_id",
-            )
+            .prepare(&count_sql)
             .map_err(sql_err("count recent folder items"))?;
         let mapped = stmt
-            .query_map([&ids_json], |r| {
+            .query_map(rusqlite::params_from_iter(count_args), |r| {
                 Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?))
             })
             .map_err(sql_err("count recent folder items"))?;

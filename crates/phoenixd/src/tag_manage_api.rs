@@ -12,15 +12,19 @@
 //! merge use the same SQL as Suzaku Desktop ([`phoenix_db::manage`]); none of this is in the
 //! op log, so none of it is undoable through the API.
 
+use std::collections::HashSet;
+
 use axum::{Extension, Json, extract::State, response::Response};
-use phoenix_core::{ItemId, TagId};
+use phoenix_core::{FolderId, ItemId, TagId};
 use phoenix_db::manage;
 use rusqlite::{OptionalExtension, Transaction};
 use serde_json::{Value, json};
 
 use crate::api::{
-    ApiError, Caller, begin_item_update, finish_write, handle_trusted_route, json_string_non_empty,
+    ApiError, Caller, FORBID_LOCKED_FOLDER, begin_item_update, current_caller, current_session_id,
+    finish_write, handle_trusted_route, hidden_tag_ids_in_conn, json_string_non_empty,
     lock_db_writable, parse_eagle_color_hex, read_db, run_json, snapshot, sql_err, storage,
+    tag_touches_locked_items_in_conn, visible_tags,
 };
 use crate::state::DaemonState;
 
@@ -90,16 +94,49 @@ fn tag(tx: &Transaction<'_>, raw: &str) -> Result<(TagId, String), ApiError> {
     find_tag(tx, raw)?.ok_or_else(|| ApiError::not_found(format!("tag {raw} not found")))
 }
 
-/// Runs `write` in one write transaction, refreshes `tags_text` and the modification time of
-/// the items it reports, commits and drops the in-memory index (tag names live in it).
-fn write_tags<F>(state: &DaemonState, write: F) -> Result<Value, ApiError>
+fn visible_tag(
+    tx: &Transaction<'_>,
+    raw: &str,
+    hidden: &HashSet<TagId>,
+) -> Result<(TagId, String), ApiError> {
+    let found = tag(tx, raw)?;
+    if hidden.contains(&found.0) {
+        return Err(ApiError::not_found(format!("tag {raw} not found")));
+    }
+    Ok(found)
+}
+
+fn ensure_tag_unlocked(
+    tx: &Transaction<'_>,
+    tag_id: TagId,
+    locked_ids: &[FolderId],
+) -> Result<(), ApiError> {
+    if tag_touches_locked_items_in_conn(tx, tag_id.0, locked_ids)? {
+        return Err(ApiError::forbidden(FORBID_LOCKED_FOLDER));
+    }
+    Ok(())
+}
+
+/// Runs `write` in one write transaction, computing `locked_ids` and `hidden` tags under the
+/// writer lock, refreshes `tags_text` and the modification time of the items it reports, commits
+/// and drops the in-memory index (tag names live in it).
+fn write_tags<F>(state: &DaemonState, session_id: Option<u64>, write: F) -> Result<Value, ApiError>
 where
-    F: FnOnce(&Transaction<'_>, &mut Vec<ItemId>) -> Result<Value, ApiError>,
+    F: FnOnce(
+        &Transaction<'_>,
+        &[FolderId],
+        &HashSet<TagId>,
+        &mut Vec<ItemId>,
+    ) -> Result<Value, ApiError>,
 {
     let db = lock_db_writable(state)?;
+    let locked_ids = state
+        .locked_folder_ids_for(&db, session_id)
+        .map_err(storage)?;
     let tx = begin_item_update(&db)?;
+    let hidden = hidden_tag_ids_in_conn(&tx, &locked_ids)?;
     let mut touched = Vec::new();
-    let reply = write(&tx, &mut touched)?;
+    let reply = write(&tx, &locked_ids, &hidden, &mut touched)?;
     touched.sort_unstable_by_key(|id| id.0);
     touched.dedup();
     phoenix_db::tags::finish_item_edits(&tx, &touched, &touched).map_err(storage)?;
@@ -108,7 +145,7 @@ where
     Ok(reply)
 }
 
-fn rename(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
+fn rename(state: &DaemonState, body: &Value, session_id: Option<u64>) -> Result<Value, ApiError> {
     let list = entries(body, "tags")?;
     let pairs = list
         .iter()
@@ -119,10 +156,11 @@ fn rename(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
             ))
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
-    write_tags(state, |tx, touched| {
+    write_tags(state, session_id, |tx, locked_ids, hidden, touched| {
         let mut out = Vec::with_capacity(pairs.len());
         for (old, new) in &pairs {
-            let (id, _) = tag(tx, old)?;
+            let (id, _) = visible_tag(tx, old, hidden)?;
+            ensure_tag_unlocked(tx, id, locked_ids)?;
             if manage::tag_name_taken(tx, new, id)
                 .map_err(storage)?
                 .is_some()
@@ -142,7 +180,7 @@ fn rename(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
     })
 }
 
-fn merge(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
+fn merge(state: &DaemonState, body: &Value, session_id: Option<u64>) -> Result<Value, ApiError> {
     let list = entries(body, "operations")?;
     let pairs = list
         .iter()
@@ -153,21 +191,28 @@ fn merge(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
             ))
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
-    write_tags(state, |tx, touched| {
+    write_tags(state, session_id, |tx, locked_ids, hidden, touched| {
         let mut out = Vec::with_capacity(pairs.len());
         for (source, target) in &pairs {
-            let (from, from_name) = tag(tx, source)?;
+            let (from, from_name) = visible_tag(tx, source, hidden)?;
+            ensure_tag_unlocked(tx, from, locked_ids)?;
             let (holders, renamed, into_name) = match find_tag(tx, target)? {
+                Some((into, _)) if hidden.contains(&into) => {
+                    return Err(conflict(format!("tag name {target} is unavailable")));
+                }
                 Some((into, _)) if into == from => {
                     return Err(ApiError::bad_request(format!(
                         "cannot merge {source} into itself"
                     )));
                 }
-                Some((into, into_name)) => (
-                    manage::merge_tag_into(tx, from, into).map_err(storage)?,
-                    false,
-                    into_name,
-                ),
+                Some((into, into_name)) => {
+                    ensure_tag_unlocked(tx, into, locked_ids)?;
+                    (
+                        manage::merge_tag_into(tx, from, into).map_err(storage)?,
+                        false,
+                        into_name,
+                    )
+                }
                 // As in Eagle: merging into a name no tag has yet renames the source.
                 None => (
                     manage::rename_tag(tx, from, target)
@@ -224,7 +269,11 @@ fn name_taken(conn: &rusqlite::Connection, name: &str, except: i64) -> Result<bo
     .map_err(sql_err("read tag group"))
 }
 
-fn group_json(conn: &rusqlite::Connection, id: i64) -> Result<Value, ApiError> {
+fn group_json(
+    conn: &rusqlite::Connection,
+    id: i64,
+    hidden: &HashSet<TagId>,
+) -> Result<Value, ApiError> {
     let (name, color): (String, String) = conn
         .query_row(
             "SELECT name, color_hex FROM tag_groups WHERE id = ?1",
@@ -233,17 +282,28 @@ fn group_json(conn: &rusqlite::Connection, id: i64) -> Result<Value, ApiError> {
         )
         .map_err(sql_err("read tag group"))?;
     let tags: Vec<String> = conn
-        .prepare_cached("SELECT name FROM tags WHERE group_id = ?1 ORDER BY name")
+        .prepare_cached("SELECT id, name FROM tags WHERE group_id = ?1 ORDER BY name")
         .and_then(|mut stmt| {
-            stmt.query_map([id], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()
+            stmt.query_map([id], |r| Ok((TagId(r.get(0)?), r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
         })
-        .map_err(sql_err("read group tags"))?;
+        .map_err(sql_err("read group tags"))?
+        .into_iter()
+        .filter(|(tid, _)| !hidden.contains(tid))
+        .map(|(_, name)| name)
+        .collect();
     Ok(json!({"id": id.to_string(), "name": name, "color": color, "tags": tags}))
 }
 
-/// Tag names under `key`; every one must exist.
-fn tag_list(tx: &Transaction<'_>, body: &Value, key: &str) -> Result<Vec<TagId>, ApiError> {
+/// Tag names under `key`; every one must exist, must not be hidden (vault-only), and must not be
+/// assigned to items inside locked folders.
+fn tag_list(
+    tx: &Transaction<'_>,
+    body: &Value,
+    key: &str,
+    locked_ids: &[FolderId],
+    hidden: &HashSet<TagId>,
+) -> Result<Vec<TagId>, ApiError> {
     let raw = match body.get(key) {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(list)) => list,
@@ -285,23 +345,36 @@ fn tag_list(tx: &Transaction<'_>, body: &Value, key: &str) -> Result<Vec<TagId>,
             by_exact.insert(name, id);
         }
     }
-    keys.iter()
-        .map(|raw_key| match by_exact.get(raw_key) {
-            Some(&id) => Ok(id),
-            None => Ok(tag(tx, raw_key)?.0),
-        })
-        .collect()
+    let mut out = Vec::with_capacity(keys.len());
+    for raw_key in &keys {
+        let tid = match by_exact.get(raw_key) {
+            Some(&id) => {
+                if hidden.contains(&id) {
+                    return Err(ApiError::not_found(format!("tag {raw_key} not found")));
+                }
+                id
+            }
+            None => visible_tag(tx, raw_key, hidden)?.0,
+        };
+        ensure_tag_unlocked(tx, tid, locked_ids)?;
+        out.push(tid);
+    }
+    Ok(out)
 }
 
 /// Runs a group write in one transaction and answers what `write` returns. Group changes touch
 /// no item rows; the epoch bump tells clients to read `/api/library/info` again.
-fn write_group<F>(state: &DaemonState, write: F) -> Result<Value, ApiError>
+fn write_group<F>(state: &DaemonState, session_id: Option<u64>, write: F) -> Result<Value, ApiError>
 where
-    F: FnOnce(&Transaction<'_>) -> Result<Value, ApiError>,
+    F: FnOnce(&Transaction<'_>, &[FolderId], &HashSet<TagId>) -> Result<Value, ApiError>,
 {
     let db = lock_db_writable(state)?;
+    let locked_ids = state
+        .locked_folder_ids_for(&db, session_id)
+        .map_err(storage)?;
     let tx = begin_item_update(&db)?;
-    let reply = write(&tx)?;
+    let hidden = hidden_tag_ids_in_conn(&tx, &locked_ids)?;
+    let reply = write(&tx, &locked_ids, &hidden)?;
     tx.commit().map_err(sql_err("commit tag group change"))?;
     finish_write(state, db)?;
     Ok(reply)
@@ -321,17 +394,21 @@ fn set_group(tx: &Transaction<'_>, tags: &[TagId], group: Option<i64>) -> Result
     Ok(())
 }
 
-fn group_create(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
+fn group_create(
+    state: &DaemonState,
+    body: &Value,
+    session_id: Option<u64>,
+) -> Result<Value, ApiError> {
     let name = required(body, &["name", "groupName"])?;
     let color = json_string_non_empty(body, &["color"], true)?
         .map(|raw| parse_eagle_color_hex(&raw, false))
         .transpose()?
         .unwrap_or_else(|| NEW_GROUP_COLOR.to_string());
-    write_group(state, |tx| {
+    write_group(state, session_id, |tx, locked_ids, hidden| {
         if name_taken(tx, &name, -1)? {
             return Err(conflict(format!("a tag group named {name} already exists")));
         }
-        let tags = tag_list(tx, body, "tags")?;
+        let tags = tag_list(tx, body, "tags", locked_ids, hidden)?;
         tx.execute(
             "INSERT INTO tag_groups (name, color_hex, collapsed_by_default) VALUES (?1, ?2, 0)",
             rusqlite::params![name, color],
@@ -339,18 +416,47 @@ fn group_create(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
         .map_err(sql_err("create tag group"))?;
         let id = tx.last_insert_rowid();
         set_group(tx, &tags, Some(id))?;
-        group_json(tx, id)
+        group_json(tx, id, hidden)
     })
 }
 
-fn group_update(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
+fn ensure_group_unlocked(
+    tx: &Transaction<'_>,
+    id: i64,
+    locked_ids: &[FolderId],
+    hidden: &HashSet<TagId>,
+) -> Result<(), ApiError> {
+    if locked_ids.is_empty() {
+        return Ok(());
+    }
+    let member_ids: Vec<TagId> = tx
+        .prepare_cached("SELECT id FROM tags WHERE group_id = ?1")
+        .and_then(|mut stmt| {
+            stmt.query_map([id], |r| Ok(TagId(r.get(0)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(sql_err("read group member tags"))?;
+    for tid in member_ids {
+        if hidden.contains(&tid) || tag_touches_locked_items_in_conn(tx, tid.0, locked_ids)? {
+            return Err(ApiError::forbidden(FORBID_LOCKED_FOLDER));
+        }
+    }
+    Ok(())
+}
+
+fn group_update(
+    state: &DaemonState,
+    body: &Value,
+    session_id: Option<u64>,
+) -> Result<Value, ApiError> {
     let key = required(body, &["groupId", "id", "name"])?;
     let new_name = json_string_non_empty(body, &["newName"], true)?;
     let color = json_string_non_empty(body, &["color", "newColor"], true)?
         .map(|raw| parse_eagle_color_hex(&raw, false))
         .transpose()?;
-    write_group(state, |tx| {
+    write_group(state, session_id, |tx, locked_ids, hidden| {
         let id = group(tx, &key)?;
+        ensure_group_unlocked(tx, id, locked_ids, hidden)?;
         if let Some(name) = &new_name {
             if name_taken(tx, name, id)? {
                 return Err(conflict(format!("a tag group named {name} already exists")));
@@ -368,9 +474,9 @@ fn group_update(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
             )
             .map_err(sql_err("recolour tag group"))?;
         }
-        let add = tag_list(tx, body, "addTags")?;
+        let add = tag_list(tx, body, "addTags", locked_ids, hidden)?;
         set_group(tx, &add, Some(id))?;
-        let remove = tag_list(tx, body, "removeTags")?;
+        let remove = tag_list(tx, body, "removeTags", locked_ids, hidden)?;
         if !remove.is_empty() {
             let ids_json = serde_json::to_string(&remove.iter().map(|t| t.0).collect::<Vec<_>>())
                 .map_err(|e| ApiError::internal(format!("encode tag ids: {e}")))?;
@@ -380,14 +486,19 @@ fn group_update(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
             .and_then(|mut stmt| stmt.execute(rusqlite::params![id, ids_json]))
             .map_err(sql_err("ungroup tag"))?;
         }
-        group_json(tx, id)
+        group_json(tx, id, hidden)
     })
 }
 
-fn group_delete(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
+fn group_delete(
+    state: &DaemonState,
+    body: &Value,
+    session_id: Option<u64>,
+) -> Result<Value, ApiError> {
     let key = required(body, &["groupId", "id", "name"])?;
-    write_group(state, |tx| {
+    write_group(state, session_id, |tx, locked_ids, hidden| {
         let id = group(tx, &key)?;
+        ensure_group_unlocked(tx, id, locked_ids, hidden)?;
         let name: String = tx
             .query_row("SELECT name FROM tag_groups WHERE id = ?1", [id], |r| {
                 r.get(0)
@@ -404,6 +515,15 @@ fn group_delete(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
 
 fn group_list(state: &DaemonState) -> Result<Value, ApiError> {
     let db = read_db(state)?;
+    let caller = current_caller();
+    let session_id = if caller.is_browser_extension {
+        None
+    } else {
+        current_session_id()
+    };
+    let locked_ids = state
+        .locked_folder_ids_for(&db, session_id)
+        .map_err(storage)?;
     let _view = snapshot(&db)?;
     let conn = db.conn();
     let groups: Vec<(i64, String, String)> = conn
@@ -415,17 +535,16 @@ fn group_list(state: &DaemonState) -> Result<Value, ApiError> {
         .map_err(sql_err("read tag groups"))?;
     let mut tags_by_group: std::collections::HashMap<i64, Vec<String>> =
         std::collections::HashMap::with_capacity(groups.len());
-    let mut tag_stmt = conn
-        .prepare(
-            "SELECT group_id, name FROM tags WHERE group_id IS NOT NULL ORDER BY group_id, name",
-        )
-        .map_err(sql_err("read group tags"))?;
-    let rows = tag_stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-        .map_err(sql_err("read group tags"))?;
-    for row in rows {
-        let (gid, tag_name) = row.map_err(sql_err("read group tags"))?;
-        tags_by_group.entry(gid).or_default().push(tag_name);
+    for tag in visible_tags(&db, &locked_ids)? {
+        if let Some(gid) = tag.group_id {
+            tags_by_group
+                .entry(i64::from(gid.0))
+                .or_default()
+                .push(tag.name);
+        }
+    }
+    for tags in tags_by_group.values_mut() {
+        tags.sort();
     }
     Ok(Value::Array(
         groups
@@ -439,14 +558,24 @@ fn group_list(state: &DaemonState) -> Result<Value, ApiError> {
 }
 
 /// The tag write behind `route` (`rename`, `merge`, `group/create`, `group/update`,
-/// `group/delete`), for HTTP and MCP alike.
+/// `group/delete`), using the current HTTP caller's session.
 pub(crate) fn run(state: &DaemonState, route: &str, body: &Value) -> Result<Value, ApiError> {
+    run_for_session(state, route, body, current_session_id())
+}
+
+/// [`run`] with an explicit unlock session (`None` for MCP).
+pub(crate) fn run_for_session(
+    state: &DaemonState,
+    route: &str,
+    body: &Value,
+    session_id: Option<u64>,
+) -> Result<Value, ApiError> {
     match route {
-        "rename" => rename(state, body),
-        "merge" => merge(state, body),
-        "group/create" => group_create(state, body),
-        "group/update" => group_update(state, body),
-        "group/delete" => group_delete(state, body),
+        "rename" => rename(state, body, session_id),
+        "merge" => merge(state, body, session_id),
+        "group/create" => group_create(state, body, session_id),
+        "group/update" => group_update(state, body, session_id),
+        "group/delete" => group_delete(state, body, session_id),
         other => Err(ApiError::not_found(format!("no tag route {other}"))),
     }
 }

@@ -150,11 +150,12 @@ const EXTENSION_ORIGIN_PREFIXES: [&str; 3] = [
 
 /// Capture and folder-create routes exposed to browser extensions; regular web `Origin` headers
 /// (including loopback web pages) are rejected here even on non-preflight requests.
-const EXTENSION_CAPTURE_PATHS: [&str; 4] = [
+const EXTENSION_CAPTURE_PATHS: [&str; 5] = [
     "/api/folder/create",
     "/api/item/addFromURL",
     "/api/item/addFromURLs",
     "/api/item/addBookmark",
+    "/api/item/checkUrls",
 ];
 
 /// Routes restricted strictly to local loopback peers using ONLY the primary per-run daemon
@@ -180,9 +181,10 @@ const LOCAL_DESKTOP_PATHS: [&str; 15] = [
 ];
 
 /// Routes that require the bearer token whenever one is configured.
-const AUTH_REQUIRED_PATHS: [&str; 17] = [
+const AUTH_REQUIRED_PATHS: [&str; 18] = [
     "/api/item/infos",
     "/api/item/check-hashes",
+    "/api/item/checkUrls",
     "/api/item/similar",
     "/api/item/scrubPreview",
     "/api/changeset/status",
@@ -519,6 +521,10 @@ pub fn build_router_with_options(state: DaemonState, options: RouterOptions) -> 
             "/api/item/check-hashes",
             post(api::check_hashes).layer(DefaultBodyLimit::max(api::MAX_CHECK_HASHES_BODY_BYTES)),
         )
+        .route(
+            "/api/item/checkUrls",
+            post(api::check_urls).layer(DefaultBodyLimit::max(api::MAX_CHECK_URLS_BODY_BYTES)),
+        )
         .route("/api/item/upload/stream", post(api::item_stream))
         .route(
             "/api/item/upload",
@@ -691,7 +697,25 @@ async fn guard_request(
             return RpcHttpError::forbidden("cross-origin request rejected").into_response();
         }
     } else if request.method() == axum::http::Method::OPTIONS {
-        return RpcHttpError::forbidden("cross-origin preflight rejected").into_response();
+        return apply_corp_header(
+            RpcHttpError::forbidden("cross-origin preflight rejected").into_response(),
+            None,
+        );
+    }
+
+    // Reject `Sec-Fetch-Site: cross-site` on non-extension requests so arbitrary websites cannot
+    // probe the local daemon via no-CORS `<img>`, `<video>`, or `<script>` subresource requests
+    // (which omit `Origin`).
+    if extension_cors_origin.is_none()
+        && request.headers().get_all("sec-fetch-site").iter().any(|v| {
+            v.to_str()
+                .is_ok_and(|s| s.trim().eq_ignore_ascii_case("cross-site"))
+        })
+    {
+        return apply_corp_header(
+            RpcHttpError::forbidden("cross-site request rejected").into_response(),
+            None,
+        );
     }
 
     if request.method() == axum::http::Method::OPTIONS {
@@ -867,7 +891,8 @@ async fn guard_request(
         }
     }
     let response = api::REQUEST_CALLER.scope(caller, next.run(request)).await;
-    apply_extension_cors_headers(response, extension_cors_origin.as_ref())
+    let response = apply_extension_cors_headers(response, extension_cors_origin.as_ref());
+    apply_corp_header(response, extension_cors_origin.as_ref())
 }
 
 /// Whether the request's TCP peer is this computer, see [`loopback_peer_allowed`].
@@ -907,11 +932,14 @@ fn is_loopback_host_header(value: &str) -> bool {
 /// folder rename/move/delete, and local-path capture routes).
 fn extension_cors_methods(path: &str) -> Option<&'static str> {
     match path {
-        "/health" | "/api/library/info" | "/api/folder/list" => Some("GET, OPTIONS"),
+        "/health" | "/api/library/info" | "/api/folder/list" | "/api/tag/list" => {
+            Some("GET, OPTIONS")
+        }
         "/api/folder/create"
         | "/api/item/addFromURL"
         | "/api/item/addFromURLs"
-        | "/api/item/addBookmark" => Some("POST, OPTIONS"),
+        | "/api/item/addBookmark"
+        | "/api/item/checkUrls" => Some("POST, OPTIONS"),
         _ => None,
     }
 }
@@ -958,6 +986,18 @@ fn extension_preflight_response(origin: HeaderValue, allow_methods: &'static str
             "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
         ),
     );
+    response
+}
+
+/// Adds `Cross-Origin-Resource-Policy: same-origin` on non-extension responses so arbitrary
+/// websites cannot load local daemon images/resources via no-CORS `<img>` probes.
+fn apply_corp_header(mut response: Response, extension_origin: Option<&HeaderValue>) -> Response {
+    if extension_origin.is_none() {
+        response.headers_mut().insert(
+            header::HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("same-origin"),
+        );
+    }
     response
 }
 
@@ -3024,7 +3064,8 @@ mod tests {
                 .expect("ext addBookmark locked folder");
             assert_eq!(target_bm.status(), StatusCode::FORBIDDEN);
 
-            // Matching a duplicate item that lives inside the locked folder (even without folderId) returns 403.
+            // Uploading a file whose hash matches a locked-vault item treats it as a new upload
+            // (never returning 403 or the vault item's ID, so vault contents are never revealed).
             let dup_url = client
                 .post(rpc_url(addr, "/api/item/addFromURL"))
                 .header(header::ORIGIN, ext_origin)
@@ -3036,7 +3077,10 @@ mod tests {
                 .send()
                 .await
                 .expect("ext addFromURL locked duplicate");
-            assert_eq!(dup_url.status(), StatusCode::FORBIDDEN);
+            assert_eq!(dup_url.status(), StatusCode::OK);
+            let dup_url_body: Value = dup_url.json().await.expect("dup_url json");
+            assert_ne!(dup_url_body["data"]["id"], json!("VLTITEM001"));
+            assert_eq!(dup_url_body["data"]["folders"], json!([]));
 
             let dup_bm = client
                 .post(rpc_url(addr, "/api/item/addBookmark"))
@@ -3049,9 +3093,13 @@ mod tests {
                 .send()
                 .await
                 .expect("ext addBookmark locked duplicate");
-            assert_eq!(dup_bm.status(), StatusCode::FORBIDDEN);
+            assert_eq!(dup_bm.status(), StatusCode::OK);
+            let dup_bm_body: Value = dup_bm.json().await.expect("dup_bm json");
+            assert_ne!(dup_bm_body["data"]["id"], json!("VLTBM00002"));
+            assert_eq!(dup_bm_body["data"]["folders"], json!([]));
 
-            // Batch capture targeting the locked folder or matching a duplicate in it fails per-item with locked error.
+            // Batch capture targeting the locked folder fails per-item with locked error, while
+            // an unfiled item with the same bytes as a vault item succeeds without revealing it.
             let batch_res = client
                 .post(rpc_url(addr, "/api/item/addFromURLs"))
                 .header(header::ORIGIN, ext_origin)
@@ -3076,10 +3124,10 @@ mod tests {
             let batch_body: Value = batch_res.json().await.expect("batch json");
             let entries = batch_body["data"].as_array().expect("batch entries");
             assert_eq!(entries.len(), 2);
-            for entry in entries {
-                assert_eq!(entry["status"], json!("error"));
-                assert_eq!(entry["error"], json!(api::FORBID_LOCKED_FOLDER));
-            }
+            assert_eq!(entries[0]["status"], json!("error"));
+            assert_eq!(entries[0]["error"], json!(api::FORBID_LOCKED_FOLDER));
+            assert_eq!(entries[1]["status"], json!("success"));
+            assert_ne!(entries[1]["data"]["id"], json!("VLTITEM001"));
         }
     }
 

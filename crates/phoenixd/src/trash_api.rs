@@ -216,6 +216,10 @@ pub(crate) fn purge(state: &DaemonState, raws: Option<&[String]>) -> Result<Valu
     };
 
     let db = lock_db_writable(state)?;
+    if let Some(targets) = &scope {
+        let item_ids: Vec<ItemId> = targets.iter().map(|t| ItemId(t.id)).collect();
+        crate::api::ensure_items_unlocked(state, &db, session_id, &item_ids)?;
+    }
     // Read before the delete and fail on error, so the uploads guard below can never run
     // without knowing where the Eagle library is.
     let library_root = read_library_root(&db)?.map(PathBuf::from);

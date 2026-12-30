@@ -750,6 +750,33 @@ fn resolve_tag_ref(
     }
 }
 
+fn format_tag_ref_display(value: &Value) -> String {
+    match value {
+        Value::Number(num) => num
+            .as_u64()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| value.to_string()),
+        Value::String(raw) => raw.trim().to_string(),
+        _ => value.to_string(),
+    }
+}
+
+fn resolve_visible_tag_ref(
+    tx: &Transaction<'_>,
+    value: &Value,
+    label: &str,
+    hidden_ids: &HashSet<TagId>,
+) -> Result<ResolvedTag, ApiError> {
+    let resolved = resolve_tag_ref(tx, value, label)?;
+    if hidden_ids.contains(&TagId(resolved.0)) {
+        return Err(ApiError::not_found(format!(
+            "tag {} not found",
+            format_tag_ref_display(value)
+        )));
+    }
+    Ok(resolved)
+}
+
 fn preload_exact_tags<'a>(
     tx: &Transaction<'_>,
     names: impl Iterator<Item = &'a str>,
@@ -783,17 +810,27 @@ fn preload_exact_tags<'a>(
     Ok(map)
 }
 
-/// `GET /api/tag/list`: returns every tag with its `id`, `name`, `group`, `groupId`, and `parentId`.
+/// `GET /api/tag/list`: returns every visible tag with its `id`, `name`, `group`, `groupId`, and
+/// `parentId`, excluding vault-only tags whose only items are in folders locked for the session.
 pub async fn tag_list(State(state): State<DaemonState>) -> Response {
     run_json(move || {
         let db = read_db(&state)?;
+        let caller = crate::api::current_caller();
+        let session_id = if caller.is_browser_extension {
+            None
+        } else {
+            crate::api::current_session_id()
+        };
+        let locked_ids = state
+            .locked_folder_ids_for(&db, session_id)
+            .map_err(crate::api::storage)?;
         let groups: HashMap<i64, String> = db
             .list_tag_groups()
             .map_err(crate::api::storage)?
             .into_iter()
             .map(|g| (i64::from(g.id.0), g.name))
             .collect();
-        let tags = db.list_tags().map_err(crate::api::storage)?;
+        let tags = crate::api::visible_tags(&db, &locked_ids)?;
         let out: Vec<Value> = tags
             .into_iter()
             .map(|tag| {
@@ -816,6 +853,97 @@ pub async fn tag_list(State(state): State<DaemonState>) -> Response {
     .await
 }
 
+/// Core implementation of tag creation shared by `POST /api/tag` and MCP `suzaku_create_tag`.
+pub(crate) fn create_tags_impl(
+    state: &DaemonState,
+    body: &Value,
+    session_id: Option<u64>,
+    hide_locked_parents: bool,
+) -> Result<Value, ApiError> {
+    require_writable(state)?;
+    let requests = parse_tag_requests(body, false)?;
+    let db = lock_db_writable(state)?;
+    let locked_ids = if hide_locked_parents {
+        state
+            .locked_folder_ids_for(&db, session_id)
+            .map_err(crate::api::storage)?
+    } else {
+        Vec::new()
+    };
+    let tx = begin_write(&db)?;
+    let hidden_ids = if hide_locked_parents {
+        crate::api::hidden_tag_ids_in_conn(&tx, &locked_ids)?
+    } else {
+        HashSet::new()
+    };
+    let mut groups = GroupCache::load(&tx)?;
+    let mut existing = preload_exact_tags(&tx, requests.iter().map(|r| r.name.as_str()))?;
+    let mut created_groups = Vec::new();
+    let mut any_created = false;
+    let mut hierarchy_changed = false;
+    let mut out = Vec::with_capacity(requests.len());
+    for request in &requests {
+        let existing_hit = match existing.get(&request.name).copied() {
+            Some(hit) => Some(hit),
+            None if hide_locked_parents => find_tag(&tx, &request.name)?,
+            None => None,
+        };
+        let (id, created, group, parent_id) = match existing_hit {
+            Some((id, existing_group, existing_parent)) => {
+                if hide_locked_parents && hidden_ids.contains(&TagId(id)) {
+                    return Err(ApiError::new(
+                        axum::http::StatusCode::CONFLICT,
+                        "tag name is unavailable",
+                    ));
+                }
+                let visible_parent =
+                    existing_parent.filter(|pid| !hidden_ids.contains(&TagId(*pid)));
+                (id, false, existing_group, visible_parent)
+            }
+            None => {
+                let group = request
+                    .group
+                    .as_ref()
+                    .map(|key| groups.resolve(&tx, key, request.create_group, &mut created_groups))
+                    .transpose()?;
+                let parent_id = request
+                    .parent
+                    .as_ref()
+                    .map(|key| Ok(resolve_visible_tag_ref(&tx, key, "parentId", &hidden_ids)?.0))
+                    .transpose()?;
+                tx.prepare_cached(
+                    "INSERT INTO tags (name, group_id, parent_id) VALUES (?1, ?2, ?3)",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(rusqlite::params![request.name, group, parent_id])
+                })
+                .map_err(sql_err("insert tag"))?;
+                any_created = true;
+                if parent_id.is_some() {
+                    hierarchy_changed = true;
+                }
+                let id = u32::try_from(tx.last_insert_rowid())
+                    .map_err(|_| ApiError::internal("tag id out of range"))?;
+                existing.insert(request.name.clone(), (id, group, parent_id));
+                (id, true, group, parent_id)
+            }
+        };
+        out.push(json!({
+            "id": id, "name": request.name, "created": created,
+            "group": groups.name(group), "groupId": group,
+            "parentId": parent_id,
+        }));
+    }
+    tx.commit().map_err(sql_err("commit tag create"))?;
+    if hierarchy_changed {
+        state.index_rebuild_tag_hierarchy(&db);
+    } else if any_created || !created_groups.is_empty() {
+        state.bump_epoch();
+    }
+    drop(db);
+    Ok(json!({"tags": out, "createdGroups": created_groups}))
+}
+
 /// `POST /api/tag`: creates tags, each with its group and optional `parentId`. Body
 /// `{name, group?, parentId?, createGroup?}` or
 /// `{tags: [{name, group?, parentId?, createGroup?}], createGroup?}`. A tag that exists is left as
@@ -828,65 +956,7 @@ pub async fn tag_create(
 ) -> Response {
     run_json(move || {
         caller.require_trusted(FORBID_TAG_WRITE)?;
-        require_writable(&state)?;
-        let requests = parse_tag_requests(&body, false)?;
-        let db = lock_db_writable(&state)?;
-        let tx = begin_write(&db)?;
-        let mut groups = GroupCache::load(&tx)?;
-        let mut existing = preload_exact_tags(&tx, requests.iter().map(|r| r.name.as_str()))?;
-        let mut created_groups = Vec::new();
-        let mut any_created = false;
-        let mut hierarchy_changed = false;
-        let mut out = Vec::with_capacity(requests.len());
-        for request in &requests {
-            let (id, created, group, parent_id) = match existing.get(&request.name).copied() {
-                Some((id, existing_group, existing_parent)) => {
-                    (id, false, existing_group, existing_parent)
-                }
-                None => {
-                    let group = request
-                        .group
-                        .as_ref()
-                        .map(|key| {
-                            groups.resolve(&tx, key, request.create_group, &mut created_groups)
-                        })
-                        .transpose()?;
-                    let parent_id = request
-                        .parent
-                        .as_ref()
-                        .map(|key| resolve_tag_ref(&tx, key, "parentId").map(|(pid, _, _, _)| pid))
-                        .transpose()?;
-                    tx.prepare_cached(
-                        "INSERT INTO tags (name, group_id, parent_id) VALUES (?1, ?2, ?3)",
-                    )
-                    .and_then(|mut stmt| {
-                        stmt.execute(rusqlite::params![request.name, group, parent_id])
-                    })
-                    .map_err(sql_err("insert tag"))?;
-                    any_created = true;
-                    if parent_id.is_some() {
-                        hierarchy_changed = true;
-                    }
-                    let id = u32::try_from(tx.last_insert_rowid())
-                        .map_err(|_| ApiError::internal("tag id out of range"))?;
-                    existing.insert(request.name.clone(), (id, group, parent_id));
-                    (id, true, group, parent_id)
-                }
-            };
-            out.push(json!({
-                "id": id, "name": request.name, "created": created,
-                "group": groups.name(group), "groupId": group,
-                "parentId": parent_id,
-            }));
-        }
-        tx.commit().map_err(sql_err("commit tag create"))?;
-        if hierarchy_changed {
-            state.index_rebuild_tag_hierarchy(&db);
-        } else if any_created || !created_groups.is_empty() {
-            state.bump_epoch();
-        }
-        drop(db);
-        Ok(json!({"tags": out, "createdGroups": created_groups}))
+        create_tags_impl(&state, &body, crate::api::current_session_id(), false)
     })
     .await
 }
@@ -938,78 +1008,105 @@ pub async fn tag_set_group(
     .await
 }
 
+/// Core implementation of tag reparenting shared by `POST /api/tag/parent` (trusted desktop
+/// and authenticated paired mobile callers) and MCP `suzaku_set_tag_parent`.
+pub(crate) fn set_tag_parent_impl(
+    state: &DaemonState,
+    body: &Value,
+    session_id: Option<u64>,
+    hide_locked_tags: bool,
+) -> Result<Value, ApiError> {
+    require_writable(state)?;
+    let single;
+    let entries: &[Value] = match body.get("tags") {
+        Some(Value::Array(list)) => list,
+        Some(Value::Null) | None => {
+            single = [body.clone()];
+            &single
+        }
+        Some(_) => return Err(ApiError::bad_request("tags must be an array")),
+    };
+    if entries.is_empty() || entries.len() > MAX_BATCH_ITEMS {
+        return Err(ApiError::bad_request(format!(
+            "A call carries 1 to {MAX_BATCH_ITEMS} tags"
+        )));
+    }
+    let db = lock_db_writable(state)?;
+    let locked_ids = if hide_locked_tags {
+        state
+            .locked_folder_ids_for(&db, session_id)
+            .map_err(crate::api::storage)?
+    } else {
+        Vec::new()
+    };
+    let tx = begin_write(&db)?;
+    let hidden_ids = if hide_locked_tags {
+        crate::api::hidden_tag_ids_in_conn(&tx, &locked_ids)?
+    } else {
+        HashSet::new()
+    };
+    let groups = GroupCache::load(&tx)?;
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Value::Object(map) = entry else {
+            return Err(ApiError::bad_request(
+                "tags entries must be objects with id or name and parentId",
+            ));
+        };
+        let target_val = map
+            .get("id")
+            .or_else(|| map.get("name"))
+            .ok_or_else(|| ApiError::bad_request("Specify id or name"))?;
+        let (id, name, group_id, _) = resolve_visible_tag_ref(&tx, target_val, "tag", &hidden_ids)?;
+        let raw_parent = map
+            .get("parentId")
+            .or_else(|| map.get("parent"))
+            .or_else(|| body.get("parentId"))
+            .or_else(|| body.get("parent"))
+            .ok_or_else(|| ApiError::bad_request("Specify parentId, or null to move to root"))?;
+        let new_parent = if raw_parent.is_null() {
+            None
+        } else {
+            Some(resolve_visible_tag_ref(&tx, raw_parent, "parentId", &hidden_ids)?.0)
+        };
+        phoenix_db::manage::reparent_tag(&tx, TagId(id), new_parent.map(TagId)).map_err(|err| {
+            match err {
+                phoenix_core::PhoenixError::InvalidInput(msg) => ApiError::bad_request(msg),
+                phoenix_core::PhoenixError::NotFound(msg) => ApiError::not_found(msg),
+                other => crate::api::storage(other),
+            }
+        })?;
+        out.push(json!({
+            "id": id,
+            "name": name,
+            "group": groups.name(group_id),
+            "groupId": group_id,
+            "parentId": new_parent,
+        }));
+    }
+    tx.commit().map_err(sql_err("commit tag reparent"))?;
+    state.index_rebuild_tag_hierarchy(&db);
+    drop(db);
+    Ok(json!({ "tags": out }))
+}
+
 /// `POST /api/tag/parent`: reparents one or more tags (`parentId: null` moves to root).
 /// Body `{id | name, parentId}` or `{tags: [{id | name, parentId}]}`. Rejects self-parenting and
 /// cycles with `400 Bad Request` and missing tags/parents with `404 Not Found`.
+/// Allowed for both trusted local callers and authenticated paired mobile callers when Read-Only
+/// Mode is off.
 pub async fn tag_set_parent(
     State(state): State<DaemonState>,
     Extension(caller): Extension<Caller>,
     Json(body): Json<Value>,
 ) -> Response {
     run_json(move || {
-        caller.require_trusted(FORBID_TAG_WRITE)?;
-        require_writable(&state)?;
-        let single;
-        let entries: &[Value] = match body.get("tags") {
-            Some(Value::Array(list)) => list,
-            Some(Value::Null) | None => {
-                single = [body.clone()];
-                &single
-            }
-            Some(_) => return Err(ApiError::bad_request("tags must be an array")),
-        };
-        if entries.is_empty() || entries.len() > MAX_BATCH_ITEMS {
-            return Err(ApiError::bad_request(format!(
-                "A call carries 1 to {MAX_BATCH_ITEMS} tags"
-            )));
-        }
-        let db = lock_db_writable(&state)?;
-        let tx = begin_write(&db)?;
-        let groups = GroupCache::load(&tx)?;
-        let mut out = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let Value::Object(map) = entry else {
-                return Err(ApiError::bad_request(
-                    "tags entries must be objects with id or name and parentId",
-                ));
-            };
-            let target_val = map
-                .get("id")
-                .or_else(|| map.get("name"))
-                .ok_or_else(|| ApiError::bad_request("Specify id or name"))?;
-            let (id, name, group_id, _) = resolve_tag_ref(&tx, target_val, "tag")?;
-            let raw_parent = map
-                .get("parentId")
-                .or_else(|| map.get("parent"))
-                .or_else(|| body.get("parentId"))
-                .or_else(|| body.get("parent"))
-                .ok_or_else(|| {
-                    ApiError::bad_request("Specify parentId, or null to move to root")
-                })?;
-            let new_parent = if raw_parent.is_null() {
-                None
-            } else {
-                Some(resolve_tag_ref(&tx, raw_parent, "parentId")?.0)
-            };
-            phoenix_db::manage::reparent_tag(&tx, TagId(id), new_parent.map(TagId)).map_err(
-                |err| match err {
-                    phoenix_core::PhoenixError::InvalidInput(msg) => ApiError::bad_request(msg),
-                    phoenix_core::PhoenixError::NotFound(msg) => ApiError::not_found(msg),
-                    other => crate::api::storage(other),
-                },
-            )?;
-            out.push(json!({
-                "id": id,
-                "name": name,
-                "group": groups.name(group_id),
-                "groupId": group_id,
-                "parentId": new_parent,
-            }));
-        }
-        tx.commit().map_err(sql_err("commit tag reparent"))?;
-        state.index_rebuild_tag_hierarchy(&db);
-        drop(db);
-        Ok(json!({ "tags": out }))
+        set_tag_parent_impl(
+            &state,
+            &body,
+            crate::api::current_session_id(),
+            !caller.trusted,
+        )
     })
     .await
 }

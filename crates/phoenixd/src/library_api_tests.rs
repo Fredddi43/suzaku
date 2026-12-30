@@ -3,6 +3,7 @@
 //! shares its HTTP helpers.
 
 use super::*;
+use crate::mcp::dispatch_mcp_tool_with_state;
 use phoenix_protocol::McpToolCall;
 use rusqlite::OptionalExtension;
 
@@ -233,6 +234,7 @@ async fn library_writes_are_refused_while_read_only_mode_is_on() {
 const POST_ROUTES_THAT_ONLY_READ: &[&str] = &[
     "/api/item/infos",
     "/api/item/check-hashes",
+    "/api/item/checkUrls",
     "/api/item/similar",
     "/api/rules/preview",
     "/api/assistant/chat",
@@ -383,6 +385,11 @@ fn rpc_and_mcp_change_sets_are_refused_while_read_only_mode_is_on() {
         (
             "suzaku_add_comment",
             json!({ "item_id": 1, "annotation": "note" }),
+        ),
+        ("suzaku_create_tag", json!({ "name": "ro_tag" })),
+        (
+            "suzaku_set_tag_parent",
+            json!({ "tag": "ro_tag", "parent": null }),
         ),
     ] {
         let refused = mcp(&state, tool, arguments);
@@ -2455,16 +2462,17 @@ async fn locked_folders_are_enforced_across_delta_media_mutations_mcp_and_sessio
         .collect();
     assert_eq!(synced_ids, vec!["PUB00001"]);
 
-    // 2. Direct item info, thumbnail, original, comments, recent folders, and mutations block locked items.
+    // 2. Direct item info, comments, and media endpoints return uniform 404 for locked items to
+    //    prevent a 403-vs-404 existence oracle.
     for path in [
         "/api/item/info?id=VLT00001",
         "/api/item/info?id=VLT00002",
+        "/api/item/comments?id=VLT00001",
         "/api/item/thumbnail?id=VLT00001",
         "/api/item/original?id=VLT00001",
-        "/api/item/comments?id=VLT00001",
     ] {
         let (st, _) = get_authed(addr, path, PHONE).await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 on {path}");
+        assert_eq!(st, StatusCode::NOT_FOUND, "expected uniform 404 on {path}");
     }
 
     let (st, recent) = get_authed_json(addr, "/api/folder/listRecent", PHONE).await;
@@ -2543,7 +2551,7 @@ async fn locked_folders_are_enforced_across_delta_media_mutations_mcp_and_sessio
         },
     );
     assert!(!mcp_get.ok);
-    assert_eq!(mcp_get.payload["error"], "forbidden");
+    assert_eq!(mcp_get.payload["error"], "not_found");
 
     let mcp_apply = dispatch_mcp_tool_with_state(
         &state,
@@ -2593,7 +2601,7 @@ async fn locked_folders_are_enforced_across_delta_media_mutations_mcp_and_sessio
 
     // Another token (`LOCAL`) does not share `PHONE`'s unlocked session.
     let (st, _) = get_authed(addr, "/api/item/info?id=VLT00001", LOCAL).await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::NOT_FOUND);
 
     // Delta sync still excludes password-protected items even while unlocked in `PHONE`'s session!
     let (st, delta_after_unlock) = get_authed_json(addr, "/api/sync/delta", PHONE).await;
@@ -2611,7 +2619,7 @@ async fn locked_folders_are_enforced_across_delta_media_mutations_mcp_and_sessio
     assert_eq!(st, StatusCode::OK, "{locked_reply}");
     assert_eq!(locked_reply["data"]["isLocked"], true);
     let (st, _) = get_authed(addr, "/api/item/info?id=VLT00001", PHONE).await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -2862,7 +2870,7 @@ async fn set_thumbnail_updates_custom_cover_respects_trust_read_only_and_locks()
     assert_eq!(st, StatusCode::LOCKED, "{ro_reply}");
     settings_file(dir.path(), r#"{ "read_only_mode": false }"#);
 
-    // 3. Locked folder item is refused (403).
+    // 3. Locked folder item is refused with uniform 404 (no 403-vs-404 existence oracle).
     let (st, lock_reply) = post_as(
         addr,
         "/api/item/setThumbnail",
@@ -2870,7 +2878,7 @@ async fn set_thumbnail_updates_custom_cover_respects_trust_read_only_and_locks()
         json!({ "id": "LOCKED00001", "dataBase64": b64 }),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{lock_reply}");
+    assert_eq!(st, StatusCode::NOT_FOUND, "{lock_reply}");
 
     // 4. Invalid image payload answers 422.
     let bad_b64 = base64::engine::general_purpose::STANDARD.encode(b"not-an-image");
@@ -3173,7 +3181,7 @@ async fn protected_svg_psd_and_pdf_renders_never_touch_disk_or_shared_cache_and_
     let addr = spawn_router(lan_router(state.clone(), None)).await;
     let client = reqwest::Client::new();
 
-    // While locked, all protected endpoints (including descendant folder items) refuse with 403.
+    // While locked, all protected endpoints (including descendant folder items) return uniform 404.
     for path in [
         "/api/item/thumbnail?id=SECSVG00001",
         "/api/item/thumbnail?id=SECPSD00001",
@@ -3186,7 +3194,7 @@ async fn protected_svg_psd_and_pdf_renders_never_touch_disk_or_shared_cache_and_
             .send()
             .await
             .expect("locked get");
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
     }
 
     // Unlock folder 2 for LOCAL session.
@@ -3250,7 +3258,7 @@ async fn protected_svg_psd_and_pdf_renders_never_touch_disk_or_shared_cache_and_
         "protected renders must never create or write to <data_dir>/render_cache/"
     );
 
-    // Re-locking immediately blocks again (403).
+    // Re-locking immediately blocks again with uniform 404.
     let (st, _) = post_as(addr, "/api/folder/lock", LOCAL, json!({ "id": "2" })).await;
     assert_eq!(st, StatusCode::OK);
     let relocked = client
@@ -3259,7 +3267,7 @@ async fn protected_svg_psd_and_pdf_renders_never_touch_disk_or_shared_cache_and_
         .send()
         .await
         .expect("relocked svg");
-    assert_eq!(relocked.status(), StatusCode::FORBIDDEN);
+    assert_eq!(relocked.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -3497,7 +3505,7 @@ async fn reset_thumbnail_restores_adopted_and_non_previewable_items_with_guards(
         json!({ "id": "LOCKRST0003" }),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{lock_reply}");
+    assert_eq!(st, StatusCode::NOT_FOUND, "{lock_reply}");
     let (st, phone_lock_reply) = post_as(
         addr,
         "/api/item/resetThumbnail",
@@ -3505,7 +3513,7 @@ async fn reset_thumbnail_restores_adopted_and_non_previewable_items_with_guards(
         json!({ "id": "LOCKRST0003" }),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{phone_lock_reply}");
+    assert_eq!(st, StatusCode::NOT_FOUND, "{phone_lock_reply}");
 
     // Resetting the non-previewable `.zip` item removes the uploads override, clears palettes
     // and pHash, strictly bumps modifiedAtMs, and leaves the adopted Eagle original intact.
@@ -3663,7 +3671,10 @@ async fn reset_thumbnail_paired_mobile_restores_owned_thumbnail_and_video_cover(
     assert_eq!(reset_reply["data"]["id"], "MOBRST00001");
     assert_eq!(reset_reply["data"]["customThumbnailRemoved"], true);
     assert_eq!(reset_reply["data"]["thumbnailRegenerated"], true);
-    assert!(reset_reply["data"]["thumbnailPath"].is_string());
+    assert!(
+        reset_reply["data"].get("thumbnailPath").is_none(),
+        "paired mobile must not receive absolute host filesystem paths: {reset_reply}"
+    );
     assert!(reset_reply["data"]["modifiedAtMs"].as_i64().unwrap() > set_mod);
 
     let (st, served) = get_bytes_as(addr, "/api/item/thumbnail?id=MOBRST00001", PHONE).await;
@@ -4407,7 +4418,7 @@ async fn unlocked_item_list_library_info_etag_lock_generation_and_session_ttl_re
     assert_eq!(st, StatusCode::OK);
     state.revoke_token(PHONE);
     let (st, _) = get_authed_json(addr, "/api/item/info?id=VLT00001", PHONE).await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::NOT_FOUND);
 
     // 5. Removing password changes `lockGeneration` in both `/api/library/info` and `/api/sync/delta`.
     sql(
@@ -4522,7 +4533,7 @@ async fn sync_delta_emits_tombstone_when_item_moves_into_locked_folder_without_l
     assert_eq!(delta_data["items"], json!([]));
     assert_eq!(delta_data["deletedIds"], json!(["MOV00011"]));
     assert_eq!(delta_data["nextSince"], json!(250));
-    assert_eq!(delta_data["nextAfterId"], json!(11));
+    assert_eq!(delta_data["nextAfterId"], json!(0));
     assert_eq!(delta_data["hasMore"], json!(false));
 
     // Verify ZERO metadata about the moved protected item appears anywhere in the JSON payload.
@@ -4531,37 +4542,29 @@ async fn sync_delta_emits_tombstone_when_item_moves_into_locked_folder_without_l
     assert!(!serialized.contains("sensitive-tag"));
 
     // 3. Subsequent poll at the advanced cursor does not repeat the tombstone.
-    let (st, drained) = get_authed_json(addr, "/api/sync/delta?since=250&afterId=11", PHONE).await;
+    let (st, drained) = get_authed_json(addr, "/api/sync/delta?since=250&afterId=0", PHONE).await;
     assert_eq!(st, StatusCode::OK, "{drained}");
     assert_eq!(drained["data"]["items"], json!([]));
     assert_eq!(drained["data"]["deletedIds"], json!([]));
     assert_eq!(drained["data"]["nextSince"], json!(250));
-    assert_eq!(drained["data"]["nextAfterId"], json!(11));
+    assert_eq!(drained["data"]["nextAfterId"], json!(0));
 
-    // 4. Multi-page incremental sync where protected and public items interleave advances cleanly.
+    // 4. Modifying an item that was ALREADY in the vault (`VLT00012`) must NOT leak its ID in
+    //    `deletedIds`; only public item `PUB00010` arrives.
     sql(
         &state,
         "UPDATE items SET modified_at_ms = 300 WHERE id = 12;
          UPDATE items SET modified_at_ms = 350 WHERE id = 10;",
     );
     let (st, page1) =
-        get_authed_json(addr, "/api/sync/delta?since=250&afterId=11&limit=1", PHONE).await;
+        get_authed_json(addr, "/api/sync/delta?since=250&afterId=0&limit=1", PHONE).await;
     assert_eq!(st, StatusCode::OK, "{page1}");
-    assert_eq!(page1["data"]["items"], json!([]));
-    assert_eq!(page1["data"]["deletedIds"], json!(["VLT00012"]));
-    assert_eq!(page1["data"]["hasMore"], json!(true));
-    assert_eq!(page1["data"]["nextSince"], json!(300));
-    assert_eq!(page1["data"]["nextAfterId"], json!(12));
-
-    let (st, page2) =
-        get_authed_json(addr, "/api/sync/delta?since=300&afterId=12&limit=1", PHONE).await;
-    assert_eq!(st, StatusCode::OK, "{page2}");
-    assert_eq!(page2["data"]["items"].as_array().unwrap().len(), 1);
-    assert_eq!(page2["data"]["items"][0]["id"], json!("PUB00010"));
-    assert_eq!(page2["data"]["deletedIds"], json!([]));
-    assert_eq!(page2["data"]["hasMore"], json!(false));
-    assert_eq!(page2["data"]["nextSince"], json!(350));
-    assert_eq!(page2["data"]["nextAfterId"], json!(10));
+    assert_eq!(page1["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page1["data"]["items"][0]["id"], json!("PUB00010"));
+    assert_eq!(page1["data"]["deletedIds"], json!([]));
+    assert_eq!(page1["data"]["hasMore"], json!(false));
+    assert_eq!(page1["data"]["nextSince"], json!(350));
+    assert_eq!(page1["data"]["nextAfterId"], json!(10));
 }
 
 #[tokio::test]
@@ -4711,7 +4714,7 @@ async fn multi_page_full_sync_never_leaks_protected_ids_and_advances_final_curso
     assert_eq!(p2["data"]["hasMore"], json!(false));
     let final_since = p2["data"]["nextSince"].as_i64().unwrap();
     let final_after = p2["data"]["nextAfterId"].as_u64().unwrap();
-    assert_eq!((final_since, final_after), (250, 5));
+    assert_eq!((final_since, final_after), (250, 0));
 
     // Verify no protected item ID appeared anywhere across both full-sync pages.
     let combined = format!("{p1}{p2}");
@@ -5325,12 +5328,12 @@ async fn rotating_or_clearing_folder_password_immediately_revokes_active_session
         "post-rotation /api/library/info ETag must immediately hit 304 Not Modified"
     );
 
-    // The VERY NEXT request for Vault 1's item MUST fail closed with 403 Forbidden (no TTL wait!),
+    // The VERY NEXT request for Vault 1's item MUST fail closed with uniform 404 (no TTL wait!),
     // while Vault 2's unrelated unlock remains valid.
     let (st, _) = get_authed_json(addr, "/api/item/info?id=I_V1", PHONE).await;
     assert_eq!(
         st,
-        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
         "rotating Vault 1 password must immediately revoke active session unlock"
     );
     let (st, _) = get_authed_json(addr, "/api/item/info?id=I_V2", PHONE).await;
@@ -5420,7 +5423,7 @@ async fn rotating_or_clearing_folder_password_immediately_revokes_active_session
     let (st, _) = get_authed_json(addr, "/api/item/info?id=I_V1", PHONE).await;
     assert_eq!(
         st,
-        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
         "clearing and re-setting a folder password must not resurrect a revoked grant"
     );
 }
@@ -5525,7 +5528,7 @@ async fn lookup_media_with_protection_uses_single_data_version_and_preserves_cac
     assert!(!prot_pub);
     assert_eq!(state.lock_data_version_query_count() - dv_before, 1);
 
-    // Locked vault item: 403 Forbidden, 1 data_version check.
+    // Locked vault item: uniform 404 Not Found, 1 data_version check.
     let dv_before = state.lock_data_version_query_count();
     assert!(crate::api::lookup_media_with_protection(&state, "I_V1").is_err());
     assert_eq!(state.lock_data_version_query_count() - dv_before, 1);
@@ -5536,7 +5539,7 @@ async fn lookup_media_with_protection_uses_single_data_version_and_preserves_cac
         .send()
         .await
         .expect("thumb locked");
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
     // 3. Unlock ONLY Vault 1 for PHONE:
     let (st, _) = post_as(
@@ -5570,7 +5573,7 @@ async fn lookup_media_with_protection_uses_single_data_version_and_preserves_cac
         "HTTP thumbnail for unlocked protected item must run only 1 PRAGMA data_version check"
     );
 
-    // Dual-folder item (in unlocked Vault 1 AND still-locked Vault 2) MUST STILL fail closed (403)!
+    // Dual-folder item (in unlocked Vault 1 AND still-locked Vault 2) MUST STILL fail closed (uniform 404)!
     let resp = client
         .get(format!("http://{addr}/api/item/thumbnail?id=I_BOTH"))
         .bearer_auth(PHONE)
@@ -5579,8 +5582,8 @@ async fn lookup_media_with_protection_uses_single_data_version_and_preserves_cac
         .expect("thumb dual vault");
     assert_eq!(
         resp.status(),
-        StatusCode::FORBIDDEN,
-        "item belonging to both an unlocked vault and a locked vault must remain forbidden"
+        StatusCode::NOT_FOUND,
+        "item belonging to both an unlocked vault and a locked vault must remain hidden (uniform 404)"
     );
 }
 
@@ -5847,7 +5850,7 @@ async fn font_specimen_thumbnail_renders_caches_and_isolates_locked_folders() {
         .expect("304 font thumb");
     assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
 
-    // 3. Locked-folder and descendant-folder fonts both return 403 while locked.
+    // 3. Locked-folder and descendant-folder fonts both return uniform 404 while locked.
     for path in [
         "/api/item/thumbnail?id=SECFONT0001",
         "/api/item/thumbnail?id=SECCHILDFNT1",
@@ -5858,7 +5861,7 @@ async fn font_specimen_thumbnail_renders_caches_and_isolates_locked_folders() {
             .send()
             .await
             .expect("locked font thumb");
-        assert_eq!(locked.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(locked.status(), StatusCode::NOT_FOUND, "{path}");
     }
 
     // 4. Unlocking serves 200 with `Cache-Control: no-store` for both direct and descendant
@@ -5920,7 +5923,7 @@ async fn font_specimen_thumbnail_renders_caches_and_isolates_locked_folders() {
             .send()
             .await
             .expect("relocked font thumb");
-        assert_eq!(relocked.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(relocked.status(), StatusCode::NOT_FOUND, "{path}");
     }
 }
 
@@ -6352,9 +6355,9 @@ async fn item_info_exposes_camera_exif_and_enforces_locked_folder_guard() {
     assert_eq!(st, StatusCode::OK, "{plain_info}");
     assert!(plain_info["data"].get("exif").is_none());
 
-    // 3. Locked item returns 403 and NEVER leaks EXIF metadata.
+    // 3. Locked item returns uniform 404 and NEVER leaks EXIF metadata.
     let (st, locked_info) = get_authed_json(addr, "/api/item/info?id=LOCK0003", PHONE).await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{locked_info}");
+    assert_eq!(st, StatusCode::NOT_FOUND, "{locked_info}");
     let locked_text = locked_info.to_string();
     assert!(!locked_text.contains("Leica"));
     assert!(!locked_text.contains("Summilux"));
@@ -6696,7 +6699,7 @@ async fn camera_raw_thumbnail_file_mime_and_locked_folder_isolation() {
     assert_eq!(cr3_file.status(), StatusCode::OK);
     assert_eq!(header_text(&cr3_file, "content-type"), "image/x-canon-cr3");
 
-    // 3. Locked-folder and descendant-folder RAW items return 403 while locked.
+    // 3. Locked-folder and descendant-folder RAW items return uniform 404 while locked.
     for path in [
         "/api/item/thumbnail?id=SECRAF00001",
         "/api/item/thumbnail?id=SECCHILDRAF1",
@@ -6708,7 +6711,7 @@ async fn camera_raw_thumbnail_file_mime_and_locked_folder_isolation() {
             .send()
             .await
             .expect("locked raw");
-        assert_eq!(locked.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(locked.status(), StatusCode::NOT_FOUND, "{path}");
     }
 
     // 4. Unlocking serves 200 with `Cache-Control: no-store` and NEVER touches raw_thumb_cache
@@ -6771,7 +6774,7 @@ async fn camera_raw_thumbnail_file_mime_and_locked_folder_isolation() {
             .send()
             .await
             .expect("relocked raw thumb");
-        assert_eq!(relocked.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(relocked.status(), StatusCode::NOT_FOUND, "{path}");
     }
 }
 
@@ -6914,7 +6917,7 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 6 7 3\nf 4 3 7 8\nf 1 5 8 4\n";
         .expect("304 3d thumb");
     assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
 
-    // 3. Locked-folder and descendant-folder 3D models both return 403 while locked.
+    // 3. Locked-folder and descendant-folder 3D models both return uniform 404 while locked.
     for path in [
         "/api/item/thumbnail?id=SECM3D00001",
         "/api/item/thumbnail?id=SECCHLDM3D1",
@@ -6925,7 +6928,7 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 6 7 3\nf 4 3 7 8\nf 1 5 8 4\n";
             .send()
             .await
             .expect("locked 3d thumb");
-        assert_eq!(locked.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(locked.status(), StatusCode::NOT_FOUND, "{path}");
     }
 
     // 4. Unlocking serves 200 with `Cache-Control: no-store` and NEVER touches caches.
@@ -6986,7 +6989,7 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 6 7 3\nf 4 3 7 8\nf 1 5 8 4\n";
             .send()
             .await
             .expect("relocked 3d thumb");
-        assert_eq!(relocked.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(relocked.status(), StatusCode::NOT_FOUND, "{path}");
     }
 }
 
@@ -7031,4 +7034,1849 @@ async fn item_list_keyword_search_matches_ocr_text_for_short_and_long_queries() 
     let items = body["data"].as_array().expect("data array");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"], "OCR000000001");
+}
+
+#[tokio::test]
+async fn edited_copy_of_vault_photo_inherits_vault_folder_and_stays_hidden_after_relock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let info_dir = dir.path().join("uploads").join("VLTEDIT0001.info");
+    fs::create_dir_all(&info_dir).expect("mkdir");
+    let img = image::RgbaImage::from_pixel(16, 12, image::Rgba([200, 40, 80, 255]));
+    img.save(info_dir.join("secret.png")).expect("save png");
+
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_data_dir(dir.path().to_path_buf());
+    seed_folder(&state, 10, Some("F_VAULT"), "Vault", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"vault-pass\"}' WHERE id = 10;",
+    );
+    seed_item(
+        &state,
+        1,
+        "VLTEDIT0001",
+        "secret",
+        "png",
+        &[],
+        &[FolderId(10)],
+    );
+
+    let addr = spawn_router(lan_router(state.clone(), None)).await;
+
+    // Locked session cannot save an edited copy.
+    let (st, _) = post_as(
+        addr,
+        "/api/item/image-edit",
+        PHONE,
+        json!({
+            "id": "VLTEDIT0001",
+            "imageEdit": { "turns": 1, "flip_h": false, "crop": null },
+            "copy": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Unlock vault, then save an edited copy.
+    let (st, _) = post_as(
+        addr,
+        "/api/folder/unlock",
+        PHONE,
+        json!({ "id": "F_VAULT", "password": "vault-pass" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, copy_body) = post_as(
+        addr,
+        "/api/item/image-edit",
+        PHONE,
+        json!({
+            "id": "VLTEDIT0001",
+            "imageEdit": { "turns": 1, "flip_h": false, "crop": null },
+            "copy": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{copy_body}");
+    let copy_id = copy_body["data"]["id"]
+        .as_str()
+        .expect("copy id")
+        .to_string();
+    assert_eq!(
+        copy_body["data"]["folders"],
+        json!(["F_VAULT"]),
+        "edited copy must inherit the source vault folder"
+    );
+
+    // Re-lock vault: the edited copy must be completely hidden from item/list, delta, and original.
+    let (st, _) = post_as(addr, "/api/folder/lock", PHONE, json!({ "id": "F_VAULT" })).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, list_body) = get_authed_json(addr, "/api/item/list", PHONE).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        list_body["data"].as_array().unwrap().is_empty(),
+        "relocked edited copy must not leak into public item/list: {list_body}"
+    );
+    let (st, _) = get_bytes_as(addr, &format!("/api/item/original?id={copy_id}"), PHONE).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn vault_originals_send_cache_control_no_store_and_uniform_404_when_locked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (eid, fname) in [("PUBORIG0001", "pub.png"), ("VLTORIG0002", "sec.png")] {
+        let d = dir.path().join("uploads").join(format!("{eid}.info"));
+        fs::create_dir_all(&d).expect("mkdir");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]))
+            .save(d.join(fname))
+            .expect("save");
+    }
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_data_dir(dir.path().to_path_buf());
+    seed_folder(&state, 1, Some("F_PUB"), "Public", None);
+    seed_folder(&state, 2, Some("F_VLT"), "Vault", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"orig-pass\"}' WHERE id = 2;",
+    );
+    seed_item(&state, 1, "PUBORIG0001", "pub", "png", &[], &[FolderId(1)]);
+    seed_item(&state, 2, "VLTORIG0002", "sec", "png", &[], &[FolderId(2)]);
+
+    let addr = spawn_router(lan_router(state, None)).await;
+    let client = reqwest::Client::new();
+
+    // Locked vault item returns uniform 404 (indistinguishable from missing item ID).
+    let locked_resp = client
+        .get(rpc_url(addr, "/api/item/original?id=VLTORIG0002"))
+        .bearer_auth(PHONE)
+        .send()
+        .await
+        .expect("locked orig");
+    let missing_resp = client
+        .get(rpc_url(addr, "/api/item/original?id=NO_SUCH_ITEM"))
+        .bearer_auth(PHONE)
+        .send()
+        .await
+        .expect("missing orig");
+    assert_eq!(locked_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // Public original is private-cacheable.
+    let pub_resp = client
+        .get(rpc_url(addr, "/api/item/original?id=PUBORIG0001"))
+        .bearer_auth(PHONE)
+        .send()
+        .await
+        .expect("pub orig");
+    assert_eq!(pub_resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_text(&pub_resp, "cache-control"),
+        "private, max-age=3600"
+    );
+
+    // Unlock vault -> vault original serves 200 with Cache-Control: no-store.
+    let (st, _) = post_as(
+        addr,
+        "/api/folder/unlock",
+        PHONE,
+        json!({ "id": "F_VLT", "password": "orig-pass" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let vlt_resp = client
+        .get(rpc_url(addr, "/api/item/original?id=VLTORIG0002"))
+        .bearer_auth(PHONE)
+        .send()
+        .await
+        .expect("unlocked orig");
+    assert_eq!(vlt_resp.status(), StatusCode::OK);
+    assert_eq!(header_text(&vlt_resp, "cache-control"), "no-store");
+}
+
+#[tokio::test]
+async fn sync_delta_since_zero_never_emits_vault_ids_in_deleted_ids() {
+    let state = DaemonState::open_in_memory().expect("open state");
+    seed_folder(&state, 1, Some("F_PUB"), "Public", None);
+    seed_folder(&state, 2, Some("F_VLT"), "Vault", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"delta-pass\"}' WHERE id = 2;",
+    );
+    seed_item(&state, 1, "PUBDEL00001", "pub", "png", &[], &[FolderId(1)]);
+    seed_item(&state, 2, "VLTDEL00002", "sec1", "png", &[], &[FolderId(2)]);
+    seed_item(&state, 3, "VLTDEL00003", "sec2", "png", &[], &[FolderId(2)]);
+    sql(&state, "UPDATE items SET modified_at_ms = 500;");
+
+    let addr = spawn_router(lan_router(state, None)).await;
+
+    let (st, delta) = get_authed_json(addr, "/api/sync/delta?since=0", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{delta}");
+    assert_eq!(delta["data"]["deletedIds"], json!([]));
+    let ids: Vec<&str> = delta["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["PUBDEL00001"]);
+    // Next incremental poll at returned cursor also emits zero bogus tombstones.
+    let next_since = delta["data"]["nextSince"].as_i64().unwrap();
+    let next_after = delta["data"]["nextAfterId"].as_u64().unwrap();
+    let (st, poll) = get_authed_json(
+        addr,
+        &format!("/api/sync/delta?since={next_since}&afterId={next_after}"),
+        PHONE,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{poll}");
+    assert_eq!(poll["data"]["deletedIds"], json!([]));
+}
+
+#[tokio::test]
+async fn vault_totals_public_folder_covers_and_vault_only_tags_are_hidden_across_http_assistant_and_mcp()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_mcp_settings(settings_file(
+            dir.path(),
+            r#"{ "mcp_enabled": true, "mcp_write_mode": "DirectControl" }"#,
+        ));
+    seed_folder(&state, 1, Some("F_PUB"), "Public", None);
+    seed_folder(&state, 2, Some("F_VLT"), "Vault", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"hide-pass\"}' WHERE id = 2;",
+    );
+    // Item 1: public only, tagged with `child_pub` (child of `parent_pub`) and `shared_tag`.
+    // Item 2: filed in BOTH Public AND Vault (multi-homed), tagged with `vault_only_tag` and `shared_tag`.
+    seed_item(
+        &state,
+        1,
+        "PUBITEM0001",
+        "pub",
+        "png",
+        &["parent_pub", "child_pub", "shared_tag"],
+        &[FolderId(1)],
+    );
+    seed_item(
+        &state,
+        2,
+        "MULTI000002",
+        "secret_multi",
+        "png",
+        &["vault_only_tag", "shared_tag"],
+        &[FolderId(1), FolderId(2)],
+    );
+    // Set explicit parent-child tag relation (child_pub -> parent_pub) and make MULTI000002 the
+    // stored cover of Public folder 1 to prove it gets replaced by PUBITEM0001 when Vault is locked.
+    sql(
+        &state,
+        "UPDATE tags SET parent_id = (SELECT id FROM tags WHERE name = 'parent_pub')
+             WHERE name = 'child_pub';
+         UPDATE folders SET cover_item_id = 2 WHERE id = 1;",
+    );
+
+    let addr = spawn_router(lan_router(state.clone(), None)).await;
+
+    // 1. `/api/library/info?mobile=1`: excludes locked item from totalItems, hides vault_only_tag,
+    //    emits compact `tagParents` for visible tags, and excludes MULTI000002 from Public folder count & cover.
+    let (st, info) = get_authed_json(addr, "/api/library/info?mobile=1", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{info}");
+    assert_eq!(info["data"]["totalItems"], json!(1));
+    assert_eq!(info["data"]["totalTags"], json!(3)); // parent_pub, child_pub, shared_tag (NOT vault_only_tag)
+    assert_eq!(
+        info["data"]["tagParents"],
+        json!({ "child_pub": "parent_pub" })
+    );
+    let pub_folder = info["data"]["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "F_PUB")
+        .expect("F_PUB");
+    assert_eq!(pub_folder["itemCount"], json!(1));
+    assert_eq!(pub_folder["coverItemId"], json!("PUBITEM0001"));
+
+    // 2. `/api/folder/list`: excludes multi-homed vault item from Public folder count & cover.
+    let (st, flist) = get_authed_json(addr, "/api/folder/list", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{flist}");
+    let pub_flist = flist["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "F_PUB")
+        .expect("F_PUB");
+    assert_eq!(pub_flist["itemCount"], json!(1));
+    assert_eq!(pub_flist["coverItemId"], json!("PUBITEM0001"));
+
+    // 3. `/api/tag/list`: hides `vault_only_tag`.
+    let (st, tlist) = get_authed_json(addr, "/api/tag/list", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{tlist}");
+    let tag_names: Vec<&str> = tlist["data"]["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(!tag_names.contains(&"vault_only_tag"), "{tag_names:?}");
+    assert!(tag_names.contains(&"shared_tag"));
+
+    // 4. Assistant `stats`: excludes locked items, locked folder, and vault-only tag.
+    let (st, chat) = post_as(
+        addr,
+        "/api/assistant/chat",
+        PHONE,
+        json!({ "message": "stats" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{chat}");
+    assert_eq!(chat["data"]["stats"]["totalItems"], json!(1));
+    assert_eq!(chat["data"]["stats"]["folders"], json!(1));
+    assert_eq!(chat["data"]["stats"]["tags"], json!(3));
+
+    // 5. MCP `suzaku_stats`, `suzaku_list_folders`, and `suzaku_list_tags`: strictly exclude locked vault.
+    let stats_res = mcp(&state, "suzaku_stats", json!({}));
+    assert!(stats_res.ok, "{stats_res:?}");
+    assert_eq!(stats_res.payload["stats"]["total_items"], json!(1));
+    assert_eq!(stats_res.payload["stats"]["total_folders"], json!(1));
+    assert_eq!(stats_res.payload["stats"]["total_tags"], json!(3));
+
+    let folders_res = mcp(&state, "suzaku_list_folders", json!({}));
+    assert!(folders_res.ok, "{folders_res:?}");
+    let mcp_pub = folders_res.payload["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "Public")
+        .expect("Public");
+    assert_eq!(mcp_pub["item_count"], json!(1));
+    assert_eq!(mcp_pub["cover_item_id"], json!(1));
+
+    let tags_res = mcp(&state, "suzaku_list_tags", json!({}));
+    assert!(tags_res.ok, "{tags_res:?}");
+    let mcp_tag_names: Vec<&str> = tags_res.payload["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        !mcp_tag_names.contains(&"vault_only_tag"),
+        "{mcp_tag_names:?}"
+    );
+    assert!(mcp_tag_names.contains(&"shared_tag"));
+}
+
+#[tokio::test]
+async fn upload_dedupe_treats_locked_vault_hash_as_new_upload() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_data_dir(dir.path().to_path_buf());
+    seed_folder(&state, 2, Some("F_VLT"), "Vault", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"dedupe-pass\"}' WHERE id = 2;",
+    );
+    let mut png_bytes = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([90, 80, 70, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode png");
+    let hash = phoenix_media::hash::blake3_bytes(&png_bytes);
+    seed_item(
+        &state,
+        1,
+        "VLTDUP00001",
+        "vault-pic",
+        "png",
+        &[],
+        &[FolderId(2)],
+    );
+    {
+        let db = state.db.lock().expect("lock db");
+        db.conn()
+            .execute(
+                "UPDATE items SET blake3_hash = ?1 WHERE id = 1",
+                [hash.as_slice()],
+            )
+            .expect("set hash");
+    }
+
+    let addr = spawn_router(lan_router(state, None)).await;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let (st, reply) = post_as(
+        addr,
+        "/api/item/upload",
+        PHONE,
+        json!({ "filename": "fresh.png", "dataBase64": b64 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "must not return 403 oracle: {reply}");
+    assert_eq!(reply["data"]["duplicate"], json!(false));
+    assert_ne!(reply["data"]["id"], json!("VLTDUP00001"));
+}
+
+#[tokio::test]
+async fn http_rejects_cross_site_fetch_and_sends_corp_same_origin() {
+    let state = DaemonState::open_in_memory().expect("open state");
+    let addr = spawn_router(build_router_with_options(state, RouterOptions::default())).await;
+    let client = reqwest::Client::new();
+
+    // Non-extension request with `Sec-Fetch-Site: cross-site` is rejected with 403 + CORP: same-origin.
+    let cross = client
+        .get(rpc_url(addr, "/health"))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .expect("cross-site");
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        header_text(&cross, "cross-origin-resource-policy"),
+        "same-origin"
+    );
+
+    // Normal local request succeeds and emits `Cross-Origin-Resource-Policy: same-origin`.
+    let local = client
+        .get(rpc_url(addr, "/health"))
+        .send()
+        .await
+        .expect("local");
+    assert_eq!(local.status(), StatusCode::OK);
+    assert_eq!(
+        header_text(&local, "cross-origin-resource-policy"),
+        "same-origin"
+    );
+
+    // Verified browser extension request on an allowlisted path still succeeds even if browser sends Sec-Fetch-Site: cross-site.
+    let ext = client
+        .get(rpc_url(addr, "/health"))
+        .header(header::ORIGIN, "chrome-extension://abcdefghijklmnop")
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .expect("ext");
+    assert_eq!(ext.status(), StatusCode::OK);
+    assert_eq!(
+        header_text(&ext, "access-control-allow-origin"),
+        "chrome-extension://abcdefghijklmnop"
+    );
+}
+
+#[tokio::test]
+async fn read_only_mode_fails_closed_when_settings_file_is_corrupt() {
+    let dir = tempfile::tempdir().expect("dir");
+    let state = trash_state().with_mcp_settings(settings_file(dir.path(), "{not valid json"));
+    let addr = spawn_daemon_with(state).await;
+
+    let (_, info) = get_json(addr, "/api/library/info?mobile=1").await;
+    assert_eq!(info["data"]["readOnlyMode"], json!(true), "{info}");
+
+    let (st, reply) = post_json(
+        addr,
+        "/api/item/moveToTrash",
+        json!({ "itemIds": ["TRASH0000001"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::LOCKED, "{reply}");
+}
+
+#[tokio::test]
+async fn board_save_concurrency_rejects_stale_overwrite_with_409_and_current_updated_at() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_data_dir(dir.path().to_path_buf());
+    let addr = spawn_router(lan_router(state, None)).await;
+
+    // 1. Create a board (no expectedUpdatedAtMs -> backwards compatible).
+    let (st, created) = post_as(
+        addr,
+        "/api/board/save",
+        PHONE,
+        json!({
+            "board": {
+                "name": "Reference Board",
+                "items": []
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+    let board_id = created["data"]["board"]["id"]
+        .as_str()
+        .expect("board id")
+        .to_string();
+    let v1 = created["data"]["board"]["updated_at_ms"]
+        .as_i64()
+        .expect("v1 updated_at_ms");
+
+    // 2. Matching expectedUpdatedAtMs succeeds and advances updated_at_ms.
+    let (st, updated) = post_as(
+        addr,
+        "/api/board/save",
+        PHONE,
+        json!({
+            "expectedUpdatedAtMs": v1,
+            "board": {
+                "id": board_id,
+                "name": "Reference Board v2",
+                "items": []
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{updated}");
+    let v2 = updated["data"]["board"]["updated_at_ms"]
+        .as_i64()
+        .expect("v2 updated_at_ms");
+    assert!(
+        v2 > v1,
+        "updatedAtMs must advance strictly: v1={v1}, v2={v2}"
+    );
+
+    // 3. Stale save using v1 (via baseUpdatedAtMs) fails with 409 Conflict carrying current v2!
+    let (st, conflict) = post_as(
+        addr,
+        "/api/board/save",
+        PHONE,
+        json!({
+            "baseUpdatedAtMs": v1,
+            "board": {
+                "id": board_id,
+                "name": "Stale Overwrite",
+                "items": []
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["updatedAtMs"], json!(v2));
+    assert_eq!(conflict["data"]["updatedAtMs"], json!(v2));
+    assert_eq!(conflict["data"]["conflict"], json!(true));
+
+    // Confirm board name was NOT clobbered.
+    let (st, list) = get_authed_json(addr, "/api/board/list", PHONE).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list["data"][0]["name"], json!("Reference Board v2"));
+
+    // 4. Omitting expectedUpdatedAtMs still works (backwards compatible).
+    let (st, compat) = post_as(
+        addr,
+        "/api/board/save",
+        PHONE,
+        json!({
+            "board": {
+                "id": board_id,
+                "name": "Backwards Compat Save",
+                "items": []
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{compat}");
+    assert_eq!(
+        compat["data"]["board"]["name"],
+        json!("Backwards Compat Save")
+    );
+}
+
+#[tokio::test]
+async fn smart_folder_api_accepts_ocr_text_scope_kind_3d_and_kind_animated() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_data_dir(dir.path().to_path_buf());
+    let addr = spawn_router(lan_router(state, None)).await;
+
+    // 1. Native preset with `extra.scope.ocr_text: false` round-trips cleanly.
+    let (st, created) = post_as(
+        addr,
+        "/api/smartFolder/create",
+        PHONE,
+        json!({
+            "name": "No OCR Scope",
+            "search_query": "invoice",
+            "extra": {
+                "scope": {
+                    "name": true,
+                    "tags": true,
+                    "url": true,
+                    "notes": true,
+                    "ocr_text": false
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+    assert_eq!(
+        created["data"]["smartFolder"]["extra"]["scope"]["ocr_text"],
+        json!(false)
+    );
+
+    // 2. Default scope (all defaults incl. ocr_text: true) normalizes away cleanly.
+    let (st, default_scope) = post_as(
+        addr,
+        "/api/smartFolder/create",
+        PHONE,
+        json!({
+            "name": "Default OCR Scope",
+            "kinds": ["animated"],
+            "extra": {
+                "scope": {
+                    "name": true,
+                    "folder_name": false,
+                    "folder_description": false,
+                    "extension": false,
+                    "tags": true,
+                    "url": true,
+                    "notes": true,
+                    "ocr_text": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{default_scope}");
+    assert_eq!(
+        default_scope["data"]["smartFolder"]["kinds"],
+        json!(["animated_image"])
+    );
+    assert!(
+        default_scope["data"]["smartFolder"]["extra"]
+            .get("scope")
+            .is_none()
+    );
+
+    // 3. `kind: 3d` expands cleanly to MODEL_3D_EXTENSIONS.
+    let (st, model_sf) = post_as(
+        addr,
+        "/api/smartFolder/create",
+        PHONE,
+        json!({
+            "name": "3D Assets",
+            "kinds": ["3d"]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{model_sf}");
+    let exts: Vec<&str> = model_sf["data"]["smartFolder"]["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(exts.contains(&"glb") && exts.contains(&"obj"), "{exts:?}");
+}
+
+#[tokio::test]
+async fn item_info_exposes_ocr_text_and_ext_param_expands_jpg_jpeg_twins() {
+    let state = DaemonState::open_in_memory().expect("open state");
+    seed_item(&state, 1, "TWINJPG0001", "photo_a", "jpg", &[], &[]);
+    seed_item(&state, 2, "TWINJPEG002", "photo_b", "jpeg", &[], &[]);
+    seed_item(&state, 3, "TWINPNG0003", "photo_c", "png", &[], &[]);
+    {
+        let db = state.db.lock().expect("lock db");
+        let row = phoenix_db::ocr::ItemOcrRow::from_extracted(
+            phoenix_core::ItemId(1),
+            100,
+            200,
+            "Extracted receipt text",
+            "apple-vision",
+            1_000,
+        );
+        phoenix_db::ocr::upsert_item_ocr(db.conn(), &row).expect("upsert ocr");
+    }
+
+    let addr = spawn_daemon_with(state).await;
+
+    // GET /api/item/info exposes ocrText and ocrEngine when present, omits when absent.
+    let (st, info1) = get_json(addr, "/api/item/info?id=TWINJPG0001").await;
+    assert_eq!(st, StatusCode::OK, "{info1}");
+    assert_eq!(info1["data"]["ocrText"], json!("Extracted receipt text"));
+    assert_eq!(info1["data"]["ocrEngine"], json!("apple-vision"));
+
+    let (st, info2) = get_json(addr, "/api/item/info?id=TWINJPEG002").await;
+    assert_eq!(st, StatusCode::OK, "{info2}");
+    assert!(info2["data"].get("ocrText").is_none());
+
+    // ?ext=jpg matches both .jpg and .jpeg, and ?ext=jpeg matches both too.
+    for query in ["/api/item/list?ext=jpg", "/api/item/list?ext=jpeg"] {
+        let (st, list) = get_json(addr, query).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let mut ids: Vec<&str> = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["id"].as_str())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["TWINJPEG002", "TWINJPG0001"], "query={query}");
+    }
+}
+
+#[tokio::test]
+async fn item_original_remove_location_strips_gps_and_respects_vault_locks() {
+    use image::ImageEncoder as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Build a JPEG with camera Make ("Canon") + GPS IFD (35°N, 139°E).
+    let build_gps_jpeg = || -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0: 2 entries -> Make (0x010F), GPSInfoIFDPointer (0x8825)
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        let make = b"Canon\0";
+        let make_off: u32 = 8 + 2 + 2 * 12 + 4; // 38
+        let gps_ifd_off: u32 = make_off + make.len() as u32; // 44
+        let entry = |tag: u16, ty: u16, count: u32, val: u32| -> [u8; 12] {
+            let mut e = [0u8; 12];
+            e[0..2].copy_from_slice(&tag.to_le_bytes());
+            e[2..4].copy_from_slice(&ty.to_le_bytes());
+            e[4..8].copy_from_slice(&count.to_le_bytes());
+            e[8..12].copy_from_slice(&val.to_le_bytes());
+            e
+        };
+        tiff.extend_from_slice(&entry(0x010F, 2, make.len() as u32, make_off));
+        tiff.extend_from_slice(&entry(0x8825, 4, 1, gps_ifd_off));
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(make);
+        assert_eq!(tiff.len() as u32, gps_ifd_off);
+        // GPS IFD: 4 entries -> LatRef 'N', Lat 35/1, LonRef 'E', Lon 139/1
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        let lat_off: u32 = gps_ifd_off + 2 + 4 * 12 + 4;
+        let lon_off: u32 = lat_off + 24;
+        tiff.extend_from_slice(&entry(0x0001, 2, 2, u32::from_le_bytes(*b"N\0\0\0")));
+        tiff.extend_from_slice(&entry(0x0002, 5, 3, lat_off));
+        tiff.extend_from_slice(&entry(0x0003, 2, 2, u32::from_le_bytes(*b"E\0\0\0")));
+        tiff.extend_from_slice(&entry(0x0004, 5, 3, lon_off));
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        for deg in [35u32, 139u32] {
+            for (num, den) in [(deg, 1u32), (0, 1), (0, 1)] {
+                tiff.extend_from_slice(&num.to_le_bytes());
+                tiff.extend_from_slice(&den.to_le_bytes());
+            }
+        }
+        let rgb = image::RgbImage::from_pixel(8, 8, image::Rgb([120, 160, 200]));
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+        enc.set_exif_metadata(tiff).expect("set exif");
+        enc.write_image(rgb.as_raw(), 8, 8, image::ExtendedColorType::Rgb8)
+            .expect("encode jpeg");
+        out
+    };
+
+    let gps_jpg = build_gps_jpeg();
+    for (eid, fname) in [("GPSPUB00001", "pub.jpg"), ("GPSVLT00002", "sec.jpg")] {
+        let d = dir.path().join("uploads").join(format!("{eid}.info"));
+        fs::create_dir_all(&d).expect("mkdir");
+        fs::write(d.join(fname), &gps_jpg).expect("write jpg");
+    }
+
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_data_dir(dir.path().to_path_buf());
+    seed_folder(&state, 2, Some("F_VLT"), "Vault", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"gps-pass\"}' WHERE id = 2;",
+    );
+    seed_item(&state, 1, "GPSPUB00001", "pub", "jpg", &[], &[]);
+    seed_item(&state, 2, "GPSVLT00002", "sec", "jpg", &[], &[FolderId(2)]);
+
+    let addr = spawn_router(lan_router(state, None)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Raw original still has GPS coordinates.
+    let raw_bytes = client
+        .get(rpc_url(addr, "/api/item/original?id=GPSPUB00001"))
+        .bearer_auth(PHONE)
+        .send()
+        .await
+        .expect("raw")
+        .bytes()
+        .await
+        .expect("bytes");
+    let raw_file = dir.path().join("check_raw.jpg");
+    fs::write(&raw_file, &raw_bytes).expect("write raw");
+    let raw_exif = phoenix_media::exif_meta::read_camera_exif(&raw_file).expect("raw exif");
+    assert!(raw_exif.gps_latitude.is_some());
+
+    // 2. `?removeLocation=1` strips GPS while preserving camera Make.
+    let stripped_resp = client
+        .get(rpc_url(
+            addr,
+            "/api/item/original?id=GPSPUB00001&removeLocation=1",
+        ))
+        .bearer_auth(PHONE)
+        .send()
+        .await
+        .expect("stripped");
+    assert_eq!(stripped_resp.status(), StatusCode::OK);
+    assert_eq!(header_text(&stripped_resp, "content-type"), "image/jpeg");
+    let stripped_bytes = stripped_resp.bytes().await.expect("stripped bytes");
+    let stripped_file = dir.path().join("check_stripped.jpg");
+    fs::write(&stripped_file, &stripped_bytes).expect("write stripped");
+    let stripped_exif =
+        phoenix_media::exif_meta::read_camera_exif(&stripped_file).expect("stripped exif");
+    assert_eq!(stripped_exif.make.as_deref(), Some("Canon"));
+    assert!(
+        stripped_exif.gps_latitude.is_none() && stripped_exif.gps_longitude.is_none(),
+        "GPS must be stripped: {stripped_exif:?}"
+    );
+
+    // 3. Vault item with `?removeLocation=1` returns uniform 404 while locked, and 200 with
+    //    `Cache-Control: no-store` once unlocked.
+    let locked_resp = client
+        .get(rpc_url(
+            addr,
+            "/api/item/original?id=GPSVLT00002&removeLocation=1",
+        ))
+        .bearer_auth(PHONE)
+        .send()
+        .await
+        .expect("locked noloc");
+    assert_eq!(locked_resp.status(), StatusCode::NOT_FOUND);
+
+    let (st, _) = post_as(
+        addr,
+        "/api/folder/unlock",
+        PHONE,
+        json!({ "id": "F_VLT", "password": "gps-pass" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let unlocked_resp = client
+        .get(rpc_url(
+            addr,
+            "/api/item/original?id=GPSVLT00002&removeLocation=1",
+        ))
+        .bearer_auth(PHONE)
+        .send()
+        .await
+        .expect("unlocked noloc");
+    assert_eq!(unlocked_resp.status(), StatusCode::OK);
+    assert_eq!(header_text(&unlocked_resp, "cache-control"), "no-store");
+}
+
+#[tokio::test]
+async fn clipper_allowlists_tag_list_and_check_urls_with_locked_isolation_and_mobile_tag_parent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_mcp_settings(settings_file(dir.path(), r#"{ "read_only_mode": false }"#));
+    seed_folder(&state, 1, Some("F_PUB"), "Public", None);
+    seed_folder(&state, 2, Some("F_VLT"), "Vault", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"clip-pass\"}' WHERE id = 2;",
+    );
+    seed_item(
+        &state,
+        1,
+        "CLIPPUB0001",
+        "Public Ref",
+        "png",
+        &["anime", "portrait"],
+        &[FolderId(1)],
+    );
+    seed_item(
+        &state,
+        2,
+        "CLIPVLT0002",
+        "Secret Ref",
+        "png",
+        &["secret_tag"],
+        &[FolderId(2)],
+    );
+    sql(
+        &state,
+        "UPDATE items SET url = 'https://example.com/public' WHERE id = 1;
+         UPDATE items SET url = 'https://example.com/secret' WHERE id = 2;",
+    );
+
+    let router = build_router_with_options(
+        state.clone(),
+        RouterOptions {
+            bearer_token: Some(LOCAL.to_string()),
+            extra_bearer_tokens: vec![PHONE.to_string()],
+            allow_non_loopback_host: true,
+            ..RouterOptions::default()
+        },
+    );
+    let addr = spawn_router(router).await;
+    let client = reqwest::Client::new();
+    let ext_origin = "chrome-extension://clipperextensionid";
+
+    // Even if LOCAL unlocks Vault, browser extensions ALWAYS enforce session_id = 0 isolation!
+    let (st, _) = post_as(
+        addr,
+        "/api/folder/unlock",
+        LOCAL,
+        json!({ "id": "F_VLT", "password": "clip-pass" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Extension GET /api/tag/list succeeds with CORS and hides `secret_tag`.
+    let tag_resp = client
+        .get(rpc_url(addr, "/api/tag/list"))
+        .header(header::ORIGIN, ext_origin)
+        .send()
+        .await
+        .expect("ext tag list");
+    assert_eq!(tag_resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_text(&tag_resp, "access-control-allow-origin"),
+        ext_origin
+    );
+    let tag_body: Value = tag_resp.json().await.expect("tag json");
+    let tag_names: Vec<&str> = tag_body["data"]["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tag_names.contains(&"anime") && tag_names.contains(&"portrait"));
+    assert!(!tag_names.contains(&"secret_tag"), "{tag_names:?}");
+
+    // 2. Extension POST /api/item/checkUrls succeeds with CORS, matches public URL, hides vault URL.
+    let url_resp = client
+        .post(rpc_url(addr, "/api/item/checkUrls"))
+        .header(header::ORIGIN, ext_origin)
+        .json(&json!({
+            "urls": [
+                "https://example.com/public",
+                "https://example.com/secret",
+                "https://example.com/missing"
+            ]
+        }))
+        .send()
+        .await
+        .expect("ext checkUrls");
+    assert_eq!(url_resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_text(&url_resp, "access-control-allow-origin"),
+        ext_origin
+    );
+    let url_body: Value = url_resp.json().await.expect("url json");
+    assert_eq!(
+        url_body["data"]["existing"],
+        json!(["https://example.com/public"])
+    );
+    assert_eq!(
+        url_body["data"]["matches"]["https://example.com/public"]["id"],
+        json!("CLIPPUB0001")
+    );
+    assert!(
+        url_body["data"]["matches"]
+            .get("https://example.com/secret")
+            .is_none()
+    );
+
+    // 3. Authenticated paired mobile can reparent visible tags via POST /api/tag/parent,
+    //    cannot reparent hidden vault-only tags (404), and cannot create cycles (400).
+    let (st, parent_ok) = post_as(
+        addr,
+        "/api/tag/parent",
+        PHONE,
+        json!({ "name": "portrait", "parentId": "anime" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{parent_ok}");
+    assert!(parent_ok["data"]["tags"][0]["parentId"].is_u64());
+
+    let (st, cycle_err) = post_as(
+        addr,
+        "/api/tag/parent",
+        PHONE,
+        json!({ "name": "anime", "parentId": "portrait" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{cycle_err}");
+
+    let (st, hidden_err) = post_as(
+        addr,
+        "/api/tag/parent",
+        PHONE,
+        json!({ "name": "portrait", "parentId": "secret_tag" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{hidden_err}");
+
+    // Read-Only Mode blocks mobile POST /api/tag/parent with 423.
+    settings_file(dir.path(), r#"{ "read_only_mode": true }"#);
+    let (st, ro_err) = post_as(
+        addr,
+        "/api/tag/parent",
+        PHONE,
+        json!({ "name": "portrait", "parentId": null }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::LOCKED, "{ro_err}");
+}
+
+#[tokio::test]
+async fn sync_delta_vault_evictions_cover_unflagged_pages_since1_new_vault_items_and_genuine_moves()
+{
+    let state = DaemonState::open_in_memory().expect("open state");
+    seed_folder(&state, 1, Some("F_PUB"), "Public", None);
+    seed_folder(&state, 2, Some("F_VLT"), "Vault", None);
+    seed_folder(&state, 3, Some("F_SUB"), "Public Sub", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"evict-pass\"}' WHERE id = 2;",
+    );
+    seed_item(&state, 1, "EVPUB000001", "pub1", "png", &[], &[FolderId(1)]);
+    seed_item(&state, 2, "EVPUB000002", "pub2", "png", &[], &[FolderId(3)]);
+    seed_item(&state, 3, "EVVLT000003", "pre", "png", &[], &[FolderId(2)]);
+    sql(
+        &state,
+        "UPDATE items SET modified_at_ms = 100 WHERE id = 1;
+         UPDATE items SET modified_at_ms = 150 WHERE id = 2;
+         UPDATE items SET modified_at_ms = 200 WHERE id = 3;",
+    );
+
+    let addr = spawn_router(lan_router(state.clone(), None)).await;
+
+    // (a) Unflagged multi-page initial sync (NO `fullSync=1`): page 1 and page 2 leak zero vault IDs.
+    let (st, p1) = get_authed_json(addr, "/api/sync/delta?since=0&limit=1", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{p1}");
+    assert_eq!(p1["data"]["items"][0]["id"], json!("EVPUB000001"));
+    assert_eq!(p1["data"]["deletedIds"], json!([]));
+    assert_eq!(p1["data"]["hasMore"], json!(true));
+    let p1_since = p1["data"]["nextSince"].as_i64().unwrap();
+    let p1_after = p1["data"]["nextAfterId"].as_u64().unwrap();
+
+    let (st, p2) = get_authed_json(
+        addr,
+        &format!("/api/sync/delta?since={p1_since}&afterId={p1_after}&limit=1"),
+        PHONE,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{p2}");
+    assert_eq!(p2["data"]["items"][0]["id"], json!("EVPUB000002"));
+    assert_eq!(p2["data"]["deletedIds"], json!([]));
+    assert_eq!(p2["data"]["hasMore"], json!(false));
+    let cursor_since = p2["data"]["nextSince"].as_i64().unwrap();
+    let cursor_after = p2["data"]["nextAfterId"].as_u64().unwrap();
+
+    // (b) `?since=1` probe without `checkTombstones` must NEVER leak vault IDs in `deletedIds`.
+    let (st, probe) = get_authed_json(addr, "/api/sync/delta?since=1", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{probe}");
+    assert_eq!(probe["data"]["deletedIds"], json!([]));
+    assert!(!probe.to_string().contains("EVVLT000003"));
+
+    // Pre-boot cursor (`since=1 < eviction_floor_ms=200`) with `checkTombstones=1` returns 410 Gone
+    // without leaking any vault IDs.
+    let (st, stale) =
+        get_authed_json(addr, "/api/sync/delta?since=1&checkTombstones=1", PHONE).await;
+    assert_eq!(st, StatusCode::GONE, "{stale}");
+    assert!(!stale.to_string().contains("EVVLT000003"));
+
+    // (c) Brand-new item created directly inside a locked folder MUST NOT appear in `deletedIds`.
+    seed_item(
+        &state,
+        4,
+        "EVNEWVLT004",
+        "newvlt",
+        "png",
+        &[],
+        &[FolderId(2)],
+    );
+    sql(
+        &state,
+        "UPDATE items SET modified_at_ms = 300 WHERE id = 4;",
+    );
+    let (st, after_new) = get_authed_json(
+        addr,
+        &format!("/api/sync/delta?since={cursor_since}&afterId={cursor_after}&checkTombstones=1"),
+        PHONE,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{after_new}");
+    assert_eq!(after_new["data"]["deletedIds"], json!([]));
+    assert!(!after_new.to_string().contains("EVNEWVLT004"));
+
+    // (d) Moving previously-public `EVPUB000001` into locked folder via HTTP (unlocked on LOCAL)
+    //     MUST emit `EVPUB000001` in `deletedIds` for locked `PHONE`.
+    let (st, _) = post_as(
+        addr,
+        "/api/folder/unlock",
+        LOCAL,
+        json!({ "id": "F_VLT", "password": "evict-pass" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, mv_item) = post_as(
+        addr,
+        "/api/item/update",
+        LOCAL,
+        json!({ "id": "EVPUB000001", "folders": ["F_VLT"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mv_item}");
+
+    let (st, ev1) = get_authed_json(
+        addr,
+        &format!("/api/sync/delta?since={cursor_since}&afterId={cursor_after}&checkTombstones=1"),
+        PHONE,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ev1}");
+    assert_eq!(ev1["data"]["deletedIds"], json!(["EVPUB000001"]));
+    let c2_since = ev1["data"]["nextSince"].as_i64().unwrap();
+    let c2_after = ev1["data"]["nextAfterId"].as_u64().unwrap();
+
+    // Moving public folder `F_SUB` (containing `EVPUB000002`) under locked `F_VLT` MUST emit
+    // `EVPUB000002` in `deletedIds` even though `EVPUB000002.modified_at_ms` did not change
+    // and even if the DB's item timestamps are ahead of wall-clock `now_ms()`.
+    let future_ts = c2_since.saturating_add(60_000);
+    {
+        let db = state.db.lock().unwrap();
+        db.conn()
+            .execute(
+                "UPDATE items SET modified_at_ms = ?1 WHERE eagle_id = 'EVPUB000001'",
+                rusqlite::params![future_ts],
+            )
+            .unwrap();
+    }
+    let (st, mv_folder) = post_as(
+        addr,
+        "/api/folder/move",
+        LOCAL,
+        json!({ "folderId": "F_SUB", "parent": "F_VLT" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mv_folder}");
+    let (st, ev2) = get_authed_json(
+        addr,
+        &format!("/api/sync/delta?since={future_ts}&afterId=0&checkTombstones=1"),
+        PHONE,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ev2}");
+    assert_eq!(ev2["data"]["deletedIds"], json!(["EVPUB000002"]));
+    assert!(!ev2.to_string().contains("EVVLT000003"));
+    assert!(!ev2.to_string().contains("EVNEWVLT004"));
+    let _ = c2_after;
+}
+
+#[tokio::test]
+async fn vault_parent_container_and_tag_groups_hide_vault_only_subtrees_across_http_and_mcp() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_mcp_settings(settings_file(
+            dir.path(),
+            r#"{ "mcp_enabled": true, "mcp_write_mode": "DirectControl" }"#,
+        ));
+    seed_folder(&state, 1, Some("F_PUB"), "Public", None);
+    seed_folder(&state, 2, Some("F_VLT"), "Vault", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"subtree-pass\"}' WHERE id = 2;",
+    );
+    seed_item(&state, 1, "SUBPUB00001", "pub", "png", &[], &[FolderId(1)]);
+    seed_item(&state, 2, "SUBVLT00002", "vlt", "png", &[], &[FolderId(2)]);
+    sql(
+        &state,
+        "INSERT INTO tag_groups (id, name, color_hex) VALUES (1, 'SecretGroup', '#ff0000');
+         INSERT INTO tag_groups (id, name, color_hex) VALUES (2, 'MixedGroup', '#00ff00');
+         INSERT INTO tags (id, name, group_id, parent_id) VALUES
+           (1, 'VaultParentSecret', 1, NULL),
+           (2, 'VaultChild', 1, 1),
+           (3, 'UnusedPublicTag', 2, NULL),
+           (4, 'SharedParent', 2, NULL),
+           (5, 'PublicChild', 2, 4),
+           (6, 'LockedChild', 2, 4);
+         INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms) VALUES
+           (2, 2, 0, 'user', 1000),
+           (1, 5, 0, 'user', 1000),
+           (2, 6, 0, 'user', 1000);",
+    );
+
+    let addr = spawn_router(lan_router(state.clone(), None)).await;
+
+    // 1. GET /api/tag/list hides VaultParentSecret, VaultChild, LockedChild; keeps UnusedPublicTag,
+    //    SharedParent, PublicChild.
+    let (st, tag_list) = get_authed_json(addr, "/api/tag/list", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{tag_list}");
+    let listed: Vec<&str> = tag_list["data"]["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for hidden in ["VaultParentSecret", "VaultChild", "LockedChild"] {
+        assert!(
+            !listed.contains(&hidden),
+            "tag/list leaked {hidden}: {listed:?}"
+        );
+    }
+    for visible in ["UnusedPublicTag", "SharedParent", "PublicChild"] {
+        assert!(
+            listed.contains(&visible),
+            "tag/list dropped {visible}: {listed:?}"
+        );
+    }
+
+    // 2. GET /api/library/info?mobile=1 hides them in `tags`, `tagParents`, and `tagsGroups`.
+    let (st, info) = get_authed_json(addr, "/api/library/info?mobile=1", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{info}");
+    let info_text = info.to_string();
+    for hidden in ["VaultParentSecret", "VaultChild", "LockedChild"] {
+        assert!(!info_text.contains(hidden), "library/info leaked {hidden}");
+    }
+    assert_eq!(
+        info["data"]["tagParents"]["PublicChild"],
+        json!("SharedParent")
+    );
+
+    // 3. GET /api/tag/groups filters vault-only tags and vault-only parent containers.
+    let (st, groups) = get_authed_json(addr, "/api/tag/groups", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{groups}");
+    let groups_text = groups.to_string();
+    for hidden in ["VaultParentSecret", "VaultChild", "LockedChild"] {
+        assert!(!groups_text.contains(hidden), "tag/groups leaked {hidden}");
+    }
+    let secret_group = groups["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "SecretGroup")
+        .expect("SecretGroup entry");
+    assert_eq!(secret_group["tags"], json!([]));
+
+    // 4. MCP `suzaku_list_tags` applies the exact same subtree rule.
+    let mcp_tags = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_list_tags".into(),
+            arguments: json!({}),
+        },
+    );
+    assert!(mcp_tags.ok, "{mcp_tags:?}");
+    let mcp_names: Vec<&str> = mcp_tags.payload["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for hidden in ["VaultParentSecret", "VaultChild", "LockedChild"] {
+        assert!(
+            !mcp_names.contains(&hidden),
+            "mcp leaked {hidden}: {mcp_names:?}"
+        );
+    }
+    for visible in ["UnusedPublicTag", "SharedParent", "PublicChild"] {
+        assert!(
+            mcp_names.contains(&visible),
+            "mcp dropped {visible}: {mcp_names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_tag_management_refuses_vault_only_and_locked_item_tags() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_mcp_settings(settings_file(
+            dir.path(),
+            r#"{ "mcp_enabled": true, "mcp_write_mode": "DirectControl" }"#,
+        ));
+    seed_folder(&state, 1, Some("F_PUB"), "Public", None);
+    seed_folder(&state, 2, Some("F_VLT"), "Vault", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"mgmt-pass\"}' WHERE id = 2;",
+    );
+    seed_item(&state, 1, "MGPUB000001", "pub", "png", &[], &[FolderId(1)]);
+    seed_item(&state, 2, "MGVLT000002", "vlt", "png", &[], &[FolderId(2)]);
+    sql(
+        &state,
+        "INSERT INTO tag_groups (id, name, color_hex) VALUES (1, 'VaultTouched', '#ff0000');
+         INSERT INTO tags (id, name, group_id) VALUES
+           (1, 'vault_only_tag', 1),
+           (2, 'shared_tag', 1),
+           (3, 'public_tag', NULL);
+         INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms) VALUES
+           (2, 1, 0, 'user', 1000),
+           (1, 2, 0, 'user', 1000),
+           (2, 2, 0, 'user', 1000),
+           (1, 3, 0, 'user', 1000);",
+    );
+
+    // Renaming vault-only tag returns `not_found`; renaming shared tag used on a locked item returns `forbidden`.
+    let rename_vault = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_rename_tag".into(),
+            arguments: json!({ "tag": "vault_only_tag", "new_name": "pwned_vault" }),
+        },
+    );
+    assert!(!rename_vault.ok, "{rename_vault:?}");
+    assert_eq!(rename_vault.payload["error"], json!("not_found"));
+
+    let rename_shared = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_rename_tag".into(),
+            arguments: json!({ "tag": "shared_tag", "new_name": "pwned_shared" }),
+        },
+    );
+    assert!(!rename_shared.ok, "{rename_shared:?}");
+    assert_eq!(rename_shared.payload["error"], json!("forbidden"));
+
+    // Merging shared tag or vault-only tag (either as source or destination) is refused.
+    let merge_shared_src = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_merge_tags".into(),
+            arguments: json!({ "source": "shared_tag", "target": "public_tag" }),
+        },
+    );
+    assert!(!merge_shared_src.ok, "{merge_shared_src:?}");
+    assert_eq!(merge_shared_src.payload["error"], json!("forbidden"));
+
+    let merge_into_shared = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_merge_tags".into(),
+            arguments: json!({ "source": "public_tag", "target": "shared_tag" }),
+        },
+    );
+    assert!(!merge_into_shared.ok, "{merge_into_shared:?}");
+    assert_eq!(merge_into_shared.payload["error"], json!("forbidden"));
+
+    let merge_into_vault = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_merge_tags".into(),
+            arguments: json!({ "source": "public_tag", "target": "vault_only_tag" }),
+        },
+    );
+    assert!(!merge_into_vault.ok, "{merge_into_vault:?}");
+
+    // Group update/delete touching tags used on locked items is also refused.
+    let update_group = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_update_tag_group".into(),
+            arguments: json!({ "group": "1", "name": "RenamedGroup" }),
+        },
+    );
+    assert!(!update_group.ok, "{update_group:?}");
+    assert_eq!(update_group.payload["error"], json!("forbidden"));
+
+    let delete_group = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_delete_tag_group".into(),
+            arguments: json!({ "group": "1" }),
+        },
+    );
+    assert!(!delete_group.ok, "{delete_group:?}");
+    assert_eq!(delete_group.payload["error"], json!("forbidden"));
+
+    // Public-only tag rename still succeeds cleanly.
+    let rename_pub = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_rename_tag".into(),
+            arguments: json!({ "tag": "public_tag", "new_name": "public_tag_renamed" }),
+        },
+    );
+    assert!(rename_pub.ok, "{rename_pub:?}");
+
+    // Verify locked item's tags were completely unmutated.
+    let locked_tags: Vec<String> = {
+        let db = state.db.lock().unwrap();
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT t.name FROM tags t JOIN item_tags it ON it.tag_id = t.id
+                 WHERE it.item_id = 2 ORDER BY t.name",
+            )
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(locked_tags, vec!["shared_tag", "vault_only_tag"]);
+}
+
+#[tokio::test]
+async fn mcp_create_tag_and_reparent_hide_vault_tag_metadata_and_unify_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_mcp_settings(settings_file(
+            dir.path(),
+            r#"{ "mcp_enabled": true, "mcp_write_mode": "DirectControl", "read_only_mode": false }"#,
+        ));
+    seed_folder(&state, 1, Some("F_PUB"), "Public", None);
+    seed_folder(&state, 2, Some("F_VLT"), "Vault", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"meta-pass\"}' WHERE id = 2;",
+    );
+    seed_item(&state, 1, "MTPUB000001", "pub", "png", &[], &[FolderId(1)]);
+    seed_item(&state, 2, "MTVLT000002", "vlt", "png", &[], &[FolderId(2)]);
+    sql(
+        &state,
+        "INSERT INTO tag_groups (id, name, color_hex) VALUES (7, 'TopSecretGroup', '#123456');
+         INSERT INTO tags (id, name, group_id, parent_id) VALUES
+           (41, 'SecretParentTag', 7, NULL),
+           (42, 'SecretLeafTag', 7, 41),
+           (50, 'PublicLeafTag', NULL, NULL);
+         INSERT INTO item_tags (item_id, tag_id, suggested, source, updated_at_ms) VALUES
+           (2, 42, 0, 'user', 1000),
+           (1, 50, 0, 'user', 1000);",
+    );
+
+    // M3: `suzaku_create_tag` on existing vault-only tag returns generic conflict with zero metadata.
+    let create_dup = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_create_tag".into(),
+            arguments: json!({ "name": "SecretLeafTag" }),
+        },
+    );
+    assert!(!create_dup.ok, "{create_dup:?}");
+    assert_eq!(create_dup.payload["error"], json!("conflict"));
+    let dup_str = create_dup.payload.to_string();
+    for forbidden_marker in ["42", "41", "TopSecretGroup", "SecretParentTag", "parentId"] {
+        assert!(
+            !dup_str.contains(forbidden_marker),
+            "create_tag leaked forbidden field in response"
+        );
+    }
+
+    // L2: Hidden vs nonexistent tag produces identical error template in HTTP & MCP.
+    let addr = spawn_router(lan_router(state.clone(), None)).await;
+    let (st_hidden, body_hidden) = post_as(
+        addr,
+        "/api/tag/parent",
+        PHONE,
+        json!({ "name": "PublicLeafTag", "parentId": "SecretLeafTag" }),
+    )
+    .await;
+    let (st_missing, body_missing) = post_as(
+        addr,
+        "/api/tag/parent",
+        PHONE,
+        json!({ "name": "PublicLeafTag", "parentId": "DoesNotExistTag" }),
+    )
+    .await;
+    assert_eq!(st_hidden, StatusCode::NOT_FOUND);
+    assert_eq!(st_missing, StatusCode::NOT_FOUND);
+    assert_eq!(body_hidden["error"], json!("tag SecretLeafTag not found"));
+    assert_eq!(
+        body_missing["error"],
+        json!("tag DoesNotExistTag not found")
+    );
+
+    let (st_hidden_id, body_hidden_id) = post_as(
+        addr,
+        "/api/tag/parent",
+        PHONE,
+        json!({ "id": 42, "parentId": null }),
+    )
+    .await;
+    let (st_missing_id, body_missing_id) = post_as(
+        addr,
+        "/api/tag/parent",
+        PHONE,
+        json!({ "id": 99999, "parentId": null }),
+    )
+    .await;
+    assert_eq!(st_hidden_id, StatusCode::NOT_FOUND);
+    assert_eq!(st_missing_id, StatusCode::NOT_FOUND);
+    assert_eq!(body_hidden_id["error"], json!("tag 42 not found"));
+    assert_eq!(body_missing_id["error"], json!("tag 99999 not found"));
+
+    let mcp_hidden_parent = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_create_tag".into(),
+            arguments: json!({ "name": "BrandNewTag", "parent": "SecretParentTag" }),
+        },
+    );
+    assert!(!mcp_hidden_parent.ok);
+    assert_eq!(mcp_hidden_parent.payload["error"], json!("not_found"));
+    assert_eq!(
+        mcp_hidden_parent.payload["message"],
+        json!("tag SecretParentTag not found")
+    );
+}
+
+#[tokio::test]
+async fn folder_list_recent_excludes_multi_homed_vault_items_matching_folder_list() {
+    let state = DaemonState::open_in_memory().expect("open state");
+    seed_folder(&state, 1, Some("F_PUB"), "Public", None);
+    seed_folder(&state, 2, Some("F_VLT"), "Vault", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"recent-pass\"}' WHERE id = 2;",
+    );
+    seed_item(&state, 1, "RCPUB000001", "pub", "png", &[], &[FolderId(1)]);
+    seed_item(
+        &state,
+        2,
+        "RCMULTI0002",
+        "multi",
+        "png",
+        &[],
+        &[FolderId(1), FolderId(2)],
+    );
+
+    let addr = spawn_router(lan_router(state, None)).await;
+    let (st, list) = get_authed_json(addr, "/api/folder/list", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let list_pub = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "F_PUB")
+        .unwrap();
+    assert_eq!(list_pub["itemCount"], json!(1));
+
+    let (st, recent) = get_authed_json(addr, "/api/folder/listRecent", PHONE).await;
+    assert_eq!(st, StatusCode::OK, "{recent}");
+    let recent_pub = recent["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "F_PUB")
+        .unwrap();
+    assert_eq!(recent_pub["itemCount"], json!(1));
+}
+
+#[tokio::test]
+async fn original_remove_location_parses_strictly_and_rejects_apng() {
+    use image::ImageEncoder as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Minimal valid JPEG with GPS EXIF.
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    let gps_ifd_off: u32 = 8 + 2 + 12 + 4;
+    let entry = |tag: u16, ty: u16, count: u32, val: u32| -> [u8; 12] {
+        let mut e = [0u8; 12];
+        e[0..2].copy_from_slice(&tag.to_le_bytes());
+        e[2..4].copy_from_slice(&ty.to_le_bytes());
+        e[4..8].copy_from_slice(&count.to_le_bytes());
+        e[8..12].copy_from_slice(&val.to_le_bytes());
+        e
+    };
+    tiff.extend_from_slice(&entry(0x8825, 4, 1, gps_ifd_off));
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(&4u16.to_le_bytes());
+    let lat_off: u32 = gps_ifd_off + 2 + 4 * 12 + 4;
+    let lon_off: u32 = lat_off + 24;
+    tiff.extend_from_slice(&entry(0x0001, 2, 2, u32::from_le_bytes(*b"N\0\0\0")));
+    tiff.extend_from_slice(&entry(0x0002, 5, 3, lat_off));
+    tiff.extend_from_slice(&entry(0x0003, 2, 2, u32::from_le_bytes(*b"E\0\0\0")));
+    tiff.extend_from_slice(&entry(0x0004, 5, 3, lon_off));
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    for deg in [35u32, 139u32] {
+        for (num, den) in [(deg, 1u32), (0, 1), (0, 1)] {
+            tiff.extend_from_slice(&num.to_le_bytes());
+            tiff.extend_from_slice(&den.to_le_bytes());
+        }
+    }
+    let rgb = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+    let mut jpg = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90);
+    enc.set_exif_metadata(tiff).expect("set exif");
+    enc.write_image(rgb.as_raw(), 4, 4, image::ExtendedColorType::Rgb8)
+        .expect("encode jpeg");
+    let jpg_dir = dir.path().join("uploads").join("STRICTJPG01.info");
+    fs::create_dir_all(&jpg_dir).unwrap();
+    fs::write(jpg_dir.join("photo.jpg"), &jpg).unwrap();
+
+    // 2. Minimal PNG with an `acTL` chunk inserted right after `IHDR` (APNG).
+    let mut png_base = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png_base)
+        .write_image(rgb.as_raw(), 4, 4, image::ExtendedColorType::Rgb8)
+        .expect("encode png");
+    let ihdr_len = u32::from_be_bytes(png_base[8..12].try_into().unwrap()) as usize;
+    let insert_at = 8 + 4 + 4 + ihdr_len + 4;
+    let mut apng = Vec::new();
+    apng.extend_from_slice(&png_base[..insert_at]);
+    // Chunk: length=8, type=acTL, num_frames=2, num_plays=0, dummy crc
+    apng.extend_from_slice(&8u32.to_be_bytes());
+    apng.extend_from_slice(b"acTL");
+    apng.extend_from_slice(&2u32.to_be_bytes());
+    apng.extend_from_slice(&0u32.to_be_bytes());
+    apng.extend_from_slice(&0u32.to_be_bytes());
+    apng.extend_from_slice(&png_base[insert_at..]);
+    let apng_dir = dir.path().join("uploads").join("STRICTAPNG2.info");
+    fs::create_dir_all(&apng_dir).unwrap();
+    fs::write(apng_dir.join("anim.png"), &apng).unwrap();
+
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_data_dir(dir.path().to_path_buf());
+    seed_item(&state, 1, "STRICTJPG01", "photo", "jpg", &[], &[]);
+    seed_item(&state, 2, "STRICTAPNG2", "anim", "png", &[], &[]);
+
+    let addr = spawn_router(lan_router(state, None)).await;
+    let client = reqwest::Client::new();
+
+    // M1: case-insensitive `True` / `TRUE` strips GPS; `false` / `0` returns raw; invalid values return 400.
+    for val in ["True", "TRUE"] {
+        let resp = client
+            .get(rpc_url(
+                addr,
+                &format!("/api/item/original?id=STRICTJPG01&removeLocation={val}"),
+            ))
+            .bearer_auth(PHONE)
+            .send()
+            .await
+            .expect("true");
+        assert_eq!(resp.status(), StatusCode::OK, "val={val}");
+        let bytes = resp.bytes().await.unwrap();
+        let tmp = dir.path().join(format!("out_{val}.jpg"));
+        fs::write(&tmp, &bytes).unwrap();
+        let exif = phoenix_media::exif_meta::read_camera_exif(&tmp);
+        assert!(
+            exif.as_ref().and_then(|e| e.gps_latitude).is_none()
+                && exif.as_ref().and_then(|e| e.gps_longitude).is_none(),
+            "GPS leaked for val={val}: {exif:?}"
+        );
+    }
+    for val in ["false", "FALSE", "0"] {
+        let resp = client
+            .get(rpc_url(
+                addr,
+                &format!("/api/item/original?id=STRICTJPG01&removeLocation={val}"),
+            ))
+            .bearer_auth(PHONE)
+            .send()
+            .await
+            .expect("false");
+        assert_eq!(resp.status(), StatusCode::OK, "val={val}");
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), jpg.as_slice());
+    }
+    for bad in ["yes", "on", "2", ""] {
+        let resp = client
+            .get(rpc_url(
+                addr,
+                &format!("/api/item/original?id=STRICTJPG01&removeLocation={bad}"),
+            ))
+            .bearer_auth(PHONE)
+            .send()
+            .await
+            .expect("bad");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "removeLocation={bad:?} must reject with 400, not fail open"
+        );
+    }
+
+    // L5: APNG with `removeLocation=1` is rejected with 400 (instead of silently flattening).
+    let apng_stripped = client
+        .get(rpc_url(
+            addr,
+            "/api/item/original?id=STRICTAPNG2&removeLocation=1",
+        ))
+        .bearer_auth(PHONE)
+        .send()
+        .await
+        .expect("apng noloc");
+    assert_eq!(apng_stripped.status(), StatusCode::BAD_REQUEST);
+
+    let apng_raw = client
+        .get(rpc_url(addr, "/api/item/original?id=STRICTAPNG2"))
+        .bearer_auth(PHONE)
+        .send()
+        .await
+        .expect("apng raw");
+    assert_eq!(apng_raw.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn board_save_enforces_nested_expected_updated_at_conflict_and_rejects_mismatch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_data_dir(dir.path().to_path_buf());
+    let addr = spawn_router(lan_router(state, None)).await;
+
+    let (st, created) = post_as(
+        addr,
+        "/api/board/save",
+        PHONE,
+        json!({ "board": { "name": "Nested Conflict Board", "items": [] } }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+    let mut board = created["data"]["board"].clone();
+    let initial_ts = board["updated_at_ms"].as_i64().unwrap();
+
+    // Update once to advance `updated_at_ms`.
+    board["name"] = json!("Updated V2");
+    let (st, saved) = post_as(
+        addr,
+        "/api/board/save",
+        PHONE,
+        json!({ "board": board, "expectedUpdatedAtMs": initial_ts }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    let fresh_ts = saved["data"]["board"]["updated_at_ms"].as_i64().unwrap();
+    assert!(fresh_ts >= initial_ts);
+
+    // L3: Stale `expectedUpdatedAtMs` nested inside `{ "board": { ... } }` returns 409 Conflict.
+    let mut nested_stale = saved["data"]["board"].clone();
+    nested_stale["expectedUpdatedAtMs"] = json!(initial_ts - 1);
+    let (st, conflict1) = post_as(
+        addr,
+        "/api/board/save",
+        PHONE,
+        json!({ "board": nested_stale }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict1}");
+    assert_eq!(conflict1["updatedAtMs"], json!(fresh_ts));
+
+    // Stale `base_updated_at_ms` nested inside `{ "board": { ... } }` also returns 409 Conflict.
+    let mut nested_base = saved["data"]["board"].clone();
+    nested_base["base_updated_at_ms"] = json!(initial_ts - 1);
+    let (st, conflict2) = post_as(
+        addr,
+        "/api/board/save",
+        PHONE,
+        json!({ "board": nested_base }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict2}");
+
+    // Disagreeing top-level vs nested values return 400 Bad Request.
+    let mut nested_disagree = saved["data"]["board"].clone();
+    nested_disagree["expectedUpdatedAtMs"] = json!(initial_ts - 1);
+    let (st, bad) = post_as(
+        addr,
+        "/api/board/save",
+        PHONE,
+        json!({ "board": nested_disagree, "expectedUpdatedAtMs": fresh_ts }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+
+    // Matching nested `expectedUpdatedAtMs` succeeds with 200 OK.
+    let mut nested_ok = saved["data"]["board"].clone();
+    nested_ok["name"] = json!("Updated V3");
+    nested_ok["expectedUpdatedAtMs"] = json!(fresh_ts);
+    let (st, ok_resp) = post_as(
+        addr,
+        "/api/board/save",
+        PHONE,
+        json!({ "board": nested_ok }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_resp}");
+    assert_eq!(ok_resp["data"]["board"]["name"], json!("Updated V3"));
+}
+
+#[tokio::test]
+async fn locked_item_reads_return_uniform_not_found_matching_missing_items() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = DaemonState::open(&dir.path().join("phoenix.db"))
+        .expect("open state")
+        .with_mcp_settings(settings_file(
+            dir.path(),
+            r#"{ "mcp_enabled": true, "mcp_write_mode": "DirectControl" }"#,
+        ));
+    seed_folder(&state, 2, Some("F_VLT"), "Vault", None);
+    sql(
+        &state,
+        "UPDATE folders SET eagle_extra_json = '{\"password\":\"unif-pass\"}' WHERE id = 2;",
+    );
+    seed_item(
+        &state,
+        10,
+        "UNIFLOCK001",
+        "secret",
+        "png",
+        &[],
+        &[FolderId(2)],
+    );
+
+    let addr = spawn_router(lan_router(state.clone(), None)).await;
+
+    for (locked_path, missing_path) in [
+        (
+            "/api/item/info?id=UNIFLOCK001",
+            "/api/item/info?id=UNIFMISS001",
+        ),
+        (
+            "/api/item/comments?id=UNIFLOCK001",
+            "/api/item/comments?id=UNIFMISS001",
+        ),
+    ] {
+        let (st_l, body_l) = get_authed_json(addr, locked_path, PHONE).await;
+        let (st_m, body_m) = get_authed_json(addr, missing_path, PHONE).await;
+        assert_eq!(st_l, StatusCode::NOT_FOUND, "{body_l}");
+        assert_eq!(st_m, StatusCode::NOT_FOUND, "{body_m}");
+        assert_eq!(
+            body_l["error"]
+                .as_str()
+                .unwrap()
+                .replace("UNIFLOCK001", "X"),
+            body_m["error"]
+                .as_str()
+                .unwrap()
+                .replace("UNIFMISS001", "X")
+        );
+    }
+
+    let mcp_locked = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_get_item".into(),
+            arguments: json!({ "item_id": 10 }),
+        },
+    );
+    let mcp_missing = dispatch_mcp_tool_with_state(
+        &state,
+        &McpToolCall {
+            name: "suzaku_get_item".into(),
+            arguments: json!({ "item_id": 99999 }),
+        },
+    );
+    assert!(!mcp_locked.ok && !mcp_missing.ok);
+    assert_eq!(mcp_locked.payload["error"], json!("not_found"));
+    assert_eq!(mcp_missing.payload["error"], json!("not_found"));
+    assert_eq!(
+        mcp_locked.payload["message"]
+            .as_str()
+            .unwrap()
+            .replace("10", "X"),
+        mcp_missing.payload["message"]
+            .as_str()
+            .unwrap()
+            .replace("99999", "X")
+    );
 }

@@ -317,14 +317,23 @@ pub(crate) fn find_original(info_dir: &FsPath, item: &ItemMedia) -> Option<PathB
     (candidates.len() == 1).then(|| candidates[0].clone())
 }
 
+/// Body backing a served original: either a streamed disk file or a GPS-stripped in-memory copy.
+enum OriginalBody {
+    File(std::fs::File),
+    Bytes(Vec<u8>),
+}
+
 /// An opened original: one file handle serves the validator, the sniff and the body.
 struct OriginalFile {
-    file: std::fs::File,
+    body: OriginalBody,
     len: u64,
     etag: String,
     /// `None` for a `304`, which carries no body and so needs no type.
     mime: Option<&'static str>,
     active: bool,
+    /// `true` when the item belongs to any password-protected folder (even when unlocked for the
+    /// calling session): emits `Cache-Control: no-store`.
+    protected: bool,
 }
 
 pub(crate) fn source_path(state: &DaemonState, raw: &str) -> Result<PathBuf, ApiError> {
@@ -359,13 +368,18 @@ fn locate(state: &DaemonState, raw: &str) -> Result<PathBuf, ApiError> {
 }
 
 /// Opens the original once. The content type is sniffed only when a body will be sent: a
-/// revalidation that matches `If-None-Match` reads no bytes.
+/// revalidation that matches `If-None-Match` reads no bytes. When `remove_location` is true,
+/// supported still image formats are rendered via `image_copy` with GPS EXIF stripped.
 fn open_original(
     state: &DaemonState,
     raw: &str,
     headers: &HeaderMap,
+    remove_location: bool,
 ) -> Result<OriginalFile, ApiError> {
-    let path = locate(state, raw)?;
+    let (item_id, path, protected) = source_path_with_protection(state, raw)?;
+    if remove_location {
+        return open_original_without_location(state, item_id, &path, protected, headers);
+    }
     let mut file = std::fs::File::open(&path)
         .map_err(|error| ApiError::internal(format!("open original: {error}")))?;
     let metadata = file
@@ -390,11 +404,120 @@ fn open_original(
         Some(mime)
     };
     Ok(OriginalFile {
-        file,
+        body: OriginalBody::File(file),
         len: metadata.len(),
         etag,
         mime,
         active: is_active_path(&path),
+        protected,
+    })
+}
+
+/// Returns `true` when `path` is an Animated PNG (contains an `acTL` chunk before the first
+/// `IDAT` chunk). Re-encoding an APNG through `image_copy` would silently flatten it to 1 frame.
+fn is_animated_png(path: &FsPath) -> Result<bool, ApiError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| ApiError::internal(format!("open png: {error}")))?;
+    let mut sig = [0u8; 8];
+    if file.read_exact(&mut sig).is_err() || sig != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    {
+        return Ok(false);
+    }
+    let mut header_buf = [0u8; 8];
+    for _ in 0..4_096 {
+        if file.read_exact(&mut header_buf).is_err() {
+            return Ok(false);
+        }
+        let len = u32::from_be_bytes([header_buf[0], header_buf[1], header_buf[2], header_buf[3]]);
+        let chunk_type = &header_buf[4..8];
+        if chunk_type == b"acTL" {
+            return Ok(true);
+        }
+        if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+            return Ok(false);
+        }
+        let skip = i64::from(len) + 4; // payload + CRC32
+        if file.seek(SeekFrom::Current(skip)).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+fn open_original_without_location(
+    state: &DaemonState,
+    item_id: phoenix_core::ItemId,
+    path: &FsPath,
+    protected: bool,
+    headers: &HeaderMap,
+) -> Result<OriginalFile, ApiError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let target_format = match ext.as_str() {
+        "jpg" | "jpeg" | "jpe" => crate::image_copy::CopyFormat::Jpg,
+        "png" => {
+            if is_animated_png(path)? {
+                return Err(ApiError::bad_request(
+                    "removeLocation is not supported for animated PNG images",
+                ));
+            }
+            crate::image_copy::CopyFormat::Png
+        }
+        "webp" => crate::image_copy::CopyFormat::Webp,
+        "heic" | "heif" | "avif" => crate::image_copy::CopyFormat::Jpg,
+        other if phoenix_media::raw::is_raw_ext(other) => crate::image_copy::CopyFormat::Jpg,
+        _ => {
+            return Err(ApiError::bad_request(
+                "removeLocation is only supported for still JPEG, PNG, WebP, HEIF, AVIF and Camera RAW images",
+            ));
+        }
+    };
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| ApiError::internal(format!("stat original: {error}")))?;
+    let base_etag = file_etag(&metadata);
+    let etag = format!("{}-noloc\"", base_etag.trim_end_matches('"'));
+    if if_none_match_hits(headers, &etag) {
+        return Ok(OriginalFile {
+            body: OriginalBody::Bytes(Vec::new()),
+            len: 0,
+            etag,
+            mime: None,
+            active: false,
+            protected,
+        });
+    }
+    let _slot = state.image_render.try_acquire().map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Another image copy is rendering",
+        )
+    })?;
+    let (out_ext, bytes) = crate::image_copy::render(
+        path,
+        &ext,
+        phoenix_core::ItemEdit::default(),
+        crate::image_copy::CopyOptions {
+            format: Some(target_format),
+            remove_location: true,
+        },
+    )?;
+    // Re-verify folder lock after rendering so a concurrent re-lock never leaks vault bytes.
+    if protected {
+        let db = crate::api::read_db(state)?;
+        crate::api::ensure_item_unlocked(state, &db, crate::api::current_session_id(), item_id)?;
+    }
+    let len = bytes.len() as u64;
+    Ok(OriginalFile {
+        body: OriginalBody::Bytes(bytes),
+        len,
+        etag,
+        mime: Some(mime_for_ext(out_ext)),
+        active: false,
+        protected,
     })
 }
 
@@ -497,7 +620,7 @@ fn bytes_from(buffer: Vec<u8>) -> axum::body::Bytes {
     axum::body::Bytes::from(buffer)
 }
 
-/// `GET /api/item/original?id=`
+/// `GET /api/item/original?id=[&removeLocation=1]`
 pub async fn item_original(
     State(state): State<DaemonState>,
     Query(params): Query<HashMap<String, String>>,
@@ -506,9 +629,20 @@ pub async fn item_original(
     let Some(raw) = params.get("id").cloned() else {
         return ApiError::bad_request("missing id").into_response();
     };
+    let remove_location = match params.get("removeLocation") {
+        None => false,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => true,
+            "0" | "false" => false,
+            _ => {
+                return ApiError::bad_request("removeLocation must be one of 1, 0, true, or false")
+                    .into_response();
+            }
+        },
+    };
     let request_headers = headers.clone();
     let file = match crate::api::spawn_blocking_with_caller(move || {
-        open_original(&state, &raw, &request_headers)
+        open_original(&state, &raw, &request_headers, remove_location)
     })
     .await
     {
@@ -519,6 +653,19 @@ pub async fn item_original(
         }
     };
     build_response(file, &headers)
+}
+
+fn body_range(body: OriginalBody, start: u64, length: u64) -> Body {
+    match body {
+        OriginalBody::File(file) => stream_range(file, start, length),
+        OriginalBody::Bytes(bytes) => {
+            let s = usize::try_from(start).unwrap_or(bytes.len());
+            let e = s
+                .saturating_add(usize::try_from(length).unwrap_or(0))
+                .min(bytes.len());
+            Body::from(bytes[s..e].to_vec())
+        }
+    }
 }
 
 fn build_response(file: OriginalFile, headers: &HeaderMap) -> Response {
@@ -546,7 +693,7 @@ fn build_response(file: OriginalFile, headers: &HeaderMap) -> Response {
         }
         RangeSpec::Partial { start, end } => {
             let length = end - start + 1;
-            let mut response = Response::new(stream_range(file.file, start, length));
+            let mut response = Response::new(body_range(file.body, start, length));
             *response.status_mut() = StatusCode::PARTIAL_CONTENT;
             response.headers_mut().insert(
                 header::CONTENT_RANGE,
@@ -558,7 +705,7 @@ fn build_response(file: OriginalFile, headers: &HeaderMap) -> Response {
             response
         }
         RangeSpec::Full => {
-            let mut response = Response::new(stream_range(file.file, 0, file.len));
+            let mut response = Response::new(body_range(file.body, 0, file.len));
             response
                 .headers_mut()
                 .insert(header::CONTENT_LENGTH, HeaderValue::from(file.len));
@@ -575,7 +722,11 @@ fn build_response(file: OriginalFile, headers: &HeaderMap) -> Response {
     out.insert(header::ETAG, etag);
     out.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=3600"),
+        HeaderValue::from_static(if file.protected {
+            "no-store"
+        } else {
+            "private, max-age=3600"
+        }),
     );
     response
 }

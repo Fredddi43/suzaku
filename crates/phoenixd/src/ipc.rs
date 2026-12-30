@@ -1,6 +1,7 @@
 //! Local IPC transport for zero-overhead desktop RPC: length-prefixed `postcard`
-//! [`RpcEnvelope`] messages over a Unix domain socket (loopback TCP where Unix sockets are
-//! unavailable).
+//! [`RpcEnvelope`] messages over a user-private Unix domain socket (`0600` inside a `0700`
+//! directory). Non-Unix builds use authenticated HTTP `/rpc` instead of an unauthenticated TCP
+//! listener.
 //!
 //! Wire format: a 4-byte big-endian payload length followed by the `postcard`-encoded envelope.
 //! Frames larger than [`MAX_IPC_FRAME_BYTES`] are rejected before allocating, and every request
@@ -28,8 +29,7 @@ pub const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Where and how to expose the local IPC endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpcServerConfig {
-    /// Unix socket path on Unix; on platforms without Unix sockets, the discovery file that
-    /// receives the loopback `host:port` the daemon bound.
+    /// Unix domain socket path on Unix platforms.
     pub socket_path: PathBuf,
 }
 
@@ -78,31 +78,14 @@ pub async fn serve_ipc_with_state(cfg: IpcServerConfig, state: DaemonState) -> R
     }
 }
 
-/// Loopback TCP fallback for platforms without Unix domain sockets in this build.
-///
-/// Binds an ephemeral `127.0.0.1` port and writes the resulting `host:port` into
-/// `cfg.socket_path`, so clients discover the endpoint the same way they find a socket path.
+/// Unix domain socket IPC is unavailable on non-Unix builds; callers must use authenticated
+/// HTTP `/rpc` instead of an unauthenticated loopback TCP listener.
 #[cfg(not(unix))]
-pub async fn serve_ipc_with_state(cfg: IpcServerConfig, state: DaemonState) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-    let addr = listener.local_addr()?;
-    if let Some(parent) = cfg.socket_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    tokio::fs::write(&cfg.socket_path, addr.to_string()).await?;
-    tracing::info!(%addr, endpoint = %cfg.socket_path.display(), "local IPC listening on loopback TCP");
-
-    loop {
-        let (stream, _addr) = listener.accept().await?;
-        let state = state.clone();
-        tokio::spawn(async move {
-            if let Err(error) = serve_connection(stream, state).await {
-                tracing::warn!(%error, "ipc connection closed with error");
-            }
-        });
-    }
+pub async fn serve_ipc_with_state(_cfg: IpcServerConfig, _state: DaemonState) -> Result<()> {
+    Err(PhoenixError::InvalidInput(
+        "local Unix domain socket IPC is not supported on this platform; use authenticated HTTP /rpc"
+            .into(),
+    ))
 }
 
 /// Sends one request to a running daemon and waits for the correlated response.
@@ -118,28 +101,21 @@ pub async fn send_ipc_request(
     exchange(stream, envelope).await
 }
 
-/// Loopback TCP fallback: reads the endpoint written by [`serve_ipc_with_state`].
+/// Unix domain socket IPC is unavailable on non-Unix builds; callers must use authenticated
+/// HTTP `/rpc`.
 #[cfg(not(unix))]
 pub async fn send_ipc_request(
-    socket_path: &Path,
-    envelope: &RpcEnvelope<RpcRequest>,
+    _socket_path: &Path,
+    _envelope: &RpcEnvelope<RpcRequest>,
 ) -> Result<RpcEnvelope<RpcResponse>> {
-    let endpoint = tokio::fs::read_to_string(socket_path).await?;
-    let addr: std::net::SocketAddr = endpoint.trim().parse().map_err(|error| {
-        PhoenixError::Protocol(format!(
-            "invalid ipc endpoint {:?} in {}: {error}",
-            endpoint.trim(),
-            socket_path.display()
-        ))
-    })?;
-    let connect = tokio::net::TcpStream::connect(addr);
-    let stream = tokio::time::timeout(DEFAULT_IPC_TIMEOUT, connect)
-        .await
-        .map_err(|_| PhoenixError::Protocol("IPC request timed out".into()))??;
-    exchange(stream, envelope).await
+    Err(PhoenixError::InvalidInput(
+        "local Unix domain socket IPC is not supported on this platform; use authenticated HTTP /rpc"
+            .into(),
+    ))
 }
 
 /// Serves sequential request/response pairs for one client connection until it closes.
+#[cfg(unix)]
 async fn serve_connection<S>(stream: S, state: DaemonState) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -169,6 +145,7 @@ where
 }
 
 /// Writes one request and reads exactly one response over any duplex stream.
+#[cfg(unix)]
 async fn exchange<S>(
     stream: S,
     envelope: &RpcEnvelope<RpcRequest>,

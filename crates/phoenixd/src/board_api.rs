@@ -12,7 +12,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use axum::{Json, extract::State, response::Response};
+use axum::{
+    Json,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use phoenix_core::board::{
     BoardItem, MAX_BOARDS, Moodboard, is_valid_board_id, load_boards, mutate_boards,
 };
@@ -169,13 +174,62 @@ fn list(state: &DaemonState) -> Result<Value, ApiError> {
         .map_err(|err| ApiError::internal(format!("encode moodboards: {err}")))
 }
 
-fn save(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
+fn parse_expected_updated_at_ms(body: &Value) -> Result<Option<i64>, ApiError> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("request body must be a JSON object"))?;
+    let nested = obj.get("board").and_then(Value::as_object);
+    let lookup_in = |map: &serde_json::Map<String, Value>,
+                     key: &str|
+     -> Result<Option<i64>, ApiError> {
+        match map.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(n)) => n.as_i64().filter(|&v| v >= 0).map(Some).ok_or_else(|| {
+                ApiError::bad_request(format!("{key} must be a non-negative integer"))
+            }),
+            Some(_) => Err(ApiError::bad_request(format!("{key} must be an integer"))),
+        }
+    };
+    const KEYS: [&str; 4] = [
+        "expectedUpdatedAtMs",
+        "expected_updated_at_ms",
+        "baseUpdatedAtMs",
+        "base_updated_at_ms",
+    ];
+    let mut found: Option<i64> = None;
+    for map in std::iter::once(obj).chain(nested) {
+        for key in KEYS {
+            if let Some(val) = lookup_in(map, key)? {
+                if let Some(prev) = found
+                    && prev != val
+                {
+                    return Err(ApiError::bad_request(
+                        "expectedUpdatedAtMs and baseUpdatedAtMs disagree",
+                    ));
+                }
+                found = Some(val);
+            }
+        }
+    }
+    Ok(found)
+}
+
+enum SaveOutcome {
+    Saved(Value),
+    Conflict {
+        board_id: String,
+        current_updated_at_ms: Option<i64>,
+    },
+}
+
+fn save(state: &DaemonState, body: &Value) -> Result<SaveOutcome, ApiError> {
     require_writable(state)?;
     let Some(dir) = boards_dir(state) else {
         return Err(ApiError::bad_request(
             "no data directory configured for moodboards",
         ));
     };
+    let expected_updated_at_ms = parse_expected_updated_at_ms(body)?;
     let mut incoming = parse_board_payload(body)?;
     incoming.name = incoming.name.trim().to_string();
     let incoming_id = incoming.id.trim().to_string();
@@ -214,6 +268,7 @@ fn save(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
     let now = now_ms();
 
     let mut api_err: Option<ApiError> = None;
+    let mut conflict: Option<(String, Option<i64>)> = None;
     let saved_result = mutate_boards(dir, |boards| {
         let mut board_incoming = incoming.clone();
         if incoming_id.is_empty() {
@@ -227,6 +282,15 @@ fn save(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
         let mut preserved_locked: Vec<BoardItem> = Vec::new();
         if let Some(idx) = existing_index {
             let existing = &boards[idx];
+            if let Some(expected) = expected_updated_at_ms
+                && existing.updated_at_ms != expected
+            {
+                conflict = Some((existing.id.clone(), Some(existing.updated_at_ms)));
+                return Err(PhoenixError::InvalidInput("board conflict".into()));
+            }
+            // Guarantee strictly monotonic `updated_at_ms` across rapid successive saves so
+            // optimistic concurrency tokens always advance.
+            board_incoming.updated_at_ms = now.max(existing.updated_at_ms.saturating_add(1));
             if board_incoming.created_at_ms == 0 {
                 board_incoming.created_at_ms = existing.created_at_ms;
             }
@@ -260,6 +324,14 @@ fn save(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
                 }
             }
         } else {
+            if let Some(expected) = expected_updated_at_ms
+                && expected > 0
+            {
+                conflict = Some((board_incoming.id.clone(), None));
+                return Err(PhoenixError::InvalidInput(
+                    "board deleted concurrently".into(),
+                ));
+            }
             if boards.len() >= MAX_BOARDS {
                 api_err = Some(ApiError::bad_request(format!(
                     "moodboard limit ({MAX_BOARDS}) reached"
@@ -302,11 +374,17 @@ fn save(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
         Ok(board_incoming)
     });
 
+    if let Some((board_id, current_updated_at_ms)) = conflict {
+        return Ok(SaveOutcome::Conflict {
+            board_id,
+            current_updated_at_ms,
+        });
+    }
     if let Some(err) = api_err {
         return Err(err);
     }
     let response_board = saved_result.map_err(map_board_err)?;
-    Ok(json!({ "board": response_board }))
+    Ok(SaveOutcome::Saved(json!({ "board": response_board })))
 }
 
 fn delete(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
@@ -373,9 +451,32 @@ pub async fn board_list(State(state): State<DaemonState>) -> Response {
     run_json(move || list(&state)).await
 }
 
-/// `POST /api/board/save` — create or update a moodboard.
+/// `POST /api/board/save` — create or update a moodboard. Supports optional
+/// `expectedUpdatedAtMs` / `baseUpdatedAtMs` optimistic concurrency check, returning `409 Conflict`
+/// with the current board's `updatedAtMs` when another edit landed concurrently.
 pub async fn board_save(State(state): State<DaemonState>, Json(body): Json<Value>) -> Response {
-    run_json(move || save(&state, &body)).await
+    match crate::api::spawn_blocking_with_caller(move || save(&state, &body)).await {
+        Ok(Ok(SaveOutcome::Saved(data))) => crate::api::success(data).into_response(),
+        Ok(Ok(SaveOutcome::Conflict {
+            board_id,
+            current_updated_at_ms,
+        })) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "status": "error",
+                "error": "moodboard was modified concurrently",
+                "updatedAtMs": current_updated_at_ms,
+                "data": {
+                    "conflict": true,
+                    "boardId": board_id,
+                    "updatedAtMs": current_updated_at_ms,
+                },
+            })),
+        )
+            .into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(error) => ApiError::internal(format!("api worker failed: {error}")).into_response(),
+    }
 }
 
 /// `POST /api/board/delete` — delete a moodboard by id.

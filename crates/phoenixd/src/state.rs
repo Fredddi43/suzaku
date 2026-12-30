@@ -235,6 +235,50 @@ const MAX_LOCK_FREE_ATTEMPTS: usize = 3;
 /// sparse id cannot trigger a runaway allocation before streaming starts.
 const MAX_INDEX_PREALLOC_CAPACITY: usize = 16_000_000;
 
+/// Maximum number of `(evicted_at_ms, eagle_id)` vault eviction entries kept in memory before
+/// advancing `floor_ms` (which asks stale incremental clients with `checkTombstones=1` for a full resync).
+const MAX_VAULT_EVICTION_ENTRIES: usize = 50_000;
+
+/// Tracks genuine public→protected transitions so `/api/sync/delta` emits `deletedIds` ONLY for
+/// items that were previously public and later became protected — never for pre-existing vault
+/// items or brand-new items created directly inside a locked folder.
+#[derive(Default)]
+pub(crate) struct VaultEvictionTracker {
+    initialized: bool,
+    observed_public: RoaringBitmap,
+    max_scanned_id: u32,
+    last_revision: Option<(u64, u64, u64)>,
+    entries: Vec<(i64, String)>,
+    floor_ms: i64,
+    last_eviction_ms: i64,
+}
+
+impl VaultEvictionTracker {
+    fn push_evictions(&mut self, items: impl IntoIterator<Item = (u32, i64, String)>) {
+        let batch_floor = self
+            .last_eviction_ms
+            .saturating_add(1)
+            .max(self.floor_ms.saturating_add(1));
+        let mut batch_max = self.last_eviction_ms;
+        for (id, evicted_at_ms, eagle_id) in items {
+            let ts = evicted_at_ms.max(batch_floor);
+            batch_max = batch_max.max(ts);
+            self.observed_public.remove(id);
+            self.entries.push((ts, eagle_id));
+        }
+        self.last_eviction_ms = self.last_eviction_ms.max(batch_max);
+        if self.entries.len() > MAX_VAULT_EVICTION_ENTRIES {
+            self.entries
+                .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let drop_count = self.entries.len() - MAX_VAULT_EVICTION_ENTRIES;
+            if let Some((dropped_ts, _)) = self.entries.get(drop_count - 1) {
+                self.floor_ms = self.floor_ms.max(*dropped_ts);
+            }
+            self.entries.drain(..drop_count);
+        }
+    }
+}
+
 /// Single-statement scalar library stats query (one WAL snapshot, one pass over `items`).
 const LIBRARY_STATS_SQL: &str = "SELECT
         (SELECT COUNT(*) FROM folders),
@@ -369,6 +413,8 @@ pub struct DaemonState {
     pub(crate) capture_policy: crate::api::capture::CapturePolicy,
     /// Cached password-protected folder topology keyed by `(folder_rev, db_rev)`.
     pub(crate) folder_locks: Arc<RwLock<Option<FolderLockCacheEntry>>>,
+    /// In-memory tracker of genuine public→protected item evictions for `/api/sync/delta`.
+    pub(crate) vault_evictions: Arc<Mutex<VaultEvictionTracker>>,
     /// Monotonic revision bumped whenever `phoenixd` mutates the `folders` table (folder routes
     /// or Eagle adopt/re-adopt), avoiding full folder-table re-scans on non-folder item/tag writes.
     folder_rev: Arc<AtomicU64>,
@@ -955,6 +1001,7 @@ impl DaemonState {
             batch_waiting: Arc::default(),
             capture_policy: crate::api::capture::CapturePolicy::default(),
             folder_locks: Arc::default(),
+            vault_evictions: Arc::default(),
             folder_rev: Arc::new(AtomicU64::new(1)),
             board_write_lock: Arc::new(Mutex::new(())),
             #[cfg(test)]
@@ -1486,6 +1533,80 @@ impl DaemonState {
         }
     }
 
+    pub(crate) fn stats_for_session(&self, session_id: Option<u64>) -> Result<LibraryStats> {
+        let db = self.read_db()?;
+        let locked_ids = self.locked_folder_ids_for(&db, session_id)?;
+        if locked_ids.is_empty() {
+            drop(db);
+            return self.stats();
+        }
+        let mut items_sql = String::from(
+            "SELECT COUNT(*), COALESCE(SUM(i.size_bytes), 0) FROM items i WHERE i.trashed_at_ms IS NULL",
+        );
+        let mut items_args = Vec::new();
+        crate::api::append_excluded_folders_clause(
+            &mut items_sql,
+            &mut items_args,
+            "i.id",
+            &locked_ids,
+        );
+        let (total_items, total_bytes): (i64, i64) = db
+            .conn()
+            .query_row(&items_sql, rusqlite::params_from_iter(items_args), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(|e| {
+                PhoenixError::Storage(format!("query filtered library item stats: {e}"))
+            })?;
+
+        let mut folders_sql = String::from("SELECT COUNT(*) FROM folders f WHERE 1 = 1");
+        let mut folders_args = Vec::new();
+        crate::api::append_excluded_folder_id_clause(
+            &mut folders_sql,
+            &mut folders_args,
+            "f.id",
+            &locked_ids,
+        );
+        let total_folders: i64 = db
+            .conn()
+            .query_row(
+                &folders_sql,
+                rusqlite::params_from_iter(folders_args),
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                PhoenixError::Storage(format!("query filtered library folder stats: {e}"))
+            })?;
+
+        let total_tags = crate::api::count_visible_tags(&db, &locked_ids)
+            .map_err(|e| PhoenixError::Storage(e.message))?;
+
+        let mut jobs_sql =
+            String::from("SELECT COUNT(*) FROM ai_jobs j WHERE j.status = 'pending'");
+        let mut jobs_args = Vec::new();
+        crate::api::append_excluded_folders_clause(
+            &mut jobs_sql,
+            &mut jobs_args,
+            "j.item_id",
+            &locked_ids,
+        );
+        let pending_ai_jobs: i64 = db
+            .conn()
+            .query_row(&jobs_sql, rusqlite::params_from_iter(jobs_args), |row| {
+                row.get(0)
+            })
+            .map_err(|e| PhoenixError::Storage(format!("query filtered ai jobs stats: {e}")))?;
+
+        Ok(LibraryStats {
+            epoch: self.current_epoch(),
+            total_items: u64::try_from(total_items).unwrap_or(0),
+            total_folders: u64::try_from(total_folders).unwrap_or(0),
+            total_tags: u64::try_from(total_tags).unwrap_or(0),
+            total_bytes: u64::try_from(total_bytes).unwrap_or(0),
+            pending_ai_jobs: u64::try_from(pending_ai_jobs).unwrap_or(0),
+        })
+    }
+
     fn stats(&self) -> Result<LibraryStats> {
         let db = self.read_db()?;
         let (total_folders, total_tags, pending_ai_jobs, total_items, total_bytes): (
@@ -1698,6 +1819,47 @@ impl DaemonState {
         crate::api::require_writable(self).map_err(|e| PhoenixError::ReadOnly(e.message))
     }
 
+    /// Verifies inside an active writer lock that no operation in `ops` targets an item or
+    /// folder currently locked for `session_id`.
+    pub(crate) fn ensure_change_ops_unlocked(
+        &self,
+        db: &PhoenixDb,
+        session_id: Option<u64>,
+        ops: &[ChangeOp],
+    ) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let locked_folders = self.locked_folder_set_for(db, session_id)?;
+        if locked_folders.is_empty() {
+            return Ok(());
+        }
+        let mut item_ids = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                ChangeOp::AddToFolder { item_id, folder_id }
+                | ChangeOp::RemoveFromFolder { item_id, folder_id } => {
+                    if locked_folders.contains(folder_id) {
+                        return Err(PhoenixError::Unauthorized(
+                            crate::api::FORBID_LOCKED_FOLDER.into(),
+                        ));
+                    }
+                    item_ids.push(*item_id);
+                }
+                _ => item_ids.push(op.item_id()),
+            }
+        }
+        if !self
+            .locked_item_ids_among(db, session_id, &item_ids)?
+            .is_empty()
+        {
+            return Err(PhoenixError::Unauthorized(
+                crate::api::FORBID_LOCKED_FOLDER.into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Persists the change-set, applies every op to the in-memory index, then advances both
     /// epochs to the same value. The DB mutex serializes the whole operation, so no other RPC
     /// can observe a half-applied change-set.
@@ -1740,8 +1902,73 @@ impl DaemonState {
             } else {
                 Vec::new()
             };
+            // Detect previously-public items being added to a password-protected folder so
+            // `/api/sync/delta` can emit exact vault eviction tombstones without leaking other
+            // vault items.
+            let newly_evicted_ids: Vec<(u32, String)> = {
+                let added_to_folder: Vec<(ItemId, FolderId)> = change_set
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        ChangeOp::AddToFolder { item_id, folder_id } => {
+                            Some((*item_id, *folder_id))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if added_to_folder.is_empty() {
+                    Vec::new()
+                } else {
+                    let snap = self.folder_lock_snapshot(&db)?;
+                    if snap.all_protected_ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        let protected_set: HashSet<FolderId> =
+                            snap.all_protected_ids.iter().copied().collect();
+                        let candidate_ids: Vec<ItemId> = added_to_folder
+                            .into_iter()
+                            .filter(|(_, fid)| protected_set.contains(fid))
+                            .map(|(iid, _)| iid)
+                            .collect();
+                        if candidate_ids.is_empty() {
+                            Vec::new()
+                        } else {
+                            let already_protected =
+                                db.locked_item_ids_among(&candidate_ids, &snap.all_protected_ids)?;
+                            let mut out = Vec::new();
+                            let mut seen = HashSet::new();
+                            for iid in candidate_ids {
+                                if !already_protected.contains(&iid)
+                                    && seen.insert(iid)
+                                    && let Ok(eid) = db.conn().query_row(
+                                        "SELECT eagle_id FROM items WHERE id = ?1",
+                                        [i64::from(iid.0)],
+                                        |r| r.get::<_, String>(0),
+                                    )
+                                {
+                                    out.push((iid.0, eid));
+                                }
+                            }
+                            out
+                        }
+                    }
+                }
+            };
             let changes_before = db.conn().total_changes();
             let applied = db.apply_and_stamp(&change_set, &self.device_id)?;
+            if !newly_evicted_ids.is_empty() {
+                let mut evictions = Vec::with_capacity(newly_evicted_ids.len());
+                for (id, eagle_id) in newly_evicted_ids {
+                    let ts = applied
+                        .modified
+                        .iter()
+                        .find(|(iid, _)| iid.0 == id)
+                        .map(|(_, ts)| *ts)
+                        .unwrap_or_else(crate::api::now_ms);
+                    evictions.push((id, ts, eagle_id));
+                }
+                self.record_vault_evictions(evictions);
+            }
             if !change_set.ops.iter().any(|op| {
                 matches!(
                     op,
@@ -2411,6 +2638,234 @@ impl DaemonState {
         ) | 1
     }
 
+    /// Records explicit `(item_id, evicted_at_ms, eagle_id)` vault eviction entries when a
+    /// previously public item transitions into a password-protected folder.
+    pub(crate) fn record_vault_evictions(
+        &self,
+        items: impl IntoIterator<Item = (u32, i64, String)>,
+    ) {
+        if let Ok(mut tracker) = self.vault_evictions.lock() {
+            tracker.push_evictions(items);
+        }
+    }
+
+    /// Marks visible (non-protected) item IDs as observed-public so a subsequent out-of-process
+    /// move into a locked folder is recognized as a genuine eviction.
+    pub(crate) fn note_observed_public_items(&self, ids: impl IntoIterator<Item = u32>) {
+        if let Ok(mut tracker) = self.vault_evictions.lock()
+            && tracker.initialized
+        {
+            for id in ids {
+                tracker.observed_public.insert(id);
+                if id > tracker.max_scanned_id {
+                    tracker.max_scanned_id = id;
+                }
+            }
+        }
+    }
+
+    /// Reconciles the in-memory vault eviction tracker against the current SQLite read snapshot
+    /// and returns `(eviction_floor_ms, evictions_after_since)` for `/api/sync/delta`.
+    ///
+    /// Never emits pre-existing vault items or brand-new items created directly inside a locked
+    /// folder — ONLY items that were previously public and transitioned into a protected folder.
+    pub(crate) fn reconcile_and_list_vault_evictions(
+        &self,
+        db: &PhoenixDb,
+        all_protected: &[FolderId],
+        since_ms: Option<i64>,
+        page_end_ms: Option<i64>,
+    ) -> Result<(i64, Vec<(i64, String)>)> {
+        let rev = self
+            .lock_cache_revision(db)?
+            .map(|(folder_rev, db_rev)| (folder_rev, db_rev, self.current_epoch()));
+        let mut tracker = self
+            .vault_evictions
+            .lock()
+            .map_err(|_| PhoenixError::Storage("vault eviction tracker poisoned".into()))?;
+
+        if !tracker.initialized {
+            let mut pub_sql = String::from("SELECT i.id FROM items i WHERE 1 = 1");
+            let mut pub_args = Vec::new();
+            crate::api::append_excluded_folders_clause(
+                &mut pub_sql,
+                &mut pub_args,
+                "i.id",
+                all_protected,
+            );
+            let mut stmt = db.conn().prepare(&pub_sql).map_err(|e| {
+                PhoenixError::Storage(format!("prepare baseline public items: {e}"))
+            })?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(pub_args), |r| r.get::<_, u32>(0))
+                .map_err(|e| PhoenixError::Storage(format!("query baseline public items: {e}")))?;
+            for row in rows {
+                let id = row.map_err(|e| {
+                    PhoenixError::Storage(format!("read baseline public item: {e}"))
+                })?;
+                tracker.observed_public.insert(id);
+            }
+            drop(stmt);
+
+            let max_id: u32 = db
+                .conn()
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM items", [], |r| r.get(0))
+                .map_err(|e| PhoenixError::Storage(format!("read baseline max item id: {e}")))?;
+            tracker.max_scanned_id = max_id;
+
+            if !all_protected.is_empty() {
+                let mut prot_sql =
+                    String::from("SELECT COALESCE(MAX(i.modified_at_ms), 0) FROM items i WHERE ");
+                let mut prot_args = Vec::new();
+                crate::api::append_folder_membership_exists_pub(
+                    &mut prot_sql,
+                    &mut prot_args,
+                    "i.id",
+                    all_protected,
+                );
+                let max_prot_mod: i64 = db
+                    .conn()
+                    .query_row(&prot_sql, rusqlite::params_from_iter(prot_args), |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| {
+                        PhoenixError::Storage(format!("read baseline protected modified_at: {e}"))
+                    })?;
+                tracker.floor_ms = tracker.floor_ms.max(max_prot_mod);
+            }
+            tracker.initialized = true;
+            tracker.last_revision = rev;
+        } else if rev.is_none() || tracker.last_revision != rev {
+            // 1. Add any newly created public items (id > max_scanned_id) to `observed_public`.
+            //    Brand-new items created directly inside a protected folder are excluded here, so
+            //    they can NEVER trigger a vault eviction tombstone.
+            let prev_max = tracker.max_scanned_id;
+            let current_max: u32 = db
+                .conn()
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM items", [], |r| r.get(0))
+                .map_err(|e| PhoenixError::Storage(format!("read max item id: {e}")))?;
+            if current_max > prev_max {
+                let mut new_pub_sql = String::from("SELECT i.id FROM items i WHERE i.id > ?1");
+                let mut new_pub_args = vec![rusqlite::types::Value::Integer(i64::from(prev_max))];
+                crate::api::append_excluded_folders_clause(
+                    &mut new_pub_sql,
+                    &mut new_pub_args,
+                    "i.id",
+                    all_protected,
+                );
+                let mut stmt = db
+                    .conn()
+                    .prepare(&new_pub_sql)
+                    .map_err(|e| PhoenixError::Storage(format!("prepare new public items: {e}")))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(new_pub_args), |r| {
+                        r.get::<_, u32>(0)
+                    })
+                    .map_err(|e| PhoenixError::Storage(format!("query new public items: {e}")))?;
+                for row in rows {
+                    let id = row
+                        .map_err(|e| PhoenixError::Storage(format!("read new public item: {e}")))?;
+                    tracker.observed_public.insert(id);
+                }
+                drop(stmt);
+                tracker.max_scanned_id = current_max;
+            }
+
+            // 2. Detect previously observed public items that are now in a protected folder.
+            if !all_protected.is_empty() && !tracker.observed_public.is_empty() {
+                let mut prot_sql =
+                    String::from("SELECT i.id, i.eagle_id, i.modified_at_ms FROM items i WHERE ");
+                let mut prot_args = Vec::new();
+                crate::api::append_folder_membership_exists_pub(
+                    &mut prot_sql,
+                    &mut prot_args,
+                    "i.id",
+                    all_protected,
+                );
+                let mut stmt = db
+                    .conn()
+                    .prepare(&prot_sql)
+                    .map_err(|e| PhoenixError::Storage(format!("prepare protected scan: {e}")))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(prot_args), |r| {
+                        Ok((
+                            r.get::<_, u32>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .map_err(|e| PhoenixError::Storage(format!("query protected scan: {e}")))?;
+                let mut transitioned = Vec::new();
+                for row in rows {
+                    let (id, eagle_id, modified_at_ms) = row
+                        .map_err(|e| PhoenixError::Storage(format!("read protected item: {e}")))?;
+                    if tracker.observed_public.contains(id) {
+                        let evicted_at_ms = if modified_at_ms > tracker.floor_ms
+                            && since_ms.is_none_or(|s| modified_at_ms > s)
+                        {
+                            modified_at_ms
+                        } else {
+                            modified_at_ms
+                                .max(crate::api::now_ms())
+                                .max(tracker.floor_ms.saturating_add(1))
+                                .max(since_ms.map_or(0, |s| s.saturating_add(1)))
+                        };
+                        transitioned.push((id, evicted_at_ms, eagle_id));
+                    }
+                }
+                drop(stmt);
+                if !transitioned.is_empty() {
+                    tracker.push_evictions(transitioned);
+                }
+            }
+            tracker.last_revision = rev;
+        }
+
+        let floor_ms = tracker.floor_ms;
+        let Some(since) = since_ms.filter(|&s| s > 0) else {
+            return Ok((floor_ms, Vec::new()));
+        };
+        let mut matched: Vec<(i64, String)> = tracker
+            .entries
+            .iter()
+            .filter(|(ts, _)| *ts > since && page_end_ms.is_none_or(|end| *ts <= end))
+            .cloned()
+            .collect();
+        matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok((floor_ms, matched))
+    }
+
+    /// Computes the exact same ETag unlock fingerprint as [`Self::session_unlock_etag_bits`],
+    /// directly from an already-snapshotted `unlocked` folder set so the emitted ETag and the
+    /// serialized response body are always atomically consistent.
+    pub(crate) fn unlock_etag_bits_for_set(
+        unlocked: &HashSet<FolderId>,
+        verifier_fingerprints: &HashMap<FolderId, phoenix_core::folder_lock::VerifierFingerprint>,
+    ) -> u64 {
+        if unlocked.is_empty() {
+            return 0;
+        }
+        let mut sorted: Vec<(u32, phoenix_core::folder_lock::VerifierFingerprint)> = unlocked
+            .iter()
+            .filter_map(|fid| verifier_fingerprints.get(fid).map(|&fp| (fid.0, fp)))
+            .collect();
+        if sorted.is_empty() {
+            return 0;
+        }
+        sorted.sort_unstable_by_key(|(id, _)| *id);
+        let mut hasher = blake3::Hasher::new();
+        for (id, fp) in sorted {
+            hasher.update(&id.to_le_bytes());
+            hasher.update(fp.as_bytes());
+        }
+        let digest = hasher.finalize();
+        u64::from_le_bytes(
+            digest.as_bytes()[..8]
+                .try_into()
+                .expect("blake3 digest has at least 8 bytes"),
+        ) | 1
+    }
+
     /// Sorted ids of every folder (and descendant) currently locked for `session_id` (`None`
     /// returns every password-protected folder regardless of session unlocks, used by delta sync
     /// and MCP).
@@ -2611,7 +3066,7 @@ fn new_boot_id() -> u64 {
     nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-fn summary_from_row(row: ItemSummaryRow) -> ItemSummary {
+pub(crate) fn summary_from_row(row: ItemSummaryRow) -> ItemSummary {
     ItemSummary {
         id: row.id,
         name: row.name,

@@ -84,6 +84,7 @@ const SCOPE_FIELDS: &[&str] = &[
     "tags",
     "url",
     "notes",
+    "ocr_text",
 ];
 
 const TIME_PRESETS: &[&str] = &[
@@ -220,15 +221,19 @@ fn opt_string(obj: &Map<String, Value>, key: &str) -> Result<String, ApiError> {
 enum ParsedKind {
     Media(&'static str),
     FontCategory,
+    Model3dCategory,
 }
 
 fn parse_kind(raw: &str) -> Result<ParsedKind, ApiError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "image" => Ok(ParsedKind::Media(MediaKind::Image.as_str())),
-        "animated_image" | "gif" => Ok(ParsedKind::Media(MediaKind::AnimatedImage.as_str())),
+        "animated_image" | "animated" | "gif" => {
+            Ok(ParsedKind::Media(MediaKind::AnimatedImage.as_str()))
+        }
         "video" => Ok(ParsedKind::Media(MediaKind::Video.as_str())),
         "other" => Ok(ParsedKind::Media(MediaKind::Other.as_str())),
         "font" | "fonts" => Ok(ParsedKind::FontCategory),
+        "3d" | "model" | "models" => Ok(ParsedKind::Model3dCategory),
         other => Err(ApiError::bad_request(format!(
             "unknown media kind `{other}`"
         ))),
@@ -248,6 +253,7 @@ fn parse_kinds_and_extensions(
     };
     let mut out_kinds = Vec::with_capacity(items.len());
     let mut saw_font = false;
+    let mut saw_3d = false;
     for entry in items {
         let Some(raw) = entry.as_str() else {
             return Err(ApiError::bad_request("kinds must contain strings"));
@@ -255,7 +261,13 @@ fn parse_kinds_and_extensions(
         match parse_kind(raw)? {
             ParsedKind::Media(kind) => push_unique(&mut out_kinds, kind),
             ParsedKind::FontCategory => saw_font = true,
+            ParsedKind::Model3dCategory => saw_3d = true,
         }
+    }
+    if saw_font && saw_3d {
+        return Err(ApiError::bad_request(
+            "cannot combine `font` and `3d` kinds; filter by extensions instead",
+        ));
     }
     if saw_font {
         if !out_kinds.is_empty() {
@@ -272,6 +284,25 @@ fn parse_kinds_and_extensions(
             if extensions.is_empty() {
                 return Err(ApiError::bad_request(
                     "`font` kind conflicts with non-font extensions",
+                ));
+            }
+        }
+    }
+    if saw_3d {
+        if !out_kinds.is_empty() {
+            return Err(ApiError::bad_request(
+                "cannot combine `3d` with other media kinds; filter by extensions instead",
+            ));
+        }
+        if extensions.is_empty() {
+            for ext in phoenix_core::ingest::MODEL_3D_EXTENSIONS {
+                push_unique(&mut extensions, (*ext).to_string());
+            }
+        } else {
+            extensions.retain(|ext| phoenix_core::ingest::is_3d_model_ext(ext));
+            if extensions.is_empty() {
+                return Err(ApiError::bad_request(
+                    "`3d` kind conflicts with non-3D extensions",
                 ));
             }
         }
@@ -473,6 +504,7 @@ fn parse_scope(value: &Value) -> Result<Option<Value>, ApiError> {
         "tags": get("tags", true),
         "url": get("url", true),
         "notes": get("notes", true),
+        "ocr_text": get("ocr_text", true),
     });
     let is_default = scope["name"] == true
         && scope["folder_name"] == false
@@ -480,7 +512,8 @@ fn parse_scope(value: &Value) -> Result<Option<Value>, ApiError> {
         && scope["extension"] == false
         && scope["tags"] == true
         && scope["url"] == true
-        && scope["notes"] == true;
+        && scope["notes"] == true
+        && scope["ocr_text"] == true;
     Ok((!is_default).then_some(scope))
 }
 
@@ -1009,6 +1042,7 @@ fn normalize_collection_query(
                     "extension" => "extension",
                     "folderName" | "folder_name" => "folder_name",
                     "folderDescription" | "folder_description" => "folder_description",
+                    "ocrText" | "ocr_text" => "ocr_text",
                     other => {
                         return Err(ApiError::bad_request(format!(
                             "unknown search field `{other}`"

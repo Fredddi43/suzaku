@@ -142,22 +142,37 @@ fn comment_id(body: &Map<String, Value>) -> Result<String, String> {
     Ok(id.to_string())
 }
 
-/// Applies `op` as a one-op change set and returns its id.
-fn apply_op(
+/// Applies `op` as a one-op change set and returns its id, verifying folder locks under the
+/// writer lock for `session_id`.
+fn apply_op_for_session(
     state: &DaemonState,
     actor: &str,
     summary: String,
     op: ChangeOp,
+    session_id: Option<u64>,
 ) -> Result<u64, ApiError> {
-    apply_ops(state, actor, summary, vec![op])
+    apply_ops_for_session(state, actor, summary, vec![op], session_id)
 }
 
-/// Applies `ops` as one change set (one transaction, one undo step) and returns its id.
+/// Applies `ops` as one change set (one transaction, one undo step) and returns its id,
+/// re-verifying folder locks for the current HTTP/caller session under the writer lock.
 pub(crate) fn apply_ops(
     state: &DaemonState,
     actor: &str,
     summary: String,
     ops: Vec<ChangeOp>,
+) -> Result<u64, ApiError> {
+    apply_ops_for_session(state, actor, summary, ops, crate::api::current_session_id())
+}
+
+/// Applies `ops` as one guarded change set under the writer lock, rejecting locked items/folders
+/// for `session_id` with zero TOCTOU window.
+pub(crate) fn apply_ops_for_session(
+    state: &DaemonState,
+    actor: &str,
+    summary: String,
+    ops: Vec<ChangeOp>,
+    session_id: Option<u64>,
 ) -> Result<u64, ApiError> {
     let id = new_change_set_id();
     let change_set = ChangeSet {
@@ -168,22 +183,34 @@ pub(crate) fn apply_ops(
         state: ChangeSetState::Proposed,
         ops,
     };
-    match state.apply_change_set(change_set) {
-        Ok(RpcResponse::ChangeSetApplied { .. }) => Ok(id),
+    match state.apply_change_set_guarded(change_set, |db, ops| {
+        state.ensure_change_ops_unlocked(db, session_id, ops)
+    }) {
+        Ok(Some(RpcResponse::ChangeSetApplied { .. })) => Ok(id),
         Ok(_) => Err(ApiError::internal("unexpected change-set response")),
         Err(error) => Err(storage(error)),
     }
 }
 
-fn existing(state: &DaemonState, item_id: ItemId, id: &str) -> Result<ItemComment, ApiError> {
+fn existing_for_session(
+    state: &DaemonState,
+    item_id: ItemId,
+    id: &str,
+    session_id: Option<u64>,
+) -> Result<ItemComment, ApiError> {
     let db = read_db(state)?;
     let _view = snapshot(&db)?;
+    crate::api::ensure_item_unlocked(state, &db, session_id, item_id)?;
     comments::get_comment(db.conn(), item_id, id)
         .map_err(storage)?
         .ok_or_else(|| ApiError::not_found(format!("comment {id} not found on item {}", item_id.0)))
 }
 
-fn ensure_item(state: &DaemonState, item_id: ItemId) -> Result<(), ApiError> {
+fn ensure_item_for_session(
+    state: &DaemonState,
+    item_id: ItemId,
+    session_id: Option<u64>,
+) -> Result<(), ApiError> {
     let db = read_db(state)?;
     let _view = snapshot(&db)?;
     let found: bool = db
@@ -194,11 +221,11 @@ fn ensure_item(state: &DaemonState, item_id: ItemId) -> Result<(), ApiError> {
             |row| row.get(0),
         )
         .map_err(|error| ApiError::internal(format!("look up item: {error}")))?;
-    if found {
-        Ok(())
-    } else {
-        Err(ApiError::not_found(format!("item {} not found", item_id.0)))
+    if !found {
+        return Err(ApiError::not_found(format!("item {} not found", item_id.0)));
     }
+    crate::api::ensure_item_unlocked(state, &db, session_id, item_id)?;
+    Ok(())
 }
 
 fn comments_etag(item_id: ItemId, list: &[ItemComment]) -> String {
@@ -245,9 +272,31 @@ fn comments_etag(item_id: ItemId, list: &[ItemComment]) -> String {
 
 /// The item's comments, in the order they were made (Eagle's array order).
 pub fn list(state: &DaemonState, item_id: ItemId) -> Result<Value, ApiError> {
+    list_for_session(state, item_id, crate::api::current_session_id())
+}
+
+/// [`list`] with an explicit unlock session (`None` for MCP). Returns uniform `404` when the
+/// item is missing or inside a folder locked for `session_id`.
+pub fn list_for_session(
+    state: &DaemonState,
+    item_id: ItemId,
+    session_id: Option<u64>,
+) -> Result<Value, ApiError> {
     let db = read_db(state)?;
     let _view = snapshot(&db)?;
-    crate::api::ensure_item_unlocked(state, &db, crate::api::current_session_id(), item_id)?;
+    let raw = item_id.0.to_string();
+    let exists: bool = db
+        .conn()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)",
+            [i64::from(item_id.0)],
+            |r| r.get(0),
+        )
+        .map_err(|error| ApiError::internal(format!("look up item: {error}")))?;
+    if !exists {
+        return Err(ApiError::not_found(format!("item {raw} not found")));
+    }
+    crate::api::ensure_item_visible_or_not_found(state, &db, session_id, item_id, &raw)?;
     let list = comments::list_comments(db.conn(), item_id).map_err(storage)?;
     Ok(json!({
         "itemId": item_id.0,
@@ -262,6 +311,24 @@ pub fn add(
     item_id: ItemId,
     body: &Map<String, Value>,
 ) -> Result<Value, ApiError> {
+    add_for_session(
+        state,
+        actor,
+        item_id,
+        body,
+        crate::api::current_session_id(),
+    )
+}
+
+/// [`add`] with an explicit unlock session (`None` for MCP), enforcing lock checks both before
+/// and inside the guarded write transaction.
+pub fn add_for_session(
+    state: &DaemonState,
+    actor: &str,
+    item_id: ItemId,
+    body: &Map<String, Value>,
+    session_id: Option<u64>,
+) -> Result<Value, ApiError> {
     require_writable(state)?;
     let text = annotation(body)
         .map_err(ApiError::bad_request)?
@@ -269,7 +336,7 @@ pub fn add(
     let anchor = parse_anchor(body)
         .map_err(ApiError::bad_request)?
         .unwrap_or(CommentAnchor::Item);
-    ensure_item(state, item_id)?;
+    ensure_item_for_session(state, item_id, session_id)?;
     let now = now_ms();
     let comment = ItemComment {
         id: comments::new_comment_id(now),
@@ -283,13 +350,14 @@ pub fn add(
     comment
         .validate()
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let change_set_id = apply_op(
+    let change_set_id = apply_op_for_session(
         state,
         actor,
         format!("Comment on item {}", item_id.0),
         ChangeOp::UpsertComment {
             comment: comment.clone(),
         },
+        session_id,
     )?;
     Ok(json!({ "comment": comment_json(&comment), "changeSetId": change_set_id }))
 }
@@ -301,6 +369,23 @@ pub fn update(
     item_id: ItemId,
     body: &Map<String, Value>,
 ) -> Result<Value, ApiError> {
+    update_for_session(
+        state,
+        actor,
+        item_id,
+        body,
+        crate::api::current_session_id(),
+    )
+}
+
+/// [`update`] with an explicit unlock session (`None` for MCP).
+pub fn update_for_session(
+    state: &DaemonState,
+    actor: &str,
+    item_id: ItemId,
+    body: &Map<String, Value>,
+    session_id: Option<u64>,
+) -> Result<Value, ApiError> {
     require_writable(state)?;
     let id = comment_id(body).map_err(ApiError::bad_request)?;
     let text = annotation(body).map_err(ApiError::bad_request)?;
@@ -310,7 +395,7 @@ pub fn update(
             "nothing to update: send `annotation` and/or a region or time",
         ));
     }
-    let mut comment = existing(state, item_id, &id)?;
+    let mut comment = existing_for_session(state, item_id, &id, session_id)?;
     let previous_text = comment.text.clone();
     if let Some(text) = text {
         comment.text = text;
@@ -322,13 +407,14 @@ pub fn update(
     comment
         .validate_edit(Some(&previous_text))
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let change_set_id = apply_op(
+    let change_set_id = apply_op_for_session(
         state,
         actor,
         format!("Edit a comment on item {}", item_id.0),
         ChangeOp::UpsertComment {
             comment: comment.clone(),
         },
+        session_id,
     )?;
     Ok(json!({ "comment": comment_json(&comment), "changeSetId": change_set_id }))
 }
@@ -340,10 +426,27 @@ pub fn remove(
     item_id: ItemId,
     body: &Map<String, Value>,
 ) -> Result<Value, ApiError> {
+    remove_for_session(
+        state,
+        actor,
+        item_id,
+        body,
+        crate::api::current_session_id(),
+    )
+}
+
+/// [`remove`] with an explicit unlock session (`None` for MCP).
+pub fn remove_for_session(
+    state: &DaemonState,
+    actor: &str,
+    item_id: ItemId,
+    body: &Map<String, Value>,
+    session_id: Option<u64>,
+) -> Result<Value, ApiError> {
     require_writable(state)?;
     let id = comment_id(body).map_err(ApiError::bad_request)?;
-    existing(state, item_id, &id)?;
-    let change_set_id = apply_op(
+    existing_for_session(state, item_id, &id, session_id)?;
+    let change_set_id = apply_op_for_session(
         state,
         actor,
         format!("Remove a comment from item {}", item_id.0),
@@ -351,6 +454,7 @@ pub fn remove(
             item_id,
             comment_id: id.clone(),
         },
+        session_id,
     )?;
     Ok(json!({ "removed": id, "changeSetId": change_set_id }))
 }
@@ -361,6 +465,25 @@ pub(crate) fn caller_actor(caller: Caller) -> &'static str {
     } else {
         MOBILE_ASSISTANT_ACTOR
     }
+}
+
+fn resolve_for_read_in_db(
+    state: &DaemonState,
+    db: &PhoenixDb,
+    raw: Option<&str>,
+) -> Result<ItemId, ApiError> {
+    let raw = raw.ok_or_else(|| ApiError::bad_request("`itemId` is required"))?;
+    let item_id = resolve_item_id(db, raw)?
+        .map(ItemId)
+        .ok_or_else(|| ApiError::not_found(format!("item {raw} not found")))?;
+    crate::api::ensure_item_visible_or_not_found(
+        state,
+        db,
+        crate::api::current_session_id(),
+        item_id,
+        raw,
+    )?;
+    Ok(item_id)
 }
 
 fn resolve_in_db(
@@ -409,7 +532,7 @@ pub async fn item_comments(
     run_conditional_json(move || {
         let db = read_db(&state)?;
         let _view = snapshot(&db)?;
-        let item_id = resolve_in_db(&state, &db, params.get("id").map(String::as_str))?;
+        let item_id = resolve_for_read_in_db(&state, &db, params.get("id").map(String::as_str))?;
         let list = comments::list_comments(db.conn(), item_id).map_err(storage)?;
         let etag = comments_etag(item_id, &list);
         if etag_list_matches(&if_none_match, &etag) {
