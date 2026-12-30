@@ -1,5 +1,5 @@
 diff --git a/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift b/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift
-index ae6269b9a2ffd72fe18a7b5c1457e7e21317ff98..a74954f321a6a3fdc06db76a0f87b9b26b0e2e06 100644
+index ae6269b..a74954f 100644
 --- a/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift
 +++ b/Sources/NitroUIRenderer/Components/Image/HybridImageView.swift
 @@ -94,13 +94,16 @@ final class HybridImageView: HybridImageViewSpec, ViewLifecycleDelegate {
@@ -20,46 +20,11 @@ index ae6269b9a2ffd72fe18a7b5c1457e7e21317ff98..a74954f321a6a3fdc06db76a0f87b9b2
        imageLoader = loader
        if let loader = loader as? HybridImageLoader, view.window != nil {
          loader.requestImage(forView: self, clearOnMiss: clearOnMiss)
-diff --git a/Sources/NitroUIRenderer/Components/List/HybridListView.swift b/Sources/NitroUIRenderer/Components/List/HybridListView.swift
-index 53dfc469d625904c225b52d1612d515994efc24c..4107b968119ac84e85d1131c38d3e67987fdaca7 100644
---- a/Sources/NitroUIRenderer/Components/List/HybridListView.swift
-+++ b/Sources/NitroUIRenderer/Components/List/HybridListView.swift
-@@ -1,3 +1,4 @@
-+internal import Dispatch
- internal import NitroModules
- internal import NitroModulesCxx
- internal import NitroUIErrorReporting
-@@ -155,8 +156,15 @@ final class HybridListView: HybridListViewSpec {
-   }
- 
-   private func applyPendingUpdates() {
--    isApplyScheduled = false
-     let collectionView = view.collectionView
-+    // A synchronous React cell render can commit navigation and drain its
-+    // microtasks inside UIKit's request for a cell. Leave the current snapshot
-+    // intact until that pass returns, even when the pending update is a clear.
-+    if collectionView.isRenderingCells {
-+      DispatchQueue.main.async { [weak self] in self?.applyPendingUpdates() }
-+      return
-+    }
-+    isApplyScheduled = false
-     let crossAxisChanged = collectionView.updateFrame(
-       view.bounds, estimatedItemSize: estimatedItemSize, contentPadding: contentPadding
-     )
 diff --git a/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift b/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
-index a5d863272275844679d21c6aa49af497813c85b3..0cd4f309d6685f9fb03f5fcfedbb8593b171894f 100644
+index 56befd2..caed2ab 100644
 --- a/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
 +++ b/Sources/NitroUIRenderer/Components/List/NativeListCollectionView.swift
-@@ -20,6 +20,8 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
-   private var onApplied: (any Callback<(), Void>)?
-   private var applyGeneration = 0
-   private weak var bindingCell: NativeListCell?
-+  private var layoutDepth = 0
-+  var isRenderingCells: Bool { layoutDepth > 0 || bindingCell != nil }
-   private var hasScheduledLayoutInvalidation = false
-   private(set) var crossAxisSize: CGFloat = 0
-   var onScroll: (any Callback<ScrollEvent, Void>)?
-@@ -32,6 +34,7 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -36,6 +36,7 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
      super.init(frame: .zero, collectionViewLayout: layout)
      backgroundColor = .clear
      contentInsetAdjustmentBehavior = .never
@@ -67,16 +32,7 @@ index a5d863272275844679d21c6aa49af497813c85b3..0cd4f309d6685f9fb03f5fcfedbb8593
      delegate = self
      diffableDataSource = UICollectionViewDiffableDataSource<Int, String>(collectionView: self) { [weak self] _, indexPath, itemId in
        return self?.makeCell(at: indexPath, itemId: itemId)
-@@ -74,6 +77,8 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
-   // the anchor's frame can move without another snapshot. Read the frame after UIKit lays out
-   // the cells so the anchor stays aligned through those later size changes.
-   override func layoutSubviews() {
-+    layoutDepth += 1
-+    defer { layoutDepth -= 1 }
-     super.layoutSubviews()
-     guard let anchorId, bounds.width > 0, bounds.height > 0,
-           let indexPath = diffableDataSource.indexPath(for: anchorId),
-@@ -128,6 +133,15 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
+@@ -151,6 +152,15 @@ final class NativeListCollectionView: UICollectionView, UICollectionViewDelegate
      if flowLayout.sectionInset != contentPadding {
        flowLayout.sectionInset = contentPadding
      }
@@ -93,7 +49,7 @@ index a5d863272275844679d21c6aa49af497813c85b3..0cd4f309d6685f9fb03f5fcfedbb8593
      if crossAxisChanged || previousEstimate != .zero {
        let estimate = isHorizontal
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridImageView.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridImageView.kt
-index 510d7fce58ac3bd841ef4d2746cc6c5223886d44..468d220a184627b2281c1fb7b3197e263445df36 100644
+index 510d7fc..468d220 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridImageView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridImageView.kt
 @@ -103,12 +103,15 @@ private constructor(private val imageView: VisibleImageView, override val native
@@ -114,7 +70,7 @@ index 510d7fce58ac3bd841ef4d2746cc6c5223886d44..468d220a184627b2281c1fb7b3197e26
          if (visible && next is HybridImageLoader) {
            next.requestImage(this, clearOnMiss)
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt
-index b38f65776d8faac08b842a01ab800d0b009e712f..1b00dbc3a95acff5fef4e2960b274081b3eee82b 100644
+index b38f657..1b00dbc 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridLabel.kt
 @@ -3,7 +3,7 @@ package com.margelo.nitro.renderer
@@ -161,7 +117,7 @@ index b38f65776d8faac08b842a01ab800d0b009e712f..1b00dbc3a95acff5fef4e2960b274081
      }
  
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/ImagePixels.kt b/android/src/main/java/com/margelo/nitro/renderer/ImagePixels.kt
-index 5f1800d030a73686e4a79dc2b5646d5b1c1719a5..9fe7010ea13390dcd46c80c2ec831f2905b30582 100644
+index 5f1800d..9fe7010 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/ImagePixels.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/ImagePixels.kt
 @@ -57,6 +57,7 @@ internal object ImagePixels {
@@ -173,7 +129,7 @@ index 5f1800d030a73686e4a79dc2b5646d5b1c1719a5..9fe7010ea13390dcd46c80c2ec831f29
      // Bitmap.wrapHardwareBuffer needs Android 10.
      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
-index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..f2a140ebb35069dcf0974a08d890b59bba51659a 100644
+index dddd9ca..f2a140e 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
 @@ -11,6 +11,8 @@ import android.view.inputmethod.InputConnection
@@ -186,7 +142,7 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..f2a140ebb35069dcf0974a08d890b59b
    var decideEdit: ((String, String) -> String)? = null
    var onNativeChange: (() -> Unit)? = null
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/VisibleImageView.kt b/android/src/main/java/com/margelo/nitro/renderer/VisibleImageView.kt
-index 4f2fbccc95e69a4c6bd74996388b1dfc46f5dc87..c63a6fbe696cb2ae90eb3324c1894dcf3e339817 100644
+index 4f2fbcc..c63a6fb 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/VisibleImageView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/VisibleImageView.kt
 @@ -9,6 +9,8 @@ import android.view.ViewTreeObserver

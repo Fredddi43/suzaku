@@ -1,4 +1,4 @@
-// Regression guard: NitroUI 0.7.0 packages (nitro-ui-renderer, nitro-ui-glass,
+// Regression guard: NitroUI 0.8.0 packages (nitro-ui-renderer, nitro-ui-glass,
 // nitro-ui-navigation, nitro-ui-harness) pin `"react": "19.3.0"` as a direct
 // dependency rather than a peerDependency. If mobile/package.json declares a
 // different react version, Bun installs two copies of react and the Hermes
