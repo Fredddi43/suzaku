@@ -322,6 +322,7 @@ impl DesktopState {
         self.board.dialog_note_target = None;
         self.status_toast = None;
         self.status_toast_filter = None;
+        self.toast_reveal_path = None;
         self.app_menu = Default::default();
         // Share the full folder-relock cleanup routine so App Lock -> Unlock never leaves
         // re-locked vault items, selection, inspector metadata, duplicate groups, or covers on screen.
@@ -1141,6 +1142,7 @@ impl DesktopState {
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
         self.cancel_board_export();
+        self.toast_reveal_path = None;
         if self.viewer_detached {
             crate::viewer::close_detached_viewer(self);
         }

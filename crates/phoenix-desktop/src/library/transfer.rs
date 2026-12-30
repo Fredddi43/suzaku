@@ -3182,27 +3182,24 @@ fn publish_copy(
 
 /// Publish only the verified copy, retrying collisions without reopening the source.
 fn publish_unique(
-    mut file: tempfile::NamedTempFile,
+    file: tempfile::NamedTempFile,
     dir: &Path,
     file_name: &str,
 ) -> std::io::Result<PathBuf> {
-    let (stem, ext) = match file_name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
-        _ => (file_name.to_string(), String::new()),
-    };
-    for attempt in 1..10_000 {
-        let candidate = if attempt == 1 {
-            dir.join(file_name)
-        } else {
-            dir.join(format!("{stem} ({attempt}){ext}"))
-        };
-        match file.persist_noclobber(&candidate) {
-            Ok(_) => return Ok(candidate),
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => file = e.file,
-            Err(e) => return Err(e.error),
+    let mut pending = Some(file);
+    crate::unique_file::try_unique_path(dir, file_name, |candidate| {
+        let current = pending
+            .take()
+            .ok_or_else(|| std::io::Error::other("temporary file handle already consumed"))?;
+        match current.persist_noclobber(candidate) {
+            Ok(_) => Ok(candidate.to_path_buf()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                pending = Some(e.file);
+                Err(e.error)
+            }
+            Err(e) => Err(e.error),
         }
-    }
-    Err(std::io::Error::other("too many files with this name"))
+    })
 }
 
 /// The CSV header row.
