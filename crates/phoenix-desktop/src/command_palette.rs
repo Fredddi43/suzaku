@@ -1592,10 +1592,12 @@ pub fn apply_palette_action(state: &mut DesktopState, action: PaletteAction) {
     match action {
         PaletteAction::Folder(id) => state.open_folder_generic(id),
         PaletteAction::Item(id) => {
+            state.cancel_board_crop();
             state.select_single(id);
             state.active_view = ActiveView::AllItems;
         }
         PaletteAction::Tag(tag_id) => {
+            state.cancel_board_crop();
             state.filter.tags = vec![TagPredicate::Has(tag_id)];
             state.active_view = ActiveView::AllItems;
             state.active_folder = None;

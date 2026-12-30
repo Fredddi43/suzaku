@@ -1911,6 +1911,7 @@ pub(crate) fn local_answer(
 ) -> (String, Option<ChangeSet>) {
     match label {
         Some("Find untagged items") => {
+            s.cancel_board_crop();
             s.active_view = crate::state::ActiveView::AllItems;
             s.active_folder = None;
             s.untagged_only = true;

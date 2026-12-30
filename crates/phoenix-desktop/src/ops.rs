@@ -300,6 +300,7 @@ impl DesktopState {
 
     /// Takes the last recorded edit back. `true` when something was undone.
     pub fn undo_last_edit(&mut self) -> bool {
+        self.cancel_board_crop();
         if self.actions.running {
             // The run (or a big Undo) is still writing: its undo step does not exist yet.
             self.status_toast = Some("Wait for the running action to finish".to_string());
@@ -382,6 +383,7 @@ impl DesktopState {
 
     /// Does the last undone edit again. `true` when something was redone.
     pub fn redo_last_edit(&mut self) -> bool {
+        self.cancel_board_crop();
         if self.actions.running {
             self.status_toast = Some("Wait for the running action to finish".to_string());
             return false;

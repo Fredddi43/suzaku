@@ -5666,6 +5666,7 @@ impl DesktopState {
     }
 
     pub fn open_folder_generic(&mut self, folder_id: FolderId) {
+        self.cancel_board_crop();
         let changed_folder =
             self.active_folder != Some(folder_id) || self.active_view != ActiveView::SetDetail;
         self.push_nav_history();
@@ -5692,6 +5693,7 @@ impl DesktopState {
     /// Opens the library root (`All items`) as a history entry, leaving any folder scope or
     /// smart view behind (the `▴` button of the folder bar at a top-level folder).
     pub fn open_library_root(&mut self) {
+        self.cancel_board_crop();
         self.push_nav_history();
         self.reset_folder_unlock_prompt();
         self.active_view = ActiveView::AllItems;
@@ -5771,6 +5773,7 @@ impl DesktopState {
     }
 
     fn restore_nav(&mut self, snap: NavSnapshot) {
+        self.cancel_board_crop();
         if self.active_folder != snap.active_folder || self.active_view != snap.active_view {
             self.reset_folder_unlock_prompt();
         }
@@ -5827,6 +5830,7 @@ impl DesktopState {
 
     /// Opens the duplicate finder view and scans the library.
     pub fn open_duplicates_view(&mut self) {
+        self.cancel_board_crop();
         self.push_nav_history();
         self.reset_folder_unlock_prompt();
         self.active_view = ActiveView::Duplicates;
@@ -5995,6 +5999,7 @@ impl DesktopState {
             return;
         };
         self.push_nav_history();
+        self.cancel_board_crop();
         self.reset_folder_unlock_prompt();
         self.active_folder = None;
         self.clear_filter_criteria();
@@ -6386,6 +6391,8 @@ impl DesktopState {
         self.save_prefs();
         if self.prefs.read_only_mode {
             // No database write may follow: stop the running sync too, not only the watcher.
+            self.cancel_active_board_drag();
+            self.cancel_board_crop();
             self.cancel_originals();
             self.auto_import.cancel_batch();
             self.cancel_eagle_sync();
@@ -7117,6 +7124,7 @@ impl DesktopState {
             phoenix_core::TagPredicate::Has(id)
         };
         self.push_nav_history();
+        self.cancel_board_crop();
         self.reset_folder_unlock_prompt();
         self.active_folder = None;
         self.clear_filter_criteria();
@@ -7180,6 +7188,7 @@ impl DesktopState {
             })
             .collect();
         self.filter.tags.push(pred);
+        self.cancel_board_crop();
         self.tags_browser_open = false;
         self.active_view = ActiveView::AllItems;
         self.reset_scroll();
@@ -7220,6 +7229,8 @@ impl DesktopState {
         self.library_switcher_open = false;
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
+        self.cancel_active_board_drag();
+        self.cancel_board_crop();
         self.cancel_board_export();
         self.auto_import.cancel_batch();
         self.library_preparing = Some(crate::library_launch::LibraryPreparing::switching_to(
@@ -7240,6 +7251,8 @@ impl DesktopState {
         self.board_hydration_req.fetch_add(1, Ordering::SeqCst);
         self.cancel_originals();
         self.export_cancel.store(true, Ordering::Release);
+        self.cancel_active_board_drag();
+        self.cancel_board_crop();
         self.cancel_board_export();
         self.auto_import.cancel_batch();
         // Process-wide: the generation plugin hooks compare against (see its doc).
@@ -8776,6 +8789,7 @@ impl DesktopState {
         self.extra.scope = scope;
         self.active_smart_folder = Some(preset.id);
         self.active_tag_group = None;
+        self.cancel_board_crop();
         self.active_view = ActiveView::AllItems;
         self.active_folder = None;
         self.trash_view = false;
@@ -8834,6 +8848,7 @@ impl DesktopState {
         self.active_smart_folder = None;
         self.active_tag_group = None;
         if matches!(self.active_view, ActiveView::Duplicates | ActiveView::Board) {
+            self.cancel_board_crop();
             self.active_view = ActiveView::AllItems;
         }
         self.last_query = None;

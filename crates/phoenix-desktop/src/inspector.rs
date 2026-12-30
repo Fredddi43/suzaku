@@ -719,6 +719,7 @@ fn folder_monogram(name: &str, theme: &PhoenixTheme) -> El {
 
 /// Opens the folder's item grid: the Sets screen's set detail with that folder active.
 fn open_folder_items(state: &mut DesktopState, id: FolderId) {
+    state.cancel_board_crop();
     state.active_view = ActiveView::SetDetail;
     state.active_folder = Some(id);
     state.selected_item = None;

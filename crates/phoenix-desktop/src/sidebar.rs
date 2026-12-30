@@ -501,6 +501,7 @@ fn clear_smart_flags(state: &mut DesktopState) {
 /// every folder / flag filter the previous view set.
 fn begin_smart_view(state: &mut DesktopState) {
     state.push_nav_history();
+    state.cancel_board_crop();
     state.reset_folder_unlock_prompt();
     reset_filters(state);
     clear_smart_flags(state);

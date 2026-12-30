@@ -800,6 +800,7 @@ mod tests {
             rotation_deg: 90.0,
             opacity: 1.0,
             note: Some("pose".into()),
+            crop: None,
         };
         let edit = Edit::BoardItems {
             board_id: "board-1".into(),

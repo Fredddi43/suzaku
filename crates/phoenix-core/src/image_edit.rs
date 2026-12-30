@@ -37,6 +37,15 @@ impl CropRect {
         *self == Self::FULL
     }
 
+    /// Returns `true` when this rectangle has positive width and height and stays within
+    /// `0..=CROP_UNIT` without overflowing `u32`.
+    pub fn is_valid(&self) -> bool {
+        self.w > 0
+            && self.h > 0
+            && self.x.checked_add(self.w).is_some_and(|r| r <= CROP_UNIT)
+            && self.y.checked_add(self.h).is_some_and(|b| b <= CROP_UNIT)
+    }
+
     /// Clamps the rectangle into the unit square with at least one unit of width and height.
     pub fn clamped(self) -> Self {
         let w = self.w.clamp(1, CROP_UNIT);

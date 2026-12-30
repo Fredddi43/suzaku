@@ -20,8 +20,8 @@ use flate2::write::ZlibEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::{FilterType, flip_horizontal_in_place};
 use image::{DynamicImage, ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
-use phoenix_core::FolderId;
 use phoenix_core::board::BoardItem;
+use phoenix_core::{CropRect, FolderId};
 use rayon::prelude::*;
 use rune::TextStyle;
 use rune::text::{FontSmoothing, GlyphQuad, RichLayoutOptions, TextSystem, layout_height};
@@ -487,30 +487,35 @@ where
         })
         .collect();
 
-    // Phase 1: Deduplicate image cards by `media_path` and decode + downscale unique files in
-    // parallel on a bounded `rayon` pool so repeated placements decode from disk only once.
-    let mut unique_targets: HashMap<PathBuf, Vec<(u32, u32)>> = HashMap::new();
-    let mut remaining_uses: HashMap<(PathBuf, u32, u32), usize> = HashMap::new();
+    // Phase 1: Deduplicate image cards by `media_path` and decode unique files in parallel on a
+    // bounded `rayon` pool so repeated placements decode from disk only once, then apply each
+    // placement's source-space crop (before resizing) and target card dimensions without colliding.
+    type CropResizeVariant = (Option<CropRect>, u32, u32);
+    type DecodedCardKey = (PathBuf, Option<CropRect>, u32, u32);
+    let mut unique_targets: HashMap<PathBuf, Vec<CropResizeVariant>> = HashMap::new();
+    let mut remaining_uses: HashMap<DecodedCardKey, usize> = HashMap::new();
     for &idx in &order {
         let entry = &items[idx];
         if entry.item.is_sticky_note() {
             continue;
         }
         if let Some(path) = &entry.media_path {
-            let dims = card_dims[idx];
-            let sizes = unique_targets.entry(path.clone()).or_default();
-            if !sizes.contains(&dims) {
-                sizes.push(dims);
+            let crop = normalized_board_crop(entry.item.crop);
+            let (w, h) = card_dims[idx];
+            let variant = (crop, w, h);
+            let variants = unique_targets.entry(path.clone()).or_default();
+            if !variants.contains(&variant) {
+                variants.push(variant);
             }
             *remaining_uses
-                .entry((path.clone(), dims.0, dims.1))
+                .entry((path.clone(), crop, w, h))
                 .or_insert(0) += 1;
         }
     }
 
-    let mut decoded_map: HashMap<(PathBuf, u32, u32), RgbaImage> = HashMap::new();
+    let mut decoded_map: HashMap<DecodedCardKey, RgbaImage> = HashMap::new();
     if !unique_targets.is_empty() {
-        let jobs: Vec<(PathBuf, Vec<(u32, u32)>)> = unique_targets.into_iter().collect();
+        let jobs: Vec<(PathBuf, Vec<CropResizeVariant>)> = unique_targets.into_iter().collect();
         if let Some(prog) = progress {
             prog.set_stage(BOARD_EXPORT_STAGE_DECODING, 0, jobs.len());
         }
@@ -528,10 +533,9 @@ where
             None
         };
 
-        type DecodedCardKey = (PathBuf, u32, u32);
         type DecodedCardBatch = Vec<(DecodedCardKey, RgbaImage)>;
 
-        let decode_one = |(path, sizes): (PathBuf, Vec<(u32, u32)>)|
+        let decode_one = |(path, variants): (PathBuf, Vec<CropResizeVariant>)|
          -> Result<DecodedCardBatch, BoardExportError> {
             if cancelled_now() {
                 return Err(BoardExportError::Cancelled);
@@ -545,46 +549,53 @@ where
             if cancelled_now() {
                 return Err(BoardExportError::Cancelled);
             }
-            let mut out = Vec::with_capacity(sizes.len());
-            if sizes.len() == 1 {
-                let (w, h) = sizes[0];
-                let rgba = resize_dynamic_to_rgba(dyn_img, w, h);
-                out.push(((path, w, h), rgba));
+            let mut out = Vec::with_capacity(variants.len());
+            if variants.len() == 1 {
+                let (crop, w, h) = variants[0];
+                let rgba = if crop.is_some() {
+                    crop_and_resize_dynamic_to_rgba(&dyn_img, crop, w, h)
+                } else {
+                    resize_dynamic_to_rgba(dyn_img, w, h)
+                };
+                out.push(((path, crop, w, h), rgba));
             } else {
-                let max_w = sizes.iter().map(|&(w, _)| w).max().unwrap_or(1);
-                let max_h = sizes.iter().map(|&(_, h)| h).max().unwrap_or(1);
-                // Only pre-downscale to `(master_w, master_h)` when it cuts pixel count by at least
-                // 2x AND avoids double-resampling mismatched aspect ratios.
-                let master_w = dyn_img.width().min(max_w).max(1);
-                let master_h = dyn_img.height().min(max_h).max(1);
-                let src_pixels = u64::from(dyn_img.width()) * u64::from(dyn_img.height());
-                let master_pixels = u64::from(master_w) * u64::from(master_h);
-                let should_pre_downscale = (master_w < dyn_img.width()
-                    || master_h < dyn_img.height())
-                    && master_pixels.saturating_mul(2) <= src_pixels
-                    && (sizes.contains(&(master_w, master_h)) || sizes.len() >= 3);
-                if should_pre_downscale {
-                    dyn_img = dyn_img.resize_exact(master_w, master_h, FilterType::Triangle);
+                let any_cropped = variants.iter().any(|(crop, _, _)| crop.is_some());
+                if !any_cropped {
+                    let max_w = variants.iter().map(|&(_, w, _)| w).max().unwrap_or(1);
+                    let max_h = variants.iter().map(|&(_, _, h)| h).max().unwrap_or(1);
+                    // Only pre-downscale to `(master_w, master_h)` when no placement crops this
+                    // source image, it cuts pixel count by at least 2x, AND it avoids
+                    // double-resampling mismatched aspect ratios.
+                    let master_w = dyn_img.width().min(max_w).max(1);
+                    let master_h = dyn_img.height().min(max_h).max(1);
+                    let src_pixels = u64::from(dyn_img.width()) * u64::from(dyn_img.height());
+                    let master_pixels = u64::from(master_w) * u64::from(master_h);
+                    let should_pre_downscale = (master_w < dyn_img.width()
+                        || master_h < dyn_img.height())
+                        && master_pixels.saturating_mul(2) <= src_pixels
+                        && (variants.iter().any(|&(_, w, h)| (w, h) == (master_w, master_h))
+                            || variants.len() >= 3);
+                    if should_pre_downscale {
+                        dyn_img = dyn_img.resize_exact(master_w, master_h, FilterType::Triangle);
+                    }
                 }
-                if let Some((&(lw, lh), init_sizes)) = sizes.split_last() {
-                    for &(w, h) in init_sizes {
+                if let Some((&(lcrop, lw, lh), init_variants)) = variants.split_last() {
+                    for &(crop, w, h) in init_variants {
                         if cancelled_now() {
                             return Err(BoardExportError::Cancelled);
                         }
-                        let rgba = if dyn_img.width() == w && dyn_img.height() == h {
-                            dyn_img.to_rgba8()
-                        } else {
-                            dyn_img
-                                .resize_exact(w, h, FilterType::Triangle)
-                                .into_rgba8()
-                        };
-                        out.push(((path.clone(), w, h), rgba));
+                        let rgba = crop_and_resize_dynamic_to_rgba(&dyn_img, crop, w, h);
+                        out.push(((path.clone(), crop, w, h), rgba));
                     }
                     if cancelled_now() {
                         return Err(BoardExportError::Cancelled);
                     }
-                    let rgba = resize_dynamic_to_rgba(dyn_img, lw, lh);
-                    out.push(((path, lw, lh), rgba));
+                    let rgba = if lcrop.is_some() {
+                        crop_and_resize_dynamic_to_rgba(&dyn_img, lcrop, lw, lh)
+                    } else {
+                        resize_dynamic_to_rgba(dyn_img, lw, lh)
+                    };
+                    out.push(((path, lcrop, lw, lh), rgba));
                 }
             }
             if let Some(prog) = progress {
@@ -630,7 +641,8 @@ where
             None
         } else {
             entry.media_path.as_ref().and_then(|path| {
-                let key = (path.clone(), card_w, card_h);
+                let crop = normalized_board_crop(entry.item.crop);
+                let key = (path.clone(), crop, card_w, card_h);
                 let take_owned = if let Some(rem) = remaining_uses.get_mut(&key) {
                     *rem = rem.saturating_sub(1);
                     *rem == 0
@@ -728,6 +740,34 @@ fn rasterize_card(
     }
 
     img
+}
+
+fn normalized_board_crop(crop: Option<CropRect>) -> Option<CropRect> {
+    crop.map(CropRect::clamped).filter(|c| !c.is_full())
+}
+
+/// Applies an optional source-space crop via `pixel_rect` + `crop_imm` BEFORE resizing and
+/// converting to RGBA8.
+fn crop_and_resize_dynamic_to_rgba(
+    dyn_img: &DynamicImage,
+    crop: Option<CropRect>,
+    w: u32,
+    h: u32,
+) -> RgbaImage {
+    if let Some(crop) = normalized_board_crop(crop) {
+        let (cx, cy, cw, ch) = crop.pixel_rect(dyn_img.width(), dyn_img.height());
+        if (cx, cy, cw, ch) != (0, 0, dyn_img.width(), dyn_img.height()) {
+            let cropped = dyn_img.crop_imm(cx, cy, cw, ch);
+            return resize_dynamic_to_rgba(cropped, w, h);
+        }
+    }
+    if dyn_img.width() == w && dyn_img.height() == h {
+        dyn_img.to_rgba8()
+    } else {
+        dyn_img
+            .resize_exact(w, h, FilterType::Triangle)
+            .into_rgba8()
+    }
 }
 
 /// Resizes `dyn_img` to exact target card dimensions `(w, h)` BEFORE converting to RGBA8 so
@@ -1638,6 +1678,7 @@ mod tests {
             rotation_deg: 0.0,
             opacity: 1.0,
             note: None,
+            crop: None,
         }
     }
 
@@ -1887,5 +1928,158 @@ mod tests {
             progress.describe(BoardExportFormat::Pdf),
             "Exporting PDF · decoding 2/5"
         );
+    }
+
+    #[test]
+    fn cropped_export_png_and_pdf_dedup_shared_path_and_crop_before_flip() {
+        use phoenix_core::CROP_UNIT;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared_path = dir.path().join("quad.png");
+        // 4-quadrant image:
+        //   TL = red, TR = green, BL = blue, BR = yellow
+        let mut img = RgbImage::new(120, 120);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = match (x < 60, y < 60) {
+                (true, true) => Rgb([235, 25, 25]),
+                (false, true) => Rgb([25, 220, 35]),
+                (true, false) => Rgb([25, 45, 235]),
+                (false, false) => Rgb([235, 220, 25]),
+            };
+        }
+        DynamicImage::ImageRgb8(img)
+            .save_with_format(&shared_path, ImageFormat::Png)
+            .expect("save quad png");
+
+        // Card 1: crops ONLY top-left (red) quadrant.
+        let mut card_red = make_item("crop-tl", "1", 0.0, 0.0, 80.0, 80.0, 1);
+        card_red.crop = Some(CropRect {
+            x: 0,
+            y: 0,
+            w: CROP_UNIT / 2,
+            h: CROP_UNIT / 2,
+        });
+
+        // Card 2: SAME media_path and SAME world size (80×80), crops ONLY bottom-right (yellow) quadrant.
+        let mut card_yellow = make_item("crop-br", "1", 100.0, 0.0, 80.0, 80.0, 2);
+        card_yellow.crop = Some(CropRect {
+            x: CROP_UNIT / 2,
+            y: CROP_UNIT / 2,
+            w: CROP_UNIT / 2,
+            h: CROP_UNIT / 2,
+        });
+
+        // Card 3: crops top half (TL red + TR green) AND flips horizontally ->
+        // crop happens BEFORE flip_h, so left becomes green and right becomes red!
+        let mut card_top_flipped = make_item("crop-top-flip", "1", 200.0, 0.0, 80.0, 40.0, 3);
+        card_top_flipped.crop = Some(CropRect {
+            x: 0,
+            y: 0,
+            w: CROP_UNIT,
+            h: CROP_UNIT / 2,
+        });
+        card_top_flipped.flip_h = true;
+
+        let snapshot = BoardExportSnapshot {
+            background_hex: Some("#101014".into()),
+            dark_theme: true,
+            items: vec![
+                BoardExportItem {
+                    item: card_red,
+                    media_path: Some(shared_path.clone()),
+                    label: "Red".into(),
+                    swatch: (40, 40, 40),
+                },
+                BoardExportItem {
+                    item: card_yellow,
+                    media_path: Some(shared_path.clone()),
+                    label: "Yellow".into(),
+                    swatch: (40, 40, 40),
+                },
+                BoardExportItem {
+                    item: card_top_flipped,
+                    media_path: Some(shared_path.clone()),
+                    label: "TopFlip".into(),
+                    swatch: (40, 40, 40),
+                },
+            ],
+            live_library: None,
+            locked_folders: Vec::new(),
+            forbidden_roots: Vec::new(),
+        };
+
+        // Shared path must be decoded from disk only ONCE even with 3 distinct crops.
+        let decode_calls = AtomicUsize::new(0);
+        let (rgba, spec, count) =
+            composite_board_rgba_with_decoder(&snapshot, None, None, |path| {
+                decode_calls.fetch_add(1, Ordering::SeqCst);
+                crate::assets::open_board_export_image(path)
+            })
+            .expect("composite cropped board");
+        assert_eq!(count, 3);
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
+
+        let sample = |wx: f32, wy: f32| {
+            let px = ((wx - spec.origin_x) * spec.scale).round() as u32;
+            let py = ((wy - spec.origin_y) * spec.scale).round() as u32;
+            *rgba.get_pixel(px, py)
+        };
+
+        // Card 1 center -> solid red.
+        let p_red = sample(40.0, 40.0);
+        assert!(
+            p_red[0] > 200 && p_red[1] < 60 && p_red[2] < 60,
+            "expected red TL crop, got {p_red:?}"
+        );
+
+        // Card 2 center -> solid yellow (proves same path + same card size with different crop never collides).
+        let p_yellow = sample(140.0, 40.0);
+        assert!(
+            p_yellow[0] > 200 && p_yellow[1] > 180 && p_yellow[2] < 60,
+            "expected yellow BR crop, got {p_yellow:?}"
+        );
+
+        // Card 3 left half -> green, right half -> red (crop top half first, then flip_h).
+        let p_flip_l = sample(220.0, 20.0);
+        let p_flip_r = sample(260.0, 20.0);
+        assert!(
+            p_flip_l[1] > 180 && p_flip_l[0] < 60 && p_flip_l[2] < 60,
+            "expected green on flipped left, got {p_flip_l:?}"
+        );
+        assert!(
+            p_flip_r[0] > 200 && p_flip_r[1] < 60 && p_flip_r[2] < 60,
+            "expected red on flipped right, got {p_flip_r:?}"
+        );
+
+        // Both PNG and PDF exports succeed cleanly with cropped items.
+        let png_path = dir.path().join("cropped.png");
+        let pdf_path = dir.path().join("cropped.pdf");
+        let png_report = export_board_to_path_cancellable(
+            &snapshot,
+            BoardExportFormat::Png,
+            &png_path,
+            true,
+            None,
+        )
+        .expect("export cropped PNG");
+        assert_eq!(png_report.size, (spec.width, spec.height));
+        assert!(png_path.exists());
+        let decoded_png = image::open(&png_path)
+            .expect("reopen exported png")
+            .to_rgba8();
+        assert_eq!(decoded_png.dimensions(), (spec.width, spec.height));
+
+        let pdf_report = export_board_to_path_cancellable(
+            &snapshot,
+            BoardExportFormat::Pdf,
+            &pdf_path,
+            true,
+            None,
+        )
+        .expect("export cropped PDF");
+        assert_eq!(pdf_report.size, (spec.width, spec.height));
+        let pdf_bytes = fs::read(&pdf_path).expect("read exported pdf");
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf_bytes.windows(5).any(|w| w == b"%%EOF"));
     }
 }
