@@ -152,7 +152,7 @@ const JUSTIFIED_MAX_ASPECT: f32 = 2.4;
 const JUSTIFIED_GAP: f32 = 8.0;
 /// Vertical space below each justified row's caption block.
 const JUSTIFIED_ROW_GAP: f32 = 10.0;
-const JUSTIFIED_MIN_ROW_HEIGHT: f32 = 120.0;
+const JUSTIFIED_MIN_ROW_HEIGHT: f32 = 56.0;
 const JUSTIFIED_MAX_ROW_HEIGHT: f32 = 680.0;
 /// Target a square average footprint across a mix of portrait and landscape photos.
 const JUSTIFIED_ROW_HEIGHT_PER_TILE_WIDTH: f32 = 1.0;
@@ -2949,14 +2949,6 @@ fn set_card(state: &DesktopState, theme: &PhoenixTheme, folder: &Folder, width: 
             if hovered { 10.0 } else { 5.0 },
             if hovered { 24.0 } else { 14.0 },
             rgba(0, 0, 0, if theme.dark { 0.36 } else { 0.08 }),
-        )
-        .border(
-            if hovered { 2.0 } else { 1.0 },
-            if hovered {
-                theme.accent
-            } else {
-                theme.img_outline
-            },
         );
     cover = if locked {
         cover.child(
@@ -2987,7 +2979,16 @@ fn set_card(state: &DesktopState, theme: &PhoenixTheme, folder: &Folder, width: 
                 .corners([SET_COVER_RADIUS; 4])
                 .continuous_corners()
                 .border(2.0, theme.accent)
-                .paint_order(TILE_OVERLAY_ORDER),
+                .paint_order(TILE_OVERLAY_ORDER - 1),
+        );
+    } else {
+        cover = cover.child(
+            el().key(format!("set-outline-{}", id.0))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .corners([SET_COVER_RADIUS; 4])
+                .continuous_corners()
+                .border(1.0, theme.img_outline)
+                .paint_order(TILE_OVERLAY_ORDER - 1),
         );
     }
     if !locked {
@@ -3334,6 +3335,10 @@ fn item_tile(
         rgba(0, 0, 0, 0.22)
     };
     let radius = state.prefs.card_radius.clamp(0.0, 16.0).min(tile_w * 0.10);
+    // Note: keep `.border(...)` off `cover` itself! In Rune, a border on a clipped image
+    // container is painted under `pixels_fit` AND shrinks the child clip box by the border width,
+    // which would clip away any pinned child selection ring. Both the selection box and resting
+    // outline are drawn as child overlays above the thumbnail instead.
     let mut cover = el()
         .key(format!("item-cover-{index}"))
         .min_w(0.0)
@@ -3342,16 +3347,7 @@ fn item_tile(
         .clip_rounded(radius)
         .fill(theme.cell)
         .hover_group_pointer()
-        .hover_brightness(1.04)
-        .hover_border(hover_ring)
-        .border(
-            if selected { 2.0 } else { 1.0 },
-            if selected {
-                theme.selection
-            } else {
-                theme.img_outline
-            },
-        );
+        .hover_brightness(1.04);
     if !theme.dark {
         cover = cover
             .shadow(1.0, 2.0, rgba(0, 0, 0, 0.06))
@@ -3525,17 +3521,27 @@ fn item_tile(
             cover = cover.child(hover_palette_dots(index, item, theme));
         }
     }
-    // A single selection reads as a crisp 2 px outline raised above the decoded photo; a
-    // multi-selection adds a tiny numbered pill. No iOS-style circular check badge over the photo.
+    // Selection / resting outline drawn as a child overlay above the decoded photo (and scrub
+    // frame) with zero parent-border clipping. Multi-selection adds a numbered pill on top.
     if selected {
         cover = cover.child(
             el().key(format!("item-sel-ring-{index}"))
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .corners([radius; 4])
                 .continuous_corners()
-                .border(2.0, theme.selection)
+                .border(2.5, theme.selection)
                 .token_motion(ui::FEEDBACK)
-                .paint_order(TILE_OVERLAY_ORDER),
+                .paint_order(TILE_OVERLAY_ORDER - 1),
+        );
+    } else {
+        cover = cover.child(
+            el().key(format!("item-outline-{index}"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .corners([radius; 4])
+                .continuous_corners()
+                .border(1.0, theme.img_outline)
+                .hover_border(hover_ring)
+                .paint_order(TILE_OVERLAY_ORDER - 1),
         );
     }
     if let Some(number) = selection_number(state, id) {
@@ -5908,11 +5914,45 @@ fn pack_aspects(aspects: &[f32], content_w: f32, target_row_h: f32, gap: f32) ->
         .collect()
 }
 
-/// The target row height: the zoom slider's column count sets an average tile width, and a
-/// natural-aspect row is about 1.25 of that tall (fewer columns = taller rows).
+/// Bounded-time mean clamped aspect ratio of the current snapshot, so the zoom slider's column
+/// count translates directly into `columns` items per row regardless of whether the folder holds
+/// 16:9 videos, square photos, or 2:3 portraits.
+fn justified_mean_aspect(snapshot: &QuerySnapshot, speed: bool) -> f32 {
+    let n = snapshot.len();
+    if n == 0 {
+        return 1.0;
+    }
+    const MAX_SAMPLES: usize = 256;
+    let samples = n.min(MAX_SAMPLES);
+    let mut sum = 0.0_f64;
+    for s in 0..samples {
+        let i = if n <= MAX_SAMPLES {
+            s
+        } else {
+            (s * n) / samples
+        };
+        let a = snapshot.aspect(i, JUSTIFIED_MIN_ASPECT, JUSTIFIED_MAX_ASPECT);
+        let a = if speed {
+            crate::grid_layout::snap_aspect(a)
+        } else {
+            a
+        };
+        sum += f64::from(a);
+    }
+    ((sum / samples as f64) as f32).clamp(JUSTIFIED_MIN_ASPECT, JUSTIFIED_MAX_ASPECT)
+}
+
+/// The target row height: chooses `tile_w / mean_aspect` at the packed bucket width so each
+/// step of the zoom slider's column count changes the rendered Justified row count by 1.
 fn justified_target_row_height(state: &DesktopState, content_w: f32) -> f32 {
-    let tile_w = card_width(content_w, item_columns(state), JUSTIFIED_GAP);
-    (tile_w * JUSTIFIED_ROW_HEIGHT_PER_TILE_WIDTH)
+    let snapshot = state.store.snapshot();
+    let speed = state.prefs.view.thumbnails == crate::view_options::ThumbnailMode::Speed;
+    let mean_aspect = justified_mean_aspect(snapshot, speed);
+    let packed_w =
+        crate::grid_layout::width_bucket(content_w) as f32 * crate::grid_layout::WIDTH_BUCKET_PX;
+    let effective_w = if packed_w > 0.0 { packed_w } else { content_w };
+    let tile_w = card_width(effective_w, item_columns(state), JUSTIFIED_GAP);
+    ((tile_w * JUSTIFIED_ROW_HEIGHT_PER_TILE_WIDTH) / mean_aspect)
         .clamp(JUSTIFIED_MIN_ROW_HEIGHT, JUSTIFIED_MAX_ROW_HEIGHT)
 }
 
@@ -13207,5 +13247,94 @@ mod tests {
         rt.frame(0.55);
         assert_ne!(rt.state.folder_scrub.hovered(), Some(FolderId(3)));
         assert!(rt.find("subfolder-scrub-3").is_none());
+    }
+
+    #[test]
+    fn selected_grid_tile_paints_visible_selection_ring_over_real_thumbnail() {
+        let dir = std::env::temp_dir().join(format!("suzaku-grid-sel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pic = dir.join("red.png");
+        image::RgbaImage::from_pixel(320, 180, image::Rgba([220, 30, 30, 255]))
+            .save(&pic)
+            .unwrap();
+        let _ = assets::load_tile(&pic);
+
+        let mut state = justified_state(vec![
+            sized_item(1, "clip1", 1920, 1080, 1_000_000, 0),
+            sized_item(2, "clip2", 1920, 1080, 1_000_000, 0),
+        ]);
+        state.prefs.theme_preset = crate::state::ThemePreset::OledBlack;
+        state.prefs.accent_hex = "#06B6D4".to_string();
+        state.item_media_paths.insert(ItemId(1), (pic.clone(), 0));
+        state.item_media_paths.insert(ItemId(2), (pic.clone(), 0));
+        state.select_single(ItemId(1));
+
+        let mut rt = Runtime::new(
+            state,
+            |s: &DesktopState, cx: &mut Cx<DesktopState>| {
+                let theme = PhoenixTheme::from_state(s);
+                grid_view(s, &theme, cx)
+            },
+            (1440.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+
+        let cover_rect = rt.presented("item-cover-0").expect("cover").0;
+        let ring_rect = rt.presented("item-sel-ring-0").expect("sel ring").0;
+        assert_eq!(cover_rect, ring_rect);
+        assert!(rt.presented("item-sel-ring-1").is_none());
+
+        let pixels = rt
+            .capture_subtree_pixels("item-cover-0")
+            .expect("capture cover");
+        let (pw, ph) = pixels.size();
+        let rgba = pixels.rgba();
+        let sample = |x: usize, y: usize| {
+            let off = (y * pw as usize + x) * 4;
+            [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+        };
+        let is_cyan = |px: [u8; 4]| px[2] > 150 && px[1] > 120 && px[0] < 80;
+        let cx = (pw / 2) as usize;
+        let cy = (ph / 2) as usize;
+        let top_cyan = (0..5).filter(|&y| is_cyan(sample(cx, y))).count();
+        let bottom_cyan = ((ph as usize - 5)..ph as usize)
+            .filter(|&y| is_cyan(sample(cx, y)))
+            .count();
+        let left_cyan = (0..5).filter(|&x| is_cyan(sample(x, cy))).count();
+        let right_cyan = ((pw as usize - 5)..pw as usize)
+            .filter(|&x| is_cyan(sample(x, cy)))
+            .count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            top_cyan >= 2 && bottom_cyan >= 2 && left_cyan >= 2 && right_cyan >= 2,
+            "selection border must paint visibly on all 4 edges (top={top_cyan}, bottom={bottom_cyan}, left={left_cyan}, right={right_cyan})"
+        );
+    }
+
+    #[test]
+    fn justified_zoom_steps_by_one_column_per_press_on_widescreen_videos() {
+        let items: Vec<ItemSummary> = (1..=30)
+            .map(|id| {
+                let mut it = sized_item(id, &format!("vid_{id}"), 1920, 1080, 1_000_000, 0);
+                it.kind = MediaKind::Video;
+                it.ext = "mp4".into();
+                it.duration_ms = Some(60_000);
+                it
+            })
+            .collect();
+        let mut state = justified_state(items);
+        state.set_grid_columns(2);
+        let mut rt = Runtime::new(state, test_view, (1440.0, 900.0), Env::new(true, 1.0));
+        for expected in 2..=10u32 {
+            rt.update(|s, _| s.set_grid_columns(expected));
+            rt.frame(0.0);
+            assert_eq!(
+                rt.state.justified_visible_cols.get(),
+                Some((expected, expected)),
+                "single zoom step to {expected} must render exactly {expected} widescreen columns"
+            );
+            assert_eq!(active_columns_label(&rt.state), format!("{expected} cols"));
+        }
     }
 }
