@@ -113,6 +113,15 @@ fn store_data_dir() -> Option<PathBuf> {
     LiveLibrary::user_dir()
 }
 
+/// Worker envelope bundling the store result with an optional pre-scanned plugin registry
+/// snapshot so publication happens on the UI thread strictly after `disable_reinstalled` /
+/// `cleanup_uninstalled_plugins`.
+#[derive(Debug, Clone)]
+pub struct PluginStoreJobEnvelope {
+    pub result: PluginStoreJobResult,
+    pub staged_scan: Option<crate::plugins::StagedPluginScan>,
+}
+
 /// UI state for Settings → Plugins → Sources & Store.
 #[derive(Debug, Clone)]
 pub struct PluginStoreUiState {
@@ -124,7 +133,7 @@ pub struct PluginStoreUiState {
     pub search_edit: TextEdit,
     /// Chosen `source_id` per `plugin_id` when multiple sources offer the same plugin ID.
     pub selected_source_for_plugin: BTreeMap<String, String>,
-    pub busy_job: Option<JobSlot<PluginStoreJobResult>>,
+    pub busy_job: Option<JobSlot<PluginStoreJobEnvelope>>,
     pub busy_label: Option<String>,
     pub last_error: Option<String>,
     /// Verified manifest awaiting explicit user confirmation before installing a `CommandHook` plugin.
@@ -212,9 +221,13 @@ pub fn drain_job(state: &mut DesktopState) -> bool {
     let Some(slot) = state.plugin_store_ui.busy_job.clone() else {
         return false;
     };
-    let Some(result) = slot.lock().ok().and_then(|mut g| g.take()) else {
+    let Some(envelope) = slot.lock().ok().and_then(|mut g| g.take()) else {
         return false;
     };
+    let PluginStoreJobEnvelope {
+        result,
+        staged_scan,
+    } = envelope;
     state.plugin_store_ui.busy_job = None;
     state.plugin_store_ui.busy_label = None;
     if result.clear_install_review {
@@ -237,8 +250,13 @@ pub fn drain_job(state: &mut DesktopState) -> bool {
             if !result.uninstalled_ids.is_empty() {
                 crate::plugins::cleanup_uninstalled_plugins(state, &result.uninstalled_ids);
             }
-            if result.rescan_plugins {
+            // Publish the pre-scanned manifest snapshot strictly AFTER disabling reinstalled IDs
+            // and cleaning up uninstalled IDs so no UI repaint or MCP call can see an unrevoked
+            // manifest as enabled.
+            if let Some(staged) = staged_scan {
+                crate::plugins::publish_staged_scan(staged);
                 crate::plugins::refresh_theme_cache(state);
+            } else if result.rescan_plugins {
                 crate::plugins::begin_plugin_scan(state, false);
             }
             if let Some(msg) = result.toast {
@@ -283,7 +301,7 @@ fn spawn_store_job(
             Some("Could not locate Suzaku data directory.".to_string());
         return;
     };
-    let slot: JobSlot<PluginStoreJobResult> = Arc::new(Mutex::new(None));
+    let slot: JobSlot<PluginStoreJobEnvelope> = Arc::new(Mutex::new(None));
     state.plugin_store_ui.busy_job = Some(slot.clone());
     state.plugin_store_ui.busy_label = Some(label.to_string());
     state.plugin_store_ui.last_error = None;
@@ -302,13 +320,15 @@ fn spawn_store_job(
                     pending_install_review: None,
                     clear_install_review: false,
                 });
-            // Reload the global plugin registry on this worker thread before waking the UI so
-            // newly installed or uninstalled plugins appear/disappear on the very first frame.
-            if outcome.rescan_plugins && outcome.config.is_ok() {
-                crate::plugins::reload_plugins();
-            }
+            // Pre-scan the plugins folder on this worker thread without publishing yet; `drain_job`
+            // publishes strictly after `disable_reinstalled` / `cleanup_uninstalled_plugins`.
+            let staged_scan = (outcome.rescan_plugins && outcome.config.is_ok())
+                .then(crate::plugins::scan_plugins_staged);
             if let Ok(mut guard) = slot.lock() {
-                *guard = Some(outcome);
+                *guard = Some(PluginStoreJobEnvelope {
+                    result: outcome,
+                    staged_scan,
+                });
             }
             if let Some(wake) = waker {
                 wake();
@@ -1720,7 +1740,7 @@ fn store_plugin_row(
                 ),
         );
 
-    if plugin.installed_from.is_some() || crate::plugins::is_plugin_installed(&plugin.id) {
+    if crate::plugins::is_plugin_installed(&plugin.id) {
         let is_enabled = crate::plugins::is_plugin_enabled(state, &plugin.id);
         let pid_toggle = plugin.id.clone();
         let next_enabled = !is_enabled;

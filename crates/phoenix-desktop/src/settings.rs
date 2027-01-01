@@ -4338,7 +4338,8 @@ mod tests {
         assert!(rt.state.plugin_store_ui.busy_job.is_none());
         assert!(plugin_dir.is_dir());
 
-        // Turn off Read-Only Mode and click Uninstall -> removes directory, cleans state, rescans.
+        // Turn off Read-Only Mode and click Uninstall -> removes directory, cleans state, publishes fresh scan.
+        let gen_before = crate::plugins::published_generation();
         rt.state.prefs.read_only_mode = false;
         rt.frame(0.0);
         let [x, y, w, h] = reveal(&mut rt, "plugin-uninstall-local-url-plugin");
@@ -4370,8 +4371,8 @@ mod tests {
         );
         assert!(rt.state.plugin_config_expanded.is_none());
         assert!(
-            rt.state.plugin_scan.is_some(),
-            "uninstall must trigger plugin rescan"
+            crate::plugins::published_generation() > gen_before,
+            "uninstall must publish a fresh plugin scan immediately"
         );
         assert_eq!(
             rt.state.status_toast.as_deref(),

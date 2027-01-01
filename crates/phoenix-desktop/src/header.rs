@@ -2309,11 +2309,16 @@ pub fn zoom_badge_view(state: &DesktopState, theme: &PhoenixTheme) -> Option<El>
         return None;
     }
     let label = crate::grid::active_columns_label(state);
+    let aria_label = if label == "1 col" {
+        "1 column".to_string()
+    } else {
+        label.replace(" cols", " columns")
+    };
     Some(
         row()
             .key("zoom-slider-badge")
             .role("status")
-            .label(label.replace(" cols", " columns"))
+            .label(aria_label)
             .h(22.0)
             .px(9.0)
             .center()

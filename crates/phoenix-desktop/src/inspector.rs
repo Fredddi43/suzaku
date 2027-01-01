@@ -2775,7 +2775,13 @@ fn folders_section(item: &Item, state: &DesktopState, theme: &PhoenixTheme) -> E
         .flex_wrap()
         .items_center()
         .gap(5.0);
-    if item.folders.is_empty() {
+    let visible_folders: Vec<FolderId> = item
+        .folders
+        .iter()
+        .copied()
+        .filter(|&fid| !state.is_folder_locked(fid))
+        .collect();
+    if visible_folders.is_empty() {
         pills = pills.child(
             row().h(20.0).center_y().child(
                 text(state.tr("filter.unfiled"))
@@ -2785,8 +2791,7 @@ fn folders_section(item: &Item, state: &DesktopState, theme: &PhoenixTheme) -> E
             ),
         );
     }
-    for folder_id in &item.folders {
-        let folder_id = *folder_id;
+    for folder_id in visible_folders {
         let full_path = folder_full_path(state, folder_id);
         pills = pills.child(
             row()
@@ -3777,9 +3782,9 @@ fn similar_section(
                 .focusable(true)
                 .press_scale(0.96)
                 .hover_fill(theme.hover)
-                .on_press(move |s: &mut DesktopState| {
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     if !s.reject_if_item_locked(item_id, "find similar items") {
-                        s.viewer_open = false;
+                        crate::viewer::leave_for_panel(s, tx);
                         s.start_image_search(crate::image_search::ImageSource::Item(item_id));
                     }
                 })

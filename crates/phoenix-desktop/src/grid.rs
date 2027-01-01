@@ -1852,12 +1852,21 @@ pub(crate) fn active_columns_label(state: &DesktopState) -> String {
         && let Some((lo, hi)) = state.justified_visible_cols.get()
     {
         return if lo == hi {
-            format!("{lo} cols")
+            if lo == 1 {
+                "1 col".to_string()
+            } else {
+                format!("{lo} cols")
+            }
         } else {
             format!("{lo}–{hi} cols")
         };
     }
-    format!("{} cols", active_columns(state))
+    let cols = active_columns(state);
+    if cols == 1 {
+        "1 col".to_string()
+    } else {
+        format!("{cols} cols")
+    }
 }
 
 /// The status bar's right-hand density readout: a column count, or `List` for the details view.
@@ -3676,7 +3685,7 @@ fn caption_skeleton(theme: &PhoenixTheme, index: u32) -> El {
         )
 }
 
-/// Wires the muted hover-scrub onto a video cover: after the 120 ms dwell the strip is
+/// Wires the muted hover-scrub onto a video cover: after the 25 ms dwell the strip is
 /// extracted, then the pointer's x over the cover picks the frame (touching only shared
 /// pixels and live values, so moving across the card rebuilds nothing). While this card is the
 /// hovered one the frame overlay is part of the cover.

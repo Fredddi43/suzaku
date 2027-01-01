@@ -1115,6 +1115,7 @@ impl DesktopState {
         self.invalidate_board_item_cache();
         self.hovered_set = None;
         self.hovered_island_star = None;
+        self.hovered_rating_star = None;
         self.island_tag_popover_open = false;
         self.pending_random_image = None;
         if let Some(hovered_id) = self.scrub.hovered() {

@@ -2636,7 +2636,7 @@ fn tools_popover(state: &DesktopState, theme: &PhoenixTheme, colors: &ViewerColo
     let animated = state
         .selected_item
         .and_then(|id| state.store.get_by_id(id))
-        .is_some_and(|item| item.kind == MediaKind::AnimatedImage);
+        .is_some_and(super::is_animated_image_item);
     let edited = state
         .selected_item
         .is_some_and(|id| !state.item_edit(id).is_identity());

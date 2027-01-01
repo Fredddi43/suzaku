@@ -3738,7 +3738,7 @@ pub(crate) fn sidebar_view_in_stage(
     // (and shrinks) when the window is too short for it plus the tree's minimum viewport, so
     // rows can never paint under the folder filter or the footer.
     let mut body = col()
-        .key("sidebar-top")
+        .key("sidebar-top-content")
         .w_full()
         .child(smart_row(
             "smart-all",
@@ -4080,6 +4080,8 @@ pub(crate) fn sidebar_view_in_stage(
             let now = rect[3] > 0.0 && s.sidebar_top_content_h.get() > rect[3] + 1.0;
             if was != now {
                 tx.wake_after(std::time::Duration::ZERO);
+            } else {
+                tx.live_only();
             }
         })
         // Only reserve fade clearance when the top section actually overflows on short windows;
@@ -4090,7 +4092,7 @@ pub(crate) fn sidebar_view_in_stage(
                 .w_full()
                 .shrink_by(0.0)
                 .pb(if top_overflows { TOP_FADE_H } else { 0.0 })
-                .child(body.key("sidebar-top-content").shrink_by(0.0).on_layout_tx(
+                .child(body.shrink_by(0.0).on_layout_tx(
                     |s: &mut DesktopState, rect: [f32; 4], tx: &mut Tx| {
                         let was = s.sidebar_top_viewport_h.get() > 0.0
                             && s.sidebar_top_content_h.get() > s.sidebar_top_viewport_h.get() + 1.0;
@@ -4099,6 +4101,8 @@ pub(crate) fn sidebar_view_in_stage(
                             && rect[3] > s.sidebar_top_viewport_h.get() + 1.0;
                         if was != now {
                             tx.wake_after(std::time::Duration::ZERO);
+                        } else {
+                            tx.live_only();
                         }
                     },
                 )),

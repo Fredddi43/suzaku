@@ -1990,7 +1990,7 @@ pub struct DesktopState {
     pub backup: crate::backup_ui::BackupRuntime,
     /// Off-thread plugin install from a URL / repo: installed plugin names or an error, drained
     /// by `plugins::drain_plugin_install`.
-    pub plugin_install_job: Option<JobSlot<Result<Vec<String>, String>>>,
+    pub plugin_install_job: Option<JobSlot<crate::plugins::PluginInstallJobResult>>,
     /// Multi-source Plugin Store & repository sources state (Settings → Plugins).
     pub plugin_store_ui: crate::plugin_store_ui::PluginStoreUiState,
     pub plugin_folder_job: Option<Arc<std::sync::OnceLock<Option<PathBuf>>>>,
@@ -4342,6 +4342,7 @@ impl DesktopState {
     /// Inspector detail synchronized so clicking any item immediately populates the Info panel.
     pub fn select_single(&mut self, id: ItemId) {
         if self.selected_item != Some(id) {
+            self.hovered_rating_star = None;
             self.viewer_tap = Default::default();
             if self.any_viewer_open() {
                 crate::viewer::reset_zoom(self);
@@ -9256,6 +9257,9 @@ impl DesktopState {
     /// Opens or closes the Info (inspector) panel independently of the AI assistant.
     pub fn toggle_inspector(&mut self) {
         self.inspector_open = !self.inspector_open;
+        if !self.inspector_open {
+            self.hovered_rating_star = None;
+        }
     }
 
     /// Opens or closes the AI assistant panel independently so Info, AI and Viewer can all

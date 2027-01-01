@@ -1,6 +1,6 @@
 //! Muted video hover-scrub on grid cards and real frame previews in the viewer.
 //!
-//! Hovering a video card for ~120 ms (Rune's delayed hover) extracts a strip of
+//! Hovering a video card for ~25 ms (Rune's delayed hover) extracts a strip of
 //! [`SCRUB_FRAMES`] evenly spaced still frames off the UI thread and then maps the pointer's
 //! horizontal position over the card to one of them. Nothing plays and nothing is audible: the
 //! "video" is a handful of cached stills.
@@ -415,6 +415,11 @@ enum Slot {
 
 struct Inner {
     cache: StripCache,
+    /// Transient in-flight partial strip for the grid hover slot (never inserted into the LRU
+    /// `cache`, so leaving or cancelling mid-decode never poisons `cache` with a 1-frame strip).
+    partial: Option<(ItemId, ScrubStrip)>,
+    /// Transient in-flight partial strip for the viewer slot.
+    viewer_partial: Option<(ItemId, ScrubStrip)>,
     /// The video card the pointer rests on (after the dwell).
     hovered: Option<ItemId>,
     /// Pointer fraction across the hovered card.
@@ -655,6 +660,8 @@ impl ScrubHub {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 cache: StripCache::default(),
+                partial: None,
+                viewer_partial: None,
                 hovered: None,
                 hover_fraction: 0.0,
                 pending_pointer: None,
@@ -859,6 +866,7 @@ impl ScrubHub {
             inner.job = None;
         }
         inner.hovered = None;
+        inner.partial = None;
         inner.shown = None;
         self.visible.set(0.0);
         self.progress.set(0.0);
@@ -870,15 +878,29 @@ impl ScrubHub {
         };
         let fraction = inner.hover_fraction;
         let shown = inner.shown;
-        let Some(strip) = inner.cache.get(id) else {
+        let frame_choice = inner
+            .cache
+            .get(id)
+            .or_else(|| {
+                inner
+                    .partial
+                    .as_ref()
+                    .filter(|(pid, _)| *pid == id)
+                    .map(|(_, s)| s)
+            })
+            .filter(|s| !s.is_empty())
+            .and_then(|strip| {
+                let index = frame_index(fraction, 1.0, strip.len());
+                strip
+                    .frames
+                    .get(index)
+                    .map(|f| (index, f.width, f.height, Arc::clone(&f.rgba)))
+            });
+        let Some((index, width, height, rgba)) = frame_choice else {
             return;
         };
-        let index = frame_index(fraction, 1.0, strip.len());
-        if shown != Some((id, index))
-            && let Some(frame) = strip.frames.get(index)
-        {
-            self.display
-                .set_shared(frame.width, frame.height, Arc::clone(&frame.rgba));
+        if shown != Some((id, index)) {
+            self.display.set_shared(width, height, rgba);
             inner.shown = Some((id, index));
         }
         self.visible.set(1.0);
@@ -997,19 +1019,26 @@ impl ScrubHub {
             job.as_ref()
                 .is_some_and(|job| job.id == id && Arc::ptr_eq(&job.cancel, &request.cancel))
         };
-        if !owns(&inner.job) && !owns(&inner.viewer_job) {
+        let owns_grid = owns(&inner.job);
+        let owns_viewer = owns(&inner.viewer_job);
+        if !owns_grid && !owns_viewer {
             return;
         }
         inner.retry_decoder_at = None;
         inner.pending_unavailable_notice = false;
-        inner.cache.insert(id, strip);
-        inner.shown = None;
-        inner.viewer_shown = None;
-        if inner.hovered == Some(id) {
-            self.show_hover_frame(&mut inner);
+        if owns_grid {
+            inner.partial = Some((id, strip.clone()));
+            inner.shown = None;
+            if inner.hovered == Some(id) {
+                self.show_hover_frame(&mut inner);
+            }
         }
-        if inner.viewer_item == Some(id) {
-            self.show_viewer_frame(&mut inner);
+        if owns_viewer {
+            inner.viewer_partial = Some((id, strip));
+            inner.viewer_shown = None;
+            if inner.viewer_item == Some(id) {
+                self.show_viewer_frame(&mut inner);
+            }
         }
         drop(inner);
         self.wake();
@@ -1031,10 +1060,20 @@ impl ScrubHub {
         let mut still_current = false;
         if owns(&inner.job) {
             inner.job = None;
+            if inner.partial.as_ref().is_some_and(|(pid, _)| *pid == id) {
+                inner.partial = None;
+            }
             still_current = true;
         }
         if owns(&inner.viewer_job) {
             inner.viewer_job = None;
+            if inner
+                .viewer_partial
+                .as_ref()
+                .is_some_and(|(pid, _)| *pid == id)
+            {
+                inner.viewer_partial = None;
+            }
             still_current = true;
         }
         match result {
@@ -1120,6 +1159,7 @@ impl ScrubHub {
             inner.viewer_item = Some(id);
             inner.viewer_fraction = 0.0;
             inner.viewer_shown = None;
+            inner.viewer_partial = None;
         }
         if inner.cache.contains(id) {
             self.show_viewer_frame(&mut inner);
@@ -1143,6 +1183,7 @@ impl ScrubHub {
     pub fn viewer_close(&self) {
         let mut inner = self.lock();
         inner.viewer_item = None;
+        inner.viewer_partial = None;
         inner.viewer_shown = None;
         if let Some(job) = inner.viewer_job.take() {
             job.cancel.store(true, Ordering::Release);
@@ -1196,15 +1237,29 @@ impl ScrubHub {
         };
         let fraction = inner.viewer_fraction;
         let shown = inner.viewer_shown;
-        let Some(strip) = inner.cache.get(id) else {
+        let frame_choice = inner
+            .cache
+            .get(id)
+            .or_else(|| {
+                inner
+                    .viewer_partial
+                    .as_ref()
+                    .filter(|(pid, _)| *pid == id)
+                    .map(|(_, s)| s)
+            })
+            .filter(|s| !s.is_empty())
+            .and_then(|strip| {
+                let index = frame_index(fraction, 1.0, strip.len());
+                strip
+                    .frames
+                    .get(index)
+                    .map(|f| (index, f.width, f.height, Arc::clone(&f.rgba)))
+            });
+        let Some((index, width, height, rgba)) = frame_choice else {
             return;
         };
-        let index = frame_index(fraction, 1.0, strip.len());
-        if shown != Some((id, index))
-            && let Some(frame) = strip.frames.get(index)
-        {
-            self.viewer_display
-                .set_shared(frame.width, frame.height, Arc::clone(&frame.rgba));
+        if shown != Some((id, index)) {
+            self.viewer_display.set_shared(width, height, rgba);
             inner.viewer_shown = Some((id, index));
         }
     }
@@ -1875,5 +1930,67 @@ mod tests {
         wait_for(|| hub.has_strip(ItemId(2)));
         assert!(!hub.is_unavailable());
         assert!(!hub.take_unavailable_notice());
+    }
+
+    #[test]
+    fn partial_strip_displays_without_poisoning_lru_cache_on_cancel() {
+        let (started_tx, started_rx) = mpsc::channel::<u32>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_worker = Arc::clone(&calls);
+        let hub = ScrubHub::with_extractor(Arc::new(move |request| {
+            let n = calls_worker.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+            let _ = started_tx.send(n);
+            if n == 1 {
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                if request.cancelled() {
+                    return Err(ExtractError::Cancelled);
+                }
+            }
+            Ok(strip_of(SCRUB_FRAMES, 50))
+        }));
+
+        let id = ItemId(88);
+        hub.hover_enter(id, PathBuf::from("clip.mp4"), 10_000);
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        let cancel = {
+            let inner = hub.lock();
+            Arc::clone(&inner.job.as_ref().unwrap().cancel)
+        };
+        let req = ExtractRequest {
+            path: PathBuf::from("clip.mp4"),
+            duration_ms: 10_000,
+            cancel,
+        };
+        hub.update_partial_strip(id, &req, strip_of(2, 90));
+        assert_eq!(hub.visible.get(), 1.0, "partial frames show immediately");
+        assert_eq!(hub.display.rgba()[0], 90);
+        assert!(
+            !hub.has_strip(id),
+            "partial strip must stay out of the LRU cache"
+        );
+
+        hub.leave(id);
+        let _ = release_tx.send(());
+        assert_eq!(hub.visible.get(), 0.0);
+        assert!(
+            !hub.has_strip(id),
+            "cancelling after partial publish must not poison the LRU cache"
+        );
+
+        hub.hover_enter(id, PathBuf::from("clip.mp4"), 10_000);
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+        wait_for(|| hub.has_strip(id));
+        hub.pointer(id, 200.0, 200.0);
+        assert_eq!(
+            hub.display.rgba()[0],
+            50 + (SCRUB_FRAMES - 1) as u8,
+            "re-hovering extracts the complete strip"
+        );
     }
 }

@@ -156,6 +156,39 @@ impl PluginRegistry {
         }
         result
     }
+
+    /// Atomically reserves the latest generation and publishes `result` under a single lock
+    /// acquisition without ever waiting on a condvar. Safe to call directly on the UI thread.
+    fn publish_latest(&self, result: ScanResult) -> ScanResult {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        current.generation = current.generation.wrapping_add(1);
+        current.published = current.generation;
+        let replace = match &result {
+            Ok(list) => Some(list.clone()),
+            Err(_) if matches!(current.discovery, Discovery::Pending) => {
+                Some(Arc::new(builtin_plugins()))
+            }
+            Err(_) => None,
+        };
+        let old =
+            replace.map(|list| std::mem::replace(&mut current.discovery, Discovery::Ready(list)));
+        let wake = current.wake.take();
+        drop(current);
+        self.changed.notify_all();
+        drop(old);
+        if let Some(wake) = wake {
+            wake();
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn published_generation(&self) -> u64 {
+        self.current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .published
+    }
 }
 
 fn registry() -> &'static PluginRegistry {
@@ -1096,12 +1129,32 @@ pub fn drain_plugin_scan(state: &mut DesktopState) -> bool {
     true
 }
 
-/// Refresh after installation on the install worker.
-pub fn reload_plugins() {
-    let registry = registry();
-    if let Err(message) = registry.scan(registry.reserve(), scan_plugins_from_disk) {
+/// Pre-scanned plugin manifest snapshot computed off the UI thread and published strictly after
+/// `disable_reinstalled` / `cleanup_uninstalled_plugins` runs on the UI thread.
+pub(crate) type StagedPluginScan = ScanResult;
+
+/// Outcome of a background URL/folder plugin install, drained by [`drain_plugin_install`].
+pub(crate) type PluginInstallJobResult = Result<(Vec<String>, StagedPluginScan), String>;
+
+/// Scans `<data_dir>/plugins/` off the UI thread without publishing into the global registry yet.
+pub(crate) fn scan_plugins_staged() -> StagedPluginScan {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(scan_plugins_from_disk))
+        .map(Arc::new)
+        .map_err(|_| "Plugin discovery failed. Try Reload Plugins again.")
+}
+
+/// Publishes a previously scanned snapshot from [`scan_plugins_staged`] into the global registry
+/// (constant-time, non-blocking). Call on the UI thread strictly after `disable_reinstalled` /
+/// `cleanup_uninstalled_plugins`.
+pub(crate) fn publish_staged_scan(staged: StagedPluginScan) {
+    if let Err(message) = registry().publish_latest(staged) {
         eprintln!("suzaku: {message}");
     }
+}
+
+#[cfg(test)]
+pub(crate) fn published_generation() -> u64 {
+    registry().published_generation()
 }
 
 /// True for plugins that require explicit user opt-in before running or modifying themes
@@ -1143,10 +1196,12 @@ pub fn count_enabled_plugins(state: &DesktopState) -> usize {
 
 /// Toggles plugin `id` enabled/disabled and persists `prefs`.
 pub fn set_plugin_enabled(state: &mut DesktopState, id: &str, enabled: bool) {
-    let opt_in = discover_plugins()
-        .iter()
-        .find(|p| p.id == id)
-        .is_none_or(is_opt_in_plugin);
+    let discovered = discover_plugins();
+    let found = discovered.iter().find(|p| p.id == id);
+    if enabled && found.is_none() {
+        return;
+    }
+    let opt_in = found.is_none_or(is_opt_in_plugin);
     if opt_in {
         state.prefs.enabled_plugins.retain(|p| p != id);
         if enabled {
@@ -2082,14 +2137,6 @@ pub fn install_plugin_from_path_into(
     Ok(manifest)
 }
 
-/// [`install_plugin_from_path_into`] the user's `<data_dir>/plugins/`, then rescans plugins.
-pub fn install_plugin_from_path(source: &Path) -> Result<PluginManifest, String> {
-    let root = plugins_dir().ok_or_else(|| "No Suzaku data folder for plugins".to_string())?;
-    let manifest = install_plugin_from_path_into(source, &root)?;
-    reload_plugins();
-    Ok(manifest)
-}
-
 /// Every `plugin.json` a checked-out repository offers: its root, then `plugins/*/` and `*/`.
 fn find_repo_manifests(root: &Path) -> Vec<PathBuf> {
     if root.join("plugin.json").is_file() {
@@ -2328,14 +2375,6 @@ pub fn install_plugin_from_url_into(
     result
 }
 
-/// [`install_plugin_from_url_into`] the user's `<data_dir>/plugins/`, then rescans plugins.
-pub fn install_plugin_from_url(url: &str) -> Result<Vec<PluginManifest>, String> {
-    let root = plugins_dir().ok_or_else(|| "No Suzaku data folder for plugins".to_string())?;
-    let installed = install_plugin_from_url_into(url, &root)?;
-    reload_plugins();
-    Ok(installed)
-}
-
 fn installed_toast(names: &[String]) -> String {
     match names {
         [one] => format!("Installed plugin “{one}” — switch it on below"),
@@ -2346,7 +2385,8 @@ fn installed_toast(names: &[String]) -> String {
 /// Local copies and discovery use the same worker and completion as URL installs.
 pub fn begin_install_plugin_path(state: &mut DesktopState, source: PathBuf) {
     begin_install(state, "Installing plugin…".into(), move || {
-        install_plugin_from_path(&source).map(|m| vec![m])
+        let root = plugins_dir().ok_or("Could not find the Suzaku data folder.")?;
+        install_plugin_from_path_into(&source, &root).map(|m| vec![m])
     });
 }
 
@@ -2520,7 +2560,10 @@ pub fn begin_install_plugin_url(state: &mut DesktopState) {
     begin_install(
         state,
         format!("Installing plugin from {url}…"),
-        move || install_plugin_from_url(&url),
+        move || {
+            let root = plugins_dir().ok_or("Could not find the Suzaku data folder.")?;
+            install_plugin_from_url_into(&url, &root)
+        },
     );
 }
 
@@ -2535,8 +2578,7 @@ fn begin_install(
         return;
     }
 
-    let slot: crate::state::JobSlot<Result<Vec<String>, String>> =
-        std::sync::Arc::new(Mutex::new(None));
+    let slot: crate::state::JobSlot<PluginInstallJobResult> = std::sync::Arc::new(Mutex::new(None));
     state.plugin_install_job = Some(slot.clone());
     state.status_toast = Some(message);
     let waker = state.waker.clone();
@@ -2546,13 +2588,15 @@ fn begin_install(
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(install))
                 .unwrap_or_else(|_| Err("Plugin install interrupted".into()))
                 .map(|list| {
-                    list.into_iter()
+                    let ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
+                    revoke_plugin_command_approvals(&ids);
+                    let entries = list
+                        .into_iter()
                         .map(|m| format!("{}\u{1f}{}", m.id, m.name))
-                        .collect()
+                        .collect();
+                    let staged = scan_plugins_staged();
+                    (entries, staged)
                 });
-            if result.is_ok() {
-                reload_plugins();
-            }
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(result);
             }
@@ -2570,7 +2614,7 @@ fn begin_install(
 
 /// Applies a finished background plugin install. `true` when something changed.
 pub fn drain_plugin_install(state: &mut DesktopState) -> bool {
-    // `Ok` carries `id \u{1f} name` entries.
+    // `Ok` carries `(id \u{1f} name entries, pre-scanned registry snapshot)`.
     let Some(slot) = state.plugin_install_job.clone() else {
         return false;
     };
@@ -2580,7 +2624,7 @@ pub fn drain_plugin_install(state: &mut DesktopState) -> bool {
     state.plugin_install_job = None;
     state.status_toast_filter = None;
     state.status_toast = Some(match result {
-        Ok(entries) => {
+        Ok((entries, staged)) => {
             state.plugin_install_edit = rune::TextEdit::new("");
             let (ids, names): (Vec<String>, Vec<String>) = entries
                 .iter()
@@ -2589,7 +2633,11 @@ pub fn drain_plugin_install(state: &mut DesktopState) -> bool {
                     (id.to_string(), name.to_string())
                 })
                 .unzip();
+            // Disable & revoke approvals BEFORE publishing the new manifest snapshot so no UI
+            // repaint or MCP command can observe the updated manifest while still enabled.
             disable_reinstalled(state, &ids);
+            publish_staged_scan(staged);
+            refresh_theme_cache(state);
             installed_toast(&names)
         }
         Err(e) => format!("Plugin install failed: {e}"),
