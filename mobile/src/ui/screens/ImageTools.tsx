@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Platform } from "nitro-ui-core";
 import { View, GestureRecognizerState, PanGestureRecognizer, useSafeAreaInsets } from "nitro-ui-renderer";
 import { useRoute } from "nitro-ui-navigation";
 import { tr, useT } from "../../i18n/index.ts";
@@ -13,6 +14,7 @@ import {
   useViewportHeight,
 } from "../kit.tsx";
 import { GlassSurface } from "../chrome/ChromeGlass.tsx";
+import { safeBottomPadding } from "../chrome/panelScrollEdge.ts";
 import { SvgIcon, type IconName } from "../icons.tsx";
 import { choose, setStatusBarLight } from "../nativeBridge.ts";
 import type { PhoenixItem } from "../protocol.ts";
@@ -198,7 +200,8 @@ export function Editor() {
     stats.imageCopyFormats?.length && own && options.includes(own) ? own : options.includes(standard) ? standard : options[0]!,
   );
   const availableW = useViewportWidth() - insets.left - insets.right - 48;
-  const availableH = Math.max(70, useViewportHeight() - insets.top - insets.bottom - (copy ? 282 : 230));
+  const bottomPad = safeBottomPadding(insets.bottom, 12, Platform.OS === "ios");
+  const availableH = Math.max(70, useViewportHeight() - insets.top - bottomPad - (copy ? 282 : 230));
   useEffect(() => {
     void setStatusBarLight(true);
   }, []);
@@ -276,7 +279,7 @@ export function Editor() {
       layout={{
         flex: 1,
         paddingTop: insets.top,
-        paddingBottom: Math.max(12, insets.bottom),
+        paddingBottom: bottomPad,
         paddingLeft: insets.left,
         paddingRight: insets.right,
       }}

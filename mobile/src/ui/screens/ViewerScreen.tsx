@@ -23,6 +23,7 @@ import {
   neighbourOriginalOrder,
   railRatingPopoverLayout,
   shouldPrefetchOriginal,
+  viewerBottomDockMargin,
   viewerStageGeometry,
 } from "./viewerLayout.ts";
 import { VIDEO_RATES, videoPreferences, saveVideoPreferences, type StudioStore } from "../videoPrefs.ts";
@@ -37,6 +38,7 @@ import {RatingScrubber} from "./RatingScrubber.tsx";
 // only finished zooms, page changes and explicit overlay changes.
 
 import { useLayoutEffect, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Platform } from "nitro-ui-core";
 import { GestureRecognizerState, List, PanGestureRecognizer, TapGestureRecognizer, View, ListDataSource, useSafeAreaInsets, type Animator, type ListItem, type ListRenderers, type ViewProps, type ViewRef } from "nitro-ui-renderer";
 import { useNavigation, useRoute, type StackNavigationProp } from "nitro-ui-navigation";
 import { DOUBLE_TAP_ZOOM, disambiguateFolderLabels, folderIndex, isAudioItem, isFavourite, isPdfItem, nextZoomStep } from "../logic.ts";
@@ -256,7 +258,7 @@ export function ViewerScreen() {
   const edgeExcludeRef = useRef({ top: 48, bottom: 132 });
   edgeExcludeRef.current = {
     top: Math.max(48, frame.insets.top + 16),
-    bottom: Math.max(120, (frame.insets.bottom > 0 ? Math.max(16, frame.insets.bottom - 4) : 16) + 116),
+    bottom: Math.max(120, viewerBottomDockMargin(frame.insets.bottom, Platform.OS === "ios") + 116),
   };
   const restoreBrightnessIfNeeded = useCallback(() => {
     if (!brightnessModifiedRef.current) return;
@@ -1432,7 +1434,7 @@ function Stage({ owner, focused, ripple, inputRef, item, onStageSize, zoomed, to
     });
     return () => { try { animation?.stopAnimation(true); } catch { /* detached */ } };
   },[ripple]);
-  const bottom = insets.bottom > 0 ? Math.max(16, insets.bottom - 4) : 16;
+  const bottom = viewerBottomDockMargin(insets.bottom, Platform.OS === "ios");
   const isRailMode = frame.mode === "rail";
   const stripObscured = isRailMode && videoScrubbing;
   // Latch the visible top safe-area inset per window size so hiding the status bar never makes

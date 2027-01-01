@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { Platform } from "nitro-ui-core";
 import {
   View,
   ScrollView,
@@ -17,6 +18,7 @@ import {
   RAIL_DETECT_MIN_INSET,
   STATUS_ZONE_OPEN,
 } from "../chrome/geometry.ts";
+import { safeBottomPadding } from "../chrome/panelScrollEdge.ts";
 import { useDismissOnNavigate } from "../chrome/ChromeContext.tsx";
 import { choose, configureMenu, dismissKeyboard, supportsMenus } from "../nativeBridge.ts";
 import type { RootRoutes } from "../routes.ts";
@@ -191,7 +193,7 @@ export function ToolSheet({
         </ScrollView>
       </View>
       {footer ? (
-        <View layout={{ paddingLeft: contentPadLeft, paddingRight: contentPadRight, paddingTop: 10, paddingBottom: keyboard > 0 ? 10 : Math.max(10, insets.bottom) }}>
+        <View layout={{ paddingLeft: contentPadLeft, paddingRight: contentPadRight, paddingTop: 10, paddingBottom: keyboard > 0 ? 10 : safeBottomPadding(insets.bottom, 10, Platform.OS === "ios") }}>
           {footer}
         </View>
       ) : null}

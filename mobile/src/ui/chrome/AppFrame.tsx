@@ -48,6 +48,8 @@ import {
   cornersForMask,
   panelBottomMargin,
   resolvePanelBottomChrome,
+  resolveSidebarBottomInset,
+  resolveSidebarContentHeight,
   usePanelBottomTransition,
   type LiquidGlassViewRef,
 } from "./PanelScrollEdge.tsx";
@@ -386,10 +388,11 @@ export function AppFrame({ chrome, children }: AppFrameProps) {
   // Extend the sidebar flush to the bottom edge with zero bottom margin when keyboard is closed,
   // and clear keyboard + insets.bottom (useKeyboardInset excludes insets.bottom) while typing.
   // When scrolled all the way to the bottom, round all four corners cleanly with a bottom margin.
+  const isIos = Platform.OS === "ios";
   const sidebarPanelHeight = Math.max(0, height - insets.top - (useGlassPanels ? sidebarInset : 0) - keyboardLift);
   const sidebarFullHeight = Math.max(0, height - keyboardLift);
-  const sidebarBottomInset = insets.bottom > 0 ? Math.max(8, insets.bottom - 14) : 8;
-  const sidebarBottomMargin = panelBottomMargin(insets.bottom, { baseInset: sidebarInset, keyboard });
+  const sidebarBottomInset = resolveSidebarBottomInset(insets.bottom, isIos);
+  const sidebarBottomMargin = panelBottomMargin(insets.bottom, { baseInset: sidebarInset, keyboard, isIos });
   const sidebarChrome = resolvePanelBottomChrome({
     baseHeight: sidebarPanelHeight,
     cornerRadius: 24,
@@ -592,7 +595,13 @@ export function AppFrame({ chrome, children }: AppFrameProps) {
       <Sidebar
         key={chrome.libraryKey}
         width={sidebarWidth}
-        height={useGlassPanels ? sidebarChrome.panelHeight : sidebarFullHeight}
+        height={resolveSidebarContentHeight({
+          windowHeight: height,
+          topInset: insets.top,
+          keyboardLift,
+          useGlassPanels,
+          glassPanelHeight: sidebarChrome.panelHeight,
+        })}
         bottomInset={sidebarChrome.roundedBottom ? 8 : sidebarBottomInset}
         keyboard={keyboard}
         docked={sidebarDocked}
@@ -790,7 +799,7 @@ export function AppFrame({ chrome, children }: AppFrameProps) {
           };
           const inspectorInset = useGlassPanels ? 8 : 0;
           const inspectorW = Math.max(0, layout.inspector.w - inspectorInset * 2);
-          const inspectorBottomMargin = panelBottomMargin(insets.bottom, { baseInset: inspectorInset, keyboard });
+          const inspectorBottomMargin = panelBottomMargin(insets.bottom, { baseInset: inspectorInset, keyboard, isIos });
           const inspectorBaseHeight = Math.max(0, height - insets.top - inspectorInset);
           const inspectorChrome = resolvePanelBottomChrome({
             baseHeight: inspectorBaseHeight,

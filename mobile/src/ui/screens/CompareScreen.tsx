@@ -3,6 +3,7 @@
 // quick rating/favorite/trash actions, and fast candidate cycling.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Platform } from "nitro-ui-core";
 import {
   GestureRecognizerState,
   PanGestureRecognizer,
@@ -15,6 +16,7 @@ import { tr, useT, type TranslationKey } from "../../i18n/index.ts";
 import { DARKROOM, rgba } from "../../theme.ts";
 import { useFrameUndo } from "../chrome/ChromeContext.tsx";
 import { ChromeButton, GlassSurface, useInk } from "../chrome/ChromeGlass.tsx";
+import { safeBottomPadding } from "../chrome/panelScrollEdge.ts";
 import { createTapDisambiguator } from "../chrome/tapDisambiguation.ts";
 import {
   CompareCandidatePrefetcher,
@@ -583,7 +585,7 @@ export function CompareScreen() {
   const hasTwo = selection.ids.length >= 2;
 
   const topChromeHeight = insets.top + TOP_BAR_HEIGHT + 12;
-  const bottomInset = Math.max(insets.bottom, 8);
+  const bottomInset = safeBottomPadding(insets.bottom, 8, Platform.OS === "ios");
   const horizontalInset = Math.max(insets.left, insets.right, 8);
   const stageWidth = Math.max(120, width - horizontalInset * 2);
   const stageHeight = Math.max(160, height - topChromeHeight - bottomInset);
