@@ -3327,9 +3327,7 @@ fn item_tile(
         _ => column_w,
     };
 
-    let hover_ring = if selected {
-        theme.selection
-    } else if theme.dark {
+    let hover_ring = if theme.dark {
         rgba(255, 255, 255, 0.24)
     } else {
         rgba(0, 0, 0, 0.22)
@@ -3534,15 +3532,24 @@ fn item_tile(
                 .paint_order(TILE_OVERLAY_ORDER - 1),
         );
     } else {
-        cover = cover.child(
-            el().key(format!("item-outline-{index}"))
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .corners([radius; 4])
-                .continuous_corners()
-                .border(1.0, theme.img_outline)
-                .hover_border(hover_ring)
-                .paint_order(TILE_OVERLAY_ORDER - 1),
-        );
+        cover = cover
+            .child(
+                el().key(format!("item-outline-{index}"))
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .corners([radius; 4])
+                    .continuous_corners()
+                    .border(1.0, theme.img_outline)
+                    .paint_order(TILE_OVERLAY_ORDER - 1),
+            )
+            .child(
+                el().key(format!("item-hover-ring-{index}"))
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .corners([radius; 4])
+                    .continuous_corners()
+                    .border(1.0, hover_ring)
+                    .group_opacity(0.0, 1.0)
+                    .paint_order(TILE_OVERLAY_ORDER - 1),
+            );
     }
     if let Some(number) = selection_number(state, id) {
         cover = cover.child(selection_count_pill(index, number, theme));

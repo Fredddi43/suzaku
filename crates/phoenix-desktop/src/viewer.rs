@@ -3449,7 +3449,7 @@ fn viewer_view_inner(
     sync_native_video_player(state, active);
     sync_viewer_scrub(state, active);
     let video_active =
-        active.filter(|it| it.kind == MediaKind::Video && state.viewer_compare_item.is_none());
+        active.filter(|it| it.kind == MediaKind::Video && comparison_partner(state, it).is_none());
     let video_playing = video_active.is_some_and(active_video_playing);
     let video_overlay_shown = video_active
         .is_none_or(|it| active_video_overlay_visible(state, it, fullscreen, video_playing));
@@ -3839,6 +3839,16 @@ fn stage_row(
     bar
 }
 
+/// The active comparison partner when side-by-side compare is active and resolves to a distinct,
+/// still-present item. Shared by `viewer_view_inner` and `stage_media` so pointer tracking and
+/// video-stage rendering never diverge.
+fn comparison_partner<'a>(state: &'a DesktopState, item: &ItemSummary) -> Option<&'a ItemSummary> {
+    state
+        .viewer_compare_item
+        .filter(|id| *id != item.id)
+        .and_then(|id| state.store.get_by_id(id))
+}
+
 /// What fills the media stage: the active photo, the side-by-side comparator, or the empty hint.
 fn stage_media(
     state: &DesktopState,
@@ -3852,10 +3862,7 @@ fn stage_media(
     let Some(item) = active else {
         return media_box("viewer-media", state, colors, None, stage);
     };
-    let comparison = state
-        .viewer_compare_item
-        .filter(|id| *id != item.id)
-        .and_then(|id| state.store.get_by_id(id));
+    let comparison = comparison_partner(state, item);
     match comparison {
         Some(other) => compare_stage(state, colors, item, other, stage),
         // Videos play directly on the full GPU stage via `rune::Player` + `El::video` with
@@ -8671,10 +8678,6 @@ fn video_overlay_controls(
         .center()
         .raise()
         .on_press(|_s: &mut DesktopState| {})
-        // Moving over the controls themselves (scrubbing, volume) keeps them awake.
-        .on_pointer_move_local(|s: &mut DesktopState, _p, _tx: &mut Tx| {
-            s.last_viewer_pointer_move_s = s.viewer_clock_s;
-        })
         .child(dock)
 }
 
@@ -8842,8 +8845,7 @@ fn timeline(
             }
         })
         .on_pointer_move_local(
-            move |s: &mut DesktopState, ev: PointerEvent, _tx: &mut Tx| {
-                s.last_viewer_pointer_move_s = s.viewer_clock_s;
+            move |_s: &mut DesktopState, ev: PointerEvent, _tx: &mut Tx| {
                 player_ui::set_hover(id, ev.x, ev.w);
             },
         )
