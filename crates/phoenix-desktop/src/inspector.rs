@@ -3764,22 +3764,10 @@ fn tags_section(
         let dot = group_color(group_name, theme);
         let mut chips = row()
             .key(format!("tag-chips-{group_index}"))
-            .grow(1.0)
+            .w_full()
             .min_w(0.0)
             .flex_wrap()
             .gap(5.0);
-        const GROUP_COLUMN: f32 = 86.0;
-        let inline = inner_w >= 280.0
-            && tags.iter().all(|grouped| {
-                catalog
-                    .name(grouped.tag.tag_id)
-                    .is_some_and(|name| name.chars().take(11).count() <= 10)
-            });
-        let chip_width = if inline {
-            inner_w - GROUP_COLUMN - ui::GAP_INLINE
-        } else {
-            inner_w
-        };
         for grouped in tags {
             let chip = if grouped.tag.suggested {
                 let active = hovered_valid == Some(grouped.tag.tag_id)
@@ -3788,14 +3776,14 @@ fn tags_section(
             } else {
                 confirmed_chip(grouped.index, grouped.tag, item.id, theme, catalog)
             };
-            chips = chips.child(chip.max_w(chip_width));
+            chips = chips.child(chip.max_w(inner_w));
         }
-        // A shared leading column leaves one row per short group. Large chips
-        // use the full width instead of being cut off by the group name.
-        let line = if inline { row().items_start() } else { col() };
+        // Keep every category visually uniform: category header on its own row,
+        // full-width wrapped tag chips directly underneath.
         let head = row()
             .key(format!("tag-group-head-{group_index}"))
-            .h(if inline { 26.0 } else { 16.0 })
+            .w_full()
+            .h(16.0)
             .gap(5.0)
             .center_y()
             .child(el().size(6.0, 6.0).radius(3.0).fill(dot))
@@ -3809,15 +3797,12 @@ fn tags_section(
                     .color(theme.text_secondary),
             );
         section = section.child(
-            line.key(format!("tag-group-{group_index}"))
+            col()
+                .key(format!("tag-group-{group_index}"))
                 .w_full()
                 .gap(ui::GAP_INLINE)
-                .child(if inline {
-                    head.w(GROUP_COLUMN)
-                } else {
-                    head.w_full()
-                })
-                .child(if inline { chips } else { chips.w_full() }),
+                .child(head)
+                .child(chips),
         );
     }
     section = section.child(add_tag_row(item.id, state, theme));
@@ -5849,6 +5834,62 @@ mod tests {
             .map(|t| t.tag_id)
             .collect();
         assert!(!remaining.contains(&TagId(12)));
+    }
+
+    #[test]
+    fn tag_groups_always_stack_chips_below_category_header() {
+        let mut state = state_with_item();
+        let detail = state.selected_item_detail.as_mut().expect("selected item");
+        detail.tags = vec![
+            TagAssignment {
+                tag_id: TagId(101),
+                suggested: false,
+                provenance: provenance("user", None),
+            },
+            TagAssignment {
+                tag_id: TagId(102),
+                suggested: false,
+                provenance: provenance("user", None),
+            },
+        ];
+        state.tag_catalog.insert(
+            TagId(101),
+            crate::state::TagDisplayInfo {
+                name: "stark".to_string(),
+                group: "Character".to_string(),
+            },
+        );
+        state.tag_catalog.insert(
+            TagId(102),
+            crate::state::TagDisplayInfo {
+                name: "anime illustration".to_string(),
+                group: "Medium".to_string(),
+            },
+        );
+
+        let mut rt = Runtime::new(state, view, (420.0, 1200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        for idx in 0..2 {
+            let (head, _) = rt
+                .presented(&format!("tag-group-head-{idx}"))
+                .expect("tag group header");
+            let (chips, _) = rt
+                .presented(&format!("tag-chips-{idx}"))
+                .expect("tag group chips");
+            assert!(
+                chips[1] >= head[1] + head[3] - 0.5,
+                "group {idx} chips should render below header: chips={chips:?}, head={head:?}"
+            );
+            assert!(
+                (chips[0] - head[0]).abs() < 0.5,
+                "group {idx} chips should align with header left edge: chips={chips:?}, head={head:?}"
+            );
+            assert!(
+                (chips[2] - head[2]).abs() < 0.5,
+                "group {idx} chips should span full header width: chips={chips:?}, head={head:?}"
+            );
+        }
     }
 
     #[test]
