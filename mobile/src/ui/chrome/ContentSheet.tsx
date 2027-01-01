@@ -6,6 +6,7 @@
 // rubber-band upward pull resistance, drag-linked scrim opacity, and velocity-aware dismissal.
 
 import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Platform } from "nitro-ui-core";
 import { GestureRecognizerState, PanGestureRecognizer, View, useKeyboardInset, useSafeAreaInsets, type ViewProps, type ViewRef } from "nitro-ui-renderer";
 import { isLiquidGlassSupported, LiquidGlassView } from "nitro-ui-glass";
 import { useRoute } from "nitro-ui-navigation";
@@ -158,11 +159,11 @@ export function ContentSheet({ show, rect, windowWidth, windowHeight, heightRati
   const sheetWidth = inspector ? inspectorWidth(rect.w) : Math.min(520, rect.w);
   const topClearance = Math.max(24, insets.top + 12);
   const sheetHeight = inspector?rect.h-topClearance:Math.max(260, Math.min(Math.round(rect.h * heightRatio), Math.max(260, rect.h - topClearance)));
-  const bottomMargin = panelBottomMargin(insets.bottom, { baseInset: 12, keyboard });
+  const bottomMargin = panelBottomMargin(insets.bottom, { baseInset: 12, keyboard, isIos: Platform.OS === "ios" });
   const bottomChrome = resolvePanelBottomChrome({
     baseHeight: sheetHeight,
     cornerRadius: 28,
-    atBottom: keyboard > 0 ? false : atBottom,
+    atBottom: useGlassSheet && keyboard === 0 && atBottom,
     bottomMargin,
     minHeight: 220,
   });
@@ -348,7 +349,7 @@ export function ContentSheet({ show, rect, windowWidth, windowHeight, heightRati
               </View>
               <View layout={{ flex: 1 }}>
                 <SheetDragContext value={headerGestures}>
-                  <PanelScrollEdgeProvider atBottom={atBottom} bottomMargin={bottomMargin} onAtBottomChange={setAtBottom}>
+                  <PanelScrollEdgeProvider atBottom={false} bottomMargin={0} onAtBottomChange={setAtBottom}>
                     <SolidControls value={true}>{children}</SolidControls>
                   </PanelScrollEdgeProvider>
                 </SheetDragContext>

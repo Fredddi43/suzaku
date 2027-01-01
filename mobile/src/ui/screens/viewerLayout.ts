@@ -4,6 +4,34 @@ import { RAW_EXTENSIONS, type PhoenixItem } from "../protocol.ts";
 import { timecode } from "../videoSession.ts";
 
 /**
+ * Bottom offset (in points) for the Viewer's floating bottom menu bar, filmstrip, and video
+ * transport dock. On iOS, tucks slightly (`insetsBottom - 4`) into the generous home-indicator
+ * inset. On Android, adds 12pt clearance above the system navigation bar (`insetsBottom`) so
+ * the action pill and video transport are never clipped by 3-button or gesture navigation.
+ */
+export function viewerBottomDockMargin(insetsBottom: number, isIos: boolean): number {
+  const safeBottom = Number.isFinite(insetsBottom) && insetsBottom > 0 ? insetsBottom : 0;
+  if (isIos) return safeBottom > 0 ? Math.max(16, safeBottom - 4) : 16;
+  return Math.max(16, safeBottom + 12);
+}
+
+/**
+ * Resolves the effective bottom safe-area inset for Viewer chrome while latching the last
+ * non-zero inset across temporary Android `systemBars()` hide/show fades so the bottom dock
+ * does not snap vertically mid-fade. In immersive `videoFullscreen`, honors `0` immediately.
+ */
+export function resolveStableBottomInset(params: {
+  readonly liveBottom: number;
+  readonly latchedBottom: number;
+  readonly videoFullscreen: boolean;
+}): number {
+  const live = Number.isFinite(params.liveBottom) && params.liveBottom > 0 ? params.liveBottom : 0;
+  if (live > 0) return live;
+  if (params.videoFullscreen) return 0;
+  return Number.isFinite(params.latchedBottom) && params.latchedBottom > 0 ? params.latchedBottom : 0;
+}
+
+/**
  * Computes full-bleed media width (yielding only to a docked inspector) alongside safe chrome
  * bounds (excluding the asymmetric Duo side rail and docked inspector). Central playback
  * controls always align to `mediaWidth / 2` so Play sits dead-center on the video canvas, while

@@ -22,7 +22,9 @@ import {
   filmstripPrefetchWindow,
   neighbourOriginalOrder,
   railRatingPopoverLayout,
+  resolveStableBottomInset,
   shouldPrefetchOriginal,
+  viewerBottomDockMargin,
   viewerStageGeometry,
 } from "./viewerLayout.ts";
 import { VIDEO_RATES, videoPreferences, saveVideoPreferences, type StudioStore } from "../videoPrefs.ts";
@@ -37,6 +39,7 @@ import {RatingScrubber} from "./RatingScrubber.tsx";
 // only finished zooms, page changes and explicit overlay changes.
 
 import { useLayoutEffect, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Platform } from "nitro-ui-core";
 import { GestureRecognizerState, List, PanGestureRecognizer, TapGestureRecognizer, View, ListDataSource, useSafeAreaInsets, type Animator, type ListItem, type ListRenderers, type ViewProps, type ViewRef } from "nitro-ui-renderer";
 import { useNavigation, useRoute, type StackNavigationProp } from "nitro-ui-navigation";
 import { DOUBLE_TAP_ZOOM, disambiguateFolderLabels, folderIndex, isAudioItem, isFavourite, isPdfItem, nextZoomStep } from "../logic.ts";
@@ -256,7 +259,7 @@ export function ViewerScreen() {
   const edgeExcludeRef = useRef({ top: 48, bottom: 132 });
   edgeExcludeRef.current = {
     top: Math.max(48, frame.insets.top + 16),
-    bottom: Math.max(120, (frame.insets.bottom > 0 ? Math.max(16, frame.insets.bottom - 4) : 16) + 116),
+    bottom: Math.max(120, viewerBottomDockMargin(frame.insets.bottom, Platform.OS === "ios") + 116),
   };
   const restoreBrightnessIfNeeded = useCallback(() => {
     if (!brightnessModifiedRef.current) return;
@@ -1432,19 +1435,25 @@ function Stage({ owner, focused, ripple, inputRef, item, onStageSize, zoomed, to
     });
     return () => { try { animation?.stopAnimation(true); } catch { /* detached */ } };
   },[ripple]);
-  const bottom = insets.bottom > 0 ? Math.max(16, insets.bottom - 4) : 16;
   const isRailMode = frame.mode === "rail";
   const stripObscured = isRailMode && videoScrubbing;
-  // Latch the visible top safe-area inset per window size so hiding the status bar never makes
-  // the floating title pill jump vertically during fade-out or fade-in.
-  const stableTopRef = useRef({ key: "", top: insets.top });
+  // Latch the visible top and bottom safe-area insets per window size so hiding system bars
+  // never makes the floating title pill or bottom dock jump vertically during fade-out or fade-in.
+  const stableInsetsRef = useRef({ key: "", top: insets.top, bottom: insets.bottom });
   const sizeKey = frame.width + "x" + frame.height;
-  if (stableTopRef.current.key !== sizeKey) {
-    stableTopRef.current = { key: sizeKey, top: insets.top };
-  } else if (chromeVisible && insets.top > 0) {
-    stableTopRef.current.top = insets.top;
+  if (stableInsetsRef.current.key !== sizeKey) {
+    stableInsetsRef.current = { key: sizeKey, top: insets.top, bottom: insets.bottom };
+  } else {
+    if (chromeVisible && insets.top > 0) stableInsetsRef.current.top = insets.top;
+    if (chromeVisible && !videoFullscreen && insets.bottom > 0) stableInsetsRef.current.bottom = insets.bottom;
   }
-  const stableTopInset = insets.top > 0 ? insets.top : chromeVisible ? 0 : stableTopRef.current.top;
+  const stableTopInset = insets.top > 0 ? insets.top : chromeVisible ? 0 : stableInsetsRef.current.top;
+  const stableBottomInset = resolveStableBottomInset({
+    liveBottom: insets.bottom,
+    latchedBottom: stableInsetsRef.current.bottom,
+    videoFullscreen,
+  });
+  const bottom = viewerBottomDockMargin(stableBottomInset, Platform.OS === "ios");
   const topBarY = stableTopInset + TOP_BAR_GAP;
   const canShowStrip = count > 1 && stageHeight >= 600;
   const titleMaxWidth = Math.min(280, chromeWidth - 32);
@@ -1485,7 +1494,7 @@ function Stage({ owner, focused, ripple, inputRef, item, onStageSize, zoomed, to
           {prevItem ? <Slide key={prevItem.id} item={prevItem} left={swipeRtl ? slideStride : -slideStride} width={mediaWidth} height={stageHeight} /> : null}
           <Slide key={item.id} item={item} zoomed={zoomed} left={0} width={mediaWidth} height={stageHeight} paused={animPaused} replayKey={animReplayKey} hideThumb={isVideo && videoThumbHidden}>
             {isAudio ? <InlineAudioStage item={item} owner={owner} width={mediaWidth} height={stageHeight} /> : null}
-            {isPdf ? <InlinePdfStage item={item} width={mediaWidth} height={stageHeight} chromeVisible={accessoriesVisible} bottomOffset={bottom + (isRailMode ? 12 : 68) + (hasStrip ? 64 : 0) + (!isRailMode && showRating ? 48 : 0)} /> : null}
+            {isPdf ? <InlinePdfStage item={item} width={mediaWidth} height={stageHeight} chromeVisible={accessoriesVisible} bottomOffset={bottom + (isRailMode ? 12 : 68) + (hasStrip ? 64 : 0) + (!isRailMode && showRating ? 48 : 0) + (!isRailMode && panel === "tags" ? 54 : 0)} /> : null}
             {owner ? <InlineVideoStage owner={owner} item={item} focused={focused} modal={modal} attempt={attempt} fullscreen={videoFullscreen}/> : null}
             {!owner && !zoomed && chromeVisible ? stageComments.map((comment) => {
               const box = projectRegionBox(comment, item.width, item.height, mediaWidth, stageHeight);

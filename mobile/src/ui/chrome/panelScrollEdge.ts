@@ -64,17 +64,67 @@ export function nextScrollBottomState(
 }
 
 /**
+ * Bottom padding (in points) for bottom-anchored footers, toolbars, and stage insets.
+ * On iOS, `insets.bottom` already includes visual air around the thin home indicator, so
+ * `Math.max(baseInset, insets.bottom)` is sufficient. On Android, `insets.bottom` is the exact
+ * height of the system navigation bar (3-button or gesture), so `baseInset` is added on top
+ * so interactive controls never touch or sit behind the navigation bar.
+ */
+export function safeBottomPadding(insetsBottom: number, baseInset: number, isIos: boolean): number {
+  const safeBottom = Number.isFinite(insetsBottom) && insetsBottom > 0 ? insetsBottom : 0;
+  const pad = Math.max(0, Number.isFinite(baseInset) ? baseInset : 0);
+  return isIos ? Math.max(pad, safeBottom) : safeBottom + pad;
+}
+
+/**
+ * Bottom padding (in points) for the Sidebar footer (library switcher, sync queue, settings).
+ * On iOS with a home indicator (`insets.bottom > 0`), tucks slightly closer (`insets.bottom - 14`)
+ * within the 34pt home-indicator region. On Android, clears the full system navigation bar with
+ * an 8pt margin so the footer is never obscured by 3-button or gesture navigation.
+ */
+export function resolveSidebarBottomInset(insetsBottom: number, isIos: boolean): number {
+  const safeBottom = Number.isFinite(insetsBottom) && insetsBottom > 0 ? insetsBottom : 0;
+  if (isIos) return safeBottom > 0 ? Math.max(8, safeBottom - 14) : 8;
+  return safeBottom + 8;
+}
+
+/**
+ * Computes the inner height passed to `<Sidebar>` so it never overflows its outer host container.
+ * In non-glass mode (Android, iOS < 26, Reduce Transparency), the outer sidebar container has
+ * `height: windowHeight - keyboardLift`, `paddingTop: topInset`, and `overflow: "hidden"`, so
+ * `<Sidebar>` must subtract `topInset` instead of using the full window height.
+ */
+export function resolveSidebarContentHeight(params: {
+  readonly windowHeight: number;
+  readonly topInset: number;
+  readonly keyboardLift: number;
+  readonly useGlassPanels: boolean;
+  readonly glassPanelHeight: number;
+}): number {
+  if (params.useGlassPanels) {
+    return Number.isFinite(params.glassPanelHeight) ? Math.max(0, params.glassPanelHeight) : 0;
+  }
+  const height = Number.isFinite(params.windowHeight) ? Math.max(0, params.windowHeight) : 0;
+  const top = Number.isFinite(params.topInset) ? Math.max(0, params.topInset) : 0;
+  const lift = Number.isFinite(params.keyboardLift) ? Math.max(0, params.keyboardLift) : 0;
+  return Math.max(0, height - top - lift);
+}
+
+/**
  * Bottom margin (in points) applied to a panel when scrolled to the bottom.
- * Clears the bottom safe area on notched iPhones / iPads, falls back to `baseInset`
- * on edge-to-edge / Android screens, and returns `0` while the keyboard is visible.
+ * Clears the bottom safe area on notched iPhones / iPads, adds `baseInset` above the system
+ * navigation bar on Android (`isIos: false`), falls back to `baseInset` on 0-inset screens,
+ * and returns `0` while the keyboard is visible.
  */
 export function panelBottomMargin(
   insetsBottom: number,
-  options: { readonly baseInset?: number; readonly keyboard?: number } = {},
+  options: { readonly baseInset?: number; readonly keyboard?: number; readonly isIos?: boolean } = {},
 ): number {
   if ((options.keyboard ?? 0) > 0) return 0;
-  const baseInset = Math.max(0, options.baseInset ?? 10);
+  const rawBase = options.baseInset ?? 10;
+  const baseInset = Number.isFinite(rawBase) ? Math.max(0, rawBase) : 10;
   const safeBottom = Number.isFinite(insetsBottom) && insetsBottom > 0 ? insetsBottom : 0;
+  if (options.isIos === false) return Math.round(safeBottom) + baseInset;
   return Math.max(baseInset, Math.round(safeBottom));
 }
 

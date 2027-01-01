@@ -370,7 +370,7 @@ export function HomeBody({ onToast, parent = null, onBrowse, filter = true, hist
         <Label role="meta" weight={500} color={palette.text3}>{t("filter.unseen")}</Label>
       </View> : null}
     </View>
-    <View layout={{flex:1,paddingBottom:keyboard?keyboard:0}}>
+    <View layout={{flex:1,paddingBottom:keyboard>0?keyboard+frame.metrics.safeBottom:0}}>
       {rows.length ? <List key={width+":"+height} dataSource={source} renderers={renderers} estimatedItemSize={height}
         anchorItem={target ? {type:"line",key:target,alignment:0} : undefined}
         showsVerticalScrollIndicator={!indexed}
@@ -413,7 +413,7 @@ export function LockedFolderPrompt({
   const frame = useFrameInfo();
   const keyboard = useKeyboardInset();
   return (
-    <View layout={{ flex: 1, paddingTop: frame.scrollTop + 20, paddingBottom: Math.max(frame.scrollBottom, keyboard) + 20, paddingHorizontal: 20, justifyContent: "center", alignItems: "center" }}>
+    <View layout={{ flex: 1, paddingTop: frame.scrollTop + 20, paddingBottom: (keyboard > 0 ? keyboard + frame.metrics.safeBottom : frame.scrollBottom) + 20, paddingHorizontal: 20, justifyContent: "center", alignItems: "center" }}>
       <View
         layout={{ width: Math.min(380, Math.max(260, frame.width - 40)), padding: 20, gap: 12 }}
         style={{ background: css(palette.panel), cornerRadius: 20, cornerCurve: "continuous" }}
