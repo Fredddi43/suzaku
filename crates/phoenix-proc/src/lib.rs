@@ -147,14 +147,17 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        win::clear_std_handle_inheritance();
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
         match cmd.spawn() {
             Ok(child) => Ok(child),
-            Err(_) => {
+            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
                 // Some parent job objects disallow breakaway; fall back cleanly to CREATE_NO_WINDOW.
                 cmd.creation_flags(CREATE_NO_WINDOW);
                 cmd.spawn()
             }
+            Err(err) => Err(err),
         }
     }
     #[cfg(not(any(unix, windows)))]

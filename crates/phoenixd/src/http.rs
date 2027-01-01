@@ -3624,5 +3624,45 @@ mod tests {
         assert_eq!(disc.status(), StatusCode::OK);
         assert!(!state.desktop_bridge.is_desktop_connected());
         assert!(!state.desktop_bridge.desktop_owns_tray());
+
+        // Regression test (disconnect race): an in-flight long-poll parked on `/api/desktop/poll?tray=1`
+        // must be woken and exit WITHOUT resurrecting `is_desktop_connected()` or `desktop_owns_tray()`.
+        let inflight_client = client.clone();
+        let inflight_auth = auth.clone();
+        let inflight = tokio::spawn(async move {
+            inflight_client
+                .get(rpc_url(addr, "/api/desktop/poll?tray=1"))
+                .header(header::AUTHORIZATION, &inflight_auth)
+                .send()
+                .await
+                .expect("in-flight poll")
+        });
+        // Wait until the long-poll has registered Desktop as connected.
+        for _ in 0..50 {
+            if state.desktop_bridge.desktop_owns_tray() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(state.desktop_bridge.desktop_owns_tray());
+
+        let disc2 = client
+            .post(rpc_url(addr, "/api/desktop/disconnect"))
+            .header(header::AUTHORIZATION, &auth)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("second disconnect");
+        assert_eq!(disc2.status(), StatusCode::OK);
+        let inflight_resp = inflight.await.expect("join inflight");
+        assert_eq!(inflight_resp.status(), StatusCode::OK);
+        assert!(
+            !state.desktop_bridge.is_desktop_connected(),
+            "in-flight long-poll must not resurrect disconnected Desktop"
+        );
+        assert!(
+            !state.desktop_bridge.desktop_owns_tray(),
+            "in-flight long-poll must not re-claim tray after disconnect"
+        );
     }
 }

@@ -560,24 +560,43 @@ async fn run_daemon(
         let vis = handle.visibility();
         let bridge = Arc::clone(&app_state.desktop_bridge);
         let quit_rx = quit_rx.clone();
+        let initially_visible = tray_policy == TrayPolicy::Immediate;
         let startup_grace = if tray_policy == TrayPolicy::Fallback {
             Duration::from_secs(3)
         } else {
             Duration::ZERO
         };
         tokio::spawn(async move {
+            let mut last_visible = initially_visible;
             if !startup_grace.is_zero() {
-                tokio::select! {
-                    () = wait_for_quit(quit_rx.clone()) => return,
-                    () = bridge.wait_tray_change() => {}
-                    () = tokio::time::sleep(startup_grace) => {}
+                // Pin & enable notification BEFORE checking current state so no transition is missed.
+                let notified = bridge.tray_notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !bridge.desktop_owns_tray() {
+                    tokio::select! {
+                        () = wait_for_quit(quit_rx.clone()) => return,
+                        () = notified => {}
+                        () = tokio::time::sleep(startup_grace) => {}
+                    }
                 }
             }
             loop {
-                vis.set_visible(!bridge.desktop_owns_tray());
+                // Enable `tray_notified()` BEFORE reading `desktop_owns_tray()` so transitions
+                // between the read and `select!` never get missed.
+                let notified = bridge.tray_notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let want_visible = !bridge.desktop_owns_tray();
+                if want_visible != last_visible {
+                    vis.set_visible(want_visible);
+                    last_visible = want_visible;
+                }
                 tokio::select! {
                     () = wait_for_quit(quit_rx.clone()) => break,
-                    () = bridge.wait_tray_change() => {}
+                    () = notified => {}
+                    // Fallback tick so a 10 s poll expiry after an unclean Desktop crash still
+                    // promotes the daemon tray icon promptly.
                     () = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
             }
@@ -817,7 +836,7 @@ enum ForwardOutcome {
 ///
 /// Forwards each JSON-RPC line to the running background server over loopback (so live Suzaku
 /// Desktop control tools share the running server's bridge). When nothing answers, it starts the
-/// background server itself, detached and the way Suzaku Desktop does (`--no-tray --db
+/// background server itself, detached and the way Suzaku Desktop does (`--tray-fallback --db
 /// --data-dir`), waits for it and forwards to it; that server keeps running after the client
 /// quits, so Suzaku Desktop finds it instead of being locked out by this process. Only when that
 /// server cannot be started does it open `db_path` directly, holding the database writer lock and
@@ -960,7 +979,7 @@ enum ServerStart {
     Failed,
 }
 
-/// Starts the background server the way Suzaku Desktop does (`--no-tray --db --data-dir`,
+/// Starts the background server the way Suzaku Desktop does (`--tray-fallback --db --data-dir`,
 /// detached, null stdio so nothing reaches the MCP stdout) unless the one this client started is
 /// still running, then waits until it answers an authenticated MCP `ping`. A server that loses
 /// the start-up race to another one exits on its own (writer lock, data-dir lock or port).
@@ -1038,6 +1057,7 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::proce
         };
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const ERROR_ACCESS_DENIED: i32 = 5;
         for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
             // SAFETY: plain Win32 calls on this process's own std handles; a null or invalid
             // handle (no console, nothing attached) makes `SetHandleInformation` fail harmlessly.
@@ -1048,15 +1068,16 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::proce
                 }
             }
         }
-        // CREATE_NO_WINDOW, as Suzaku Desktop starts it. Breaking away fails the spawn when the
-        // job does not allow it; then start the server inside the job instead.
+        // CREATE_NO_WINDOW, as Suzaku Desktop starts it. Breaking away fails with
+        // ERROR_ACCESS_DENIED when the job does not allow it; then start inside the job instead.
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
         match cmd.spawn() {
             Ok(child) => Ok(child),
-            Err(_) => {
+            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
                 cmd.creation_flags(CREATE_NO_WINDOW);
                 cmd.spawn()
             }
+            Err(err) => Err(err),
         }
     }
     #[cfg(not(windows))]
@@ -1135,26 +1156,33 @@ fn forward_mcp_http_loopback_within(
 
     // Retry once if the daemon rotated `rpc.token` between reading the file and sending the HTTP
     // request, and tolerate a brief startup window where `suzakud` bound its TCP listener just
-    // before writing `rpc.token` / `rpc.library`.
-    let read_verified_token = |wait_for_startup: bool| -> Result<String, String> {
-        let deadline = std::time::Instant::now()
-            + if wait_for_startup {
-                Duration::from_millis(1500)
-            } else {
-                Duration::ZERO
-            };
+    // before writing `rpc.token` / `rpc.library`. Returns `(token, slept)` so callers open a fresh
+    // TCP stream if we had to wait.
+    let grace = Duration::from_millis(1500).min(read_timeout);
+    let read_verified_token = |allow_grace: bool| -> Result<(String, bool), String> {
+        let deadline = std::time::Instant::now() + if allow_grace { grace } else { Duration::ZERO };
+        let mut slept = false;
         loop {
             let token_opt = read_rpc_token(data_dir);
             if let Some(token) = token_opt {
                 if let Some(db_path) = expected_db {
+                    let lib_path = data_dir.join(RPC_LIBRARY_FILE);
                     let matches = rpc_library_id(db_path, &token).is_ok_and(|expected| {
-                        std::fs::read(data_dir.join(RPC_LIBRARY_FILE))
-                            .is_ok_and(|actual| actual == expected.as_bytes())
+                        std::fs::read(&lib_path).is_ok_and(|actual| actual == expected.as_bytes())
                     });
                     if matches {
-                        return Ok(token);
+                        return Ok((token, slept));
                     }
-                    if std::time::Instant::now() >= deadline {
+                    // Only wait when the daemon may still be finishing startup (e.g. rpc.library
+                    // missing or recently modified alongside rpc.token); fail fast on a steady-state
+                    // wrong-library mismatch so we don't stall every request by 1.5 s.
+                    let token_fresh = std::fs::metadata(data_dir.join(RPC_TOKEN_FILE))
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age < Duration::from_secs(3));
+                    let lib_missing = !lib_path.exists();
+                    if (!token_fresh && !lib_missing) || std::time::Instant::now() >= deadline {
                         return Err(
                             "Cannot verify that Suzaku's background server is using the configured \
                              library. Restart the server with the intended library and copy the \
@@ -1163,11 +1191,12 @@ fn forward_mcp_http_loopback_within(
                         );
                     }
                 } else {
-                    return Ok(token);
+                    return Ok((token, slept));
                 }
             } else if std::time::Instant::now() >= deadline {
                 return Err("Could not read Suzaku's rpc.token".to_string());
             }
+            slept = true;
             std::thread::sleep(Duration::from_millis(100));
         }
     };
@@ -1178,9 +1207,22 @@ fn forward_mcp_http_loopback_within(
             Ok(s) => s,
             Err(_) => return ForwardOutcome::DaemonUnreachable,
         };
-        let token = match read_verified_token(!retried_auth) {
-            Ok(t) => t,
+        // Allow the grace window on both the initial attempt and the 401 token-rotation retry so a
+        // restarting daemon that rotated `rpc.token` before rewriting `rpc.library` still converges.
+        let (token, slept) = match read_verified_token(true) {
+            Ok(res) => res,
             Err(msg) => return ForwardOutcome::TransportError(msg),
+        };
+        // If we waited for token/library files to appear, open a fresh socket so we never write to
+        // a connection that the previous daemon closed during restart.
+        let stream = if slept {
+            drop(stream);
+            match connect(cfg.port, Duration::from_millis(250)) {
+                Ok(s) => s,
+                Err(_) => return ForwardOutcome::DaemonUnreachable,
+            }
+        } else {
+            stream
         };
         let resp = match send_request_on_stream(
             stream,

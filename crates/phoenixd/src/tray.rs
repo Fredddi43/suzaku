@@ -198,8 +198,7 @@ mod imp {
     use std::path::PathBuf;
     use std::process::Command;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
@@ -459,7 +458,7 @@ mod imp {
         on_quit: Box<dyn Fn() + Send + 'static>,
         icon: isize,
         taskbar_created: u32,
-        closed: Arc<AtomicBool>,
+        live_hwnd: Arc<Mutex<Option<Hwnd>>>,
         visible: bool,
         icon_added: bool,
     }
@@ -471,30 +470,28 @@ mod imp {
     }
 
     pub struct Inner {
-        hwnd: Hwnd,
-        closed: Arc<AtomicBool>,
+        live_hwnd: Arc<Mutex<Option<Hwnd>>>,
         thread: JoinHandle<()>,
     }
 
     #[derive(Clone)]
     pub struct Visibility {
-        hwnd: Hwnd,
-        closed: Arc<AtomicBool>,
+        live_hwnd: Arc<Mutex<Option<Hwnd>>>,
     }
 
     pub fn visibility(inner: &Inner) -> Visibility {
         Visibility {
-            hwnd: inner.hwnd,
-            closed: Arc::clone(&inner.closed),
+            live_hwnd: Arc::clone(&inner.live_hwnd),
         }
     }
 
     pub fn set_visible(vis: &Visibility, visible: bool) {
-        if !vis.closed.load(Ordering::Acquire) {
-            // SAFETY: window is still live (not yet destroyed by WM_DESTROY), so hwnd cannot have
-            // been recycled by another window.
+        let guard = vis.live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hwnd) = *guard {
+            // SAFETY: holding `live_hwnd` guarantees `WM_DESTROY` cannot finish destroying or
+            // recycling `hwnd` while this non-blocking `PostMessageW` executes.
             unsafe {
-                PostMessageW(vis.hwnd, WM_SET_TRAY_VISIBLE, usize::from(visible), 0);
+                PostMessageW(hwnd, WM_SET_TRAY_VISIBLE, usize::from(visible), 0);
             }
         }
     }
@@ -559,18 +556,14 @@ mod imp {
 
     pub fn start(actions: TrayActions, initially_visible: bool) -> Option<Inner> {
         let (tx, rx) = mpsc::channel::<Hwnd>();
-        let closed = Arc::new(AtomicBool::new(false));
-        let thread_closed = Arc::clone(&closed);
+        let live_hwnd = Arc::new(Mutex::new(None));
+        let thread_hwnd = Arc::clone(&live_hwnd);
         let thread = std::thread::Builder::new()
             .name("suzakud-tray".into())
-            .spawn(move || run_tray(actions, initially_visible, thread_closed, tx))
+            .spawn(move || run_tray(actions, initially_visible, thread_hwnd, tx))
             .ok()?;
         match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(hwnd) if hwnd != 0 => Some(Inner {
-                hwnd,
-                closed,
-                thread,
-            }),
+            Ok(hwnd) if hwnd != 0 => Some(Inner { live_hwnd, thread }),
             _ => {
                 tracing::warn!("system tray window could not be created");
                 None
@@ -579,11 +572,14 @@ mod imp {
     }
 
     pub fn stop(inner: Inner) {
-        if !inner.closed.load(Ordering::Acquire) {
-            // SAFETY: window is still live (not yet destroyed by WM_DESTROY), so hwnd cannot have
-            // been recycled by another window.
-            unsafe {
-                PostMessageW(inner.hwnd, WM_CLOSE, 0, 0);
+        {
+            let guard = inner.live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hwnd) = *guard {
+                // SAFETY: holding `live_hwnd` guarantees `WM_DESTROY` cannot complete while
+                // posting `WM_CLOSE`.
+                unsafe {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
             }
         }
         let _ = inner.thread.join();
@@ -592,7 +588,7 @@ mod imp {
     fn run_tray(
         actions: TrayActions,
         initially_visible: bool,
-        closed: Arc<AtomicBool>,
+        live_hwnd: Arc<Mutex<Option<Hwnd>>>,
         ready: mpsc::Sender<Hwnd>,
     ) {
         let class_name = wide(CLASS_NAME);
@@ -609,7 +605,7 @@ mod imp {
                     on_quit: actions.on_quit,
                     icon,
                     taskbar_created,
-                    closed,
+                    live_hwnd: Arc::clone(&live_hwnd),
                     visible: initially_visible,
                     icon_added: false,
                 });
@@ -650,6 +646,7 @@ mod imp {
                 STATE.with(|state| *state.borrow_mut() = None);
                 return;
             }
+            *live_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = Some(hwnd);
             sync_icon(hwnd);
             let _ = ready.send(hwnd);
 
@@ -814,7 +811,7 @@ mod imp {
                 }
                 let was_added = STATE.with(|state| {
                     if let Some(s) = state.borrow_mut().as_mut() {
-                        s.closed.store(true, Ordering::Release);
+                        *s.live_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         let added = s.icon_added;
                         s.icon_added = false;
                         added
