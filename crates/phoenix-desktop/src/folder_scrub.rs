@@ -189,10 +189,11 @@ impl FolderWorker {
         drop(st);
         if should_spawn {
             let worker = Arc::clone(self);
-            let hub = hub.clone();
+            let worker_hub = hub.clone();
             let spawned = std::thread::Builder::new()
                 .name("suzaku-folder-scrub".into())
                 .spawn(move || {
+                    let hub = worker_hub;
                     struct WorkerGuard {
                         worker: Arc<FolderWorker>,
                         armed: bool,
@@ -273,8 +274,14 @@ impl FolderWorker {
                     }
                 });
             if spawned.is_err() {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.workers = st.workers.saturating_sub(1);
+                let failed = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.workers = st.workers.saturating_sub(1);
+                    (st.workers == 0).then(|| st.pending.take()).flatten()
+                };
+                if let Some(task) = failed {
+                    hub.finish_job(task.id, task.epoch, &task.cancel, None);
+                }
             }
         }
     }
@@ -538,6 +545,10 @@ impl FolderScrubHub {
             if inner.hovered == Some(id) {
                 self.show_hover_frame(&mut inner);
             }
+            drop(inner);
+            self.wake();
+        } else if owns && inner.hovered == Some(id) {
+            self.clear_hover(&mut inner);
             drop(inner);
             self.wake();
         }

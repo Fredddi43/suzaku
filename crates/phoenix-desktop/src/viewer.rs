@@ -2512,14 +2512,25 @@ pub fn handle_viewer_key(state: &mut DesktopState, event: &rune::KeyEvent, tx: &
 }
 
 /// [`VIDEO_WAKE_INTERVAL`] while the active video plays or seeks (so the poll keeps the
-/// timeline and A–B repeat moving at 30 Hz), otherwise `None`.
+/// timeline and A–B repeat moving at 30 Hz), or the remaining idle-fade wait while hidden-chrome
+/// controls are temporarily awake over a paused video, otherwise `None`.
 pub fn video_wake_interval(state: &DesktopState) -> Option<std::time::Duration> {
     if !state.any_viewer_open() {
         return None;
     }
     let item = active_summary(state).filter(|it| it.kind == MediaKind::Video)?;
     let t = transport_for(state, item);
-    (t.playing || t.seeking).then_some(VIDEO_WAKE_INTERVAL)
+    if t.playing || t.seeking {
+        return Some(VIDEO_WAKE_INTERVAL);
+    }
+    if state.viewer_chrome_hidden {
+        let elapsed = (state.viewer_clock_s - state.last_viewer_pointer_move_s).max(0.0);
+        if elapsed < VIDEO_IDLE_FADE_S {
+            let remaining = (VIDEO_IDLE_FADE_S - elapsed + 0.05).max(0.05);
+            return Some(std::time::Duration::from_secs_f64(remaining));
+        }
+    }
+    None
 }
 
 /// Plays (`true`) or pauses (`false`) the active video.
@@ -2812,6 +2823,7 @@ fn detached_viewer_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bo
     let font_done = state.poll_detached_font_preview_epoch();
     let model3d_done = state.poll_detached_model3d_preview_epoch();
     let bookmark_done = state.poll_detached_bookmark_preview_epoch();
+    let funscript_preview_done = state.poll_detached_funscript_preview_epoch();
     let scrubbed =
         state.scrub.take_dirty(&mut state.last_scrub_epoch) | state.flush_scrub_unavailable_toast();
     let copy_image_done = crate::grid::drain_copy_image(state, tx);
@@ -2821,6 +2833,7 @@ fn detached_viewer_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bo
         || font_done
         || model3d_done
         || bookmark_done
+        || funscript_preview_done
         || scrubbed
         || copy_image_done
 }
@@ -3183,11 +3196,11 @@ pub(crate) fn docked_viewer_in_stage_with_insets(
                 s.prefs.viewer_loupe_zoom = (s.prefs.viewer_loupe_zoom + step).clamp(1.5, 8.0);
                 return true;
             }
-            if active_is_video(s) && s.viewer_compare_item.is_none() {
+            let invert = ev.mods.ctrl || ev.mods.cmd || ev.mods.alt;
+            if active_is_video(s) && s.viewer_compare_item.is_none() && !invert {
                 step_active_video_rate(s, if y > 0.0 { 1 } else { -1 });
                 return true;
             }
-            let invert = ev.mods.ctrl || ev.mods.cmd || ev.mods.alt;
             let do_nav = matches!(
                 s.prefs.viewer_wheel_mode,
                 crate::state::ViewerWheelMode::Navigate
@@ -3557,7 +3570,7 @@ fn stage_row(
         .clip_soft(0.0)
         .on_background_press(|state: &mut DesktopState| {
             state.viewer_tap = Default::default();
-            state.viewer_chrome_hidden = !state.viewer_chrome_hidden;
+            toggle_viewer_overlay(state);
         })
         .on_wheel(
             move |state: &mut DesktopState, ev: WheelEvent, _tx: &mut Tx| {
@@ -3570,11 +3583,11 @@ fn stage_row(
                         (state.prefs.viewer_loupe_zoom + step).clamp(1.5, 8.0);
                     return true;
                 }
-                if active_is_video(state) && state.viewer_compare_item.is_none() {
+                let invert = ev.mods.ctrl || ev.mods.cmd || ev.mods.alt;
+                if active_is_video(state) && state.viewer_compare_item.is_none() && !invert {
                     step_active_video_rate(state, if ev.dy > 0.0 { 1 } else { -1 });
                     return true;
                 }
-                let invert = ev.mods.ctrl || ev.mods.cmd || ev.mods.alt;
                 let zoom_mode = match state.prefs.viewer_wheel_mode {
                     ViewerWheelMode::Zoom => !invert,
                     ViewerWheelMode::Navigate => invert,
@@ -3763,12 +3776,18 @@ fn video_stage(
         .clip_rounded(ui::RADIUS_SMALL)
         .fill(rgba(0, 0, 0, 1.0))
         .shadow(10.0, 32.0, colors.shadow)
-        .on_hover_change(|s: &mut DesktopState, over: bool, _tx: &mut Tx| {
+        .on_hover_change(|s: &mut DesktopState, over: bool, tx: &mut Tx| {
             s.viewer_video_hovering = over;
             s.last_viewer_pointer_move_s = s.viewer_clock_s;
+            if s.viewer_chrome_hidden && over {
+                tx.wake_after(std::time::Duration::from_secs_f64(VIDEO_IDLE_FADE_S + 0.05));
+            }
         })
-        .on_pointer_move_local(|s: &mut DesktopState, _p, _tx: &mut Tx| {
+        .on_pointer_move_local(|s: &mut DesktopState, _p, tx: &mut Tx| {
             s.last_viewer_pointer_move_s = s.viewer_clock_s;
+            if s.viewer_chrome_hidden {
+                tx.wake_after(std::time::Duration::from_secs_f64(VIDEO_IDLE_FADE_S + 0.05));
+            }
         });
     // Click-to-play/pause lives on a sibling hit layer *behind* the transport dock rather than on
     // the stage itself, so presses on the timeline, volume or dock buttons can never bubble up
@@ -6160,7 +6179,7 @@ pub fn tick_chrome_tap(state: &mut DesktopState) -> bool {
         return false;
     }
     if state.viewer_tap.take_due(crate::tap_debounce::mono_s()) {
-        state.viewer_chrome_hidden = !state.viewer_chrome_hidden;
+        toggle_viewer_overlay(state);
         return true;
     }
     false
@@ -7785,10 +7804,16 @@ impl DockLayout {
         if self.two_rows {
             dock_run_w(&self.left, time_w, ab_w).max(dock_run_w(&self.right, time_w, ab_w))
         } else {
+            let extra_gap = if self.left.contains(&DockCtl::Time) {
+                DOCK_GAP
+            } else {
+                0.0
+            };
             dock_run_w(&self.left, time_w, ab_w)
                 + dock_run_w(&self.right, time_w, ab_w)
                 + DOCK_GAP
                 + DOCK_SPACER
+                + extra_gap
         }
     }
 }
@@ -8326,15 +8351,17 @@ fn video_overlay_controls(
                         .children(right.iter().map(|c| build(*c))),
                 )
         } else {
-            row()
+            let mut r = row()
                 .key("viewer-transport-row")
                 .w(inner_w)
                 .h(DOCK_CTL_H + 2.0)
                 .gap(DOCK_GAP)
                 .items_center()
-                .children(time_ctls.iter().map(|c| build(*c)))
-                .child(el().key("viewer-transport-spacer-l").grow(1.0).min_w(0.0))
-                .child(transport_cluster)
+                .children(time_ctls.iter().map(|c| build(*c)));
+            if !time_ctls.is_empty() {
+                r = r.child(el().key("viewer-transport-spacer-l").grow(1.0).min_w(0.0));
+            }
+            r.child(transport_cluster)
                 .child(
                     el().key("viewer-transport-spacer")
                         .grow(1.0)
@@ -8358,8 +8385,9 @@ fn video_overlay_controls(
         .continuous_corners()
         .clip_rounded(14.0)
         .shadow(10.0, 28.0, colors.shadow)
-        // Swallow presses on the dock's padding so they never reach the stage hit layer.
+        // Swallow presses and wheel ticks on the dock so they never reach the video stage.
         .on_press(|_s: &mut DesktopState| {})
+        .on_wheel(|_s: &mut DesktopState, _ev: WheelEvent, _tx: &mut Tx| true)
         .child(timeline(
             id, t, ab, &chapters, &pins, inner_w, theme, colors,
         ))
@@ -14003,6 +14031,49 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 6 7 3\nf 4 3 7 8\nf 1 5 8 4\n";
             "scrolling down again must decrease playback speed, got {}",
             rt.state.prefs.video_rate
         );
+
+        // Advance past the wheel gesture run, then wheel over the dock and player menu: both
+        // must swallow the wheel event so it never bubbles to the video stage.
+        rt.frame(1.0);
+        let rate_before = rt.state.prefs.video_rate;
+        let dock = element(&rt, "viewer-transport-capsule").rect;
+        rt.wheel_event(WheelEvent::new(0.0, 120.0).at(dock[0] + 20.0, dock[1] + 10.0));
+        rt.frame(0.0);
+        assert!(
+            (rt.state.prefs.video_rate - rate_before).abs() < 0.001,
+            "wheel over video dock must not alter playback speed"
+        );
+        rt.frame(1.0);
+        rt.click("viewer-more");
+        rt.frame(0.0);
+        let menu = element(&rt, "viewer-player-menu").rect;
+        rt.wheel_event(
+            WheelEvent::new(0.0, 120.0).at(menu[0] + menu[2] * 0.5, menu[1] + menu[3] * 0.5),
+        );
+        rt.frame(0.0);
+        assert!(
+            (rt.state.prefs.video_rate - rate_before).abs() < 0.001,
+            "wheel over player menu must not alter playback speed"
+        );
+        player_ui::reset();
+    }
+
+    #[test]
+    fn paused_hidden_chrome_schedules_idle_fade_wake() {
+        player_ui::reset();
+        let mut state = long_clip_state(1920, 1080);
+        state.viewer_chrome_hidden = true;
+        state.viewer_clock_s = 10.0;
+        state.last_viewer_pointer_move_s = 9.0;
+        assert!(
+            video_wake_interval(&state).is_some(),
+            "woken hidden-chrome overlay while paused must schedule fade-out wake"
+        );
+        state.viewer_clock_s = 13.0;
+        assert!(
+            video_wake_interval(&state).is_none(),
+            "after idle fade completes while paused, no wake is scheduled"
+        );
         player_ui::reset();
     }
 
@@ -14024,24 +14095,34 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 6 7 3\nf 4 3 7 8\nf 1 5 8 4\n";
         .expect("write funscript");
 
         let mut state = DesktopState::default();
+        let _ = state.poll_funscript_preview_epoch();
         state.item_media_paths.insert(ItemId(1), (path.clone(), 0));
         let mut rt = Runtime::new(state, preview_view, (640.0, 360.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let mut ready = false;
         for _ in 0..200 {
-            rt.invalidate();
-            rt.frame(0.0);
-            if rt.presented("viewer-funscript-heatmap").is_some() {
-                let stats = element(&rt, "viewer-funscript-stats");
-                let txt = stats.text.as_deref().unwrap_or("");
-                assert!(txt.contains("4 actions"), "stats={txt}");
-                assert!(txt.contains("Inverted"), "stats={txt}");
-                ready = true;
-                break;
+            if rt.state.poll_funscript_preview_epoch() {
+                rt.invalidate();
+                rt.frame(0.0);
+                if rt.presented("viewer-funscript-heatmap").is_some() {
+                    let stats = element(&rt, "viewer-funscript-stats");
+                    let txt = stats.text.as_deref().unwrap_or("");
+                    assert!(txt.contains("4 actions"), "stats={txt}");
+                    assert!(txt.contains("Inverted"), "stats={txt}");
+                    ready = true;
+                    break;
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(ready, "standalone funscript heatmap preview should load");
+        assert!(
+            ready,
+            "standalone funscript preview must bump poll epoch and render heatmap"
+        );
         crate::funscript::ui::clear_standalone_preview_cache();
+        assert!(
+            rt.state.poll_funscript_preview_epoch(),
+            "clearing standalone preview cache must bump poll epoch"
+        );
     }
 }

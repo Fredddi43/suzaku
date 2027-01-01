@@ -7011,7 +7011,12 @@ impl LiveLibrary {
         let mut hints: Vec<(u32, String, String, String)> = Vec::new();
 
         if let Some(cands) = self.with_fresh_catalog(|cat| {
-            cat.cover_candidate_ids_excluding(folder_id, cand_limit, excluded_folders)
+            cat.cover_candidate_ids_excluding_per_folder(
+                folder_id,
+                cand_limit,
+                cand_limit,
+                excluded_folders,
+            )
         }) {
             if !cands.is_empty() {
                 let mut by_id: HashMap<u32, ItemFileHint> = HashMap::with_capacity(cands.len());

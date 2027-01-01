@@ -2,12 +2,13 @@
 //! (script choice, sync, devices) and the settings card for the Handy keys and Intiface address.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use phoenix_core::MediaKind;
-use phoenix_media::funscript::{Funscript, heat_color};
+use phoenix_media::funscript::{MAX_FUNSCRIPT_BYTES, heat_color};
 use phoenix_protocol::ItemSummary;
-use rune::{El, Tx, col, el, icon, row, text};
+use rune::{El, Tx, WheelEvent, col, el, icon, row, text};
 
 use super::engine::{Cmd, Link, ScriptState, Status};
 use super::{Load, settings, with_session};
@@ -274,6 +275,7 @@ fn glass() -> El {
         .clip_rounded(12.0)
         .shadow(10.0, 28.0, rgba(0, 0, 0, 0.45))
         .on_press(|_s: &mut DesktopState| {})
+        .on_wheel(|_s: &mut DesktopState, _ev: WheelEvent, _tx: &mut Tx| true)
 }
 
 fn small_button(key: String, label: &str, theme: &PhoenixTheme, accent: bool) -> El {
@@ -708,9 +710,41 @@ enum StandalonePreviewState {
     Error(String),
 }
 
-fn standalone_preview_slot() -> &'static Mutex<Option<StandalonePreview>> {
-    static SLOT: OnceLock<Mutex<Option<StandalonePreview>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+struct StandalonePreviewCache {
+    generation: u64,
+    current: Option<StandalonePreview>,
+}
+
+static STANDALONE_PREVIEW_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn standalone_preview_slot() -> &'static Mutex<StandalonePreviewCache> {
+    static SLOT: OnceLock<Mutex<StandalonePreviewCache>> = OnceLock::new();
+    SLOT.get_or_init(|| {
+        Mutex::new(StandalonePreviewCache {
+            generation: 0,
+            current: None,
+        })
+    })
+}
+
+/// Polls whether a background standalone `.funscript` preview parse completed since `seen`.
+pub(crate) fn poll_standalone_preview_epoch(seen: &mut u64) -> bool {
+    let now = STANDALONE_PREVIEW_EPOCH.load(Ordering::Acquire);
+    let changed = now != *seen;
+    *seen = now;
+    changed
+}
+
+/// Clears any cached standalone `.funscript` preview and invalidates in-flight parses so locked
+/// folder metadata can never linger across App Lock, folder re-lock, or library switches.
+pub(crate) fn clear_standalone_preview_cache() {
+    let mut cache = standalone_preview_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.generation = cache.generation.wrapping_add(1);
+    cache.current = None;
+    drop(cache);
+    STANDALONE_PREVIEW_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
 fn format_funscript_duration(ms: u64) -> String {
@@ -734,53 +768,77 @@ pub fn file_preview(
     stage: (f32, f32),
 ) -> El {
     let preview_state = {
-        let mut slot = standalone_preview_slot()
+        let mut cache = standalone_preview_slot()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let needs_load = !slot.as_ref().is_some_and(|p| p.path == path);
+        let needs_load = !cache.current.as_ref().is_some_and(|p| p.path == path);
         if needs_load {
-            *slot = Some(StandalonePreview {
+            cache.generation = cache.generation.wrapping_add(1);
+            let start_gen = cache.generation;
+            cache.current = Some(StandalonePreview {
                 path: path.to_path_buf(),
                 state: StandalonePreviewState::Loading,
             });
             let load_path = path.to_path_buf();
             let waker = state.waker.clone();
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("suzaku-funscript-preview".into())
                 .spawn(move || {
-                    let result = match std::fs::read(&load_path) {
-                        Ok(bytes) => match phoenix_media::funscript::parse(&bytes) {
-                            Ok(script) => {
-                                let duration_ms = script.duration_ms();
-                                let heat: Arc<[f32]> =
-                                    script.speed_buckets(duration_ms.max(1), 160).into();
-                                StandalonePreviewState::Ready {
-                                    actions: script.actions.len(),
-                                    duration_ms,
-                                    inverted: script.inverted,
-                                    range: script.range,
-                                    creator: script.metadata.creator.clone(),
-                                    heat,
+                    let result = match std::fs::metadata(&load_path) {
+                        Ok(meta) if meta.len() > MAX_FUNSCRIPT_BYTES as u64 => {
+                            StandalonePreviewState::Error(
+                                phoenix_media::funscript::FunscriptError::TooLarge.to_string(),
+                            )
+                        }
+                        Ok(_) => match std::fs::read(&load_path) {
+                            Ok(bytes) => match phoenix_media::funscript::parse(&bytes) {
+                                Ok(script) => {
+                                    let duration_ms = script.duration_ms();
+                                    let heat: Arc<[f32]> =
+                                        script.speed_buckets(duration_ms.max(1), 160).into();
+                                    StandalonePreviewState::Ready {
+                                        actions: script.actions.len(),
+                                        duration_ms,
+                                        inverted: script.inverted,
+                                        range: script.range,
+                                        creator: script.metadata.creator.clone(),
+                                        heat,
+                                    }
                                 }
-                            }
+                                Err(err) => StandalonePreviewState::Error(err.to_string()),
+                            },
                             Err(err) => StandalonePreviewState::Error(err.to_string()),
                         },
                         Err(err) => StandalonePreviewState::Error(err.to_string()),
                     };
-                    let mut slot = standalone_preview_slot()
+                    let mut cache = standalone_preview_slot()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if slot.as_ref().is_some_and(|p| p.path == load_path) {
-                        slot.as_mut().unwrap().state = result;
+                    let updated = cache.generation == start_gen
+                        && cache.current.as_ref().is_some_and(|p| p.path == load_path);
+                    if updated && let Some(cur) = cache.current.as_mut() {
+                        cur.state = result;
                     }
-                    drop(slot);
-                    if let Some(wake) = waker {
-                        wake();
+                    drop(cache);
+                    if updated {
+                        STANDALONE_PREVIEW_EPOCH.fetch_add(1, Ordering::AcqRel);
+                        if let Some(wake) = waker {
+                            wake();
+                        }
                     }
-                })
-                .ok();
+                });
+            if spawned.is_err() {
+                if let Some(cur) = cache.current.as_mut() {
+                    cur.state = StandalonePreviewState::Error(
+                        "Could not start background parser for this funscript.".into(),
+                    );
+                }
+                STANDALONE_PREVIEW_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
         }
-        slot.as_ref()
+        cache
+            .current
+            .as_ref()
             .map(|p| p.state.clone())
             .unwrap_or(StandalonePreviewState::Loading)
     };
@@ -889,17 +947,6 @@ pub fn file_preview(
         .center()
         .child(card)
 }
-
-#[cfg(test)]
-pub(crate) fn clear_standalone_preview_cache() {
-    *standalone_preview_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-/// Keeps `Funscript` referenced in non-test builds where `parse` is called through `phoenix_media`.
-#[allow(dead_code)]
-fn _funscript_type_anchor(_: &Funscript) {}
 
 /// The graph overlay (above the dock's left edge) for the current video.
 pub fn graph_overlay(video_ms: i64, theme: &PhoenixTheme, stage: (f32, f32)) -> Option<El> {

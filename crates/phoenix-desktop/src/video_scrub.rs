@@ -190,7 +190,8 @@ impl ExtractRequest {
 pub enum ExtractError {
     /// Cancelled on purpose; nothing to report.
     Cancelled,
-    /// Extraction took too long; transient so hovering again may retry.
+    /// Extraction took too long or duration could not be probed yet; transient so hovering again
+    /// may retry instead of blacklisting the clip for the rest of the session.
     TimedOut,
     /// No decoder is available (no `ffmpeg`): the card keeps its poster, and the app stops asking.
     Unavailable,
@@ -225,7 +226,7 @@ pub fn default_extractor() -> Extractor {
                 return Err(ExtractError::Cancelled);
             }
             let Some(ms) = probe_duration_ms(&request.path) else {
-                return Err(ExtractError::Failed("unknown duration".into()));
+                return Err(ExtractError::TimedOut);
             };
             probed_request = ExtractRequest {
                 path: request.path.clone(),
@@ -260,6 +261,7 @@ pub fn default_extractor() -> Extractor {
 fn native_failure_outcome(failure: ExtractError, ffmpeg_present: bool) -> Option<ExtractError> {
     match failure {
         ExtractError::Cancelled => Some(ExtractError::Cancelled),
+        ExtractError::TimedOut => Some(ExtractError::TimedOut),
         other if !ffmpeg_present => Some(match other {
             ExtractError::Unavailable => ExtractError::Failed("native decoder unavailable".into()),
             failed => failed,
@@ -1523,6 +1525,32 @@ mod tests {
             hub.display.rgba()[0],
             10 + frame_index(150.0, 200.0, SCRUB_FRAMES) as u8
         );
+    }
+
+    #[test]
+    fn timeout_is_transient_and_does_not_blacklist_item() {
+        assert_eq!(
+            native_failure_outcome(ExtractError::TimedOut, true),
+            Some(ExtractError::TimedOut)
+        );
+        let calls = Arc::new(AtomicU64::new(0));
+        let c = Arc::clone(&calls);
+        let hub = ScrubHub::with_extractor(Arc::new(move |_| {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(ExtractError::TimedOut)
+            } else {
+                Ok(strip_of(SCRUB_FRAMES, 30))
+            }
+        }));
+        hub.hover_enter(ItemId(77), PathBuf::from("slow.mp4"), 45_000);
+        wait_for(|| hub.hovered().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Hovering again must retry and succeed instead of being permanently blacklisted.
+        hub.hover_enter(ItemId(77), PathBuf::from("slow.mp4"), 45_000);
+        wait_for(|| hub.has_strip(ItemId(77)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

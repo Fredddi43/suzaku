@@ -1783,6 +1783,8 @@ pub struct DesktopState {
     pub last_detached_model3d_preview_epoch: u64,
     pub last_bookmark_preview_epoch: u64,
     pub last_detached_bookmark_preview_epoch: u64,
+    pub last_funscript_preview_epoch: u64,
+    pub last_detached_funscript_preview_epoch: u64,
     /// Finished off-thread lookups (folder covers, selection detail) waiting for the UI thread.
     pub aux_inbox: Arc<Mutex<Vec<AuxDelivery>>>,
     /// The URL each downloaded pasted file came from, keyed by its temp path, until the import
@@ -2186,6 +2188,10 @@ pub struct DesktopState {
     pub subfolder_panel_extent: f32,
     /// The saved size of the subfolder panel when a divider drag began (Esc restores it).
     pub subfolder_drag_origin: Option<f32>,
+    /// Whether the subfolder panel was expanded when a divider drag began (Esc restores it).
+    pub subfolder_drag_expanded_origin: bool,
+    /// Whether the active divider drag actually changed the size or expansion state.
+    pub subfolder_drag_changed: bool,
     /// Width the side-docked subfolder panel (and its divider) took from the item grid this
     /// frame; `grid_content_width` subtracts it. Rebuilt every frame by the folder view.
     pub side_dock_reserved: Cell<f32>,
@@ -3888,6 +3894,8 @@ impl Default for DesktopState {
             last_detached_model3d_preview_epoch: 0,
             last_bookmark_preview_epoch: 0,
             last_detached_bookmark_preview_epoch: 0,
+            last_funscript_preview_epoch: 0,
+            last_detached_funscript_preview_epoch: 0,
             aux_inbox: Arc::new(Mutex::new(Vec::new())),
             pasted_sources: std::collections::HashMap::new(),
             query_worker: CoalescingWorker::new("suzaku-query"),
@@ -4124,6 +4132,8 @@ impl Default for DesktopState {
             folder_view_height: 0.0,
             subfolder_panel_extent: 0.0,
             subfolder_drag_origin: None,
+            subfolder_drag_expanded_origin: true,
+            subfolder_drag_changed: false,
             side_dock_reserved: Cell::new(0.0),
             assistant_threads: vec![AssistantThread {
                 id: "thread-1".to_string(),
@@ -5169,6 +5179,16 @@ impl DesktopState {
     pub fn poll_detached_bookmark_preview_epoch(&mut self) -> bool {
         crate::bookmark_preview::poll_bookmark_preview_epoch(
             &mut self.last_detached_bookmark_preview_epoch,
+        )
+    }
+
+    pub fn poll_funscript_preview_epoch(&mut self) -> bool {
+        crate::funscript::ui::poll_standalone_preview_epoch(&mut self.last_funscript_preview_epoch)
+    }
+
+    pub fn poll_detached_funscript_preview_epoch(&mut self) -> bool {
+        crate::funscript::ui::poll_standalone_preview_epoch(
+            &mut self.last_detached_funscript_preview_epoch,
         )
     }
 
@@ -7325,6 +7345,8 @@ impl DesktopState {
         // The first asynchronous library open and subsequent switches both replace this
         // state. Keep the process-wide update schedule, download and cancellation control.
         self.updates = old.updates;
+        old.folder_scrub.clear_all();
+        crate::funscript::ui::clear_standalone_preview_cache();
         if let Some(waker) = old.waker.clone() {
             self.scrub.set_waker(waker.clone());
             self.folder_scrub.set_waker(waker.clone());
@@ -7388,6 +7410,8 @@ impl DesktopState {
         self.last_detached_model3d_preview_epoch = old.last_detached_model3d_preview_epoch;
         self.last_bookmark_preview_epoch = old.last_bookmark_preview_epoch;
         self.last_detached_bookmark_preview_epoch = old.last_detached_bookmark_preview_epoch;
+        self.last_funscript_preview_epoch = old.last_funscript_preview_epoch;
+        self.last_detached_funscript_preview_epoch = old.last_detached_funscript_preview_epoch;
         self.eagle_watcher_enabled = old.eagle_watcher_enabled;
         // The previous library's watcher and any running sync stop (both without waiting)
         // before the newly installed library gets its own.
@@ -10667,6 +10691,7 @@ impl DesktopState {
     pub fn touch_folder_tree(&mut self) {
         self.folder_tree_revision = self.folder_tree_revision.wrapping_add(1);
         self.folder_data_revision = self.folder_data_revision.wrapping_add(1);
+        self.folder_scrub.clear_all();
         self.prune_stale_folder_unlocks();
         self.invalidate_multi_meta();
         self.invalidate_board_item_cache();

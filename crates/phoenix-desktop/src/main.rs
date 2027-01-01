@@ -4399,6 +4399,7 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     let font_done = state.poll_font_preview_epoch();
     let model3d_done = state.poll_model3d_preview_epoch();
     let bookmark_done = state.poll_bookmark_preview_epoch();
+    let funscript_preview_done = state.poll_funscript_preview_epoch();
     // A huge snapshot's justified packing finished on its worker thread.
     let packed = state.drain_layout();
     // An adopted library finished in the background: switch to it.
@@ -4476,6 +4477,7 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
         || font_done
         || model3d_done
         || bookmark_done
+        || funscript_preview_done
         || packed
         || mcp_ran
         || plugin_scan

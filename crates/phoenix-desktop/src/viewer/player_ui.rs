@@ -747,8 +747,9 @@ fn panel() -> El {
         .continuous_corners()
         .clip_rounded(12.0)
         .shadow(10.0, 28.0, rgba(0, 0, 0, 0.45))
-        // Presses inside a panel never reach the picture's play/pause layer.
+        // Presses and wheel ticks inside a panel never reach the video stage underneath.
         .on_press(|_s: &mut DesktopState| {})
+        .on_wheel(|_s: &mut DesktopState, _ev: rune::WheelEvent, _tx: &mut Tx| true)
 }
 
 /// One row of a menu: label, optional right hint, a check when selected.
@@ -826,12 +827,13 @@ pub fn menu_overlay(
     let menu = with_ui(|u| u.menu)?;
     let bottom = dock_clearance(stage.1) + 4.0;
     let t = transport_for(state, item);
-    let target_w = match menu {
+    let target_w: f32 = match menu {
         Menu::Speed => 196.0,
         Menu::Captions => 268.0,
         Menu::More => 296.0,
     };
-    let menu_w = (stage.0 - (DOCK_INSET * 2.0 + 12.0)).clamp(196.0, target_w);
+    let max_w = (stage.0 - (DOCK_INSET * 2.0 + 12.0)).max(120.0);
+    let menu_w = target_w.min(max_w);
     let mut body = panel()
         .key("viewer-player-menu")
         .w(menu_w)

@@ -6874,6 +6874,8 @@ fn subfolder_divider(theme: &PhoenixTheme, panel: &SubfolderPanel) -> El {
                         state.subfolder_panel_extent
                     };
                     state.subfolder_drag_origin = state.prefs.subfolder_sizes.get(dock);
+                    state.subfolder_drag_expanded_origin = state.subfolders_expanded;
+                    state.subfolder_drag_changed = false;
                 }
                 Phase::Move => {
                     let delta = if side { drag.dx } else { drag.dy };
@@ -6893,13 +6895,17 @@ fn subfolder_divider(theme: &PhoenixTheme, panel: &SubfolderPanel) -> El {
                         state.folder_view_height.max(1.0),
                     );
                     state.prefs.subfolder_sizes.set(dock, Some(extent));
+                    state.subfolder_drag_changed = true;
                 }
                 Phase::Up => {
                     if drag.cancelled() {
                         let origin = state.subfolder_drag_origin;
                         state.prefs.subfolder_sizes.set(dock, origin);
+                        state.subfolders_expanded = state.subfolder_drag_expanded_origin;
+                    } else if state.subfolder_drag_changed {
+                        state.save_prefs();
                     }
-                    state.save_prefs();
+                    state.subfolder_drag_changed = false;
                 }
             },
         );
@@ -7108,6 +7114,12 @@ fn subfolders_strip(
             .key("subfolder-expanded-scroll")
             .w_full()
             .scroll(ScrollSpec::default())
+            .on_wheel(|s: &mut DesktopState, ev: WheelEvent, _tx: &mut Tx| {
+                if ev.dy.abs() > 0.01 {
+                    s.folder_scrub.note_wheel();
+                }
+                false
+            })
             .child(subfolder_eagle_rows(
                 state,
                 theme,
@@ -7133,6 +7145,12 @@ fn subfolders_strip(
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
+            .on_wheel(|s: &mut DesktopState, ev: WheelEvent, _tx: &mut Tx| {
+                if ev.dy.abs() > 0.01 {
+                    s.folder_scrub.note_wheel();
+                }
+                false
+            })
             .child(subfolder_eagle_rows(
                 state, theme, subfolders, cols, avail_w, cols, false,
             ))
