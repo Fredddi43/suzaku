@@ -945,7 +945,7 @@ pub fn library_preparing_view(
         }
         card = card
             .child(
-                button("library-preparing-open", "Open Library…", false).on_press_tx(
+                button("library-preparing-open", "Open Library…", false).on_press(
                     |s: &mut DesktopState, tx: &mut rune::Tx| {
                         crate::sidebar::pick_library_file(s, tx)
                     },

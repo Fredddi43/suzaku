@@ -1023,7 +1023,7 @@ fn msg_action_chip(
         } else {
             theme.text_tertiary
         }))
-        .on_press_tx(on_press)
+        .on_press(on_press)
 }
 
 /// Labels of a confirmable message action: `(key slug, chip label, chip help, question,

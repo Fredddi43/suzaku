@@ -828,6 +828,7 @@ pub fn grid_view(state: &DesktopState, theme: &PhoenixTheme, cx: &mut Cx<Desktop
                         return false;
                     }
                     s.scrub.note_wheel();
+                    s.folder_scrub.note_wheel();
                     s.apply_pending_scroll();
                     s.scroll_by_px(f64::from(-event.dy * s.prefs.controls.wheel_speed()))
                 })
@@ -1892,6 +1893,7 @@ fn grid_body(
                 // Scrolling drops any video hover-scrub in progress, and starts from a scroll
                 // the canvas rebased to after a layout change.
                 state.scrub.note_wheel();
+                state.folder_scrub.note_wheel();
                 state.apply_pending_scroll();
                 // Scroll in pixels through the geometry the position is stored in. While a huge
                 // justified layout is still packing, the stored unit can be a uniform row
@@ -2060,7 +2062,7 @@ fn empty_grid(state: &DesktopState, theme: &PhoenixTheme, message: &str) -> El {
                 .fill(theme.accent_fill)
                 .hover_brightness(1.08)
                 .press_scale(0.97)
-                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     if !s.reject_if_read_only("import files") {
                         s.begin_import(tx);
                     }
@@ -2709,6 +2711,69 @@ fn folder_view(
         if items_total(state) == 0 {
             return subfolders_grid(state, theme, subfolders, window_w);
         }
+        if state.subfolders_hidden {
+            state.side_dock_reserved.set(0.0);
+            let sub_count = subfolders.len().min(u32::MAX as usize) as u32;
+            let restore_bar = row()
+                .key("subfolder-hidden-bar")
+                .w_full()
+                .px(GRID_PADDING)
+                .pt(8.0)
+                .pb(2.0)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    row()
+                        .key("subfolder-show-toggle")
+                        .h(26.0)
+                        .px(10.0)
+                        .gap(6.0)
+                        .radius(ui::RADIUS_SMALL)
+                        .continuous_corners()
+                        .center_y()
+                        .role("button")
+                        .label(format!("Show {sub_count} subfolders"))
+                        .help("Show the subfolder browser")
+                        .focusable(true)
+                        .press_scale(0.96)
+                        .fill(theme.ctl)
+                        .hover_fill(theme.ctl_strong)
+                        .border(1.0, theme.border)
+                        .child(icon(&assets::FOLDER_OPEN, 13.0).color(theme.text_secondary))
+                        .child(
+                            text(format!("Subfolders ({})", format_count(sub_count)))
+                                .font(TYPE_META_MEDIUM)
+                                .color(theme.text_secondary),
+                        )
+                        .on_press(|s: &mut DesktopState| {
+                            set_subfolders_hidden(s, false);
+                        })
+                        .on_secondary_press(open_subfolder_menu),
+                );
+            return col()
+                .key("folder-view")
+                .instant_changes()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .on_layout(|state: &mut DesktopState, rect: [f32; 4]| {
+                    if (state.folder_view_height - rect[3]).abs() > 0.5 {
+                        state.folder_view_height = rect[3];
+                    }
+                })
+                .child(restore_bar)
+                .child(
+                    col()
+                        .key("folder-items")
+                        .instant_changes()
+                        .w_full()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .child(items_grid(state, theme, window_w, heading_h)),
+                );
+        }
         // Reserve a side panel's width before the items lay out against it.
         let panel = SubfolderPanel::new(state, grid_full_width(state, window_w), window_h);
         state.side_dock_reserved.set(panel.reserved());
@@ -2897,6 +2962,7 @@ fn set_card(state: &DesktopState, theme: &PhoenixTheme, folder: &Folder, width: 
         );
     }
     if !locked {
+        cover = attach_folder_scrub(cover, state, id, "set", SET_COVER_RADIUS, theme);
         if video_count > 0 {
             cover = cover.child(video_count_pill(id, video_count, theme));
         }
@@ -3340,8 +3406,8 @@ fn item_tile(
     };
     let scrubbing = if let Some(item) = summary
         && class == FormatClass::Video
-        && let Some(ms) = item.duration_ms.filter(|ms| *ms > 0)
     {
+        let ms = item.duration_ms.unwrap_or(0);
         cover = attach_video_scrub(cover, state, item.id, ms, index, fit);
         state.scrub.hovered() == Some(item.id)
     } else {
@@ -3486,10 +3552,10 @@ fn item_tile(
                 summary.name.clone()
             };
         card = card
-            .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+            .on_press(move |state: &mut DesktopState, tx: &mut Tx| {
                 select_item_with_mods(state, id, tx.mods());
             })
-            .on_double_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+            .on_double_press(move |state: &mut DesktopState, tx: &mut Tx| {
                 crate::settings_sections::item_double_click(state, id, tx);
             })
             .on_drag_payload(move |s: &DesktopState| {
@@ -3606,6 +3672,7 @@ fn attach_video_scrub(
         cover = cover.child(
             el().key(format!("item-scrub-{index}"))
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::BLACK)
                 .pixels_fit(&state.scrub.display, fit)
                 .live_opacity(&state.scrub.visible),
         );
@@ -3655,6 +3722,144 @@ fn scrub_progress_bar(state: &DesktopState, index: u32, theme: &PhoenixTheme) ->
                 .live_w_frac(&state.scrub.progress),
         )
         .paint_order(TILE_OVERLAY_ORDER)
+}
+
+/// Collects preview paths for folder scrubbing in demo / test states without a `LiveLibrary`.
+fn demo_folder_scrub_paths(state: &DesktopState, folder_id: FolderId) -> Vec<std::path::PathBuf> {
+    if state.is_folder_locked(folder_id) {
+        return Vec::new();
+    }
+    let locked = state.locked_folder_ids_set();
+    let subtree = state.with_folder_index(|index| {
+        let mut stack = vec![folder_id];
+        let mut out = std::collections::HashSet::new();
+        while let Some(fid) = stack.pop() {
+            if locked.contains(&fid) || !out.insert(fid) {
+                continue;
+            }
+            if let Some(kids) = index.children_by_parent.get(&Some(fid)) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        out
+    });
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for idx in 0..state.store.len() {
+        if paths.len() >= crate::folder_scrub::FOLDER_SCRUB_MAX_FRAMES {
+            break;
+        }
+        let Some(item) = state.store.get(idx) else {
+            continue;
+        };
+        if item.folders.iter().any(|f| locked.contains(f)) {
+            continue;
+        }
+        if item.folders.iter().any(|f| subtree.contains(f))
+            && let Some((path, _)) = state.item_media_paths.get(&item.id)
+            && seen.insert(path.clone())
+        {
+            paths.push(path.clone());
+        }
+    }
+    for &fid in &subtree {
+        if paths.len() >= crate::folder_scrub::FOLDER_SCRUB_MAX_FRAMES {
+            break;
+        }
+        if let Some(path) = state
+            .folder_meta
+            .get(&fid)
+            .and_then(|m| m.cover_path.as_ref())
+            && seen.insert(path.clone())
+        {
+            paths.push(path.clone());
+        }
+    }
+    paths
+}
+
+/// Wires hover-scrub onto a non-locked folder or set cover: after the 120 ms dwell, loads up to
+/// 16 preview thumbnails from the folder off the UI thread and maps horizontal pointer movement
+/// across the cover to those thumbnails without rebuilding the view.
+fn attach_folder_scrub(
+    mut cover: El,
+    state: &DesktopState,
+    id: FolderId,
+    key_prefix: &'static str,
+    radius: f32,
+    theme: &PhoenixTheme,
+) -> El {
+    if state.folder_scrub.hovered() == Some(id) {
+        cover = cover
+            .child(
+                el().key(format!("{key_prefix}-scrub-{}", id.0))
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .corners([radius; 4])
+                    .continuous_corners()
+                    .clip_rounded(radius)
+                    .fill(theme.cell)
+                    .pixels_fit(&state.folder_scrub.display, SurfaceFit::Fill)
+                    .surface_anchor(Align::Center, Align::Start)
+                    .live_opacity(&state.folder_scrub.visible),
+            )
+            .child(
+                el().key(format!("{key_prefix}-scrub-bar-{}", id.0))
+                    .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                    .h(2.0)
+                    .fill(rgba(255, 255, 255, 0.22))
+                    .live_opacity(&state.folder_scrub.visible)
+                    .paint_order(TILE_OVERLAY_ORDER)
+                    .child(
+                        el().key(format!("{key_prefix}-scrub-fill-{}", id.0))
+                            .w_full()
+                            .h_full()
+                            .fill(theme.accent)
+                            .origin(0.0, 0.5)
+                            .live_w_frac(&state.folder_scrub.progress),
+                    ),
+            );
+    }
+    cover
+        .hover_delays(
+            crate::folder_scrub::FOLDER_HOVER_DWELL,
+            std::time::Duration::ZERO,
+        )
+        .on_hover_change(
+            move |state: &mut DesktopState, inside: bool, _tx: &mut Tx| {
+                if inside {
+                    if state.is_folder_locked(id) {
+                        return;
+                    }
+                    if let Some(lib) = state.live_library.clone() {
+                        let locked: Vec<FolderId> =
+                            state.locked_folder_ids_set().into_iter().collect();
+                        state.folder_scrub.hover_enter_async(
+                            id,
+                            std::sync::Arc::new(move || {
+                                lib.folder_scrub_preview_paths_excluding(
+                                    id,
+                                    &locked,
+                                    crate::folder_scrub::FOLDER_SCRUB_MAX_FRAMES,
+                                )
+                            }),
+                        );
+                    } else {
+                        let paths = demo_folder_scrub_paths(state, id);
+                        if !paths.is_empty() {
+                            state.folder_scrub.hover_enter_paths(id, paths);
+                        }
+                    }
+                } else {
+                    state.folder_scrub.leave(id);
+                }
+            },
+        )
+        .on_pointer_move_local(
+            move |state: &mut DesktopState, event: PointerEvent, tx: &mut Tx| {
+                tx.live_only();
+                state.folder_scrub.pointer(id, event.x, event.w);
+            },
+        )
 }
 
 /// What a cover shows while it has no decoded thumbnail: a dark video slate, a themed format
@@ -4108,7 +4313,7 @@ fn list_header_row(
             .focusable(true)
             .hover_fill(theme.hover)
             .focus_ring(2.0, 1.0, theme.selection)
-            .on_press_tx(|state: &mut DesktopState, tx: &mut Tx| {
+            .on_press(|state: &mut DesktopState, tx: &mut Tx| {
                 open_list_column_chooser(state, "list-columns-button", tx);
             })
             .child(icon(&assets::PLUS, 11.0).color(theme.text_tertiary)),
@@ -4299,10 +4504,10 @@ fn item_list_row(
         let id = summary.id;
         let favourite = summary.favourite;
         line = line
-            .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+            .on_press(move |state: &mut DesktopState, tx: &mut Tx| {
                 select_item_with_mods(state, id, tx.mods());
             })
-            .on_double_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+            .on_double_press(move |state: &mut DesktopState, tx: &mut Tx| {
                 crate::settings_sections::item_double_click(state, id, tx);
             });
         line = attach_context_menu(line, id, favourite);
@@ -6352,6 +6557,10 @@ fn subfolder_card_eagle(
         }
     };
 
+    if !locked {
+        stage = attach_folder_scrub(stage, state, id, "subfolder", 10.0, theme);
+    }
+
     if unseen {
         stage = stage.child(unseen_badge(
             id,
@@ -6545,7 +6754,7 @@ impl SubfolderPanel {
     }
 }
 
-/// The native menu of the subfolder panel: dock position, collapse, reset size.
+/// The native menu of the subfolder panel: dock position, collapse, hide, reset size.
 fn subfolder_dock_menu(state: &DesktopState) -> PopupMenu {
     let current = state.prefs.subfolder_dock;
     let mut menu = PopupMenu::new();
@@ -6567,6 +6776,14 @@ fn subfolder_dock_menu(state: &DesktopState) -> PopupMenu {
                 "Show All Subfolders"
             },
         ))
+        .item(PopupItem::new(
+            "hide",
+            if state.subfolders_hidden {
+                "Show Subfolders"
+            } else {
+                "Hide Subfolders"
+            },
+        ))
         .item(
             PopupItem::new("reset", "Reset Panel Size")
                 .enabled(state.prefs.subfolder_sizes.get(current).is_some()),
@@ -6583,8 +6800,18 @@ fn apply_subfolder_menu_pick(state: &mut DesktopState, picked: &str) {
     }
     match picked {
         "toggle" => state.subfolders_expanded = !state.subfolders_expanded,
+        "hide" => set_subfolders_hidden(state, !state.subfolders_hidden),
         "reset" => reset_subfolder_size(state),
         _ => {}
+    }
+}
+
+/// Shows or hides the subfolder browser panel and persists the preference.
+fn set_subfolders_hidden(state: &mut DesktopState, hidden: bool) {
+    if state.subfolders_hidden != hidden || state.prefs.subfolders_hidden != hidden {
+        state.subfolders_hidden = hidden;
+        state.prefs.subfolders_hidden = hidden;
+        state.save_prefs();
     }
 }
 
@@ -6606,8 +6833,9 @@ fn reset_subfolder_size(state: &mut DesktopState) {
     }
 }
 
-/// The 5 pt gap between the subfolder panel and the items: a 1 pt rule, draggable (and showing
-/// the resize cursor) while the panel is expanded. Double-click resets the size. No shadow.
+/// The 5 pt gap between the subfolder panel and the items: a 1 pt rule, always draggable
+/// (both expanded and collapsed; dragging a collapsed side rail outward expands it smoothly).
+/// Double-click resets the stored size.
 fn subfolder_divider(theme: &PhoenixTheme, panel: &SubfolderPanel) -> El {
     let dock = panel.dock;
     let side = dock.is_side();
@@ -6626,9 +6854,6 @@ fn subfolder_divider(theme: &PhoenixTheme, panel: &SubfolderPanel) -> El {
     .instant_changes()
     .center()
     .child(rule);
-    if !panel.expanded {
-        return handle;
-    }
     let full_w = panel.full_w + 2.0 * GRID_PADDING + 6.0;
     handle = handle
         .hover_fill(theme.accent.alpha(0.42))
@@ -6643,11 +6868,25 @@ fn subfolder_divider(theme: &PhoenixTheme, panel: &SubfolderPanel) -> El {
         .on_drag(
             move |state: &mut DesktopState, drag: &mut Drag, _tx| match drag.phase {
                 Phase::Down => {
-                    drag.data = state.subfolder_panel_extent;
+                    drag.data = if side && !state.subfolders_expanded {
+                        dock::COLLAPSED_RAIL_WIDTH
+                    } else {
+                        state.subfolder_panel_extent
+                    };
                     state.subfolder_drag_origin = state.prefs.subfolder_sizes.get(dock);
+                    state.subfolder_drag_expanded_origin = state.subfolders_expanded;
+                    state.subfolder_drag_changed = false;
                 }
                 Phase::Move => {
                     let delta = if side { drag.dx } else { drag.dy };
+                    if side && !state.subfolders_expanded {
+                        let signed = if dock.leads() { delta } else { -delta };
+                        if signed > 16.0 {
+                            state.subfolders_expanded = true;
+                        } else {
+                            return;
+                        }
+                    }
                     let extent = dock::dragged_extent(
                         dock,
                         drag.data,
@@ -6656,17 +6895,42 @@ fn subfolder_divider(theme: &PhoenixTheme, panel: &SubfolderPanel) -> El {
                         state.folder_view_height.max(1.0),
                     );
                     state.prefs.subfolder_sizes.set(dock, Some(extent));
+                    state.subfolder_drag_changed = true;
                 }
                 Phase::Up => {
                     if drag.cancelled() {
                         let origin = state.subfolder_drag_origin;
                         state.prefs.subfolder_sizes.set(dock, origin);
+                        state.subfolders_expanded = state.subfolder_drag_expanded_origin;
+                    } else if state.subfolder_drag_changed {
+                        state.save_prefs();
                     }
-                    state.save_prefs();
+                    state.subfolder_drag_changed = false;
                 }
             },
         );
     handle
+}
+
+/// The Hide button for the subfolder browser panel.
+fn subfolder_hide_button(theme: &PhoenixTheme) -> El {
+    el().key("subfolder-hide-toggle")
+        .size(26.0, 26.0)
+        .radius(ui::RADIUS_SMALL)
+        .continuous_corners()
+        .center()
+        .role("button")
+        .label("Hide subfolders")
+        .help("Hide the subfolder browser")
+        .focusable(true)
+        .press_scale(0.94)
+        .fill(theme.ctl)
+        .hover_fill(theme.ctl_strong)
+        .border(1.0, theme.border)
+        .child(icon(&assets::EYE_OFF, 14.0).color(theme.text_secondary))
+        .on_press(|s: &mut DesktopState| {
+            set_subfolders_hidden(s, true);
+        })
 }
 
 /// The Collapse / Show-all button.
@@ -6721,7 +6985,7 @@ fn subfolder_dock_button(theme: &PhoenixTheme) -> El {
         .hover_fill(theme.ctl_strong)
         .border(1.0, theme.border)
         .child(icon(&assets::DOCK_MOVE, 14.0).color(theme.text_secondary))
-        .on_press_tx(|state: &mut DesktopState, tx: &mut Tx| {
+        .on_press(|state: &mut DesktopState, tx: &mut Tx| {
             tx.popup_menu(
                 subfolder_dock_menu(state),
                 "subfolder-dock-button",
@@ -6773,7 +7037,13 @@ fn subfolder_rail(theme: &PhoenixTheme, panel: &SubfolderPanel, total: usize) ->
                 .font(TYPE_META_TABULAR)
                 .color(theme.text_tertiary),
         )
+        .child(subfolder_hide_button(theme))
         .on_secondary_press(open_subfolder_menu)
+        .on_layout(|state: &mut DesktopState, rect: [f32; 4]| {
+            if (state.subfolder_panel_extent - rect[2]).abs() > 0.5 {
+                state.subfolder_panel_extent = rect[2];
+            }
+        })
 }
 
 fn open_subfolder_menu(state: &mut DesktopState, press: PointerPress, tx: &mut Tx) {
@@ -6818,7 +7088,8 @@ fn subfolders_strip(
                     .gap(6.0)
                     .center_y()
                     .child(subfolder_expand_toggle(theme, expanded, total))
-                    .child(subfolder_dock_button(theme)),
+                    .child(subfolder_dock_button(theme))
+                    .child(subfolder_hide_button(theme)),
             )
     } else {
         row()
@@ -6826,7 +7097,8 @@ fn subfolders_strip(
             .w_full()
             .gap(ui::GAP_ROW)
             .center_y()
-            .child(collection_strip(state, theme, avail_w - 200.0))
+            .child(collection_strip(state, theme, avail_w - 236.0))
+            .child(subfolder_hide_button(theme))
             .child(subfolder_dock_button(theme))
             .child(subfolder_expand_toggle(theme, expanded, total))
     };
@@ -6842,6 +7114,12 @@ fn subfolders_strip(
             .key("subfolder-expanded-scroll")
             .w_full()
             .scroll(ScrollSpec::default())
+            .on_wheel(|s: &mut DesktopState, ev: WheelEvent, _tx: &mut Tx| {
+                if ev.dy.abs() > 0.01 {
+                    s.folder_scrub.note_wheel();
+                }
+                false
+            })
             .child(subfolder_eagle_rows(
                 state,
                 theme,
@@ -6859,6 +7137,24 @@ fn subfolders_strip(
         } else {
             scroll.max_h(panel.auto_cards_height())
         }
+    } else if panel.extent.is_some() {
+        // Collapsed band resized by the user: clip and scroll cleanly inside the dragged height.
+        col()
+            .key("subfolder-collapsed-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .on_wheel(|s: &mut DesktopState, ev: WheelEvent, _tx: &mut Tx| {
+                if ev.dy.abs() > 0.01 {
+                    s.folder_scrub.note_wheel();
+                }
+                false
+            })
+            .child(subfolder_eagle_rows(
+                state, theme, subfolders, cols, avail_w, cols, false,
+            ))
+            .scroll_bar_styled(sb_style)
     } else {
         // Collapsed: crisp single full-width row of `cols` folder covers.
         subfolder_eagle_rows(state, theme, subfolders, cols, avail_w, cols, false)
@@ -6887,8 +7183,8 @@ fn subfolders_strip(
             .w(extent.unwrap_or(dock::DEFAULT_SIDE_WIDTH))
             .h_full()
             .min_h(0.0),
-        (false, Some(height)) if expanded => strip.w_full().h(height),
-        (false, _) => strip.w_full(),
+        (false, Some(height)) => strip.w_full().h(height),
+        (false, None) => strip.w_full(),
     }
 }
 
@@ -12691,5 +12987,177 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         crate::bookmark_preview::clear_cache();
+    }
+
+    #[test]
+    fn unselected_video_with_missing_duration_hover_scrubs_at_live_pointer() {
+        let mut state = video_grid_state(true);
+        state.selected_item = None;
+        state.multi_selection.clear();
+        let mut items: Vec<ItemSummary> = (0..state.store.len())
+            .filter_map(|i| state.store.get(i).cloned())
+            .collect();
+        items[1].duration_ms = None;
+        state.set_window_items(items);
+
+        let mut rt = Runtime::new(state, test_view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.check_live_only(false);
+        rt.frame(0.0);
+        let cover = rt.presented("item-cover-1").expect("video cover").0;
+        let (cx, cy, cw, ch) = (cover[0], cover[1], cover[2], cover[3]);
+
+        // Hover at 75% across the unselected card: pre-dwell pointer x must be preserved.
+        rt.pointer_move(cx + cw * 0.75, cy + ch * 0.5);
+        rt.frame(0.0);
+        rt.frame(0.2);
+        assert_eq!(rt.state.selected_item, None);
+        assert_eq!(rt.state.scrub.hovered(), Some(ItemId(101)));
+        wait_for(|| rt.state.scrub.has_strip(ItemId(101)));
+        wait_for(|| rt.state.scrub.visible.get() == 1.0);
+        assert!(
+            (rt.state.scrub.progress.get() - 0.75).abs() < 0.05,
+            "pre-dwell cursor fraction must be preserved, got {}",
+            rt.state.scrub.progress.get()
+        );
+    }
+
+    #[test]
+    fn collapsed_subfolder_browser_can_be_hidden_restored_and_resized() {
+        // 1. Collapsed Top band can be hidden, restored, and resized via its divider.
+        let mut rt = dock_runtime(SubfolderDock::Top, (1440.0, 900.0));
+        rt.state.subfolders_expanded = false;
+        settle(&mut rt);
+        let initial_h = rect_of(&rt, "subfolder-strip")[3];
+        assert!(rt.presented("subfolder-hide-toggle").is_some());
+
+        // Dragging the collapsed Top divider resizes the collapsed band height.
+        let div = rect_of(&rt, "subfolder-divider");
+        let (dx, dy) = (div[0] + div[2] * 0.5, div[1] + div[3] * 0.5);
+        rt.pointer_move(dx, dy);
+        rt.pointer_down(dx, dy);
+        rt.frame(0.0);
+        rt.pointer_move(dx, dy - 70.0);
+        rt.frame(0.0);
+        rt.pointer_up(dx, dy - 70.0);
+        settle(&mut rt);
+        let resized_h = rect_of(&rt, "subfolder-strip")[3];
+        assert!(
+            resized_h < initial_h - 20.0,
+            "dragging collapsed top divider must shrink it: initial={initial_h}, resized={resized_h}"
+        );
+        assert!(
+            rt.presented("subfolder-collapsed-scroll").is_some(),
+            "resized collapsed band scrolls cleanly"
+        );
+
+        // Hide the collapsed subfolder browser completely.
+        rt.click("subfolder-hide-toggle");
+        settle(&mut rt);
+        assert!(rt.state.subfolders_hidden);
+        assert!(rt.presented("subfolder-strip").is_none());
+        assert!(rt.presented("subfolder-divider").is_none());
+        assert!(rt.presented("subfolder-show-toggle").is_some());
+
+        // Restore via the slim Subfolders (N) chip.
+        rt.click("subfolder-show-toggle");
+        settle(&mut rt);
+        assert!(!rt.state.subfolders_hidden);
+        assert!(rt.presented("subfolder-strip").is_some());
+
+        // 2. Collapsed Left rail can be hidden (freeing 100% of reserved width) and dragged open.
+        let mut left_rt = dock_runtime(SubfolderDock::Left, (1440.0, 900.0));
+        left_rt.state.subfolders_expanded = false;
+        settle(&mut left_rt);
+        assert!(left_rt.state.side_dock_reserved.get() > 0.0);
+        left_rt.click("subfolder-hide-toggle");
+        settle(&mut left_rt);
+        assert!(left_rt.state.subfolders_hidden);
+        assert_eq!(left_rt.state.side_dock_reserved.get(), 0.0);
+
+        left_rt.click("subfolder-show-toggle");
+        settle(&mut left_rt);
+        assert!(!left_rt.state.subfolders_expanded);
+        let ldiv = rect_of(&left_rt, "subfolder-divider");
+        let (lx, ly) = (ldiv[0] + ldiv[2] * 0.5, ldiv[1] + ldiv[3] * 0.5);
+        left_rt.pointer_move(lx, ly);
+        left_rt.pointer_down(lx, ly);
+        left_rt.frame(0.0);
+        left_rt.pointer_move(lx + 240.0, ly);
+        left_rt.frame(0.0);
+        left_rt.pointer_up(lx + 240.0, ly);
+        settle(&mut left_rt);
+        assert!(
+            left_rt.state.subfolders_expanded,
+            "dragging a collapsed side rail outward must expand it"
+        );
+        assert!(rect_of(&left_rt, "subfolder-strip")[2] >= dock::MIN_SIDE_WIDTH - 0.5);
+    }
+
+    #[test]
+    fn folder_scrubbing_scrubs_subfolder_cards_and_skips_locked_folders() {
+        let mut state = folder_state(mixed_items(6));
+        state.folder_scrub =
+            crate::folder_scrub::FolderScrubHub::with_loader(Arc::new(|paths, _| {
+                crate::video_scrub::ScrubStrip {
+                    frames: (0..paths.len().max(4))
+                        .map(|i| crate::video_scrub::ScrubFrameData {
+                            width: 4,
+                            height: 2,
+                            rgba: vec![60 + i as u8; 4 * 2 * 4].into(),
+                        })
+                        .collect(),
+                }
+            }));
+        let mut items: Vec<ItemSummary> = (0..state.store.len())
+            .filter_map(|i| state.store.get(i).cloned())
+            .collect();
+        let id0 = items[0].id;
+        let id1 = items[1].id;
+        state
+            .item_media_paths
+            .insert(id0, (std::path::PathBuf::from("a.jpg"), 0));
+        state
+            .item_media_paths
+            .insert(id1, (std::path::PathBuf::from("b.jpg"), 0));
+        items[0].folders = vec![FolderId(2)];
+        items[1].folders = vec![FolderId(2)];
+        state.set_window_items(items);
+        if let Some(f3) = state.folders.iter_mut().find(|f| f.id == FolderId(3)) {
+            f3.eagle_extra_json = Some(r#"{"password":"secret"}"#.into());
+        }
+        state.touch_folder_tree();
+
+        let mut rt = Runtime::new(state, test_view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.check_live_only(false);
+        settle(&mut rt);
+
+        // Hover unlocked subfolder 2 past dwell -> scrubs without rebuilding on pointer sweep.
+        let thumb = rect_of(&rt, "subfolder-thumb-2");
+        rt.pointer_move(thumb[0] + thumb[2] * 0.25, thumb[1] + thumb[3] * 0.5);
+        rt.frame(0.0);
+        rt.frame(0.2);
+        assert_eq!(rt.state.folder_scrub.hovered(), Some(FolderId(2)));
+        wait_for(|| rt.state.folder_scrub.has_strip(FolderId(2)));
+        wait_for(|| rt.state.folder_scrub.visible.get() == 1.0);
+        rt.frame(0.25);
+        assert!(rt.find("subfolder-scrub-2").is_some());
+        assert!(rt.find("subfolder-scrub-bar-2").is_some());
+
+        let rebuilds = rt.stats.rebuilds;
+        rt.pointer_move(thumb[0] + thumb[2] * 0.99, thumb[1] + thumb[3] * 0.5);
+        rt.frame(0.3);
+        assert_eq!(rt.stats.rebuilds, rebuilds, "folder scrub never rebuilds");
+        assert!(rt.state.folder_scrub.display.rgba()[0] >= 62);
+
+        // Hover locked subfolder 3 -> never scrubs.
+        let locked_thumb = rect_of(&rt, "subfolder-thumb-3");
+        rt.pointer_move(
+            locked_thumb[0] + locked_thumb[2] * 0.5,
+            locked_thumb[1] + locked_thumb[3] * 0.5,
+        );
+        rt.frame(0.35);
+        rt.frame(0.55);
+        assert_ne!(rt.state.folder_scrub.hovered(), Some(FolderId(3)));
+        assert!(rt.find("subfolder-scrub-3").is_none());
     }
 }

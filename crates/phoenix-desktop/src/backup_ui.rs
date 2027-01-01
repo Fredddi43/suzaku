@@ -525,7 +525,7 @@ pub fn backup_tab(state: &DesktopState, theme: &PhoenixTheme) -> El {
         &assets::FOLDER_OPEN,
         theme,
     )
-    .on_press_tx(|_s: &mut DesktopState, tx: &mut Tx| {
+    .on_press(|_s: &mut DesktopState, tx: &mut Tx| {
         tx.open_folder(
             rune::FileDialogOptions {
                 title: "Choose Library Backup Folder".to_string(),

@@ -1121,6 +1121,7 @@ impl DesktopState {
             self.scrub.leave(hovered_id);
         }
         self.scrub.viewer_close();
+        self.folder_scrub.clear_all();
         self.viewer_open = false;
         self.viewer_pane_open = false;
         self.viewer_fullscreen = false;
@@ -1139,6 +1140,7 @@ impl DesktopState {
         self.viewer_edit.pending_crop_since = None;
         crate::viewer::edit::clear_grayscale_cache();
         crate::bookmark_preview::clear_cache();
+        crate::funscript::ui::clear_standalone_preview_cache();
         self.comments = Default::default();
         self.filmstrip_revealed = None;
         self.detached_filmstrip_revealed = None;

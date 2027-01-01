@@ -58,7 +58,7 @@ use rune::{
 };
 
 pub(crate) mod edit;
-mod media_info;
+pub(crate) mod media_info;
 mod player_ui;
 mod resume;
 mod subs;
@@ -2512,14 +2512,25 @@ pub fn handle_viewer_key(state: &mut DesktopState, event: &rune::KeyEvent, tx: &
 }
 
 /// [`VIDEO_WAKE_INTERVAL`] while the active video plays or seeks (so the poll keeps the
-/// timeline and A–B repeat moving at 30 Hz), otherwise `None`.
+/// timeline and A–B repeat moving at 30 Hz), or the remaining idle-fade wait while hidden-chrome
+/// controls are temporarily awake over a paused video, otherwise `None`.
 pub fn video_wake_interval(state: &DesktopState) -> Option<std::time::Duration> {
     if !state.any_viewer_open() {
         return None;
     }
     let item = active_summary(state).filter(|it| it.kind == MediaKind::Video)?;
     let t = transport_for(state, item);
-    (t.playing || t.seeking).then_some(VIDEO_WAKE_INTERVAL)
+    if t.playing || t.seeking {
+        return Some(VIDEO_WAKE_INTERVAL);
+    }
+    if state.viewer_chrome_hidden {
+        let elapsed = (state.viewer_clock_s - state.last_viewer_pointer_move_s).max(0.0);
+        if elapsed < VIDEO_IDLE_FADE_S {
+            let remaining = (VIDEO_IDLE_FADE_S - elapsed + 0.05).max(0.05);
+            return Some(std::time::Duration::from_secs_f64(remaining));
+        }
+    }
+    None
 }
 
 /// Plays (`true`) or pauses (`false`) the active video.
@@ -2812,6 +2823,7 @@ fn detached_viewer_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bo
     let font_done = state.poll_detached_font_preview_epoch();
     let model3d_done = state.poll_detached_model3d_preview_epoch();
     let bookmark_done = state.poll_detached_bookmark_preview_epoch();
+    let funscript_preview_done = state.poll_detached_funscript_preview_epoch();
     let scrubbed =
         state.scrub.take_dirty(&mut state.last_scrub_epoch) | state.flush_scrub_unavailable_toast();
     let copy_image_done = crate::grid::drain_copy_image(state, tx);
@@ -2821,6 +2833,7 @@ fn detached_viewer_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bo
         || font_done
         || model3d_done
         || bookmark_done
+        || funscript_preview_done
         || scrubbed
         || copy_image_done
 }
@@ -2914,6 +2927,10 @@ fn detached_viewer_on_key(state: &mut DesktopState, event: &rune::KeyEvent, tx: 
     }
     if state.matches_shortcut(SA::OpenViewer, event) && active_is_video(state) {
         toggle_active_video_playback(state);
+        return true;
+    }
+    if matches!(&event.key, rune::Key::Tab) {
+        toggle_viewer_overlay(state);
         return true;
     }
     if matches!(&event.key, rune::Key::Function(11))
@@ -3180,6 +3197,10 @@ pub(crate) fn docked_viewer_in_stage_with_insets(
                 return true;
             }
             let invert = ev.mods.ctrl || ev.mods.cmd || ev.mods.alt;
+            if active_is_video(s) && s.viewer_compare_item.is_none() && !invert {
+                step_active_video_rate(s, if y > 0.0 { 1 } else { -1 });
+                return true;
+            }
             let do_nav = matches!(
                 s.prefs.viewer_wheel_mode,
                 crate::state::ViewerWheelMode::Navigate
@@ -3549,7 +3570,7 @@ fn stage_row(
         .clip_soft(0.0)
         .on_background_press(|state: &mut DesktopState| {
             state.viewer_tap = Default::default();
-            state.viewer_chrome_hidden = !state.viewer_chrome_hidden;
+            toggle_viewer_overlay(state);
         })
         .on_wheel(
             move |state: &mut DesktopState, ev: WheelEvent, _tx: &mut Tx| {
@@ -3563,6 +3584,10 @@ fn stage_row(
                     return true;
                 }
                 let invert = ev.mods.ctrl || ev.mods.cmd || ev.mods.alt;
+                if active_is_video(state) && state.viewer_compare_item.is_none() && !invert {
+                    step_active_video_rate(state, if ev.dy > 0.0 { 1 } else { -1 });
+                    return true;
+                }
                 let zoom_mode = match state.prefs.viewer_wheel_mode {
                     ViewerWheelMode::Zoom => !invert,
                     ViewerWheelMode::Navigate => invert,
@@ -3675,21 +3700,18 @@ fn stage_media(
 }
 
 /// Non-interactive poster frame used behind `video_stage` so it never hijacks play/pause clicks.
-fn video_poster(state: &DesktopState, colors: &ViewerColors, item: &ItemSummary) -> El {
-    let stops = palette_stops(item);
+/// Uses a clean matte black backdrop (never a bright palette gradient or monogram) so switching
+/// between videos never flashes color bars before the first decoded frame appears.
+fn video_poster(state: &DesktopState, _colors: &ViewerColors, item: &ItemSummary) -> El {
     let photo = stage_pixels(state, item);
-    let has_photo = photo.is_some();
     let mut media = el()
         .key("viewer-media")
+        .instant_changes()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(colors.cell)
-        .linear_gradient(PI, stops)
+        .fill(rgba(0, 0, 0, 1.0))
         .center();
     if let Some(pixels) = photo {
         media = media.pixels_fit(&pixels, SurfaceFit::Fit);
-    }
-    if !has_photo {
-        media = media.child(monogram(item, colors));
     }
     media
 }
@@ -3748,17 +3770,24 @@ fn video_stage(
     let poster_box = video_poster(state, colors, item);
     let mut box_el = el()
         .key("viewer-video-stage")
+        .instant_changes()
         .size(fitted.0, fitted.1)
         .radius(ui::RADIUS_SMALL)
         .clip_rounded(ui::RADIUS_SMALL)
         .fill(rgba(0, 0, 0, 1.0))
         .shadow(10.0, 32.0, colors.shadow)
-        .on_hover_change(|s: &mut DesktopState, over: bool, _tx: &mut Tx| {
+        .on_hover_change(|s: &mut DesktopState, over: bool, tx: &mut Tx| {
             s.viewer_video_hovering = over;
             s.last_viewer_pointer_move_s = s.viewer_clock_s;
+            if s.viewer_chrome_hidden && over {
+                tx.wake_after(std::time::Duration::from_secs_f64(VIDEO_IDLE_FADE_S + 0.05));
+            }
         })
-        .on_pointer_move_local(|s: &mut DesktopState, _p, _tx: &mut Tx| {
+        .on_pointer_move_local(|s: &mut DesktopState, _p, tx: &mut Tx| {
             s.last_viewer_pointer_move_s = s.viewer_clock_s;
+            if s.viewer_chrome_hidden {
+                tx.wake_after(std::time::Duration::from_secs_f64(VIDEO_IDLE_FADE_S + 0.05));
+            }
         });
     // Click-to-play/pause lives on a sibling hit layer *behind* the transport dock rather than on
     // the stage itself, so presses on the timeline, volume or dock buttons can never bubble up
@@ -3769,12 +3798,12 @@ fn video_stage(
         .role("button")
         .label(if playing { "Pause video" } else { "Play video" })
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+        .on_press(move |state: &mut DesktopState, tx: &mut Tx| {
             // A single click toggles playback after a short wait, so a double click can go
             // fullscreen without pausing and resuming the clip on the way.
             player_ui::picture_pressed(state, tx);
         })
-        .on_double_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+        .on_double_press(move |state: &mut DesktopState, tx: &mut Tx| {
             player_ui::picture_double_pressed();
             surface.toggle_video_fullscreen(state, tx, fullscreen);
         });
@@ -3792,12 +3821,13 @@ fn video_stage(
                 );
             }
         }
-        Some((player, pstate, _, _)) => {
-            if matches!(pstate, PlayerState::Loading) {
+        Some((player, pstate, natural_size, _)) => {
+            if matches!(pstate, PlayerState::Loading) || natural_size.is_none() {
                 box_el = box_el.child(poster_box);
             }
             box_el = box_el.child(
                 el().key("viewer-video")
+                    .instant_changes()
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                     .video(&player, surface_fit),
             );
@@ -3833,6 +3863,18 @@ fn video_stage(
         .instant_changes();
     box_el = box_el.child(hit_layer);
 
+    // Auto-hiding / hover-revealed in-stage overlay controls directly over the bottom of the
+    // video; when chrome is hidden they fade after `VIDEO_IDLE_FADE_S` of pointer stillness (both
+    // windowed and fullscreen, playing or paused) and hide immediately on Tab / Hide overlay.
+    let dock_visible = video_overlay_visible(
+        state.viewer_chrome_hidden,
+        state.viewer_video_hovering,
+        fullscreen,
+        playing,
+        state.viewer_clock_s,
+        state.last_viewer_pointer_move_s,
+    );
+
     // The dock already has Play. A second indicator is useful only if it fits
     // above the transport and its gradient, including on a stacked video pane.
     let rows = if fitted.1 >= 300.0 { 2.0 } else { 1.0 };
@@ -3844,11 +3886,7 @@ fn video_stage(
         + (rows - 1.0) * 4.0;
     let diameter = if compact_overlay { 36.0 } else { 56.0 };
     let available = fitted.1 - dock - 8.0;
-    if !playing
-        && failed_err.is_none()
-        && available >= diameter + 8.0
-        && (!state.viewer_chrome_hidden || state.viewer_video_hovering)
-    {
+    if !playing && failed_err.is_none() && available >= diameter + 8.0 && dock_visible {
         let top = ((fitted.1 - diameter) * 0.5).min((available - diameter) * 0.75);
         overlay = overlay.child(
             el().key("viewer-video-center-play")
@@ -3888,22 +3926,12 @@ fn video_stage(
                         .color(rgba(240, 240, 244, 0.96)),
                 )
                 .child(icon(&assets::EXTERNAL_LINK, 13.0).color(rgba(240, 240, 244, 0.85)))
-                .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+                .on_press(move |state: &mut DesktopState, tx: &mut Tx| {
                     open_item_external(state, tx, id);
                 }),
         );
     }
 
-    // Auto-hiding / hover-revealed in-stage overlay controls directly over the bottom of the
-    // video; in fullscreen playback they fade after `VIDEO_IDLE_FADE_S` of pointer stillness.
-    let dock_visible = video_overlay_visible(
-        state.viewer_chrome_hidden,
-        state.viewer_video_hovering,
-        fullscreen,
-        playing,
-        state.viewer_clock_s,
-        state.last_viewer_pointer_move_s,
-    );
     if dock_visible {
         overlay = overlay.child(video_overlay_controls(
             item, state, theme, colors, fitted, surface, fullscreen,
@@ -3941,27 +3969,40 @@ fn video_stage(
     box_el.child(overlay)
 }
 
-/// Seconds of pointer stillness before fullscreen video controls fade during playback.
+/// Seconds of pointer stillness before hidden-chrome video controls fade out.
 pub const VIDEO_IDLE_FADE_S: f64 = 2.5;
 
-/// Whether the in-stage video controls show. Visible chrome or a paused video always shows
-/// them; during playback with hidden chrome they reveal on hover; fullscreen playback fades them after
-/// [`VIDEO_IDLE_FADE_S`] without pointer movement and wakes them on the next move.
+/// Toggles the viewer chrome and video overlay immediately (Tab, top-bar Hide button, More menu).
+pub fn toggle_viewer_overlay(state: &mut DesktopState) {
+    let hide = !state.viewer_chrome_hidden;
+    state.viewer_chrome_hidden = hide;
+    state.viewer_tap = Default::default();
+    if hide {
+        state.viewer_slideshow_menu_open = false;
+        state.viewer_edit.menu = None;
+        player_ui::with_ui(|u| u.menu = None);
+        crate::funscript::with_session(|s| s.panel_open = false);
+        state.last_viewer_pointer_move_s = state.viewer_clock_s - VIDEO_IDLE_FADE_S - 1.0;
+    } else {
+        state.last_viewer_pointer_move_s = state.viewer_clock_s;
+    }
+}
+
+/// Whether the in-stage video controls show. When chrome is visible they always show; when chrome
+/// is hidden they fade out after [`VIDEO_IDLE_FADE_S`] of pointer stillness (whether windowed or
+/// fullscreen, playing or paused) and wake smoothly on pointer movement.
 pub fn video_overlay_visible(
     chrome_hidden: bool,
     hovering: bool,
-    fullscreen: bool,
-    playing: bool,
+    _fullscreen: bool,
+    _playing: bool,
     now_s: f64,
     last_move_s: f64,
 ) -> bool {
-    if !chrome_hidden || !playing {
+    if !chrome_hidden {
         return true;
     }
-    if !hovering {
-        return false;
-    }
-    !fullscreen || now_s - last_move_s < VIDEO_IDLE_FADE_S
+    hovering && now_s - last_move_s < VIDEO_IDLE_FADE_S
 }
 
 /// Height of the transport dock and its gap from the stage's bottom edge, for popups above it.
@@ -4115,7 +4156,7 @@ fn animated_stage(
             .scale(zoom)
             .offset(pan.0, pan.1)
             .instant_changes()
-            .on_press_tx(|state: &mut DesktopState, tx: &mut Tx| {
+            .on_press(|state: &mut DesktopState, tx: &mut Tx| {
                 if state.viewer_tap.press(crate::tap_debounce::mono_s()) {
                     tx.wake_after(crate::tap_debounce::TAP_WINDOW);
                 }
@@ -4572,7 +4613,7 @@ fn bookmark_stage(
             .w(stage.0)
             .h(stage.1)
             .center()
-            .on_double_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            .on_double_press(move |s: &mut DesktopState, tx: &mut Tx| {
                 crate::bookmark_preview::open_bookmark_in_browser(s, tx, id);
             })
             .child(
@@ -4652,7 +4693,7 @@ fn bookmark_stage(
         )
         .border(1.0, rgba(255, 255, 255, 0.14))
         .shadow(10.0, 28.0, colors.shadow)
-        .on_double_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+        .on_double_press(move |s: &mut DesktopState, tx: &mut Tx| {
             crate::bookmark_preview::open_bookmark_in_browser(s, tx, id);
         })
         .child(
@@ -5269,6 +5310,11 @@ fn file_card(
             );
         }
         wrap
+    } else if item.ext.eq_ignore_ascii_case("funscript")
+        && crate::funscript::enabled(state)
+        && let Some(ref script_path) = path
+    {
+        crate::funscript::ui::file_preview(state, script_path, theme, preview_stage)
     } else {
         el().key("viewer-file-preview")
             .w(preview_stage.0)
@@ -5413,7 +5459,7 @@ fn file_card_button(
             colors.hover
         })
         .border(1.0, if primary { accent } else { ACTION_BORDER })
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(icon(glyph, 15.0).color(ink))
         .child(text(label).font(TYPE_CONTROL_MEDIUM).color(ink))
 }
@@ -5574,7 +5620,7 @@ fn media_box(
         .scale(zoom)
         .offset(pan.0, pan.1)
         .instant_changes()
-        .on_press_tx(|state: &mut DesktopState, tx: &mut Tx| {
+        .on_press(|state: &mut DesktopState, tx: &mut Tx| {
             if state.viewer_tap.press(crate::tap_debounce::mono_s()) {
                 tx.wake_after(crate::tap_debounce::TAP_WINDOW);
             }
@@ -6133,7 +6179,7 @@ pub fn tick_chrome_tap(state: &mut DesktopState) -> bool {
         return false;
     }
     if state.viewer_tap.take_due(crate::tap_debounce::mono_s()) {
-        state.viewer_chrome_hidden = !state.viewer_chrome_hidden;
+        toggle_viewer_overlay(state);
         return true;
     }
     false
@@ -6386,7 +6432,7 @@ fn loupe_toggle_button(state: &DesktopState, theme: &PhoenixTheme, colors: &View
                 ACTION_BORDER
             },
         )
-        .on_press_tx(|state: &mut DesktopState, tx| {
+        .on_press(|state: &mut DesktopState, tx: &mut Tx| {
             tx.instant();
             toggle_loupe(state);
         })
@@ -6564,6 +6610,34 @@ fn view_actions(
                 if let Some(id) = id {
                     open_item_external(state, tx, id);
                 }
+            },
+        ))
+        .children(
+            (active.is_some_and(|it| it.kind == MediaKind::Video)
+                && crate::funscript::enabled(state))
+            .then(|| {
+                action_button(
+                    "viewer-top-funscript",
+                    "Funscript: script, sync and devices",
+                    &assets::BOLT,
+                    crate::funscript::ui::dock_active(),
+                    theme,
+                    colors,
+                    |state: &mut DesktopState, tx: &mut Tx| {
+                        player_ui::run(state, tx, player_ui::Act::ToggleFunscript);
+                    },
+                )
+            }),
+        )
+        .child(action_button(
+            "viewer-chrome-toggle",
+            "Hide overlay (Tab)",
+            &assets::EYE_OFF,
+            state.viewer_chrome_hidden,
+            theme,
+            colors,
+            |state: &mut DesktopState, _tx: &mut Tx| {
+                toggle_viewer_overlay(state);
             },
         ))
         .child(action_button(
@@ -6938,7 +7012,7 @@ fn close_button(
         .hover_fill(colors.hover)
         .border(1.0, ACTION_BORDER)
         .child(icon(&assets::ARROW_LEFT, ACTION_ICON).color(theme.glass_text_primary))
-        .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+        .on_press(move |state: &mut DesktopState, tx: &mut Tx| {
             if !detached || !state.viewer_open {
                 state.viewer_chrome_hidden = false;
                 state.viewer_slideshow = false;
@@ -7050,7 +7124,7 @@ fn action_control(
         } else {
             theme.glass_text_primary
         }))
-        .on_press_tx(on_press);
+        .on_press(on_press);
     if let Some(on) = checked {
         button = button.checked(on);
     }
@@ -7371,7 +7445,7 @@ fn filmstrip_item(
         .hover_fill(colors.hover)
         .hover_group_pointer()
         .press_scale(0.97)
-        .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+        .on_press(move |state: &mut DesktopState, tx: &mut Tx| {
             state.select_single(id);
             tx.scroll_into_view(format!("filmstrip-{}", id.0));
         });
@@ -7702,8 +7776,8 @@ fn dock_ctl_w(ctl: DockCtl, time_w: f32, ab_w: f32) -> f32 {
         | DockCtl::External
         | DockCtl::Fullscreen
         | DockCtl::Captions
-        | DockCtl::Script
         | DockCtl::More => 28.0,
+        DockCtl::Script => 64.0,
         DockCtl::Volume => 64.0,
     }
 }
@@ -7730,10 +7804,16 @@ impl DockLayout {
         if self.two_rows {
             dock_run_w(&self.left, time_w, ab_w).max(dock_run_w(&self.right, time_w, ab_w))
         } else {
+            let extra_gap = if self.left.contains(&DockCtl::Time) {
+                DOCK_GAP
+            } else {
+                0.0
+            };
             dock_run_w(&self.left, time_w, ab_w)
                 + dock_run_w(&self.right, time_w, ab_w)
                 + DOCK_GAP
                 + DOCK_SPACER
+                + extra_gap
         }
     }
 }
@@ -7970,7 +8050,7 @@ fn video_overlay_controls(
                 .help("Click to switch between total and remaining time (T)")
                 .focusable(true)
                 .hover_fill(colors.hover)
-                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     player_ui::run(s, tx, player_ui::Act::ToggleTimeMode);
                 })
                 .child(
@@ -8027,29 +8107,52 @@ fn video_overlay_controls(
                     colors.text_secondary
                 },
             )
-            .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                 player_ui::run(s, tx, player_ui::Act::ToggleMenu(player_ui::Menu::Captions));
             }),
-            DockCtl::Script => icon_btn(
-                "viewer-funscript",
-                "Funscript: script, sync and devices",
-                &assets::BOLT,
-                if crate::funscript::ui::dock_active() {
-                    theme.accent
-                } else {
-                    colors.text_secondary
-                },
-            )
-            .on_press(|_s: &mut DesktopState| {
-                crate::funscript::with_session(|s| s.panel_open = !s.panel_open);
-            }),
+            DockCtl::Script => {
+                let active = crate::funscript::ui::dock_active();
+                row()
+                    .key("viewer-funscript")
+                    .w(w)
+                    .h(DOCK_CTL_H)
+                    .px(7.0)
+                    .gap(4.0)
+                    .radius(ui::RADIUS_SMALL)
+                    .continuous_corners()
+                    .center()
+                    .role("button")
+                    .label("Funscript: script, sync and devices")
+                    .help("Funscript: script, sync and devices")
+                    .focusable(true)
+                    .press_scale(0.96)
+                    .fill(if active {
+                        theme.accent.alpha(0.20)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(colors.hover)
+                    .child(icon(&assets::BOLT, 13.0).color(if active {
+                        theme.accent
+                    } else {
+                        colors.text_secondary
+                    }))
+                    .child(text("Script").font(TYPE_MICRO_CONTROL).color(if active {
+                        theme.accent
+                    } else {
+                        theme.glass_text_secondary
+                    }))
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        player_ui::run(s, tx, player_ui::Act::ToggleFunscript);
+                    })
+            }
             DockCtl::More => icon_btn(
                 "viewer-more",
                 "More: save frame, stats, shortcuts, fill, aspect",
                 &assets::DOTS_THREE,
                 colors.text_secondary,
             )
-            .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                 player_ui::run(s, tx, player_ui::Act::ToggleMenu(player_ui::Menu::More));
             }),
             DockCtl::SpeedDown => text_btn("viewer-speed-down", "−", "Slower ([)", w).on_press(
@@ -8086,7 +8189,7 @@ fn video_overlay_controls(
                                 theme.glass_text_secondary
                             }),
                     )
-                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                         player_ui::run(s, tx, player_ui::Act::ToggleMenu(player_ui::Menu::Speed));
                     })
                     .on_secondary_press(|s: &mut DesktopState, _p, _tx: &mut Tx| {
@@ -8134,7 +8237,7 @@ fn video_overlay_controls(
                 &assets::EXTERNAL_LINK,
                 colors.text_secondary,
             )
-            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                 open_item_external(s, tx, id);
             }),
             DockCtl::Fullscreen => {
@@ -8159,12 +8262,31 @@ fn video_overlay_controls(
                         colors.text_secondary
                     },
                 )
-                .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+                .on_press(move |state: &mut DesktopState, tx: &mut Tx| {
                     surface.toggle_video_fullscreen(state, tx, fullscreen);
                 })
             }
         }
     };
+
+    // Split timecode from the transport buttons (−10s, −5s, Play, +5s, +10s, −1f, +1f) so the
+    // transport cluster sits dead-center across the dock in both single-row and two-row layouts.
+    let time_ctls: Vec<DockCtl> = left
+        .iter()
+        .copied()
+        .filter(|c| *c == DockCtl::Time)
+        .collect();
+    let transport_ctls: Vec<DockCtl> = left
+        .iter()
+        .copied()
+        .filter(|c| *c != DockCtl::Time)
+        .collect();
+    let transport_cluster = row()
+        .key("viewer-transport-center")
+        .h(DOCK_CTL_H + 2.0)
+        .gap(DOCK_GAP)
+        .items_center()
+        .children(transport_ctls.iter().map(|c| build(*c)));
 
     let controls = if two_rows {
         col()
@@ -8179,7 +8301,8 @@ fn video_overlay_controls(
                     .gap(DOCK_GAP)
                     .items_center()
                     .justify_center()
-                    .children(left.iter().map(|c| build(*c))),
+                    .child(transport_cluster)
+                    .children(time_ctls.iter().map(|c| build(*c))),
             )
             .child(
                 row()
@@ -8192,19 +8315,60 @@ fn video_overlay_controls(
                     .children(right.iter().map(|c| build(*c))),
             )
     } else {
-        row()
-            .key("viewer-transport-row")
-            .w(inner_w)
-            .h(DOCK_CTL_H + 2.0)
-            .gap(DOCK_GAP)
-            .items_center()
-            .children(left.iter().map(|c| build(*c)))
-            .child(
-                el().key("viewer-transport-spacer")
-                    .grow(1.0)
-                    .min_w(DOCK_SPACER - DOCK_GAP),
-            )
-            .children(right.iter().map(|c| build(*c)))
+        let time_run_w = dock_run_w(&time_ctls, time_w, ab_w);
+        let center_run_w = dock_run_w(&transport_ctls, time_w, ab_w);
+        let right_run_w = dock_run_w(&right, time_w, ab_w);
+        // When both sides fit in equal halves flanking the center cluster, give left and right
+        // identical widths so `viewer-transport-center` sits mathematically dead-center.
+        let equal_side_needed = time_run_w.max(right_run_w) * 2.0 + center_run_w + 2.0 * DOCK_GAP;
+        if equal_side_needed <= inner_w {
+            let side_w = ((inner_w - center_run_w - 2.0 * DOCK_GAP) * 0.5).max(0.0);
+            row()
+                .key("viewer-transport-row")
+                .w(inner_w)
+                .h(DOCK_CTL_H + 2.0)
+                .gap(DOCK_GAP)
+                .items_center()
+                .child(
+                    row()
+                        .key("viewer-transport-left")
+                        .w(side_w)
+                        .h(DOCK_CTL_H + 2.0)
+                        .gap(DOCK_GAP)
+                        .items_center()
+                        .justify_start()
+                        .children(time_ctls.iter().map(|c| build(*c))),
+                )
+                .child(transport_cluster)
+                .child(
+                    row()
+                        .key("viewer-transport-right")
+                        .w(side_w)
+                        .h(DOCK_CTL_H + 2.0)
+                        .gap(DOCK_GAP)
+                        .items_center()
+                        .justify_end()
+                        .children(right.iter().map(|c| build(*c))),
+                )
+        } else {
+            let mut r = row()
+                .key("viewer-transport-row")
+                .w(inner_w)
+                .h(DOCK_CTL_H + 2.0)
+                .gap(DOCK_GAP)
+                .items_center()
+                .children(time_ctls.iter().map(|c| build(*c)));
+            if !time_ctls.is_empty() {
+                r = r.child(el().key("viewer-transport-spacer-l").grow(1.0).min_w(0.0));
+            }
+            r.child(transport_cluster)
+                .child(
+                    el().key("viewer-transport-spacer")
+                        .grow(1.0)
+                        .min_w((DOCK_SPACER - DOCK_GAP).max(0.0)),
+                )
+                .children(right.iter().map(|c| build(*c)))
+        }
     };
 
     let dock = col()
@@ -8221,8 +8385,9 @@ fn video_overlay_controls(
         .continuous_corners()
         .clip_rounded(14.0)
         .shadow(10.0, 28.0, colors.shadow)
-        // Swallow presses on the dock's padding so they never reach the stage hit layer.
+        // Swallow presses and wheel ticks on the dock so they never reach the video stage.
         .on_press(|_s: &mut DesktopState| {})
+        .on_wheel(|_s: &mut DesktopState, _ev: WheelEvent, _tx: &mut Tx| true)
         .child(timeline(
             id, t, ab, &chapters, &pins, inner_w, theme, colors,
         ))
@@ -9534,15 +9699,20 @@ mod tests {
 
     #[test]
     fn fullscreen_video_controls_fade_after_idle_and_wake_on_move() {
-        // Visible chrome or paused: always shown.
+        // Visible chrome: always shown regardless of play/pause or fullscreen.
         assert!(video_overlay_visible(false, false, true, true, 100.0, 0.0));
-        assert!(video_overlay_visible(true, true, true, false, 100.0, 0.0));
-        // Hidden chrome, fullscreen playback: fades 2.5 s after the last move.
+        assert!(video_overlay_visible(
+            false, false, false, false, 100.0, 0.0
+        ));
+        // Hidden chrome: fades 2.5 s after the last pointer move whether playing or paused,
+        // windowed or fullscreen, and wakes immediately on pointer move.
         assert!(video_overlay_visible(true, true, true, true, 10.0, 8.0));
         assert!(!video_overlay_visible(true, true, true, true, 10.6, 8.0));
-        // Windowed hidden chrome keeps the hover reveal.
-        assert!(video_overlay_visible(true, true, false, true, 100.0, 0.0));
-        assert!(!video_overlay_visible(true, false, false, true, 100.0, 0.0));
+        assert!(video_overlay_visible(true, true, true, false, 10.0, 8.0));
+        assert!(!video_overlay_visible(true, true, true, false, 10.6, 8.0));
+        assert!(video_overlay_visible(true, true, false, false, 10.0, 8.0));
+        assert!(!video_overlay_visible(true, true, false, false, 10.6, 8.0));
+        assert!(!video_overlay_visible(true, false, false, true, 10.0, 8.0));
 
         let mut s = DesktopState {
             last_viewer_pointer_move_s: 8.0,
@@ -13727,5 +13897,232 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 6 7 3\nf 4 3 7 8\nf 1 5 8 4\n";
         });
 
         clear_model3d_preview_cache();
+    }
+
+    #[test]
+    fn player_menu_rows_and_hints_stay_inside_menu_bounds() {
+        player_ui::reset();
+        let mut rt = runtime(long_clip_state(1920, 1080));
+        for button in ["viewer-more", "viewer-speed", "viewer-captions"] {
+            rt.click(button);
+            rt.frame(0.0);
+            let menu = element(&rt, "viewer-player-menu");
+            let m_left = menu.rect[0];
+            let m_right = menu.rect[0] + menu.rect[2];
+            assert!(
+                menu.rect[2] >= 190.0,
+                "{button} menu must be comfortably wide, got {}",
+                menu.rect[2]
+            );
+            for el in rt.elements() {
+                if el.path.starts_with(&format!("{}/", menu.path)) && el.rect[2] > 0.0 {
+                    assert!(
+                        el.rect[0] >= m_left - 0.5 && el.rect[0] + el.rect[2] <= m_right + 0.5,
+                        "{button} child {:?} ({:?}) clipped outside menu [{m_left}..{m_right}]: {:?}",
+                        el.path,
+                        el.text,
+                        el.rect
+                    );
+                }
+            }
+            // Close menu before opening the next one.
+            rt.click(button);
+            rt.frame(0.0);
+        }
+        player_ui::reset();
+    }
+
+    #[test]
+    fn video_transport_controls_are_centered_in_the_dock() {
+        player_ui::reset();
+        let rt = runtime(long_clip_state(1920, 1080));
+        let dock = element(&rt, "viewer-transport-capsule").rect;
+        let center = element(&rt, "viewer-transport-center").rect;
+        let dock_mid = dock[0] + dock[2] * 0.5;
+        let center_mid = center[0] + center[2] * 0.5;
+        assert!(
+            (center_mid - dock_mid).abs() < 1.0,
+            "transport cluster must sit dead-center in the dock: center_mid={center_mid}, dock_mid={dock_mid}"
+        );
+        if let Some((tc, _)) = rt.presented("viewer-timecode") {
+            assert!(
+                tc[0] + tc[2] <= center[0] + 0.5,
+                "timecode must not overlap centered transport: tc={tc:?} center={center:?}"
+            );
+        }
+        if let Some((right, _)) = rt.presented("viewer-transport-right") {
+            assert!(
+                center[0] + center[2] <= right[0] + 0.5,
+                "centered transport must not overlap right options: center={center:?} right={right:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hide_overlay_button_and_tab_hide_chrome_even_when_paused_and_windowed() {
+        player_ui::reset();
+        let mut rt = runtime(long_clip_state(1920, 1080));
+        rt.state.viewer_clock_s = 10.0;
+        rt.state.last_viewer_pointer_move_s = 10.0;
+        rt.frame(0.0);
+        assert!(rt.presented("viewer-transport-capsule").is_some());
+        assert!(rt.presented("viewer-chrome-toggle").is_some());
+
+        // Clicking the top-bar Hide overlay button hides both top bar and bottom video dock
+        // immediately, even while paused and windowed.
+        rt.click("viewer-chrome-toggle");
+        rt.frame(0.0);
+        assert!(rt.state.viewer_chrome_hidden);
+        assert!(
+            rt.presented("viewer-transport-capsule").is_none(),
+            "video dock must hide immediately when Hide overlay is clicked"
+        );
+        assert!(
+            rt.presented("viewer-top-bar").is_none(),
+            "top bar must hide when Hide overlay is clicked"
+        );
+
+        // Toggle back via toggle_viewer_overlay (Tab).
+        toggle_viewer_overlay(&mut rt.state);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(!rt.state.viewer_chrome_hidden);
+        assert!(rt.presented("viewer-transport-capsule").is_some());
+
+        // Hide via More -> Hide overlay menu item.
+        rt.click("viewer-more");
+        rt.frame(0.0);
+        rt.click("viewer-more-overlay");
+        rt.frame(0.0);
+        assert!(rt.state.viewer_chrome_hidden);
+        assert!(rt.presented("viewer-transport-capsule").is_none());
+        player_ui::reset();
+    }
+
+    #[test]
+    fn mousewheel_over_video_adjusts_playback_speed() {
+        player_ui::reset();
+        let mut state = long_clip_state(1920, 1080);
+        state.prefs.video_rate = 1.0;
+        let mut rt = runtime(state);
+        let stage = element(&rt, "viewer-stage").rect;
+        let (sx, sy) = (stage[0] + stage[2] * 0.5, stage[1] + stage[3] * 0.5);
+
+        rt.wheel_event(WheelEvent::new(0.0, 120.0).at(sx, sy));
+        rt.frame(0.0);
+        assert!(
+            rt.state.prefs.video_rate > 1.0,
+            "scrolling up over video must increase playback speed, got {}",
+            rt.state.prefs.video_rate
+        );
+
+        rt.wheel_event(WheelEvent::new(0.0, -120.0).at(sx, sy));
+        rt.frame(0.0);
+        assert!(
+            (rt.state.prefs.video_rate - 1.0).abs() < 0.01,
+            "scrolling down once must return to 1.0x, got {}",
+            rt.state.prefs.video_rate
+        );
+
+        rt.wheel_event(WheelEvent::new(0.0, -120.0).at(sx, sy));
+        rt.frame(0.0);
+        assert!(
+            rt.state.prefs.video_rate < 1.0,
+            "scrolling down again must decrease playback speed, got {}",
+            rt.state.prefs.video_rate
+        );
+
+        // Advance past the wheel gesture run, then wheel over the dock and player menu: both
+        // must swallow the wheel event so it never bubbles to the video stage.
+        rt.frame(1.0);
+        let rate_before = rt.state.prefs.video_rate;
+        let dock = element(&rt, "viewer-transport-capsule").rect;
+        rt.wheel_event(WheelEvent::new(0.0, 120.0).at(dock[0] + 20.0, dock[1] + 10.0));
+        rt.frame(0.0);
+        assert!(
+            (rt.state.prefs.video_rate - rate_before).abs() < 0.001,
+            "wheel over video dock must not alter playback speed"
+        );
+        rt.frame(1.0);
+        rt.click("viewer-more");
+        rt.frame(0.0);
+        let menu = element(&rt, "viewer-player-menu").rect;
+        rt.wheel_event(
+            WheelEvent::new(0.0, 120.0).at(menu[0] + menu[2] * 0.5, menu[1] + menu[3] * 0.5),
+        );
+        rt.frame(0.0);
+        assert!(
+            (rt.state.prefs.video_rate - rate_before).abs() < 0.001,
+            "wheel over player menu must not alter playback speed"
+        );
+        player_ui::reset();
+    }
+
+    #[test]
+    fn paused_hidden_chrome_schedules_idle_fade_wake() {
+        player_ui::reset();
+        let mut state = long_clip_state(1920, 1080);
+        state.viewer_chrome_hidden = true;
+        state.viewer_clock_s = 10.0;
+        state.last_viewer_pointer_move_s = 9.0;
+        assert!(
+            video_wake_interval(&state).is_some(),
+            "woken hidden-chrome overlay while paused must schedule fade-out wake"
+        );
+        state.viewer_clock_s = 13.0;
+        assert!(
+            video_wake_interval(&state).is_none(),
+            "after idle fade completes while paused, no wake is scheduled"
+        );
+        player_ui::reset();
+    }
+
+    #[test]
+    fn standalone_funscript_preview_renders_heatmap_and_stats() {
+        fn preview_view(s: &DesktopState, _cx: &mut rune::Cx<DesktopState>) -> El {
+            let theme = PhoenixTheme::studio(true);
+            let path = &s.item_media_paths[&ItemId(1)].0;
+            crate::funscript::ui::file_preview(s, path, &theme, (640.0, 360.0))
+        }
+
+        crate::funscript::ui::clear_standalone_preview_cache();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("demo.funscript");
+        std::fs::write(
+            &path,
+            br#"{"version":"1.0","inverted":true,"range":90,"actions":[{"at":0,"pos":10},{"at":500,"pos":90},{"at":1000,"pos":20},{"at":2000,"pos":80}]}"#,
+        )
+        .expect("write funscript");
+
+        let mut state = DesktopState::default();
+        let _ = state.poll_funscript_preview_epoch();
+        state.item_media_paths.insert(ItemId(1), (path.clone(), 0));
+        let mut rt = Runtime::new(state, preview_view, (640.0, 360.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let mut ready = false;
+        for _ in 0..200 {
+            if rt.state.poll_funscript_preview_epoch() {
+                rt.invalidate();
+                rt.frame(0.0);
+                if rt.presented("viewer-funscript-heatmap").is_some() {
+                    let stats = element(&rt, "viewer-funscript-stats");
+                    let txt = stats.text.as_deref().unwrap_or("");
+                    assert!(txt.contains("4 actions"), "stats={txt}");
+                    assert!(txt.contains("Inverted"), "stats={txt}");
+                    ready = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            ready,
+            "standalone funscript preview must bump poll epoch and render heatmap"
+        );
+        crate::funscript::ui::clear_standalone_preview_cache();
+        assert!(
+            rt.state.poll_funscript_preview_epoch(),
+            "clearing standalone preview cache must bump poll epoch"
+        );
     }
 }

@@ -569,7 +569,7 @@ pub fn image_search_popover(state: &DesktopState, theme: &PhoenixTheme) -> El {
             .child(
                 small_button("image-search-choose", "Choose file…", theme, true)
                     .grow(1.0)
-                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| pick_image_file(s, tx)),
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| pick_image_file(s, tx)),
             )
             .child(
                 small_button_with_icon(
@@ -579,7 +579,7 @@ pub fn image_search_popover(state: &DesktopState, theme: &PhoenixTheme) -> El {
                     theme,
                     false,
                 )
-                .on_press_tx(|_s: &mut DesktopState, tx: &mut Tx| {
+                .on_press(|_s: &mut DesktopState, tx: &mut Tx| {
                     tx.read_clipboard(|s: &mut DesktopState, content, _tx| {
                         s.image_search_from_clipboard(content);
                     });

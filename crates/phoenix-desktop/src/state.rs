@@ -19,6 +19,7 @@ use rune::TextEdit;
 
 use crate::assets;
 use crate::dialogs::Dialog;
+use crate::folder_scrub::FolderScrubHub;
 use crate::grid::GridViewport;
 use crate::grid_layout::{LayoutCache, ScrollGeom, split_scroll};
 use crate::item_store::{FIRST_PAINT_ITEMS, ItemStore, QuerySnapshot, StoreUpdate};
@@ -1782,6 +1783,8 @@ pub struct DesktopState {
     pub last_detached_model3d_preview_epoch: u64,
     pub last_bookmark_preview_epoch: u64,
     pub last_detached_bookmark_preview_epoch: u64,
+    pub last_funscript_preview_epoch: u64,
+    pub last_detached_funscript_preview_epoch: u64,
     /// Finished off-thread lookups (folder covers, selection detail) waiting for the UI thread.
     pub aux_inbox: Arc<Mutex<Vec<AuxDelivery>>>,
     /// The URL each downloaded pasted file came from, keyed by its temp path, until the import
@@ -2095,6 +2098,10 @@ pub struct DesktopState {
     pub scrub: ScrubHub,
     /// The scrub hub's change counter last painted; see [`ScrubHub::take_dirty`].
     pub last_scrub_epoch: u64,
+    /// Hover-scrub preview strip across subfolder and set cards (see [`crate::folder_scrub`]).
+    pub folder_scrub: FolderScrubHub,
+    /// The folder scrub hub's change counter last painted.
+    pub last_folder_scrub_epoch: u64,
     /// Cached justified packing of the current snapshot (see [`crate::grid_layout`]).
     pub layout_cache: RefCell<LayoutCache>,
     /// Geometry of the item canvas as last drawn: scroll-to-item, Home/End/PageUp/PageDown and
@@ -2172,6 +2179,8 @@ pub struct DesktopState {
     /// Anchored popover menus (optional Filter trigger anchor, expanded Subfolders grid).
     pub filter_popover_anchor: Option<String>,
     pub subfolders_expanded: bool,
+    /// Whether the subfolder browser strip/rail is completely hidden in mixed folder views.
+    pub subfolders_hidden: bool,
     /// Height of the open folder view (strip and items together) as last laid out; the
     /// top / bottom subfolder panel clamps its dragged height against it.
     pub folder_view_height: f32,
@@ -2179,6 +2188,10 @@ pub struct DesktopState {
     pub subfolder_panel_extent: f32,
     /// The saved size of the subfolder panel when a divider drag began (Esc restores it).
     pub subfolder_drag_origin: Option<f32>,
+    /// Whether the subfolder panel was expanded when a divider drag began (Esc restores it).
+    pub subfolder_drag_expanded_origin: bool,
+    /// Whether the active divider drag actually changed the size or expansion state.
+    pub subfolder_drag_changed: bool,
     /// Width the side-docked subfolder panel (and its divider) took from the item grid this
     /// frame; `grid_content_width` subtracts it. Rebuilt every frame by the folder view.
     pub side_dock_reserved: Cell<f32>,
@@ -3090,6 +3103,9 @@ pub struct DesktopPreferences {
     #[serde(deserialize_with = "crate::prefs_lenient::btree_map")]
     pub shortcuts: std::collections::BTreeMap<ShortcutAction, KeyChord>,
     pub subfolders_expanded_default: bool,
+    /// Hide the subfolder browser strip/rail in mixed folder views (persisted).
+    #[serde(default)]
+    pub subfolders_hidden: bool,
     /// Which edge of a folder's items the subfolder panel docks on.
     pub subfolder_dock: crate::subfolder_dock::SubfolderDock,
     /// The dragged size of the subfolder panel on each edge (`None`: never dragged).
@@ -3428,6 +3444,7 @@ impl Default for DesktopPreferences {
             recent_libraries: Vec::new(),
             shortcuts: std::collections::BTreeMap::new(),
             subfolders_expanded_default: true,
+            subfolders_hidden: false,
             subfolder_dock: Default::default(),
             subfolder_sizes: Default::default(),
             panel_docks: Default::default(),
@@ -3877,6 +3894,8 @@ impl Default for DesktopState {
             last_detached_model3d_preview_epoch: 0,
             last_bookmark_preview_epoch: 0,
             last_detached_bookmark_preview_epoch: 0,
+            last_funscript_preview_epoch: 0,
+            last_detached_funscript_preview_epoch: 0,
             aux_inbox: Arc::new(Mutex::new(Vec::new())),
             pasted_sources: std::collections::HashMap::new(),
             query_worker: CoalescingWorker::new("suzaku-query"),
@@ -4057,6 +4076,8 @@ impl Default for DesktopState {
             first_page_len: 0,
             scrub: ScrubHub::default(),
             last_scrub_epoch: 0,
+            folder_scrub: FolderScrubHub::default(),
+            last_folder_scrub_epoch: 0,
             layout_cache: RefCell::new(LayoutCache::default()),
             scroll_geom: RefCell::new(None),
             viewer_paths: RefCell::new(HashMap::new()),
@@ -4107,9 +4128,12 @@ impl Default for DesktopState {
             assistant_width: 320.0,
             filter_popover_anchor: None,
             subfolders_expanded: true,
+            subfolders_hidden: false,
             folder_view_height: 0.0,
             subfolder_panel_extent: 0.0,
             subfolder_drag_origin: None,
+            subfolder_drag_expanded_origin: true,
+            subfolder_drag_changed: false,
             side_dock_reserved: Cell::new(0.0),
             assistant_threads: vec![AssistantThread {
                 id: "thread-1".to_string(),
@@ -5155,6 +5179,16 @@ impl DesktopState {
     pub fn poll_detached_bookmark_preview_epoch(&mut self) -> bool {
         crate::bookmark_preview::poll_bookmark_preview_epoch(
             &mut self.last_detached_bookmark_preview_epoch,
+        )
+    }
+
+    pub fn poll_funscript_preview_epoch(&mut self) -> bool {
+        crate::funscript::ui::poll_standalone_preview_epoch(&mut self.last_funscript_preview_epoch)
+    }
+
+    pub fn poll_detached_funscript_preview_epoch(&mut self) -> bool {
+        crate::funscript::ui::poll_standalone_preview_epoch(
+            &mut self.last_detached_funscript_preview_epoch,
         )
     }
 
@@ -7311,8 +7345,11 @@ impl DesktopState {
         // The first asynchronous library open and subsequent switches both replace this
         // state. Keep the process-wide update schedule, download and cancellation control.
         self.updates = old.updates;
+        old.folder_scrub.clear_all();
+        crate::funscript::ui::clear_standalone_preview_cache();
         if let Some(waker) = old.waker.clone() {
             self.scrub.set_waker(waker.clone());
+            self.folder_scrub.set_waker(waker.clone());
             self.waker = Some(waker);
         }
         self.wire_catalog_recheck();
@@ -7373,6 +7410,8 @@ impl DesktopState {
         self.last_detached_model3d_preview_epoch = old.last_detached_model3d_preview_epoch;
         self.last_bookmark_preview_epoch = old.last_bookmark_preview_epoch;
         self.last_detached_bookmark_preview_epoch = old.last_detached_bookmark_preview_epoch;
+        self.last_funscript_preview_epoch = old.last_funscript_preview_epoch;
+        self.last_detached_funscript_preview_epoch = old.last_detached_funscript_preview_epoch;
         self.eagle_watcher_enabled = old.eagle_watcher_enabled;
         // The previous library's watcher and any running sync stop (both without waiting)
         // before the newly installed library gets its own.
@@ -9825,6 +9864,7 @@ impl DesktopState {
         self.show_captions = prefs.show_captions;
         self.right_studio_split = true;
         self.subfolders_expanded = prefs.subfolders_expanded_default;
+        self.subfolders_hidden = prefs.subfolders_hidden;
         self.settings_accent_hex_edit = TextEdit::new(&prefs.accent_hex);
         self.settings_bg_hex_edit = TextEdit::new(&prefs.custom_bg_hex);
         self.settings_surface_hex_edit = TextEdit::new(&prefs.custom_surface_hex);
@@ -10651,6 +10691,7 @@ impl DesktopState {
     pub fn touch_folder_tree(&mut self) {
         self.folder_tree_revision = self.folder_tree_revision.wrapping_add(1);
         self.folder_data_revision = self.folder_data_revision.wrapping_add(1);
+        self.folder_scrub.clear_all();
         self.prune_stale_folder_unlocks();
         self.invalidate_multi_meta();
         self.invalidate_board_item_cache();

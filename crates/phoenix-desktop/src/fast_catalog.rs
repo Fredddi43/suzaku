@@ -1507,9 +1507,21 @@ impl FastCatalog {
         max_candidates: usize,
         excluded_folders: &[FolderId],
     ) -> Vec<u32> {
+        self.cover_candidate_ids_excluding_per_folder(fid, max_candidates, 3, excluded_folders)
+    }
+
+    /// Like [`Self::cover_candidate_ids_excluding`], allowing callers such as folder scrubbing to
+    /// sample more than 3 direct items from a single folder before descending.
+    pub fn cover_candidate_ids_excluding_per_folder(
+        &self,
+        fid: FolderId,
+        max_candidates: usize,
+        per_folder_limit: usize,
+        excluded_folders: &[FolderId],
+    ) -> Vec<u32> {
         const MAX_VISITED: usize = 64;
         let mut out = Vec::with_capacity(max_candidates);
-        if max_candidates == 0 || excluded_folders.contains(&fid) {
+        if max_candidates == 0 || per_folder_limit == 0 || excluded_folders.contains(&fid) {
             return out;
         }
         let visible = self.visible_active(excluded_folders);
@@ -1546,7 +1558,7 @@ impl FastCatalog {
                         }
                     }
                     taken += 1;
-                    if taken >= 3 {
+                    if taken >= per_folder_limit {
                         break;
                     }
                 }

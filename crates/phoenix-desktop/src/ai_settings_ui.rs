@@ -940,7 +940,7 @@ fn runtime_row(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                     &assets::FOLDER_OPEN,
                     theme,
                 )
-                .on_press_tx(|_s: &mut DesktopState, tx: &mut Tx| {
+                .on_press(|_s: &mut DesktopState, tx: &mut Tx| {
                     tx.open_files(
                         rune::FileDialogOptions {
                             title: "Choose llama-server".to_string(),
@@ -982,7 +982,7 @@ pub(crate) fn folder_row(state: &DesktopState, theme: &PhoenixTheme) -> rune::El
     let custom = !state.prefs.ai_models.local.models_dir.trim().is_empty();
     let shown = dir.map_or_else(|| "Not available".to_string(), |d| d.display().to_string());
     let mut buttons = row().gap(ui::GAP_INLINE).child(
-        small_button("set-ai-models-dir", "Change…", &assets::FOLDER_OPEN, theme).on_press_tx(
+        small_button("set-ai-models-dir", "Change…", &assets::FOLDER_OPEN, theme).on_press(
             |_s: &mut DesktopState, tx: &mut Tx| {
                 tx.open_folder(
                     rune::FileDialogOptions {
@@ -1633,7 +1633,7 @@ fn custom_model_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
         .child(setting_row(
             "Model (.gguf)",
             &model_label,
-            small_button("set-ai-pick-model", "Choose…", &assets::FOLDER_OPEN, theme).on_press_tx(|_s: &mut DesktopState, tx: &mut Tx| {
+            small_button("set-ai-pick-model", "Choose…", &assets::FOLDER_OPEN, theme).on_press(|_s: &mut DesktopState, tx: &mut Tx| {
                 tx.open_files(
                     rune::FileDialogOptions { title: "Choose a GGUF model".to_string(), ..rune::FileDialogOptions::default() }.filter("GGUF model", &["gguf"]),
                     |s: &mut DesktopState, result, _tx| {
@@ -1649,7 +1649,7 @@ fn custom_model_card(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
         .child(setting_row(
             "Vision file (mmproj, optional)",
             &proj_label,
-            small_button("set-ai-pick-mmproj", "Choose…", &assets::FOLDER_OPEN, theme).on_press_tx(|_s: &mut DesktopState, tx: &mut Tx| {
+            small_button("set-ai-pick-mmproj", "Choose…", &assets::FOLDER_OPEN, theme).on_press(|_s: &mut DesktopState, tx: &mut Tx| {
                 tx.open_files(
                     rune::FileDialogOptions { title: "Choose the mmproj file".to_string(), ..rune::FileDialogOptions::default() }.filter("GGUF projector", &["gguf"]),
                     |s: &mut DesktopState, result, _tx| {

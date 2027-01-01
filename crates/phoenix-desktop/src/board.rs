@@ -6933,7 +6933,7 @@ fn tool_text_button_tx(
         btn = btn
             .hover_fill(theme.hover)
             .press_scale(0.95)
-            .on_press_tx(on_press);
+            .on_press(on_press);
     }
     btn
 }

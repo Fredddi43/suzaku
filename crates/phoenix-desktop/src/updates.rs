@@ -398,7 +398,7 @@ pub fn settings(state: &DesktopState, theme: &PhoenixTheme) -> El {
             &assets::REFRESH,
             theme,
         )
-        .on_press_tx(quit_and_install),
+        .on_press(quit_and_install),
         Status::Checking | Status::Automatic | Status::Downloading => {
             small_button("set-cancel-update", "Cancel update", &assets::X_MARK, theme)
                 .on_press(cancel)
@@ -437,7 +437,7 @@ pub fn settings(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 &assets::EXTERNAL_LINK,
                 theme,
             )
-            .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                 if tx.open_url(RELEASES).is_err() {
                     s.status_toast = Some("Could not open GitHub Releases.".into());
                 }

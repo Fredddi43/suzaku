@@ -377,7 +377,7 @@ pub fn developer_tab(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                     "Version",
                     concat!("Suzaku ", env!("CARGO_PKG_VERSION")),
                     small_button("set-dev-copy", "Copy Diagnostics", &assets::COPY, theme)
-                        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                             tx.copy(diagnostics_report(s));
                             s.status_toast = Some("Copied diagnostics to the clipboard".to_string());
                         }),
@@ -405,7 +405,7 @@ pub fn developer_tab(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                                     &assets::FOLDER_OPEN,
                                     theme,
                                 )
-                                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                                     match data_dir() {
                                         Some(dir) => {
                                             let _ = tx.reveal_path(dir);
@@ -884,7 +884,7 @@ pub fn auto_import_tab(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
             .child(watch_editor(state, theme));
     }
     list = list.child(divider(theme)).child(row().child(
-        small_button("set-watch-add", "Add Folder…", &assets::PLUS, theme).on_press_tx(
+        small_button("set-watch-add", "Add Folder…", &assets::PLUS, theme).on_press(
             |s: &mut DesktopState, tx: &mut Tx| {
                 let Some(library) = s.live_library.as_ref().map(std::sync::Arc::downgrade) else {
                     s.status_toast = Some("Open a library before adding a watch.".into());
@@ -1144,7 +1144,7 @@ pub fn ai_models_tab(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
             row()
                 .gap(ui::GAP_INLINE)
                 .child(
-                    small_button("set-ai-export", "Export…", &assets::EXPORT, theme).on_press_tx(
+                    small_button("set-ai-export", "Export…", &assets::EXPORT, theme).on_press(
                         |s: &mut DesktopState, tx: &mut Tx| {
                             let json = crate::ai_models::export_config(&s.prefs.ai_models);
                             tx.save_file(
@@ -1167,7 +1167,7 @@ pub fn ai_models_tab(state: &DesktopState, theme: &PhoenixTheme) -> rune::El {
                     ),
                 )
                 .child(
-                    small_button("set-ai-import", "Import…", &assets::IMPORT, theme).on_press_tx(
+                    small_button("set-ai-import", "Import…", &assets::IMPORT, theme).on_press(
                         |_s: &mut DesktopState, tx: &mut Tx| {
                             tx.open_files(
                                 rune::FileDialogOptions {

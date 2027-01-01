@@ -558,8 +558,8 @@ pub fn inspector_section(
             block = block
                 .child(text("Pick a vision model to describe images with. Nothing is sent until you do.").font(TYPE_META).color(theme.text_tertiary).w_full().wrap())
                 .child(
-                    crate::settings::small_button("ai-describe-setup", "Choose a vision model…", &assets::SETTINGS_GEAR, theme).on_press_tx(
-                        |s: &mut DesktopState, tx| {
+                    crate::settings::small_button("ai-describe-setup", "Choose a vision model…", &assets::SETTINGS_GEAR, theme).on_press(
+                        |s: &mut DesktopState, tx: &mut rune::Tx| {
                             crate::viewer::leave_for_panel(s, tx);
                             s.set_ai_section(crate::ai_settings::AiSection::Tasks);
                             s.ai_ui.task_open = None;

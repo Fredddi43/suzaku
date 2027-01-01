@@ -6994,6 +6994,86 @@ impl LiveLibrary {
         }
         out
     }
+
+    /// Resolves up to `limit` preview thumbnail paths for hovering/scrubbing `folder_id` (and its
+    /// non-excluded descendants), strictly excluding any items belonging to `excluded_folders`.
+    /// Intended to be called off the UI thread by [`crate::folder_scrub::FolderScrubHub`].
+    pub fn folder_scrub_preview_paths_excluding(
+        &self,
+        folder_id: FolderId,
+        excluded_folders: &[FolderId],
+        limit: usize,
+    ) -> Vec<PathBuf> {
+        if limit == 0 || excluded_folders.contains(&folder_id) {
+            return Vec::new();
+        }
+        let cand_limit = limit.saturating_mul(2).max(limit);
+        let mut hints: Vec<(u32, String, String, String)> = Vec::new();
+
+        if let Some(cands) = self.with_fresh_catalog(|cat| {
+            cat.cover_candidate_ids_excluding_per_folder(
+                folder_id,
+                cand_limit,
+                cand_limit,
+                excluded_folders,
+            )
+        }) {
+            if !cands.is_empty() {
+                let mut by_id: HashMap<u32, ItemFileHint> = HashMap::with_capacity(cands.len());
+                for chunk in cands.chunks(500) {
+                    let placeholders = vec!["?"; chunk.len()].join(", ");
+                    let sql = format!(
+                        "SELECT id, eagle_id, name, ext FROM items WHERE id IN ({placeholders})"
+                    );
+                    let slot =
+                        self.hydrate_rr.fetch_add(1, Ordering::Relaxed) % self.hydrate_conns.len();
+                    let conn = self.hydrate_conns[slot]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Ok(mut stmt) = conn.prepare(&sql)
+                        && let Ok(rows) =
+                            stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                                Ok((
+                                    r.get::<_, u32>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, String>(3)?,
+                                ))
+                            })
+                    {
+                        for (id, eagle_id, name, ext) in rows.flatten() {
+                            by_id.insert(id, (eagle_id, name, ext));
+                        }
+                    }
+                }
+                for cid in cands {
+                    if let Some((eagle_id, name, ext)) = by_id.remove(&cid) {
+                        hints.push((cid, eagle_id, name, ext));
+                    }
+                }
+            }
+        } else {
+            let slot = self.hydrate_rr.fetch_add(1, Ordering::Relaxed) % self.hydrate_conns.len();
+            let conn = self.hydrate_conns[slot]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            hints = find_cover_rows_excluding_limit(&conn, folder_id, excluded_folders, cand_limit);
+        }
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(limit);
+        for (_, eagle_id, name, ext) in hints {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(p) = self.resolve_thumb_on_disk(&eagle_id, &name, &ext)
+                && seen.insert(p.clone())
+            {
+                out.push(p);
+            }
+        }
+        out
+    }
 }
 
 /// Sorted IDs of every password-protected folder and all of its descendants.
@@ -8524,17 +8604,27 @@ fn find_cover_rows_excluding(
     folder_id: FolderId,
     excluded_folders: &[FolderId],
 ) -> Vec<CoverCandidateRow> {
+    find_cover_rows_excluding_limit(conn, folder_id, excluded_folders, 8)
+}
+
+fn find_cover_rows_excluding_limit(
+    conn: &rusqlite::Connection,
+    folder_id: FolderId,
+    excluded_folders: &[FolderId],
+    max_candidates: usize,
+) -> Vec<CoverCandidateRow> {
     const MAX_VISITED: usize = 64;
-    const MAX_CANDIDATES: usize = 8;
-    if excluded_folders.contains(&folder_id) {
+    if excluded_folders.contains(&folder_id) || max_candidates == 0 {
         return Vec::new();
     }
+    let per_folder_limit = (max_candidates as i64).clamp(3, 32);
     let locked_json = (!excluded_folders.is_empty()).then(|| {
         let ids: Vec<u32> = excluded_folders.iter().map(|f| f.0).collect();
         serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
     });
     let mut queue = std::collections::VecDeque::from([folder_id]);
     let mut visited: HashSet<FolderId> = HashSet::new();
+    let mut seen_items: HashSet<u32> = HashSet::new();
     let mut rows: Vec<CoverCandidateRow> = Vec::new();
     while let Some(fid) = queue.pop_front() {
         if excluded_folders.contains(&fid) || !visited.insert(fid) || visited.len() > MAX_VISITED {
@@ -8564,7 +8654,9 @@ fn find_cover_rows_excluding(
             )
             .ok()
         };
-        if let Some(row) = pinned_row {
+        if let Some(row) = pinned_row
+            && seen_items.insert(row.0)
+        {
             rows.push(row);
         }
         if let Some(ref json) = locked_json {
@@ -8577,23 +8669,31 @@ fn find_cover_rows_excluding(
                        WHERE lif.item_id = i.id
                          AND lif.folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))
                    )
-                 ORDER BY i.id ASC LIMIT 3",
-            ) && let Ok(found) = stmt.query_map(params![fid.0, json], |r| {
+                 ORDER BY i.id ASC LIMIT ?3",
+            ) && let Ok(found) = stmt.query_map(params![fid.0, json, per_folder_limit], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             }) {
-                rows.extend(found.flatten());
+                for row in found.flatten() {
+                    if seen_items.insert(row.0) {
+                        rows.push(row);
+                    }
+                }
             }
         } else if let Ok(mut stmt) = conn.prepare(
             "SELECT i.id, i.eagle_id, i.name, i.ext
              FROM item_folders ifo JOIN items i ON i.id = ifo.item_id
              WHERE ifo.folder_id = ?1 AND i.trashed_at_ms IS NULL
-             ORDER BY i.id ASC LIMIT 3",
-        ) && let Ok(found) = stmt.query_map([fid.0], |r| {
+             ORDER BY i.id ASC LIMIT ?2",
+        ) && let Ok(found) = stmt.query_map(params![fid.0, per_folder_limit], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         }) {
-            rows.extend(found.flatten());
+            for row in found.flatten() {
+                if seen_items.insert(row.0) {
+                    rows.push(row);
+                }
+            }
         }
-        if rows.len() >= MAX_CANDIDATES {
+        if rows.len() >= max_candidates {
             break;
         }
         for child in direct_subfolder_ids(conn, Some(fid)) {
@@ -8602,7 +8702,7 @@ fn find_cover_rows_excluding(
             }
         }
     }
-    rows.truncate(MAX_CANDIDATES);
+    rows.truncate(max_candidates);
     rows
 }
 

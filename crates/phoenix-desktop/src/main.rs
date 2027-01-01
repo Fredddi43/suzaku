@@ -65,6 +65,7 @@ mod fast_tile_cache;
 mod filter_ui;
 mod filters;
 mod folder_icons;
+mod folder_scrub;
 mod funscript;
 mod grid;
 mod grid_layout;
@@ -1035,7 +1036,7 @@ fn status_toast(
                 .press_scale(0.96)
                 .fill(theme.accent_fill)
                 .hover_brightness(1.08)
-                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     s.reveal_from_toast(tx);
                 })
                 .child(
@@ -2124,7 +2125,7 @@ fn global_shortcut_with_focus(state: &mut DesktopState, event: &KeyEvent, typing
             true
         }
         Key::Tab if state.viewer_open => {
-            state.viewer_chrome_hidden = !state.viewer_chrome_hidden;
+            viewer::toggle_viewer_overlay(state);
             true
         }
         Key::Right if state.viewer_open && event.mods.shift && viewer::active_is_video(state) => {
@@ -4044,6 +4045,7 @@ fn spawn_daemon_if_needed(db: Option<std::path::PathBuf>) {
 
 fn on_setup(state: &mut DesktopState, waker: Waker) {
     state.scrub.set_waker(waker.clone());
+    state.folder_scrub.set_waker(waker.clone());
     state.waker = Some(waker.clone());
     state.wire_catalog_recheck();
     if state.live_library.is_some() {
@@ -4384,9 +4386,12 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     }
     // Hydrated item chunks (rows for cards that were drawn as skeletons).
     let hydrated = state.drain_hydration();
-    // A finished video scrub strip repaints the hovered card or the viewer preview.
-    let scrubbed =
-        state.scrub.take_dirty(&mut state.last_scrub_epoch) | state.flush_scrub_unavailable_toast();
+    // A finished video or folder scrub strip repaints the hovered card or the viewer preview.
+    let scrubbed = state.scrub.take_dirty(&mut state.last_scrub_epoch)
+        | state
+            .folder_scrub
+            .take_dirty(&mut state.last_folder_scrub_epoch)
+        | state.flush_scrub_unavailable_toast();
     // Newly decoded thumbnails and covers paint at once, without waiting for a scroll, click
     // or hover (one repaint per poll however many images finished).
     let decoded = state.poll_decode_epoch();
@@ -4394,6 +4399,7 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     let font_done = state.poll_font_preview_epoch();
     let model3d_done = state.poll_model3d_preview_epoch();
     let bookmark_done = state.poll_bookmark_preview_epoch();
+    let funscript_preview_done = state.poll_funscript_preview_epoch();
     // A huge snapshot's justified packing finished on its worker thread.
     let packed = state.drain_layout();
     // An adopted library finished in the background: switch to it.
@@ -4471,6 +4477,7 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
         || font_done
         || model3d_done
         || bookmark_done
+        || funscript_preview_done
         || packed
         || mcp_ran
         || plugin_scan
@@ -4605,9 +4612,10 @@ fn main() {
         .on_key_capture(viewer::capture_player_space)
         .titlebar(rune::Titlebar::new(TOOLBAR_HEIGHT))
         // Below this the sidebar, the grid and the inspector no longer fit side by side.
-        .window_options(rune::WindowOptions {
-            min_size: Some(MIN_WINDOW_SIZE),
-            ..rune::WindowOptions::default()
+        .window_options({
+            let mut opts = rune::WindowOptions::default();
+            opts.min_size = Some(MIN_WINDOW_SIZE);
+            opts
         })
         .on_window(window_pin::on_window)
         .on_popup_menu(popup::receive)
