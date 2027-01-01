@@ -30,12 +30,12 @@ pub const SCRUB_FRAMES: usize = 16;
 /// Longest edge of a strip frame in pixels.
 pub const SCRUB_MAX_EDGE: u32 = 320;
 /// How long the pointer must rest on a card before extraction starts.
-pub const HOVER_DWELL: Duration = Duration::from_millis(120);
+pub const HOVER_DWELL: Duration = Duration::from_millis(25);
 /// A hover that arrives within this long of a wheel tick is ignored (the grid is scrolling).
 /// Shorter than [`HOVER_DWELL`] on purpose: a card that scrolls under a stationary pointer
 /// restarts its dwell, so by the time that hover fires the quiet window has always passed and
 /// the card starts scrubbing instead of being swallowed.
-pub const SCROLL_QUIET: Duration = Duration::from_millis(80);
+pub const SCROLL_QUIET: Duration = Duration::from_millis(20);
 const _: () = assert!(SCROLL_QUIET.as_millis() < HOVER_DWELL.as_millis());
 /// How often the UI is woken while a clip plays in the viewer, so the transport and the preview
 /// frame advance even when nothing else is repainting (about 15 Hz).
@@ -205,6 +205,10 @@ pub const MISSING_FFMPEG_TOAST: &str = "Video preview scrubbing needs ffmpeg on 
 /// Produces a strip for a request. Runs on a worker thread.
 pub type Extractor = Arc<dyn Fn(&ExtractRequest) -> Result<ScrubStrip, ExtractError> + Send + Sync>;
 
+type StreamExtractor = Arc<
+    dyn Fn(&ExtractRequest, &dyn Fn(ScrubStrip)) -> Result<ScrubStrip, ExtractError> + Send + Sync,
+>;
+
 /// Probes a video's duration off the UI thread when SQLite does not have `duration_ms` yet.
 fn probe_duration_ms(path: &Path) -> Option<u64> {
     if phoenix_media::video::ffmpeg_available()
@@ -218,39 +222,51 @@ fn probe_duration_ms(path: &Path) -> Option<u64> {
 
 /// The platform extractor: native `rune::Thumbnails` on Windows/macOS, `ffmpeg` elsewhere and as
 /// the fallback when the native decoder fails for a file.
+#[cfg(test)]
 pub fn default_extractor() -> Extractor {
-    Arc::new(|request| {
-        let probed_request;
-        let request = if request.duration_ms == 0 {
-            if request.cancelled() {
-                return Err(ExtractError::Cancelled);
-            }
-            let Some(ms) = probe_duration_ms(&request.path) else {
-                return Err(ExtractError::TimedOut);
-            };
-            probed_request = ExtractRequest {
-                path: request.path.clone(),
-                duration_ms: ms,
-                cancel: Arc::clone(&request.cancel),
-            };
-            &probed_request
-        } else {
-            request
-        };
-        #[cfg(any(windows, target_os = "macos"))]
-        match native_extract(request) {
-            Ok(strip) => return Ok(strip),
-            Err(failure) => {
-                if let Some(outcome) =
-                    native_failure_outcome(failure, phoenix_media::video::ffmpeg_available())
-                {
-                    return Err(outcome);
-                }
-                // A per-file native failure with ffmpeg on PATH: try ffmpeg below.
-            }
+    Arc::new(|request| run_default_extractor(request, &|_| {}))
+}
+
+fn default_stream_extractor() -> StreamExtractor {
+    Arc::new(|request, on_progress| run_default_extractor(request, on_progress))
+}
+
+fn run_default_extractor(
+    request: &ExtractRequest,
+    on_progress: &dyn Fn(ScrubStrip),
+) -> Result<ScrubStrip, ExtractError> {
+    let probed_request;
+    let request = if request.duration_ms == 0 {
+        if request.cancelled() {
+            return Err(ExtractError::Cancelled);
         }
-        ffmpeg_extract(request)
-    })
+        let Some(ms) = probe_duration_ms(&request.path) else {
+            return Err(ExtractError::TimedOut);
+        };
+        probed_request = ExtractRequest {
+            path: request.path.clone(),
+            duration_ms: ms,
+            cancel: Arc::clone(&request.cancel),
+        };
+        &probed_request
+    } else {
+        request
+    };
+    #[cfg(any(windows, target_os = "macos"))]
+    match native_extract(request, on_progress) {
+        Ok(strip) => return Ok(strip),
+        Err(failure) => {
+            if let Some(outcome) =
+                native_failure_outcome(failure, phoenix_media::video::ffmpeg_available())
+            {
+                return Err(outcome);
+            }
+            // A per-file native failure with ffmpeg on PATH: try ffmpeg below.
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = on_progress;
+    ffmpeg_extract(request)
 }
 
 /// What a failed native decode means. `None` means "try ffmpeg"; `Some(error)` is the final
@@ -283,28 +299,42 @@ fn fill_gaps(slots: Vec<Option<ScrubFrameData>>) -> Option<Vec<ScrubFrameData>> 
 #[cfg(any(windows, target_os = "macos"))]
 const NATIVE_EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Media Foundation / AVFoundation through Rune: 16 stills at 320 px.
-/// Uses [`rune::ThumbnailPrecision::Exact`] for short clips (`<= 30 s`, where long-GOP clips can
-/// have only 1–2 keyframes) and [`rune::ThumbnailPrecision::NearestKeyframe`] for longer clips
-/// so Media Foundation / AVFoundation seek quickly instead of decoding hundreds of intermediate
-/// frames and timing out.
+/// Media Foundation / AVFoundation through Rune: 16 stills at 320 px using fast keyframe seeking
+/// (`NearestKeyframe`), streaming progressive strips to the UI as soon as the first frame decodes
+/// so hover-scrub activates immediately instead of waiting for all 16 frames to finish.
 #[cfg(any(windows, target_os = "macos"))]
-const EXACT_PRECISION_MAX_MS: u64 = 30_000;
-
-#[cfg(any(windows, target_os = "macos"))]
-fn native_extract(request: &ExtractRequest) -> Result<ScrubStrip, ExtractError> {
+fn native_extract(
+    request: &ExtractRequest,
+    on_progress: &dyn Fn(ScrubStrip),
+) -> Result<ScrubStrip, ExtractError> {
     let started = Instant::now();
     let times = phoenix_media::video::scrub_times(request.duration_ms, SCRUB_FRAMES);
-    let precision = if request.duration_ms <= EXACT_PRECISION_MAX_MS {
-        rune::ThumbnailPrecision::Exact
-    } else {
-        rune::ThumbnailPrecision::NearestKeyframe
-    };
     let batch = rune::Thumbnails::request(request.path.clone())
         .times(times)
         .max_size(SCRUB_MAX_EDGE)
-        .precision(precision)
+        .precision(rune::ThumbnailPrecision::NearestKeyframe)
         .start();
+    let slot_count = batch.frames().len();
+    let mut slots: Vec<Option<ScrubFrameData>> = vec![None; slot_count];
+    let mut decoded_count = 0usize;
+    let mut last_published = 0usize;
+
+    let collect_ready = |slots: &mut [Option<ScrubFrameData>], decoded_count: &mut usize| {
+        for (i, slot) in batch.frames().iter().enumerate() {
+            if slots[i].is_none()
+                && slot.is_ready()
+                && let Some((width, height, rgba)) = slot.pixels().to_rgba()
+            {
+                slots[i] = Some(ScrubFrameData {
+                    width,
+                    height,
+                    rgba: rgba.into(),
+                });
+                *decoded_count += 1;
+            }
+        }
+    };
+
     while !batch.is_done() {
         if request.cancelled() {
             batch.cancel();
@@ -314,28 +344,24 @@ fn native_extract(request: &ExtractRequest) -> Result<ScrubStrip, ExtractError> 
             batch.cancel();
             return Err(ExtractError::TimedOut);
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut first_error = None;
-    let slots: Vec<Option<ScrubFrameData>> = batch
-        .frames()
-        .iter()
-        .map(|slot| {
-            let decoded = slot
-                .is_ready()
-                .then(|| slot.pixels().to_rgba())
-                .flatten()
-                .map(|(width, height, rgba)| ScrubFrameData {
-                    width,
-                    height,
-                    rgba: rgba.into(),
-                });
-            if decoded.is_none() && first_error.is_none() {
-                first_error = Some(slot.error().unwrap_or("frame not decoded").to_string());
+        collect_ready(&mut slots, &mut decoded_count);
+        if decoded_count > last_published
+            && (last_published == 0 || decoded_count.saturating_sub(last_published) >= 2)
+        {
+            last_published = decoded_count;
+            if let Some(frames) = fill_gaps(slots.clone()) {
+                on_progress(ScrubStrip { frames });
             }
-            decoded
-        })
-        .collect();
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    collect_ready(&mut slots, &mut decoded_count);
+    let mut first_error = None;
+    for (i, slot) in batch.frames().iter().enumerate() {
+        if slots[i].is_none() && first_error.is_none() {
+            first_error = Some(slot.error().unwrap_or("frame not decoded").to_string());
+        }
+    }
     // Keep what decoded; only a clip with no decodable frame at all is a failure.
     match fill_gaps(slots) {
         Some(frames) => Ok(ScrubStrip { frames }),
@@ -542,7 +568,9 @@ impl SlotWorker {
                                         duration_ms: task.duration_ms,
                                         cancel: task.cancel,
                                     };
-                                    let result = (hub.extractor)(&request);
+                                    let result = (hub.extractor)(&request, &|partial| {
+                                        hub.update_partial_strip(task.id, &request, partial);
+                                    });
                                     hub.finish_job(task.id, &request, result);
                                 } else {
                                     // Path could not be resolved (e.g. unmounted volume): cancel the
@@ -583,7 +611,7 @@ impl SlotWorker {
 #[derive(Clone)]
 pub struct ScrubHub {
     inner: Arc<Mutex<Inner>>,
-    extractor: Extractor,
+    extractor: StreamExtractor,
     grid_worker: Arc<SlotWorker>,
     viewer_worker: Arc<SlotWorker>,
     waker: Arc<Mutex<Option<Waker>>>,
@@ -614,12 +642,16 @@ impl std::fmt::Debug for ScrubHub {
 
 impl Default for ScrubHub {
     fn default() -> Self {
-        Self::with_extractor(default_extractor())
+        Self::with_stream_extractor(default_stream_extractor())
     }
 }
 
 impl ScrubHub {
     pub fn with_extractor(extractor: Extractor) -> Self {
+        Self::with_stream_extractor(Arc::new(move |req, _| extractor(req)))
+    }
+
+    fn with_stream_extractor(extractor: StreamExtractor) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 cache: StripCache::default(),
@@ -956,6 +988,33 @@ impl ScrubHub {
         );
     }
 
+    fn update_partial_strip(&self, id: ItemId, request: &ExtractRequest, strip: ScrubStrip) {
+        if strip.is_empty() || request.cancelled() {
+            return;
+        }
+        let mut inner = self.lock();
+        let owns = |job: &Option<Job>| {
+            job.as_ref()
+                .is_some_and(|job| job.id == id && Arc::ptr_eq(&job.cancel, &request.cancel))
+        };
+        if !owns(&inner.job) && !owns(&inner.viewer_job) {
+            return;
+        }
+        inner.retry_decoder_at = None;
+        inner.pending_unavailable_notice = false;
+        inner.cache.insert(id, strip);
+        inner.shown = None;
+        inner.viewer_shown = None;
+        if inner.hovered == Some(id) {
+            self.show_hover_frame(&mut inner);
+        }
+        if inner.viewer_item == Some(id) {
+            self.show_viewer_frame(&mut inner);
+        }
+        drop(inner);
+        self.wake();
+    }
+
     fn finish_job(
         &self,
         id: ItemId,
@@ -983,6 +1042,8 @@ impl ScrubHub {
                 inner.retry_decoder_at = None;
                 inner.pending_unavailable_notice = false;
                 inner.cache.insert(id, strip);
+                inner.shown = None;
+                inner.viewer_shown = None;
                 if inner.hovered == Some(id) {
                     self.show_hover_frame(&mut inner);
                 }

@@ -238,6 +238,7 @@ pub fn drain_job(state: &mut DesktopState) -> bool {
                 crate::plugins::cleanup_uninstalled_plugins(state, &result.uninstalled_ids);
             }
             if result.rescan_plugins {
+                crate::plugins::refresh_theme_cache(state);
                 crate::plugins::begin_plugin_scan(state, false);
             }
             if let Some(msg) = result.toast {
@@ -301,6 +302,11 @@ fn spawn_store_job(
                     pending_install_review: None,
                     clear_install_review: false,
                 });
+            // Reload the global plugin registry on this worker thread before waking the UI so
+            // newly installed or uninstalled plugins appear/disappear on the very first frame.
+            if outcome.rescan_plugins && outcome.config.is_ok() {
+                crate::plugins::reload_plugins();
+            }
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(outcome);
             }
@@ -1309,7 +1315,7 @@ pub fn plugin_store_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
     } else {
         let mut list = col().w_full().min_w(0.0).gap(10.0);
         for plugin in filtered {
-            list = list.child(store_plugin_row(store_ui, plugin, theme));
+            list = list.child(store_plugin_row(state, store_ui, plugin, theme));
         }
         c = c.child(list);
     }
@@ -1372,6 +1378,7 @@ fn bounded_installed_badge(label: &str, theme: &PhoenixTheme) -> El {
 }
 
 fn store_plugin_row(
+    state: &DesktopState,
     store_ui: &PluginStoreUiState,
     plugin: &AggregatedStorePlugin,
     theme: &PhoenixTheme,
@@ -1712,6 +1719,78 @@ fn store_plugin_row(
                         .truncate(),
                 ),
         );
+
+    if plugin.installed_from.is_some() || crate::plugins::is_plugin_installed(&plugin.id) {
+        let is_enabled = crate::plugins::is_plugin_enabled(state, &plugin.id);
+        let pid_toggle = plugin.id.clone();
+        let next_enabled = !is_enabled;
+        let (ok_bg, ok_hover, ok_border, ok_fg) = if theme.dark {
+            (
+                rgba(34, 197, 94, 0.16),
+                rgba(34, 197, 94, 0.26),
+                rgba(74, 222, 128, 0.45),
+                rgba(134, 239, 172, 1.0),
+            )
+        } else {
+            (
+                rgba(22, 163, 74, 0.12),
+                rgba(22, 163, 74, 0.20),
+                rgba(22, 163, 74, 0.40),
+                rgba(21, 128, 61, 1.0),
+            )
+        };
+        actions = actions.child(
+            row()
+                .key(format!("store-plugin-toggle-{}", plugin.id))
+                .h(28.0)
+                .px(11.0)
+                .gap(6.0)
+                .center_y()
+                .radius(7.0)
+                .role("switch")
+                .label(if is_enabled {
+                    format!("Disable {}", plugin.name)
+                } else {
+                    format!("Enable {}", plugin.name)
+                })
+                .focusable(true)
+                .press_scale(0.96)
+                .fill(if is_enabled { ok_bg } else { theme.ctl })
+                .hover_fill(if is_enabled {
+                    ok_hover
+                } else {
+                    theme.ctl_strong
+                })
+                .border(1.0, if is_enabled { ok_border } else { theme.border })
+                .on_press(move |s: &mut DesktopState| {
+                    crate::plugins::set_plugin_enabled(s, &pid_toggle, next_enabled);
+                })
+                .child(
+                    icon(
+                        if is_enabled {
+                            &assets::CHECK
+                        } else {
+                            &assets::PLAY_FILLED
+                        },
+                        12.0,
+                    )
+                    .color(if is_enabled {
+                        ok_fg
+                    } else {
+                        theme.text_primary
+                    }),
+                )
+                .child(
+                    text(if is_enabled { "Enabled" } else { "Enable" })
+                        .font(TYPE_META_MEDIUM)
+                        .color(if is_enabled {
+                            ok_fg
+                        } else {
+                            theme.text_primary
+                        }),
+                ),
+        );
+    }
 
     if plugin.installed_from.is_some() {
         let pid_uninstall = plugin.id.clone();

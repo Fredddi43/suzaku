@@ -2308,12 +2308,12 @@ pub fn zoom_badge_view(state: &DesktopState, theme: &PhoenixTheme) -> Option<El>
     if !(state.zoom_slider_dragging || state.zoom_badge_until_s.is_some()) {
         return None;
     }
-    let cols = crate::grid::active_columns(state);
+    let label = crate::grid::active_columns_label(state);
     Some(
         row()
             .key("zoom-slider-badge")
             .role("status")
-            .label(format!("{cols} columns"))
+            .label(label.replace(" cols", " columns"))
             .h(22.0)
             .px(9.0)
             .center()
@@ -2325,7 +2325,7 @@ pub fn zoom_badge_view(state: &DesktopState, theme: &PhoenixTheme) -> Option<El>
             .anchored("header-zoom-thumb", Side::Top, Align::Center, 8.0)
             .raise()
             .child(
-                text(format!("{cols} cols"))
+                text(label)
                     .key("zoom-slider-badge-text")
                     .font(TYPE_MICRO_SEMIBOLD)
                     .color(theme.text_primary),

@@ -4063,6 +4063,8 @@ pub(crate) fn sidebar_view_in_stage(
         theme.text_secondary.alpha(0.82),
     )
     .inside();
+    let top_overflows = state.sidebar_top_viewport_h.get() > 0.0
+        && state.sidebar_top_content_h.get() > state.sidebar_top_viewport_h.get() + 1.0;
     let top = col()
         .key("sidebar-top-scroll")
         .w_full()
@@ -4071,18 +4073,47 @@ pub(crate) fn sidebar_view_in_stage(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        // The end padding keeps the last row clear of the fade below.
-        .child(body.pb(TOP_FADE_H))
+        .on_layout_tx(|s: &mut DesktopState, rect: [f32; 4], tx: &mut Tx| {
+            let was = s.sidebar_top_viewport_h.get() > 0.0
+                && s.sidebar_top_content_h.get() > s.sidebar_top_viewport_h.get() + 1.0;
+            s.sidebar_top_viewport_h.set(rect[3]);
+            let now = rect[3] > 0.0 && s.sidebar_top_content_h.get() > rect[3] + 1.0;
+            if was != now {
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+        })
+        // Only reserve fade clearance when the top section actually overflows on short windows;
+        // otherwise avoid an unnecessary empty gap above the Folders divider.
+        .child(
+            col()
+                .key("sidebar-top-pad")
+                .w_full()
+                .shrink_by(0.0)
+                .pb(if top_overflows { TOP_FADE_H } else { 0.0 })
+                .child(body.key("sidebar-top-content").shrink_by(0.0).on_layout_tx(
+                    |s: &mut DesktopState, rect: [f32; 4], tx: &mut Tx| {
+                        let was = s.sidebar_top_viewport_h.get() > 0.0
+                            && s.sidebar_top_content_h.get() > s.sidebar_top_viewport_h.get() + 1.0;
+                        s.sidebar_top_content_h.set(rect[3]);
+                        let now = s.sidebar_top_viewport_h.get() > 0.0
+                            && rect[3] > s.sidebar_top_viewport_h.get() + 1.0;
+                        if was != now {
+                            tx.wake_after(std::time::Duration::ZERO);
+                        }
+                    },
+                )),
+        )
         .scroll_bar_styled(top_sb);
     // Where the top section is cut by the Folders header (a short window), the rows fade out
     // instead of being sliced mid-line.
-    let top = col()
+    let mut top_wrap = col()
         .key("sidebar-top-wrap")
         .w_full()
         .min_h(0.0)
         .shrink()
-        .child(top)
-        .child(
+        .child(top);
+    if top_overflows {
+        top_wrap = top_wrap.child(
             el().key("sidebar-top-fade")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0))
                 .h(TOP_FADE_H)
@@ -4095,6 +4126,8 @@ pub(crate) fn sidebar_view_in_stage(
                     ],
                 ),
         );
+    }
+    let top = top_wrap;
     // Padded, vertically growing body: every row's hover pill insets `8` from the pane edge
     // and the tree scrolls in the space left above the bottom filter and the docked footer.
     let body = col()
@@ -5388,7 +5421,34 @@ mod tests {
     fn a_cut_off_top_section_fades_out_at_its_foot() {
         let mut f = folder(7, None, "momo lune", 176, 4);
         f.pinned = true;
-        let rt = runtime(vec![f, folder(1, None, "Cosplay", 609, 12)]);
+        // Normal tall window: top section fits with no extra bottom fade margin.
+        let rt_tall = runtime(vec![f.clone(), folder(1, None, "Cosplay", 609, 12)]);
+        assert!(
+            rt_tall.presented("sidebar-top-fade").is_none(),
+            "non-overflowing top section must not reserve fade padding"
+        );
+
+        // Short window where the top section overflows: fade appears at the wrap's foot.
+        let mut folders = vec![folder(1, None, "Cosplay", 609, 12)];
+        for i in 0..6 {
+            let mut p = folder(10 + i, None, &format!("pin-{i}"), 10, 1);
+            p.pinned = true;
+            folders.push(p);
+        }
+        let state = DesktopState {
+            folders,
+            sidebar_folders_collapsed: false,
+            ..DesktopState::default()
+        };
+        let mut rt = Runtime::new(
+            state,
+            sidebar_test_view,
+            (SIDEBAR_WIDTH, 380.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.invalidate();
+        rt.frame(0.0);
         let wrap = element(&rt, "sidebar-top-wrap").rect;
         let fade = element(&rt, "sidebar-top-fade").rect;
         assert!(

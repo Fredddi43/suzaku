@@ -1199,7 +1199,7 @@ fn remember_theme(state: &mut DesktopState) {
 
 // A slow scan may finish after the initial preferences save. Persist just
 // the changed cache, even when the user makes no further settings changes.
-fn refresh_theme_cache(state: &mut DesktopState) {
+pub(crate) fn refresh_theme_cache(state: &mut DesktopState) {
     #[cfg(not(test))]
     let before = state.prefs.plugin_themes.clone();
     remember_theme(state);
@@ -2550,6 +2550,9 @@ fn begin_install(
                         .map(|m| format!("{}\u{1f}{}", m.id, m.name))
                         .collect()
                 });
+            if result.is_ok() {
+                reload_plugins();
+            }
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(result);
             }

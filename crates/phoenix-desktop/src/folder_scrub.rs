@@ -23,9 +23,9 @@ pub const FOLDER_SCRUB_MAX_FRAMES: usize = 16;
 /// Longest edge of a decoded folder scrub preview in pixels.
 pub const FOLDER_SCRUB_MAX_EDGE: u32 = 320;
 /// Pointer dwell before starting folder preview loading.
-pub const FOLDER_HOVER_DWELL: Duration = Duration::from_millis(120);
+pub const FOLDER_HOVER_DWELL: Duration = Duration::from_millis(25);
 /// Quiet window after a wheel tick so scrolling never kicks off background decodes.
-pub const FOLDER_SCROLL_QUIET: Duration = Duration::from_millis(80);
+pub const FOLDER_SCROLL_QUIET: Duration = Duration::from_millis(20);
 const _: () = assert!(FOLDER_SCROLL_QUIET.as_millis() < FOLDER_HOVER_DWELL.as_millis());
 /// Maximum folders kept in the LRU cache.
 pub const FOLDER_CACHE_MAX_FOLDERS: usize = 24;
@@ -35,30 +35,46 @@ pub const FOLDER_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Decodes a batch of preview paths into a [`ScrubStrip`] off the UI thread.
 pub type FolderLoader = Arc<dyn Fn(&[PathBuf], &AtomicBool) -> ScrubStrip + Send + Sync>;
 
-/// Default folder preview decoder: decodes up to [`FOLDER_SCRUB_MAX_FRAMES`] images through
-/// [`crate::assets::decode_preview_rgba`], stopping early if cancelled.
-pub fn default_folder_loader() -> FolderLoader {
-    Arc::new(|paths, cancel| {
-        let mut frames = Vec::with_capacity(paths.len().min(FOLDER_SCRUB_MAX_FRAMES));
-        for path in paths {
-            if cancel.load(Ordering::Acquire) {
-                return ScrubStrip::default();
-            }
-            if frames.len() >= FOLDER_SCRUB_MAX_FRAMES {
-                break;
-            }
-            if let Some((width, height, rgba)) =
-                crate::assets::decode_preview_rgba(path, FOLDER_SCRUB_MAX_EDGE)
-            {
-                frames.push(ScrubFrameData {
-                    width,
-                    height,
-                    rgba: rgba.into(),
+type FolderStreamLoader =
+    Arc<dyn Fn(&[PathBuf], &AtomicBool, &dyn Fn(ScrubStrip)) -> ScrubStrip + Send + Sync>;
+
+fn default_folder_stream_loader() -> FolderStreamLoader {
+    Arc::new(|paths, cancel, on_progress| decode_folder_strip(paths, cancel, on_progress))
+}
+
+fn decode_folder_strip(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(ScrubStrip),
+) -> ScrubStrip {
+    let target = paths.len().min(FOLDER_SCRUB_MAX_FRAMES);
+    let mut frames = Vec::with_capacity(target);
+    for path in paths {
+        if cancel.load(Ordering::Acquire) {
+            return ScrubStrip::default();
+        }
+        if frames.len() >= FOLDER_SCRUB_MAX_FRAMES {
+            break;
+        }
+        if let Some((width, height, rgba)) =
+            crate::assets::decode_preview_rgba(path, FOLDER_SCRUB_MAX_EDGE)
+        {
+            frames.push(ScrubFrameData {
+                width,
+                height,
+                rgba: rgba.into(),
+            });
+            // Stream partial strips immediately on frame 1, frame 2, and every 2nd frame so folder
+            // hover-scrub activates on the first decoded thumbnail instead of waiting for all 16.
+            let n = frames.len();
+            if n < target && (n == 1 || n % 2 == 0) {
+                on_progress(ScrubStrip {
+                    frames: frames.clone(),
                 });
             }
         }
-        ScrubStrip { frames }
-    })
+    }
+    ScrubStrip { frames }
 }
 
 #[derive(Debug)]
@@ -260,7 +276,14 @@ impl FolderWorker {
                                     hub.finish_job(task.id, task.epoch, &task.cancel, None);
                                     return;
                                 }
-                                let strip = (hub.loader)(&paths, &task.cancel);
+                                let strip = (hub.loader)(&paths, &task.cancel, &|partial| {
+                                    hub.update_partial_strip(
+                                        task.id,
+                                        task.epoch,
+                                        &task.cancel,
+                                        partial,
+                                    );
+                                });
                                 if task.cancel.load(Ordering::Acquire) || strip.is_empty() {
                                     hub.finish_job(task.id, task.epoch, &task.cancel, None);
                                 } else {
@@ -291,7 +314,7 @@ impl FolderWorker {
 #[derive(Clone)]
 pub struct FolderScrubHub {
     inner: Arc<Mutex<Inner>>,
-    loader: FolderLoader,
+    loader: FolderStreamLoader,
     worker: Arc<FolderWorker>,
     waker: Arc<Mutex<Option<Waker>>>,
     dirty: Arc<AtomicU64>,
@@ -313,12 +336,16 @@ impl std::fmt::Debug for FolderScrubHub {
 
 impl Default for FolderScrubHub {
     fn default() -> Self {
-        Self::with_loader(default_folder_loader())
+        Self::with_stream_loader(default_folder_stream_loader())
     }
 }
 
 impl FolderScrubHub {
     pub fn with_loader(loader: FolderLoader) -> Self {
+        Self::with_stream_loader(Arc::new(move |paths, cancel, _| loader(paths, cancel)))
+    }
+
+    fn with_stream_loader(loader: FolderStreamLoader) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 cache: FolderStripCache::default(),
@@ -523,6 +550,36 @@ impl FolderScrubHub {
         self.visible.set(1.0);
     }
 
+    fn update_partial_strip(
+        &self,
+        id: FolderId,
+        epoch: u64,
+        cancel: &Arc<AtomicBool>,
+        strip: ScrubStrip,
+    ) {
+        if strip.is_empty() || cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let mut inner = self.lock();
+        if inner.epoch != epoch || cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let owns = inner
+            .job
+            .as_ref()
+            .is_some_and(|j| j.id == id && Arc::ptr_eq(&j.cancel, cancel));
+        if !owns {
+            return;
+        }
+        inner.cache.insert(id, strip);
+        inner.shown = None;
+        if inner.hovered == Some(id) {
+            self.show_hover_frame(&mut inner);
+        }
+        drop(inner);
+        self.wake();
+    }
+
     fn finish_job(
         &self,
         id: FolderId,
@@ -543,12 +600,13 @@ impl FolderScrubHub {
         }
         if let Some(strip) = strip.filter(|s| !s.is_empty()) {
             inner.cache.insert(id, strip);
+            inner.shown = None;
             if inner.hovered == Some(id) {
                 self.show_hover_frame(&mut inner);
             }
             drop(inner);
             self.wake();
-        } else if owns && inner.hovered == Some(id) {
+        } else if owns && inner.hovered == Some(id) && !inner.cache.contains(id) {
             self.clear_hover(&mut inner);
             drop(inner);
             self.wake();

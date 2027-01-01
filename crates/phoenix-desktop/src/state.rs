@@ -1893,6 +1893,13 @@ pub struct DesktopState {
     pub grid_columns_manual: bool,
     /// Responsive cover count measured before building the zoom controls.
     pub cover_columns: Cell<Option<u32>>,
+    /// Actual `(min, max)` items per visible row rendered by the Justified layout, so the zoom
+    /// badge and status bar report the true visible column count instead of the abstract slider step.
+    pub justified_visible_cols: Cell<Option<(u32, u32)>>,
+    /// Measured unpadded height of the sidebar's top navigation section and its scroll viewport,
+    /// so the bottom fade and end padding only appear when the top section actually overflows.
+    pub sidebar_top_content_h: Cell<f32>,
+    pub sidebar_top_viewport_h: Cell<f32>,
     pub scope_worker: Arc<CoalescingWorker>,
     pub scope_summary: Option<ScopeSummary>,
     pub scope_request: Option<(FolderId, i64)>,
@@ -2025,6 +2032,9 @@ pub struct DesktopState {
     pub thumb_scale: f32,
     pub hovered_set: Option<FolderId>,
     pub hovered_suggested_tag: Option<TagId>,
+    /// 1-based rating star currently hovered in the Inspector (single or batch) for half-active
+    /// hover preview before click locks it in.
+    pub hovered_rating_star: Option<u8>,
     pub recent_count: u32,
     pub unsorted_count: u32,
     pub favourites_count: u32,
@@ -3961,6 +3971,9 @@ impl Default for DesktopState {
             grid_columns: 4,
             grid_columns_manual: false,
             cover_columns: Cell::new(None),
+            justified_visible_cols: Cell::new(None),
+            sidebar_top_content_h: Cell::new(0.0),
+            sidebar_top_viewport_h: Cell::new(0.0),
             scope_worker: CoalescingWorker::new("suzaku-folder-unseen"),
             scope_summary: None,
             scope_request: None,
@@ -4038,6 +4051,7 @@ impl Default for DesktopState {
             thumb_scale: 0.75,
             hovered_set: None,
             hovered_suggested_tag: None,
+            hovered_rating_star: None,
             recent_count: 0,
             unsorted_count: 0,
             favourites_count: 0,
