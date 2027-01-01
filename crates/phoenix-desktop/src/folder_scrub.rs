@@ -425,6 +425,7 @@ impl FolderScrubHub {
             id,
             cancel: Arc::clone(&cancel),
         });
+        drop(inner);
         self.worker.submit(
             self,
             QueuedTask {
