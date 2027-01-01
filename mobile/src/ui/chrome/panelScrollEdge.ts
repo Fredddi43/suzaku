@@ -121,7 +121,8 @@ export function panelBottomMargin(
   options: { readonly baseInset?: number; readonly keyboard?: number; readonly isIos?: boolean } = {},
 ): number {
   if ((options.keyboard ?? 0) > 0) return 0;
-  const baseInset = Math.max(0, options.baseInset ?? 10);
+  const rawBase = options.baseInset ?? 10;
+  const baseInset = Number.isFinite(rawBase) ? Math.max(0, rawBase) : 10;
   const safeBottom = Number.isFinite(insetsBottom) && insetsBottom > 0 ? insetsBottom : 0;
   if (options.isIos === false) return Math.round(safeBottom) + baseInset;
   return Math.max(baseInset, Math.round(safeBottom));

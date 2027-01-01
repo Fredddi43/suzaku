@@ -1362,7 +1362,7 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
               right: 0,
               bottom: 0,
               padding: 16,
-              paddingBottom: Math.max(frame.scrollBottom, keyboard) + 16,
+              paddingBottom: (keyboard > 0 ? keyboard + frame.metrics.safeBottom : frame.scrollBottom) + 16,
               justifyContent: "center",
             }}
             style={{ background: "rgba(0, 0, 0, 0.52)" }}
@@ -1471,7 +1471,7 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
               right: 0,
               bottom: 0,
               padding: 20,
-              paddingBottom: Math.max(frame.scrollBottom, keyboard) + 20,
+              paddingBottom: (keyboard > 0 ? keyboard + frame.metrics.safeBottom : frame.scrollBottom) + 20,
               justifyContent: "center",
               alignItems: "center",
             }}
@@ -1519,7 +1519,7 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
               right: 0,
               bottom: 0,
               padding: 20,
-              paddingBottom: Math.max(frame.scrollBottom, keyboard) + 20,
+              paddingBottom: (keyboard > 0 ? keyboard + frame.metrics.safeBottom : frame.scrollBottom) + 20,
               justifyContent: "center",
               alignItems: "center",
             }}
@@ -1572,7 +1572,7 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
           layout={{
             paddingHorizontal: 16,
             paddingTop: 8,
-            paddingBottom: Math.max(frame.scrollBottom, keyboard) + 24,
+            paddingBottom: (keyboard > 0 ? keyboard + frame.metrics.safeBottom : frame.scrollBottom) + 24,
             gap: 12,
           }}
         >
@@ -1818,7 +1818,7 @@ export function BoardsBody({ initialBoardId, boardNavSeq, onActiveBoardChange, o
             right: 0,
             bottom: 0,
             padding: 20,
-            paddingBottom: Math.max(frame.scrollBottom, keyboard) + 20,
+            paddingBottom: (keyboard > 0 ? keyboard + frame.metrics.safeBottom : frame.scrollBottom) + 20,
             justifyContent: "center",
             alignItems: "center",
           }}

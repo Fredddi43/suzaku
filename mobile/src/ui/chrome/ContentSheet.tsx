@@ -163,7 +163,7 @@ export function ContentSheet({ show, rect, windowWidth, windowHeight, heightRati
   const bottomChrome = resolvePanelBottomChrome({
     baseHeight: sheetHeight,
     cornerRadius: 28,
-    atBottom: keyboard > 0 ? false : atBottom,
+    atBottom: useGlassSheet && keyboard === 0 && atBottom,
     bottomMargin,
     minHeight: 220,
   });
@@ -349,7 +349,7 @@ export function ContentSheet({ show, rect, windowWidth, windowHeight, heightRati
               </View>
               <View layout={{ flex: 1 }}>
                 <SheetDragContext value={headerGestures}>
-                  <PanelScrollEdgeProvider atBottom={atBottom} bottomMargin={bottomMargin} onAtBottomChange={setAtBottom}>
+                  <PanelScrollEdgeProvider atBottom={false} bottomMargin={0} onAtBottomChange={setAtBottom}>
                     <SolidControls value={true}>{children}</SolidControls>
                   </PanelScrollEdgeProvider>
                 </SheetDragContext>

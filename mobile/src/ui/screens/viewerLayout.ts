@@ -12,7 +12,23 @@ import { timecode } from "../videoSession.ts";
 export function viewerBottomDockMargin(insetsBottom: number, isIos: boolean): number {
   const safeBottom = Number.isFinite(insetsBottom) && insetsBottom > 0 ? insetsBottom : 0;
   if (isIos) return safeBottom > 0 ? Math.max(16, safeBottom - 4) : 16;
-  return safeBottom > 0 ? safeBottom + 12 : 16;
+  return Math.max(16, safeBottom + 12);
+}
+
+/**
+ * Resolves the effective bottom safe-area inset for Viewer chrome while latching the last
+ * non-zero inset across temporary Android `systemBars()` hide/show fades so the bottom dock
+ * does not snap vertically mid-fade. In immersive `videoFullscreen`, honors `0` immediately.
+ */
+export function resolveStableBottomInset(params: {
+  readonly liveBottom: number;
+  readonly latchedBottom: number;
+  readonly videoFullscreen: boolean;
+}): number {
+  const live = Number.isFinite(params.liveBottom) && params.liveBottom > 0 ? params.liveBottom : 0;
+  if (live > 0) return live;
+  if (params.videoFullscreen) return 0;
+  return Number.isFinite(params.latchedBottom) && params.latchedBottom > 0 ? params.latchedBottom : 0;
 }
 
 /**

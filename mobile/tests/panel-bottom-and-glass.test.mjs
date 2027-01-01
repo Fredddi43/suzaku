@@ -17,7 +17,7 @@ import {
   resolveSidebarContentHeight,
   safeBottomPadding,
 } from "../src/ui/chrome/panelScrollEdge.ts";
-import { viewerBottomDockMargin } from "../src/ui/screens/viewerLayout.ts";
+import { resolveStableBottomInset, viewerBottomDockMargin } from "../src/ui/screens/viewerLayout.ts";
 
 const readSrc = (rel) => readFileSync(new URL(`../src/${rel}`, import.meta.url), "utf8");
 
@@ -511,14 +511,26 @@ test("Android bottom navigation bar clearance for Sidebar, Viewer bottom dock, s
   assert.equal(resolveSidebarBottomInset(0, true), 8);
 
   // Viewer floating bottom menu bar / VideoTransport: Android clears 3-button and gestural nav bars
-  // with +12dp margin; iOS preserves its home-indicator tuck (insets.bottom - 4).
+  // with +12dp margin monotonically; iOS preserves its home-indicator tuck (insets.bottom - 4).
   assert.equal(viewerBottomDockMargin(48, false), 60);
   assert.equal(viewerBottomDockMargin(24, false), 36);
+  assert.equal(viewerBottomDockMargin(4, false), 16);
+  assert.equal(viewerBottomDockMargin(2, false), 16);
+  assert.equal(viewerBottomDockMargin(1, false), 16);
   assert.equal(viewerBottomDockMargin(0, false), 16);
   assert.equal(viewerBottomDockMargin(Number.NaN, false), 16);
   assert.equal(viewerBottomDockMargin(34, true), 30);
   assert.equal(viewerBottomDockMargin(18, true), 16);
   assert.equal(viewerBottomDockMargin(0, true), 16);
+
+  // Viewer bottom inset latching prevents vertical jump while Android systemBars() fade out/in,
+  // updates live when switching nav modes, and honors 0 in immersive videoFullscreen.
+  assert.equal(resolveStableBottomInset({ liveBottom: 48, latchedBottom: 24, videoFullscreen: false }), 48);
+  assert.equal(resolveStableBottomInset({ liveBottom: 24, latchedBottom: 48, videoFullscreen: false }), 24);
+  assert.equal(resolveStableBottomInset({ liveBottom: 0, latchedBottom: 48, videoFullscreen: false }), 48);
+  assert.equal(resolveStableBottomInset({ liveBottom: 0, latchedBottom: 48, videoFullscreen: true }), 0);
+  assert.equal(resolveStableBottomInset({ liveBottom: 0, latchedBottom: 0, videoFullscreen: false }), 0);
+  assert.equal(resolveStableBottomInset({ liveBottom: Number.NaN, latchedBottom: Number.NaN, videoFullscreen: false }), 0);
 
   // Bottom-anchored footers, toolbars, and panels add baseInset on Android and preserve max() on iOS.
   assert.equal(safeBottomPadding(48, 12, false), 60);
@@ -529,9 +541,10 @@ test("Android bottom navigation bar clearance for Sidebar, Viewer bottom dock, s
   assert.equal(panelBottomMargin(48, { baseInset: 12, isIos: false }), 60);
   assert.equal(panelBottomMargin(24, { baseInset: 12, isIos: false }), 36);
   assert.equal(panelBottomMargin(0, { baseInset: 12, isIos: false }), 12);
+  assert.equal(panelBottomMargin(48, { baseInset: Number.NaN, isIos: false }), 58);
   assert.equal(panelBottomMargin(48, { baseInset: 12, keyboard: 280, isIos: false }), 0);
 
-  // Source wiring checks across AppFrame, ViewerScreen, ContentSheet, ToolSheet, ImageTools, CompareScreen.
+  // Source wiring checks across AppFrame, ViewerScreen, ContentSheet, ToolSheet, ImageTools, CompareScreen, BoardsScreen, FoldersScreen.
   const appFrameSrc = readSrc("ui/chrome/AppFrame.tsx");
   assert.match(appFrameSrc, /resolveSidebarBottomInset\(insets\.bottom,\s*isIos\)/);
   assert.match(appFrameSrc, /height=\{resolveSidebarContentHeight\(\{/);
@@ -539,11 +552,23 @@ test("Android bottom navigation bar clearance for Sidebar, Viewer bottom dock, s
 
   const viewerSrc = readSrc("ui/screens/ViewerScreen.tsx");
   assert.match(viewerSrc, /viewerBottomDockMargin\(frame\.insets\.bottom,\s*Platform\.OS === "ios"\)/);
-  assert.match(viewerSrc, /viewerBottomDockMargin\(insets\.bottom,\s*Platform\.OS === "ios"\)/);
+  assert.match(viewerSrc, /resolveStableBottomInset\(\{/);
+  assert.match(viewerSrc, /viewerBottomDockMargin\(stableBottomInset,\s*Platform\.OS === "ios"\)/);
   assert.doesNotMatch(viewerSrc, /insets\.bottom\s*-\s*4/);
 
-  assert.match(readSrc("ui/chrome/ContentSheet.tsx"), /panelBottomMargin\(insets\.bottom,\s*\{\s*baseInset:\s*12,\s*keyboard,\s*isIos:\s*Platform\.OS === "ios"\s*\}\)/);
+  const contentSheetSrc = readSrc("ui/chrome/ContentSheet.tsx");
+  assert.match(contentSheetSrc, /panelBottomMargin\(insets\.bottom,\s*\{\s*baseInset:\s*12,\s*keyboard,\s*isIos:\s*Platform\.OS === "ios"\s*\}\)/);
+  assert.match(contentSheetSrc, /atBottom:\s*useGlassSheet && keyboard === 0 && atBottom/);
   assert.match(readSrc("ui/screens/ToolSheet.tsx"), /safeBottomPadding\(insets\.bottom,\s*10,\s*Platform\.OS === "ios"\)/);
   assert.match(readSrc("ui/screens/ImageTools.tsx"), /safeBottomPadding\(insets\.bottom,\s*12,\s*Platform\.OS === "ios"\)/);
   assert.match(readSrc("ui/screens/CompareScreen.tsx"), /safeBottomPadding\(insets\.bottom,\s*8,\s*Platform\.OS === "ios"\)/);
+
+  // BoardsScreen and FoldersScreen preserve safeBottom when keyboard > 0 (useKeyboardInset excludes insets.bottom).
+  const boardsSrc = readSrc("ui/screens/BoardsScreen.tsx");
+  assert.doesNotMatch(boardsSrc, /Math\.max\(frame\.scrollBottom,\s*keyboard\)/);
+  assert.match(boardsSrc, /keyboard > 0 \? keyboard \+ frame\.metrics\.safeBottom : frame\.scrollBottom/);
+  const foldersSrc = readSrc("ui/screens/FoldersScreen.tsx");
+  assert.doesNotMatch(foldersSrc, /Math\.max\(frame\.scrollBottom,\s*keyboard\)/);
+  assert.doesNotMatch(foldersSrc, /paddingBottom:\s*keyboard\s*\?\s*keyboard\s*:\s*0/);
+  assert.match(foldersSrc, /keyboard > 0 \? keyboard \+ frame\.metrics\.safeBottom : frame\.scrollBottom/);
 });
