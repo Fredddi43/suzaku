@@ -94,6 +94,8 @@ pub enum Act {
     CycleAspect,
     ToggleAlwaysOnTop,
     ToggleTimeMode,
+    ToggleOverlay,
+    ToggleFunscript,
 }
 
 #[derive(Debug, Default)]
@@ -290,13 +292,19 @@ pub fn run(state: &mut DesktopState, tx: &mut Tx, act: Act) {
             set_active_video_rate(state, rate);
             with_ui(|u| u.menu = None);
         }
-        Act::ToggleMenu(menu) => with_ui(|u| {
-            u.menu = if u.menu == Some(menu) {
-                None
-            } else {
-                Some(menu)
-            };
-        }),
+        Act::ToggleMenu(menu) => {
+            let opened = with_ui(|u| {
+                u.menu = if u.menu == Some(menu) {
+                    None
+                } else {
+                    Some(menu)
+                };
+                u.menu.is_some()
+            });
+            if opened {
+                crate::funscript::with_session(|s| s.panel_open = false);
+            }
+        }
         Act::SubtitlesOff => with_ui(|u| {
             u.subs.active = None;
             u.menu = None;
@@ -410,6 +418,13 @@ pub fn run(state: &mut DesktopState, tx: &mut Tx, act: Act) {
             with_ui(|u| u.menu = None);
         }
         Act::ToggleTimeMode => with_ui(|u| u.remaining = !u.remaining),
+        Act::ToggleOverlay => {
+            toggle_viewer_overlay(state);
+        }
+        Act::ToggleFunscript => {
+            with_ui(|u| u.menu = None);
+            crate::funscript::with_session(|s| s.panel_open = !s.panel_open);
+        }
     }
 }
 
@@ -747,9 +762,10 @@ fn menu_row(
 ) -> El {
     let mut r = row()
         .key(key)
+        .w_full()
         .h(28.0)
-        .px(10.0)
-        .gap(10.0)
+        .px(8.0)
+        .gap(8.0)
         .items_center()
         .radius(ui::RADIUS_SMALL)
         .continuous_corners()
@@ -765,9 +781,11 @@ fn menu_row(
         .child(
             text(label)
                 .font(TYPE_META_MEDIUM)
-                .color(theme.glass_text_primary),
-        )
-        .child(el().grow(1.0));
+                .color(theme.glass_text_primary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
     if let Some(hint) = hint {
         r = r.child(
             text(hint)
@@ -775,7 +793,7 @@ fn menu_row(
                 .color(theme.glass_text_secondary),
         );
     }
-    r.on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| run(s, tx, act))
+    r.on_press(move |s: &mut DesktopState, tx: &mut Tx| run(s, tx, act))
 }
 
 fn menu_note(text_: String, theme: &PhoenixTheme) -> El {
@@ -808,9 +826,15 @@ pub fn menu_overlay(
     let menu = with_ui(|u| u.menu)?;
     let bottom = dock_clearance(stage.1) + 4.0;
     let t = transport_for(state, item);
+    let target_w = match menu {
+        Menu::Speed => 196.0,
+        Menu::Captions => 268.0,
+        Menu::More => 296.0,
+    };
+    let menu_w = (stage.0 - (DOCK_INSET * 2.0 + 12.0)).clamp(196.0, target_w);
     let mut body = panel()
         .key("viewer-player-menu")
-        .w(220.0)
+        .w(menu_w)
         .px(6.0)
         .pt(6.0)
         .pb(6.0)
@@ -946,6 +970,17 @@ pub fn menu_overlay(
                     state.prefs.always_on_top,
                     Act::ToggleAlwaysOnTop,
                 ),
+                (
+                    "viewer-more-overlay",
+                    if state.viewer_chrome_hidden {
+                        "Show overlay"
+                    } else {
+                        "Hide overlay"
+                    },
+                    Some("Tab"),
+                    state.viewer_chrome_hidden,
+                    Act::ToggleOverlay,
+                ),
             ];
             for (key, label, hint, on, act) in rows {
                 body = body.child(menu_row(
@@ -954,6 +989,17 @@ pub fn menu_overlay(
                     hint.map(str::to_string),
                     on,
                     act,
+                    theme,
+                ));
+            }
+            if crate::funscript::enabled(state) {
+                let panel_open = crate::funscript::with_session(|s| s.panel_open);
+                body = body.child(menu_row(
+                    "viewer-more-funscript".to_string(),
+                    "Funscript…".to_string(),
+                    None,
+                    panel_open,
+                    Act::ToggleFunscript,
                     theme,
                 ));
             }
@@ -1100,10 +1146,12 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Shift / Ctrl + ← →", "3 s / 30 s"),
     (", / .", "Previous / next frame"),
     ("[ / ]", "Slower / faster"),
+    ("Scroll wheel", "Playback speed"),
     ("Backspace", "Normal speed"),
     ("Alt + 0 – 9", "Jump to 0 – 90 %"),
     ("↑ / ↓", "Volume"),
     ("M", "Mute"),
+    ("Tab", "Hide / show overlay"),
     ("F", "Fullscreen"),
     ("Double-click", "Fullscreen"),
     ("B", "A–B repeat"),

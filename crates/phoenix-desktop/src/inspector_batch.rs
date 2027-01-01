@@ -904,7 +904,7 @@ pub(crate) fn multi_url_section(state: &DesktopState, theme: &PhoenixTheme) -> E
                 .label("Open shared source URL in the browser")
                 .focusable(true)
                 .hover_fill(theme.hover)
-                .on_press_tx(
+                .on_press(
                     move |s: &mut DesktopState, tx: &mut Tx| match tx.open_url(&target) {
                         Ok(()) => s.status_toast = Some(format!("Opening {target}")),
                         Err(_) => {

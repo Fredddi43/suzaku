@@ -1121,6 +1121,7 @@ impl DesktopState {
             self.scrub.leave(hovered_id);
         }
         self.scrub.viewer_close();
+        self.folder_scrub.clear_all();
         self.viewer_open = false;
         self.viewer_pane_open = false;
         self.viewer_fullscreen = false;

@@ -1877,7 +1877,7 @@ fn save_bar(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 &assets::FOLDER_OPEN,
                 theme,
             )
-            .on_press_tx(move |_s: &mut DesktopState, tx: &mut Tx| {
+            .on_press(move |_s: &mut DesktopState, tx: &mut Tx| {
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = tx.reveal_path(&dir);
             }),

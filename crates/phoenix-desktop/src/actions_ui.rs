@@ -559,7 +559,7 @@ fn ghost_icon_button(
         .hover_fill(theme.hover)
         .focus_ring(2.0, 1.0, theme.selection)
         .child(icon(glyph, 15.0).color(theme.text_secondary))
-        .on_press_tx(on_press)
+        .on_press(on_press)
 }
 
 fn chip(

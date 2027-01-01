@@ -625,7 +625,7 @@ fn small_toggle_button(
         } else {
             theme.hover
         })
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(icon(glyph, 13.0).color(if active {
             theme.accent
         } else {
@@ -750,7 +750,7 @@ fn comment_row(
         } else {
             comment.text.clone()
         })
-        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
             let already = s
                 .comments
                 .selected

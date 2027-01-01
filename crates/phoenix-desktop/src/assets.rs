@@ -232,6 +232,10 @@ pub const EYE_DOT: Icon = Icon::svg(
     "eye-dot",
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>"#,
 );
+pub const EYE_OFF: Icon = Icon::svg(
+    "eye-off",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 10.6a2.8 2.8 0 0 0 3.8 3.8"/><path d="M9.9 5.7A9.7 9.7 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16.5 16.5 0 0 1-3.3 4.1"/><path d="M6.3 6.3A16.7 16.7 0 0 0 2.5 12s3.5 6.5 9.5 6.5c1.5 0 2.8-.3 4-.9"/></svg>"#,
+);
 pub const FULLSCREEN_ENTER: Icon = Icon::svg(
     "fullscreen-enter",
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>"#,
@@ -2383,6 +2387,20 @@ fn is_known_non_image_ext(path: &Path) -> bool {
             | "dll"
             | "json"
     )
+}
+
+/// Decodes an image file downscaled to fit within `max_edge` pixels as straight RGBA8, using the
+/// same magic-byte sniffing and EXIF orientation pipeline as grid thumbnails.
+pub(crate) fn decode_preview_rgba(path: &Path, max_edge: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let img = open_image_by_magic(path)?;
+    let resized = if img.width().max(img.height()) > max_edge.max(1) {
+        img.thumbnail(max_edge.max(1), max_edge.max(1))
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((w, h, rgba.into_raw()))
 }
 
 fn decode_file_to_pixels(path: &Path) -> (Option<Pixels>, usize) {

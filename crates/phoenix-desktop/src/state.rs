@@ -19,6 +19,7 @@ use rune::TextEdit;
 
 use crate::assets;
 use crate::dialogs::Dialog;
+use crate::folder_scrub::FolderScrubHub;
 use crate::grid::GridViewport;
 use crate::grid_layout::{LayoutCache, ScrollGeom, split_scroll};
 use crate::item_store::{FIRST_PAINT_ITEMS, ItemStore, QuerySnapshot, StoreUpdate};
@@ -2095,6 +2096,10 @@ pub struct DesktopState {
     pub scrub: ScrubHub,
     /// The scrub hub's change counter last painted; see [`ScrubHub::take_dirty`].
     pub last_scrub_epoch: u64,
+    /// Hover-scrub preview strip across subfolder and set cards (see [`crate::folder_scrub`]).
+    pub folder_scrub: FolderScrubHub,
+    /// The folder scrub hub's change counter last painted.
+    pub last_folder_scrub_epoch: u64,
     /// Cached justified packing of the current snapshot (see [`crate::grid_layout`]).
     pub layout_cache: RefCell<LayoutCache>,
     /// Geometry of the item canvas as last drawn: scroll-to-item, Home/End/PageUp/PageDown and
@@ -2172,6 +2177,8 @@ pub struct DesktopState {
     /// Anchored popover menus (optional Filter trigger anchor, expanded Subfolders grid).
     pub filter_popover_anchor: Option<String>,
     pub subfolders_expanded: bool,
+    /// Whether the subfolder browser strip/rail is completely hidden in mixed folder views.
+    pub subfolders_hidden: bool,
     /// Height of the open folder view (strip and items together) as last laid out; the
     /// top / bottom subfolder panel clamps its dragged height against it.
     pub folder_view_height: f32,
@@ -3090,6 +3097,9 @@ pub struct DesktopPreferences {
     #[serde(deserialize_with = "crate::prefs_lenient::btree_map")]
     pub shortcuts: std::collections::BTreeMap<ShortcutAction, KeyChord>,
     pub subfolders_expanded_default: bool,
+    /// Hide the subfolder browser strip/rail in mixed folder views (persisted).
+    #[serde(default)]
+    pub subfolders_hidden: bool,
     /// Which edge of a folder's items the subfolder panel docks on.
     pub subfolder_dock: crate::subfolder_dock::SubfolderDock,
     /// The dragged size of the subfolder panel on each edge (`None`: never dragged).
@@ -3428,6 +3438,7 @@ impl Default for DesktopPreferences {
             recent_libraries: Vec::new(),
             shortcuts: std::collections::BTreeMap::new(),
             subfolders_expanded_default: true,
+            subfolders_hidden: false,
             subfolder_dock: Default::default(),
             subfolder_sizes: Default::default(),
             panel_docks: Default::default(),
@@ -4057,6 +4068,8 @@ impl Default for DesktopState {
             first_page_len: 0,
             scrub: ScrubHub::default(),
             last_scrub_epoch: 0,
+            folder_scrub: FolderScrubHub::default(),
+            last_folder_scrub_epoch: 0,
             layout_cache: RefCell::new(LayoutCache::default()),
             scroll_geom: RefCell::new(None),
             viewer_paths: RefCell::new(HashMap::new()),
@@ -4107,6 +4120,7 @@ impl Default for DesktopState {
             assistant_width: 320.0,
             filter_popover_anchor: None,
             subfolders_expanded: true,
+            subfolders_hidden: false,
             folder_view_height: 0.0,
             subfolder_panel_extent: 0.0,
             subfolder_drag_origin: None,
@@ -7313,6 +7327,7 @@ impl DesktopState {
         self.updates = old.updates;
         if let Some(waker) = old.waker.clone() {
             self.scrub.set_waker(waker.clone());
+            self.folder_scrub.set_waker(waker.clone());
             self.waker = Some(waker);
         }
         self.wire_catalog_recheck();
@@ -9825,6 +9840,7 @@ impl DesktopState {
         self.show_captions = prefs.show_captions;
         self.right_studio_split = true;
         self.subfolders_expanded = prefs.subfolders_expanded_default;
+        self.subfolders_hidden = prefs.subfolders_hidden;
         self.settings_accent_hex_edit = TextEdit::new(&prefs.accent_hex);
         self.settings_bg_hex_edit = TextEdit::new(&prefs.custom_bg_hex);
         self.settings_surface_hex_edit = TextEdit::new(&prefs.custom_surface_hex);

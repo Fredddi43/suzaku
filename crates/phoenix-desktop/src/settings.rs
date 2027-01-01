@@ -1235,7 +1235,7 @@ fn library_access_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 .gap(ui::GAP_ROW)
                 .child(
                     small_button("settings-switch-library", state.tr("settings.switch_library"), &assets::FOLDER_OPEN, theme)
-                        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                             crate::sidebar::pick_library_file(s, tx);
                         }),
                 )
@@ -1312,7 +1312,7 @@ fn install_plugin_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 .gap(ui::GAP_ROW)
                 .child(
                     small_button("settings-install-plugin-file", "Install from File…", &assets::IMPORT, theme)
-                        .on_press_tx(|_s: &mut DesktopState, tx: &mut Tx| {
+                        .on_press(|_s: &mut DesktopState, tx: &mut Tx| {
                             let options = rune::FileDialogOptions {
                                 title: "Install Suzaku plugin (plugin.json)".to_string(),
                                 filters: vec![("Plugin manifest".to_string(), vec!["json".to_string()])],
@@ -1327,7 +1327,7 @@ fn install_plugin_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 )
                 .child(
                     small_button("settings-install-plugin-folder", "Install from Folder…", &assets::FOLDER_OPEN, theme)
-                        .on_press_tx(|_s: &mut DesktopState, tx: &mut Tx| {
+                        .on_press(|_s: &mut DesktopState, tx: &mut Tx| {
                             let options = rune::FileDialogOptions {
                                 title: "Install Suzaku plugin folder".to_string(),
                                 ..rune::FileDialogOptions::default()
@@ -2796,7 +2796,7 @@ fn mcp_tab(state: &DesktopState, theme: &PhoenixTheme) -> El {
                 .press_scale(0.96)
                 .fill(theme.accent_fill)
                 .hover_brightness(1.08)
-                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     tx.copy(copy_cfg.clone());
                     s.status_toast = Some("Copied MCP config JSON".to_string());
                 })

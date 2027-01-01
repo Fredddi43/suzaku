@@ -1701,7 +1701,7 @@ fn ocr_section(
                             .font(TYPE_MICRO_CONTROL)
                             .color(theme.text_primary),
                     )
-                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                         crate::viewer::leave_for_panel(s, tx);
                         s.open_ocr_settings();
                     }),
@@ -1739,7 +1739,7 @@ fn ocr_section(
                         .font(TYPE_MICRO_CONTROL)
                         .color(theme.text_primary),
                 )
-                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     tx.copy(copy_payload.clone());
                     s.status_toast = Some("Copied image text".to_string());
                 }),
@@ -2065,7 +2065,7 @@ fn preview_card(
                         set_label,
                         "Set Custom Thumbnail…",
                     )
-                    .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                         s.pick_custom_thumbnail(item_id, tx);
                     }),
                 )
@@ -2320,7 +2320,7 @@ fn name_meta_card(
             .role("button")
             .label("Rename item")
             .focusable(true)
-            .on_press_tx(toggle_name_editing)
+            .on_press(toggle_name_editing)
             .child(
                 text(&item.name)
                     .key("meta-name")
@@ -3154,7 +3154,7 @@ fn auto_tagger_card(item: &Item, state: &DesktopState, theme: &PhoenixTheme) -> 
                         .focusable(true)
                         .fill(theme.ctl)
                         .hover_fill(theme.ctl_strong)
-                        .on_press_tx(|s: &mut DesktopState, tx| {
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                             crate::viewer::leave_for_panel(s, tx);
                             s.open_settings(SettingsTab::AutoTagging);
                         })
@@ -3182,7 +3182,7 @@ fn auto_tagger_card(item: &Item, state: &DesktopState, theme: &PhoenixTheme) -> 
                 .fill(rgba(139, 92, 246, if theme.dark { 0.20 } else { 0.12 }))
                 .hover_fill(rgba(139, 92, 246, if theme.dark { 0.30 } else { 0.18 }))
                 .border(1.0, rgba(167, 139, 250, 0.45))
-                .on_press_tx(move |s: &mut DesktopState, tx| {
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     crate::viewer::leave_for_panel(s, tx);
                     if !s.wd3_ready() {
                         s.open_settings(SettingsTab::AutoTagging);
@@ -3350,7 +3350,7 @@ fn camera_exif_section(
                         .label("Copy coordinates")
                         .focusable(true)
                         .hover_fill(theme.ctl_strong)
-                        .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+                        .on_press(move |state: &mut DesktopState, tx: &mut Tx| {
                             tx.copy(copy_value.clone());
                             state.status_toast = Some("Copied coordinates".to_string());
                         })
@@ -3366,7 +3366,7 @@ fn camera_exif_section(
                         .help("Open in OpenStreetMap")
                         .focusable(true)
                         .hover_fill(theme.ctl_strong)
-                        .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+                        .on_press(move |state: &mut DesktopState, tx: &mut Tx| {
                             match tx.open_url(&open_url) {
                                 Ok(()) => {
                                     state.status_toast =
@@ -3528,15 +3528,15 @@ fn editor_section(item: &Item, state: &DesktopState, theme: &PhoenixTheme) -> El
                 .label("Open source URL in the browser")
                 .focusable(true)
                 .hover_fill(theme.hover)
-                .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
-                    match tx.open_url(&target) {
+                .on_press(
+                    move |state: &mut DesktopState, tx: &mut Tx| match tx.open_url(&target) {
                         Ok(()) => state.status_toast = Some(format!("Opening {target}")),
                         Err(_) => {
                             state.status_toast =
                                 Some("That source URL cannot be opened".to_string());
                         }
-                    }
-                })
+                    },
+                )
                 .child(icon(&assets::EXTERNAL_LINK, 15.0).color(theme.text_secondary)),
         );
     }
@@ -3978,7 +3978,7 @@ fn confirmed_chip(
         .fill(pal.fill)
         .border(1.0, pal.border)
         .hover_brightness(1.12)
-        .on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+        .on_press(move |state: &mut DesktopState, tx: &mut Tx| {
             if tx.mods().alt {
                 let pred = TagPredicate::Not(tag_id);
                 if !state.filter.tags.contains(&pred) {
@@ -4513,7 +4513,7 @@ fn action_button(
         .focusable(true)
         .press_scale(0.96)
         .hover_fill(theme.hover)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(icon(glyph, 17.0).color(color))
 }
 
@@ -4888,7 +4888,7 @@ fn inspector_video_bar(item_id: ItemId, playing: bool, muted: bool, theme: &Phoe
                 "Open in Default Player",
                 &assets::EXTERNAL_LINK,
             )
-            .on_press_tx(open_item_path),
+            .on_press(open_item_path),
         )
 }
 

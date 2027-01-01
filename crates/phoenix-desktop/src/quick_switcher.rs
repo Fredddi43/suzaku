@@ -1095,7 +1095,7 @@ fn tab_strip(state: &DesktopState, theme: &PhoenixTheme) -> El {
                     Color::TRANSPARENT
                 })
                 .hover_fill(if is_active { theme.selrow } else { theme.hover })
-                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     set_tab(s, tab, tx);
                     tx.focus_when_shown(INPUT_KEY, false);
                 })
@@ -1289,7 +1289,7 @@ fn folder_row(list: &FolderList, position: usize, active: bool, theme: &PhoenixT
     let mut el_row = row_shell(format!("qs-folder-{}", id.0), active, theme)
         .pl(8.0 + indent)
         .label(label)
-        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
             let was_fullscreen = s.viewer_fullscreen;
             open_folder(s, id);
             exit_fullscreen_with_viewer(s, was_fullscreen, tx);
@@ -1347,7 +1347,7 @@ fn tag_row(
     };
     let mut el_row = row_shell(format!("qs-tag-{}", id.0), active, theme)
         .label(a11y)
-        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
             s.switcher_toggle_tag(id);
             tx.focus_when_shown(INPUT_KEY, false);
         })
@@ -1398,7 +1398,7 @@ fn smart_row(
     let applied = state.active_smart_folder.as_deref() == Some(preset.id.as_str());
     let mut r = row_shell(format!("qs-smart-{index}"), active, theme)
         .label(preset.name.clone())
-        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
             let was_fullscreen = s.viewer_fullscreen;
             open_smart_folder(s, index);
             exit_fullscreen_with_viewer(s, was_fullscreen, tx);
@@ -1490,7 +1490,7 @@ fn tag_filter_chips(state: &DesktopState, theme: &PhoenixTheme) -> Option<El> {
                 .label("Clear tag filter")
                 .focusable(false)
                 .hover_fill(theme.hover)
-                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     s.switcher_clear_tag_filter();
                     tx.focus_when_shown(INPUT_KEY, false);
                 })
@@ -1628,7 +1628,7 @@ fn chip_button(
         .focusable(false)
         .hover_fill(theme.hover)
         .help(label.clone())
-        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
             on_press(s);
             tx.focus_when_shown(INPUT_KEY, false);
         })
@@ -1655,7 +1655,7 @@ fn mode_toggle(mode: TagMatchMode, theme: &PhoenixTheme) -> El {
                     Color::TRANSPARENT
                 })
                 .hover_fill(if on { theme.ctl_strong } else { theme.hover })
-                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     s.switcher_set_match_mode(this);
                     tx.focus_when_shown(INPUT_KEY, false);
                 })

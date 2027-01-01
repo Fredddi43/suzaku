@@ -2517,7 +2517,7 @@ fn menu_row(
                 .color(theme.glass_text_secondary),
         );
     }
-    r.on_press_tx(on_press)
+    r.on_press(on_press)
 }
 
 fn popover_shell(

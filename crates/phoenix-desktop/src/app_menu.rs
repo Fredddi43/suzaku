@@ -887,7 +887,7 @@ fn entry_el(index: usize, entry: &MenuEntry, key_prefix: &str, theme: &PhoenixTh
             }
             if *enabled {
                 let action = action.clone();
-                r = r.press_scale(0.98).hover_fill(theme.hover).on_press_tx(
+                r = r.press_scale(0.98).hover_fill(theme.hover).on_press(
                     move |s: &mut DesktopState, tx: &mut Tx| {
                         s.app_menu.open = false;
                         s.app_menu.section = None;

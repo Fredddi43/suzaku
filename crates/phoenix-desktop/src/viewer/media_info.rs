@@ -171,7 +171,14 @@ pub fn parse_probe(json: &str) -> Result<MediaInfo, String> {
 
 /// Runs `ffprobe` on `path` (blocking, killed after [`PROBE_TIMEOUT`]).
 pub fn probe_file(path: &Path) -> Result<MediaInfo, String> {
-    let mut child = Command::new(phoenix_media::video::resolve_ffprobe_program())
+    let mut cmd = Command::new(phoenix_media::video::resolve_ffprobe_program());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
         .args([
             "-v",
             "error",

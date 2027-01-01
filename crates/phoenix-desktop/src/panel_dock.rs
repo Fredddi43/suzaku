@@ -602,7 +602,7 @@ impl DockHeader {
                 ))
                 .child(icon(&assets::DOCK_MOVE, 14.0).color(ink));
         }
-        button.on_press_tx(move |state: &mut DesktopState, tx: &mut Tx| {
+        button.on_press(move |state: &mut DesktopState, tx: &mut Tx| {
             tx.popup_menu(
                 dock_move_menu(state, panel),
                 key,

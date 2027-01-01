@@ -22,6 +22,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use phoenix_core::ItemId;
+use phoenix_media::video::VideoPipeline;
 use rune::{Live, Pixels, Waker};
 
 /// Frames per strip.
@@ -189,6 +190,8 @@ impl ExtractRequest {
 pub enum ExtractError {
     /// Cancelled on purpose; nothing to report.
     Cancelled,
+    /// Extraction took too long; transient so hovering again may retry.
+    TimedOut,
     /// No decoder is available (no `ffmpeg`): the card keeps its poster, and the app stops asking.
     Unavailable,
     /// This file could not be decoded.
@@ -201,13 +204,38 @@ pub const MISSING_FFMPEG_TOAST: &str = "Video preview scrubbing needs ffmpeg on 
 /// Produces a strip for a request. Runs on a worker thread.
 pub type Extractor = Arc<dyn Fn(&ExtractRequest) -> Result<ScrubStrip, ExtractError> + Send + Sync>;
 
+/// Probes a video's duration off the UI thread when SQLite does not have `duration_ms` yet.
+fn probe_duration_ms(path: &Path) -> Option<u64> {
+    if phoenix_media::video::ffmpeg_available()
+        && let Ok(meta) = phoenix_media::video::FfmpegVideoPipeline::new().probe(path)
+        && meta.duration_ms > 0
+    {
+        return Some(meta.duration_ms);
+    }
+    None
+}
+
 /// The platform extractor: native `rune::Thumbnails` on Windows/macOS, `ffmpeg` elsewhere and as
 /// the fallback when the native decoder fails for a file.
 pub fn default_extractor() -> Extractor {
     Arc::new(|request| {
-        if request.duration_ms == 0 {
-            return Err(ExtractError::Failed("unknown duration".into()));
-        }
+        let probed_request;
+        let request = if request.duration_ms == 0 {
+            if request.cancelled() {
+                return Err(ExtractError::Cancelled);
+            }
+            let Some(ms) = probe_duration_ms(&request.path) else {
+                return Err(ExtractError::Failed("unknown duration".into()));
+            };
+            probed_request = ExtractRequest {
+                path: request.path.clone(),
+                duration_ms: ms,
+                cancel: Arc::clone(&request.cancel),
+            };
+            &probed_request
+        } else {
+            request
+        };
         #[cfg(any(windows, target_os = "macos"))]
         match native_extract(request) {
             Ok(strip) => return Ok(strip),
@@ -253,18 +281,27 @@ fn fill_gaps(slots: Vec<Option<ScrubFrameData>>) -> Option<Vec<ScrubFrameData>> 
 #[cfg(any(windows, target_os = "macos"))]
 const NATIVE_EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Media Foundation / AVFoundation through Rune: 16 frame-accurate stills at 320 px.
-/// Uses [`rune::ThumbnailPrecision::Exact`] so long-GOP clips (where 10–20 s videos often have
-/// only 1–2 keyframes) decode 16 truly distinct frames across the clip instead of snapping all
-/// timestamps onto 2 I-frames.
+/// Media Foundation / AVFoundation through Rune: 16 stills at 320 px.
+/// Uses [`rune::ThumbnailPrecision::Exact`] for short clips (`<= 30 s`, where long-GOP clips can
+/// have only 1–2 keyframes) and [`rune::ThumbnailPrecision::NearestKeyframe`] for longer clips
+/// so Media Foundation / AVFoundation seek quickly instead of decoding hundreds of intermediate
+/// frames and timing out.
+#[cfg(any(windows, target_os = "macos"))]
+const EXACT_PRECISION_MAX_MS: u64 = 30_000;
+
 #[cfg(any(windows, target_os = "macos"))]
 fn native_extract(request: &ExtractRequest) -> Result<ScrubStrip, ExtractError> {
     let started = Instant::now();
     let times = phoenix_media::video::scrub_times(request.duration_ms, SCRUB_FRAMES);
+    let precision = if request.duration_ms <= EXACT_PRECISION_MAX_MS {
+        rune::ThumbnailPrecision::Exact
+    } else {
+        rune::ThumbnailPrecision::NearestKeyframe
+    };
     let batch = rune::Thumbnails::request(request.path.clone())
         .times(times)
         .max_size(SCRUB_MAX_EDGE)
-        .precision(rune::ThumbnailPrecision::Exact)
+        .precision(precision)
         .start();
     while !batch.is_done() {
         if request.cancelled() {
@@ -273,7 +310,7 @@ fn native_extract(request: &ExtractRequest) -> Result<ScrubStrip, ExtractError> 
         }
         if started.elapsed() > NATIVE_EXTRACT_TIMEOUT {
             batch.cancel();
-            return Err(ExtractError::Failed("native extract timed out".into()));
+            return Err(ExtractError::TimedOut);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -354,6 +391,9 @@ struct Inner {
     hovered: Option<ItemId>,
     /// Pointer fraction across the hovered card.
     hover_fraction: f32,
+    /// Latest pointer fraction observed on a card before its hover dwell completed, so once the
+    /// dwell fires the scrub immediately jumps to the live cursor position instead of frame 0.
+    pending_pointer: Option<(ItemId, f32)>,
     /// Frame currently written into [`ScrubHub::display`].
     shown: Option<(ItemId, usize)>,
     /// The grid hover's extraction in flight.
@@ -583,6 +623,7 @@ impl ScrubHub {
                 cache: StripCache::default(),
                 hovered: None,
                 hover_fraction: 0.0,
+                pending_pointer: None,
                 shown: None,
                 job: None,
                 viewer_job: None,
@@ -708,12 +749,12 @@ impl ScrubHub {
     // ── grid cards ──────────────────────────────────────────────────────────────────────
 
     /// The pointer has rested on video card `id` for the dwell. Ignored while the wheel is
-    /// scrolling the grid and for clips without a known duration. Starts the (single) extraction
-    /// unless the strip is cached.
+    /// scrolling the grid. When `duration_ms == 0`, the worker probes the file duration off the
+    /// UI thread before extracting frames. Starts the (single) extraction unless the strip is
+    /// cached.
     pub fn hover_enter(&self, id: ItemId, path: PathBuf, duration_ms: u64) {
         let mut inner = self.lock();
         if Self::decoder_cooling_down(&inner)
-            || duration_ms == 0
             || inner.failed.contains(&id)
             || inner
                 .last_wheel
@@ -721,13 +762,19 @@ impl ScrubHub {
         {
             return;
         }
+        let initial_fraction = match inner.pending_pointer.take() {
+            Some((pending_id, frac)) if pending_id == id => frac,
+            _ => 0.0,
+        };
         inner.hovered = Some(id);
-        inner.hover_fraction = 0.0;
+        inner.hover_fraction = initial_fraction;
         inner.shown = None;
         self.visible.set(0.0);
-        self.progress.set(0.0);
+        self.progress.set(initial_fraction);
         if inner.cache.contains(id) {
             self.show_hover_frame(&mut inner);
+            drop(inner);
+            self.wake();
         } else {
             self.start_job(&mut inner, Slot::Grid, id, path, duration_ms);
         }
@@ -735,12 +782,16 @@ impl ScrubHub {
 
     /// The pointer moved over card `id` at `x` of `w`: shows the matching frame and moves the
     /// progress bar. Touches only live values and the shared pixel handle: never a rebuild.
+    /// Before the hover dwell finishes, records the live cursor fraction so `hover_enter` starts
+    /// right under the pointer instead of snapping to frame 0.
     pub fn pointer(&self, id: ItemId, x: f32, w: f32) {
+        let frac = fraction(x, w);
         let mut inner = self.lock();
         if inner.hovered != Some(id) {
+            inner.pending_pointer = Some((id, frac));
             return;
         }
-        inner.hover_fraction = fraction(x, w);
+        inner.hover_fraction = frac;
         self.progress.set(inner.hover_fraction);
         self.show_hover_frame(&mut inner);
     }
@@ -748,6 +799,9 @@ impl ScrubHub {
     /// The pointer left card `id`: cancels its extraction and restores the poster at once.
     pub fn leave(&self, id: ItemId) {
         let mut inner = self.lock();
+        if inner.pending_pointer.is_some_and(|(pid, _)| pid == id) {
+            inner.pending_pointer = None;
+        }
         if inner.hovered != Some(id) {
             return;
         }
@@ -813,24 +867,29 @@ impl ScrubHub {
         {
             return;
         }
-        if Self::decoder_cooling_down(&inner) {
+        if Self::decoder_cooling_down(&inner) || inner.failed.contains(&id) {
             return;
         }
         let same_card = inner.hovered == Some(id);
+        let pending_frac = match inner.pending_pointer.take() {
+            Some((pending_id, frac)) if pending_id == id => Some(frac),
+            _ => None,
+        };
         inner.hovered = Some(id);
-        if !same_card {
+        if let Some(frac) = pending_frac {
+            inner.hover_fraction = frac;
+        } else if !same_card {
             inner.hover_fraction = 0.0;
         }
         inner.shown = None;
         self.progress.set(inner.hover_fraction);
         if inner.cache.contains(id) {
             self.show_hover_frame(&mut inner);
+            drop(inner);
+            self.wake();
             return;
         }
         self.visible.set(0.0);
-        if duration_ms == 0 {
-            return;
-        }
         self.start_job_source(
             &mut inner,
             Slot::Grid,
@@ -937,6 +996,20 @@ impl ScrubHub {
                 }
             }
             Err(ExtractError::Cancelled) => {}
+            Err(ExtractError::TimedOut) => {
+                tracing_log("native extract timed out");
+                if !still_current {
+                    return;
+                }
+                let was_hovered = inner.hovered == Some(id);
+                if was_hovered {
+                    self.clear_hover(&mut inner);
+                }
+                drop(inner);
+                if was_hovered {
+                    self.wake();
+                }
+            }
             Err(ExtractError::Unavailable) => {
                 // No decoder at all is a fact about the machine, whichever job found it out.
                 let newly_unavailable = inner.retry_decoder_at.is_none();
@@ -987,9 +1060,6 @@ impl ScrubHub {
         }
         if inner.cache.contains(id) {
             self.show_viewer_frame(&mut inner);
-            return;
-        }
-        if duration_ms == 0 {
             return;
         }
         if Self::decoder_cooling_down(&inner) {
@@ -1423,11 +1493,36 @@ mod tests {
     }
 
     #[test]
-    fn clips_without_a_duration_stay_on_their_poster() {
-        let hub = instant_hub();
+    fn clips_without_a_duration_probe_in_worker_and_fall_back_on_unknown() {
+        let seen_duration = Arc::new(AtomicU64::new(999));
+        let seen = Arc::clone(&seen_duration);
+        let hub = ScrubHub::with_extractor(Arc::new(move |req| {
+            seen.store(req.duration_ms, Ordering::SeqCst);
+            if req.duration_ms == 0 {
+                Err(ExtractError::Failed("unknown duration".into()))
+            } else {
+                Ok(strip_of(SCRUB_FRAMES, 10))
+            }
+        }));
         hub.hover_enter(ItemId(5), PathBuf::from("e.mp4"), 0);
-        assert_eq!(hub.hovered(), None);
-        assert!(!hub.job_running());
+        wait_for(|| hub.hovered().is_none());
+        assert_eq!(seen_duration.load(Ordering::SeqCst), 0);
+        assert_eq!(hub.visible.get(), 0.0);
+    }
+
+    #[test]
+    fn pre_dwell_pointer_position_is_applied_on_hover_enter() {
+        let hub = instant_hub();
+        let id = ItemId(12);
+        hub.pointer(id, 150.0, 200.0);
+        hub.hover_enter(id, PathBuf::from("clip.mp4"), 10_000);
+        wait_for(|| hub.has_strip(id));
+        wait_for(|| hub.visible.get() == 1.0);
+        assert!((hub.progress.get() - 0.75).abs() < 0.01);
+        assert_eq!(
+            hub.display.rgba()[0],
+            10 + frame_index(150.0, 200.0, SCRUB_FRAMES) as u8
+        );
     }
 
     #[test]

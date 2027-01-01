@@ -1,8 +1,11 @@
 //! Funscript views: the heat strip on the seek bar, the live position graph, the Funscript panel
 //! (script choice, sync, devices) and the settings card for the Handy keys and Intiface address.
 
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use phoenix_core::MediaKind;
-use phoenix_media::funscript::heat_color;
+use phoenix_media::funscript::{Funscript, heat_color};
 use phoenix_protocol::ItemSummary;
 use rune::{El, Tx, col, el, icon, row, text};
 
@@ -368,11 +371,12 @@ pub fn panel(
             )
             .child(el().grow(1.0))
             .child(
-                small_button("funscript-setup".into(), "Device settings…", theme, false)
-                    .on_press_tx(|s: &mut DesktopState, tx| {
+                small_button("funscript-setup".into(), "Device settings…", theme, false).on_press(
+                    |s: &mut DesktopState, tx: &mut Tx| {
                         crate::viewer::leave_for_panel(s, tx);
                         s.open_runner_panel(super::PLUGIN_ID);
-                    }),
+                    },
+                ),
             ),
     );
 
@@ -403,7 +407,7 @@ pub fn panel(
             .gap(6.0)
             .child(
                 small_button("funscript-load".into(), "Load funscript…", theme, false)
-                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| super::begin_load_file(s, tx)),
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| super::begin_load_file(s, tx)),
             )
             .child(
                 small_button("funscript-pick".into(), "From library", theme, false)
@@ -679,10 +683,223 @@ fn intiface_rows(state: &DesktopState, theme: &PhoenixTheme, status: &Status) ->
     lines
 }
 
-/// The plugin button in the dock: lit while a script is active.
+/// The plugin button in the dock: lit while a script is active or its panel is open.
 pub fn dock_active() -> bool {
-    with_session(|s| s.active.is_some())
+    with_session(|s| s.active.is_some() || s.panel_open)
 }
+
+#[derive(Clone)]
+struct StandalonePreview {
+    path: PathBuf,
+    state: StandalonePreviewState,
+}
+
+#[derive(Clone)]
+enum StandalonePreviewState {
+    Loading,
+    Ready {
+        actions: usize,
+        duration_ms: u64,
+        inverted: bool,
+        range: u8,
+        creator: Option<String>,
+        heat: Arc<[f32]>,
+    },
+    Error(String),
+}
+
+fn standalone_preview_slot() -> &'static Mutex<Option<StandalonePreview>> {
+    static SLOT: OnceLock<Mutex<Option<StandalonePreview>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn format_funscript_duration(ms: u64) -> String {
+    let total_s = ms / 1000;
+    let h = total_s / 3600;
+    let m = (total_s % 3600) / 60;
+    let s = total_s % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// Visual preview card for a standalone `.funscript` item opened in the viewer.
+/// Parses the file off the UI thread once per path and wakes the UI when ready.
+pub fn file_preview(
+    state: &DesktopState,
+    path: &std::path::Path,
+    theme: &PhoenixTheme,
+    stage: (f32, f32),
+) -> El {
+    let preview_state = {
+        let mut slot = standalone_preview_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let needs_load = !slot.as_ref().is_some_and(|p| p.path == path);
+        if needs_load {
+            *slot = Some(StandalonePreview {
+                path: path.to_path_buf(),
+                state: StandalonePreviewState::Loading,
+            });
+            let load_path = path.to_path_buf();
+            let waker = state.waker.clone();
+            std::thread::Builder::new()
+                .name("suzaku-funscript-preview".into())
+                .spawn(move || {
+                    let result = match std::fs::read(&load_path) {
+                        Ok(bytes) => match phoenix_media::funscript::parse(&bytes) {
+                            Ok(script) => {
+                                let duration_ms = script.duration_ms();
+                                let heat: Arc<[f32]> =
+                                    script.speed_buckets(duration_ms.max(1), 160).into();
+                                StandalonePreviewState::Ready {
+                                    actions: script.actions.len(),
+                                    duration_ms,
+                                    inverted: script.inverted,
+                                    range: script.range,
+                                    creator: script.metadata.creator.clone(),
+                                    heat,
+                                }
+                            }
+                            Err(err) => StandalonePreviewState::Error(err.to_string()),
+                        },
+                        Err(err) => StandalonePreviewState::Error(err.to_string()),
+                    };
+                    let mut slot = standalone_preview_slot()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_some_and(|p| p.path == load_path) {
+                        slot.as_mut().unwrap().state = result;
+                    }
+                    drop(slot);
+                    if let Some(wake) = waker {
+                        wake();
+                    }
+                })
+                .ok();
+        }
+        slot.as_ref()
+            .map(|p| p.state.clone())
+            .unwrap_or(StandalonePreviewState::Loading)
+    };
+
+    let card_w = (stage.0 - 24.0).clamp(220.0, 560.0);
+    let inner_w = (card_w - 36.0).max(160.0);
+    let mut card = col()
+        .key("viewer-funscript-preview")
+        .w(card_w)
+        .px(18.0)
+        .py(16.0)
+        .gap(12.0)
+        .radius(ui::RADIUS_PANEL)
+        .continuous_corners()
+        .fill(rgba(14, 15, 20, 0.88))
+        .border(1.0, rgba(255, 255, 255, 0.14))
+        .shadow(8.0, 24.0, rgba(0, 0, 0, 0.42))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(icon(&assets::BOLT, 16.0).color(theme.accent))
+                .child(
+                    text("Funscript Track")
+                        .font(TYPE_BODY_SEMIBOLD)
+                        .color(theme.glass_text_primary),
+                ),
+        );
+
+    match preview_state {
+        StandalonePreviewState::Loading => {
+            card = card.child(caption("Parsing funscript…", theme));
+        }
+        StandalonePreviewState::Error(why) => {
+            card = card.child(
+                text(why)
+                    .font(TYPE_META)
+                    .color(theme.destructive)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        StandalonePreviewState::Ready {
+            actions,
+            duration_ms,
+            inverted,
+            range,
+            creator,
+            heat,
+        } => {
+            let slices = ((inner_w / 3.0) as usize)
+                .clamp(24, 160)
+                .min(heat.len().max(1));
+            let seg_w = inner_w / slices as f32;
+            let mut strip = el()
+                .key("viewer-funscript-heatmap")
+                .w(inner_w)
+                .h(48.0)
+                .radius(ui::RADIUS_SMALL)
+                .continuous_corners()
+                .clip_rounded(ui::RADIUS_SMALL)
+                .fill(rgba(255, 255, 255, 0.06));
+            for i in 0..slices {
+                let from = i * heat.len() / slices;
+                let to = ((i + 1) * heat.len() / slices)
+                    .max(from + 1)
+                    .min(heat.len());
+                let speed = heat[from..to].iter().copied().fold(0.0f32, f32::max);
+                let (r, g, b) = heat_color(speed);
+                let norm = (speed / phoenix_media::funscript::HEAT_FULL_SPEED).clamp(0.12, 1.0);
+                let bar_h = (norm * 44.0).max(4.0);
+                strip = strip.child(
+                    el().key(format!("viewer-funscript-bar-{i}"))
+                        .pin(Some(i as f32 * seg_w), None, None, Some(0.0))
+                        .w((seg_w + 0.4).max(1.0))
+                        .h(bar_h)
+                        .fill(rgba(r, g, b, 0.95)),
+                );
+            }
+            let mut stats = vec![
+                format!("{actions} actions"),
+                format_funscript_duration(duration_ms),
+                format!("Range {range}%"),
+            ];
+            if inverted {
+                stats.push("Inverted".to_string());
+            }
+            if let Some(creator) = creator {
+                stats.push(creator);
+            }
+            card = card.child(strip).child(
+                text(stats.join(" · "))
+                    .key("viewer-funscript-stats")
+                    .font(TYPE_MICRO_TABULAR)
+                    .color(theme.glass_text_secondary)
+                    .max_w(inner_w)
+                    .truncate(),
+            );
+        }
+    }
+
+    el().key("viewer-file-preview")
+        .w(stage.0)
+        .h(stage.1)
+        .center()
+        .child(card)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_standalone_preview_cache() {
+    *standalone_preview_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Keeps `Funscript` referenced in non-test builds where `parse` is called through `phoenix_media`.
+#[allow(dead_code)]
+fn _funscript_type_anchor(_: &Funscript) {}
 
 /// The graph overlay (above the dock's left edge) for the current video.
 pub fn graph_overlay(video_ms: i64, theme: &PhoenixTheme, stage: (f32, f32)) -> Option<El> {

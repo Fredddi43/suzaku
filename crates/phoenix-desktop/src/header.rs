@@ -797,7 +797,7 @@ fn search_button(state: &DesktopState, theme: &PhoenixTheme) -> El {
         )
         .hover_fill(theme.ctl_strong)
         .focus_ring(2.0, 1.0, theme.selection)
-        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
             s.search_focused = true;
             s.search_autocomplete_open = true;
             s.search_ac_navigated = false;
@@ -1922,7 +1922,7 @@ fn right_controls(
                     .fill(theme.accent.alpha(if theme.dark { 0.18 } else { 0.13 }))
                     .hover_fill(theme.accent.alpha(if theme.dark { 0.28 } else { 0.20 }))
                     .border(1.0, theme.accent.alpha(0.40))
-                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                         if !s.reject_if_read_only("import files") {
                             s.begin_import(tx);
                         }

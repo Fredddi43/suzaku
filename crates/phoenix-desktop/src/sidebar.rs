@@ -2802,7 +2802,7 @@ pub fn library_switcher_popover(state: &DesktopState, theme: &PhoenixTheme) -> E
                 "Open Library…",
                 &assets::FOLDER_OPEN,
             )
-            .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| pick_library_file(s, tx)),
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| pick_library_file(s, tx)),
         )
         .child(
             action(
@@ -2875,7 +2875,7 @@ fn quick_actions_bar(state: &DesktopState, theme: &PhoenixTheme) -> El {
         .fill(theme.ctl)
         .hover_fill(theme.ctl_strong)
         .border(1.0, theme.border)
-        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
             if !s.reject_if_read_only("import files") {
                 s.begin_import(tx);
             }

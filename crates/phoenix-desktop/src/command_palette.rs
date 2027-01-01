@@ -2084,7 +2084,7 @@ fn palette_row(entry: &PaletteEntry, index: usize, active: bool, theme: &Phoenix
         .role("button")
         .label(format!("{} — {}", entry.title, entry.subtitle))
         .focus_ring(2.0, 1.0, theme.selection)
-        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
             run_palette_action(s, action, tx);
         })
         .on_key(move |s: &mut DesktopState, ev: &KeyEvent, tx| {
@@ -2398,7 +2398,7 @@ pub(crate) fn modal_button(
         } else {
             theme.text_primary
         }))
-        .on_press_tx(on_press)
+        .on_press(on_press)
 }
 
 fn close_pairing(state: &mut DesktopState) {
