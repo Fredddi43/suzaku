@@ -2297,6 +2297,7 @@ pub(crate) fn modal_panel(
 ) -> El {
     col()
         .key(key)
+        .instant_changes()
         .w(width)
         .max_w(width)
         .fill(theme.surface_elevated)
