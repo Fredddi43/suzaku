@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 """Weekly release planner and lockstep version bumper for Suzaku.
 
-Stdlib-only Python 3.9+ CLI modeled after Krawl's Sunday release gate:
-  - Skips cleanly when no shipped product, extension, or store-metadata files
-    changed since the latest `vMAJOR.MINOR.PATCH` release tag on `main`.
+Stdlib-only Python 3.9+ CLI for automated weekly releases across all platforms
+and extensions:
+  - Skips cleanly when no shipped product, packaging, extension, or store
+    metadata files changed since the latest `vMAJOR.MINOR.PATCH` release tag.
   - When releasable changes exist, bumps all app versions and build numbers in
     lockstep (`Cargo.toml`, `Cargo.lock` workspace crates, `mobile/package.json`,
     `mobile/android/app/build.gradle.kts`, `mobile/ios/NitroUI.xcodeproj/project.pbxproj`,
     `extensions/safari-macos/SuzakuSafariMac.xcodeproj/project.pbxproj`,
     `extensions/browser/manifest.json` when browser extension sources changed,
-    and Fastlane release notes/changelogs), then verifies agreement via
-    `scripts/release_tool.py`.
+    and per-surface Fastlane release notes/changelogs), then verifies agreement
+    via `scripts/release_tool.py`.
 
 Nothing here talks to the network, pushes git refs, or handles any secret.
+Callers should fetch tags (`git fetch --tags origin`) before planning.
 """
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import fnmatch
 import json
 import re
 import subprocess
@@ -26,10 +29,16 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - Python 3.9/3.10 fallback
+    tomllib = None  # type: ignore[assignment]
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import asc_appstore_prep  # noqa: E402
 import release_tool  # noqa: E402
 
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -47,6 +56,13 @@ MACOS_SAFARI_RELEASE_NOTES = "fastlane/metadata/macos-safari/en-US/release_notes
 
 SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+MV3_VERSION_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){1,3}$")
+
+# Bounds compatible with WiX MSI (major/minor <= 255), Microsoft Store MSIX
+# ((major + 1, minor, patch * 10) <= 65535 -> patch <= 6553), and Google Play versionCode.
+MAX_WIX_MAJOR_MINOR = 255
+MAX_MSIX_PATCH = 6553
+MAX_PLAY_VERSION_CODE = 2_100_000_000
 
 ANDROID_CHANGELOG_MAX_CHARS = 500
 APPLE_RELEASE_NOTES_MAX_CHARS = 4000
@@ -71,20 +87,34 @@ NON_SHIPPING_EXACT = frozenset(
         ".gitignore",
         ".gitattributes",
         ".editorconfig",
+        "mobile/biome.json",
+        "mobile/.gitignore",
         "scripts/weekly_release.py",
         "extensions/browser/package.json",
         "extensions/browser/package-lock.json",
     }
 )
 
+NON_SHIPPING_PATTERNS = (
+    re.compile(r"^scripts/test_.*\.(?:py|mjs)$"),
+    re.compile(r"^scripts/windows/test-.*\.ps1$"),
+    re.compile(r"^mobile/scripts/(?:benchmark|simulator)-.*\.mjs$"),
+    re.compile(r"^mobile/Modules/[^/]+/android/src/test/"),
+    re.compile(r"^crates/[^/]+/(?:tests|benches|examples)/"),
+)
+
 DESKTOP_EXACT = frozenset(
     {
         CARGO_TOML,
         CARGO_LOCK,
+        "rust-toolchain.toml",
         "scripts/windows_manifests.py",
         "scripts/release_tool.py",
         "scripts/sign_desktop_update.py",
         "scripts/check_macos_dmg.sh",
+        "scripts/package_macos.sh",
+        "scripts/homebrew_cask.py",
+        "scripts/desktop-update-public.key",
     }
 )
 
@@ -94,6 +124,8 @@ MOBILE_EXACT = frozenset(
         "scripts/sign_android_apk.sh",
         "scripts/check_android_apk.sh",
         "scripts/deploy_testflight.sh",
+        "scripts/build_ios_sideload.sh",
+        "scripts/lib/ios_lane_lock.sh",
     }
 )
 
@@ -110,6 +142,57 @@ SAFARI_EXT_EXACT = frozenset(
         "scripts/package_safari_macos.sh",
     }
 )
+
+HOUSEKEEPING_SUBJECT_RE = re.compile(
+    r"^(?:chore|docs|ci|test|tests|style|build|website)(?:\([^)]*\))?!?:"
+    r"|^(?:feat|fix|refactor)\(release\):",
+    re.IGNORECASE,
+)
+
+FORBIDDEN_TRADEMARK_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(term) for term in asc_appstore_prep.FORBIDDEN_TRADEMARKS) + r")\b",
+    re.IGNORECASE,
+)
+
+APPLE_FORBIDDEN_PLATFORM_RE = re.compile(
+    r"\b(?:android|windows|win32|ms\s+store|microsoft|play\s+store|google\s+play|"
+    r"firefox|chrome|edge|linux|flatpak|appimage|scoop|winget|chocolatey|homebrew)\b",
+    re.IGNORECASE,
+)
+
+ANDROID_FORBIDDEN_PLATFORM_RE = re.compile(
+    r"\b(?:ios|iphone|ipad|ipados|testflight|app\s+store|safari|macos|xcode|windows|linux)\b",
+    re.IGNORECASE,
+)
+
+SURFACE_COMMIT_PATHSPECS: dict[str, tuple[str, ...]] = {
+    "ios": (
+        "mobile/src",
+        "mobile/ios",
+        "mobile/Modules",
+        "mobile/patches",
+        "mobile/package.json",
+        ":(exclude)mobile/Modules/*/android/**",
+        ":(exclude)mobile/tests/**",
+    ),
+    "android": (
+        "mobile/src",
+        "mobile/android",
+        "mobile/Modules",
+        "mobile/patches",
+        "mobile/package.json",
+        ":(exclude)mobile/Modules/*/ios/**",
+        ":(exclude)mobile/tests/**",
+    ),
+    "macos-safari": (
+        "extensions/safari-macos",
+        "extensions/browser",
+        ":(exclude)extensions/browser/tests/**",
+        ":(exclude)extensions/browser/README.md",
+        ":(exclude)extensions/browser/package.json",
+        ":(exclude)extensions/browser/package-lock.json",
+    ),
+}
 
 
 class WeeklyReleaseError(RuntimeError):
@@ -163,6 +246,7 @@ class ReleasePlan:
     next_extension_version: str
     changes: ChangeSummary
     commits: tuple[str, ...]
+    surface_commits: dict[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -192,6 +276,7 @@ class ReleasePlan:
                 "ignored": len(self.changes.ignored),
             },
             "commits": list(self.commits),
+            "surface_commits": {k: list(v) for k, v in self.surface_commits.items()},
         }
 
 
@@ -216,9 +301,47 @@ def parse_semver(version: str) -> tuple[int, int, int]:
     return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
+def validate_release_bounds(version: str, version_code: int) -> None:
+    major, minor, patch = parse_semver(version)
+    if major > MAX_WIX_MAJOR_MINOR or minor > MAX_WIX_MAJOR_MINOR:
+        raise WeeklyReleaseError(
+            f"Version {version!r} exceeds WiX MSI major/minor limit ({MAX_WIX_MAJOR_MINOR})"
+        )
+    if patch > MAX_MSIX_PATCH:
+        raise WeeklyReleaseError(
+            f"Version {version!r} exceeds Microsoft Store MSIX patch limit ({MAX_MSIX_PATCH})"
+        )
+    if version_code < 1 or version_code > MAX_PLAY_VERSION_CODE:
+        raise WeeklyReleaseError(
+            f"versionCode {version_code} is outside Google Play bounds (1..{MAX_PLAY_VERSION_CODE})"
+        )
+
+
 def bump_patch(version: str) -> str:
     major, minor, patch = parse_semver(version)
     return f"{major}.{minor}.{patch + 1}"
+
+
+def parse_mv3_version(version: str) -> tuple[int, ...]:
+    cleaned = version.strip()
+    if not MV3_VERSION_RE.fullmatch(cleaned):
+        raise WeeklyReleaseError(f"Expected 2-to-4-part MV3 numeric version, got {version!r}")
+    return tuple(int(part) for part in cleaned.split("."))
+
+
+def bump_mv3_version(version: str) -> str:
+    parts = list(parse_mv3_version(version))
+    parts[-1] += 1
+    return ".".join(str(p) for p in parts)
+
+
+def _compare_mv3_versions(left: str, right: str) -> int:
+    lp = parse_mv3_version(left)
+    rp = parse_mv3_version(right)
+    size = max(len(lp), len(rp))
+    lp_pad = lp + (0,) * (size - len(lp))
+    rp_pad = rp + (0,) * (size - len(rp))
+    return (lp_pad > rp_pad) - (lp_pad < rp_pad)
 
 
 def _git(repo_root: Path, *args: str) -> str:
@@ -233,6 +356,16 @@ def _git(repo_root: Path, *args: str) -> str:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
         raise WeeklyReleaseError(f"git {' '.join(args)} failed: {detail}")
     return proc.stdout
+
+
+def _git_ok(repo_root: Path, *args: str) -> bool:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo_root),
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode == 0
 
 
 def _git_bytes(repo_root: Path, *args: str) -> bytes:
@@ -265,7 +398,7 @@ def is_ignored_path(path: str) -> bool:
         return True
     if p.startswith(NON_SHIPPING_PREFIXES):
         return True
-    if p.startswith("scripts/test_") and (p.endswith(".py") or p.endswith(".mjs")):
+    if any(pattern.search(p) for pattern in NON_SHIPPING_PATTERNS):
         return True
     return False
 
@@ -284,14 +417,14 @@ def classify_changes(paths: Sequence[str]) -> ChangeSummary:
         if is_ignored_path(p):
             ignored.append(p)
             continue
-        if p in DESKTOP_EXACT or p.startswith(("crates/", "scripts/windows/")):
+        if p in DESKTOP_EXACT or p.startswith(("crates/", "scripts/windows/", "scripts/linux/")):
             desktop.append(p)
-        elif p in MOBILE_EXACT or p.startswith(("mobile/", "fastlane/")):
-            mobile.append(p)
+        elif p in SAFARI_EXT_EXACT or p.startswith(("extensions/safari-macos/", "fastlane/metadata/macos-safari/")):
+            safari_ext.append(p)
         elif p in BROWSER_EXT_EXACT or p.startswith("extensions/browser/"):
             browser_ext.append(p)
-        elif p in SAFARI_EXT_EXACT or p.startswith("extensions/safari-macos/"):
-            safari_ext.append(p)
+        elif p in MOBILE_EXACT or p.startswith(("mobile/", "fastlane/")):
+            mobile.append(p)
         else:
             ignored.append(p)
 
@@ -324,8 +457,17 @@ def list_changed_paths(repo_root: Path, base_ref: str, head_ref: str = "HEAD") -
     return [entry.decode("utf-8", errors="surrogateescape") for entry in raw.split(b"\0") if entry]
 
 
-def list_commit_subjects(repo_root: Path, base_ref: str, head_ref: str = "HEAD") -> list[str]:
-    raw = _git(repo_root, "log", "--no-merges", "--pretty=format:%s", f"{base_ref}..{head_ref}")
+def list_commit_subjects(
+    repo_root: Path,
+    base_ref: str,
+    head_ref: str = "HEAD",
+    pathspecs: Sequence[str] = (),
+) -> list[str]:
+    args = ["log", "--no-merges", "--pretty=format:%s", f"{base_ref}..{head_ref}"]
+    if pathspecs:
+        args.append("--")
+        args.extend(pathspecs)
+    raw = _git(repo_root, *args)
     return [line.strip() for line in raw.splitlines() if line.strip()]
 
 
@@ -335,7 +477,7 @@ def read_extension_version_text(manifest_text: str) -> str:
     except json.JSONDecodeError as err:
         raise WeeklyReleaseError(f"{BROWSER_MANIFEST} is not valid JSON: {err}") from None
     version = str(parsed.get("version") or "").strip() if isinstance(parsed, dict) else ""
-    parse_semver(version)
+    parse_mv3_version(version)
     return version
 
 
@@ -344,6 +486,38 @@ def read_extension_version(repo_root: Path) -> str:
     if not path.is_file():
         raise WeeklyReleaseError(f"Missing {BROWSER_MANIFEST}")
     return read_extension_version_text(path.read_text(encoding="utf-8"))
+
+
+def _read_versions_from_ref(repo_root: Path, ref: str) -> tuple[dict[str, str], str]:
+    cargo_text = _git(repo_root, "show", f"{ref}:{CARGO_TOML}")
+    pbxproj_text = _git(repo_root, "show", f"{ref}:{IOS_PBXPROJ}")
+    gradle_text = _git(repo_root, "show", f"{ref}:{GRADLE}")
+    manifest_text = _git(repo_root, "show", f"{ref}:{BROWSER_MANIFEST}")
+    try:
+        version = release_tool.cargo_version(cargo_text)
+        marketing_version = release_tool.pbxproj_setting(pbxproj_text, "MARKETING_VERSION")
+        ios_build = release_tool.pbxproj_setting(pbxproj_text, "CURRENT_PROJECT_VERSION")
+        version_name = release_tool.gradle_version_name(gradle_text)
+        version_code = str(release_tool.gradle_version_code(gradle_text))
+        release_tool.require(
+            release_tool.VERSION_RE.fullmatch(version),
+            f"version {version!r} is not MAJOR.MINOR.PATCH",
+        )
+        release_tool.require(
+            version == marketing_version == version_name,
+            f"the app versions disagree at {ref}: {CARGO_TOML} {version}, "
+            f"MARKETING_VERSION {marketing_version}, versionName {version_name}",
+        )
+    except release_tool.ReleaseError as err:
+        raise WeeklyReleaseError(str(err)) from None
+    found = {
+        "version": version,
+        "marketing_version": marketing_version,
+        "ios_build": ios_build,
+        "version_name": version_name,
+        "version_code": version_code,
+    }
+    return found, read_extension_version_text(manifest_text)
 
 
 def tag_exists(repo_root: Path, tag: str) -> bool:
@@ -363,16 +537,23 @@ def plan_release(
 
     base_commit = _git(repo_root, "rev-parse", f"{resolved_base}^{{commit}}").strip()
     head_commit = _git(repo_root, "rev-parse", f"{head_ref}^{{commit}}").strip()
+    actual_head_commit = _git(repo_root, "rev-parse", "HEAD^{commit}").strip()
 
-    try:
-        current = release_tool.check_versions(repo_root)
-    except release_tool.ReleaseError as err:
-        raise WeeklyReleaseError(str(err)) from None
+    if not _git_ok(repo_root, "merge-base", "--is-ancestor", base_commit, head_commit):
+        raise WeeklyReleaseError(f"Base tag {resolved_base} is not an ancestor of {head_ref}")
+
+    if head_ref == "HEAD" or head_commit == actual_head_commit:
+        try:
+            current = release_tool.check_versions(repo_root)
+        except release_tool.ReleaseError as err:
+            raise WeeklyReleaseError(str(err)) from None
+        current_ext_version = read_extension_version(repo_root)
+    else:
+        current, current_ext_version = _read_versions_from_ref(repo_root, head_ref)
 
     current_version = current["version"]
     current_version_code = int(current["version_code"])
     current_ios_build = int(current["ios_build"])
-    current_ext_version = read_extension_version(repo_root)
 
     base_version = resolved_base[1:]
     base_gradle = _git(repo_root, "show", f"{resolved_base}:{GRADLE}")
@@ -383,6 +564,10 @@ def plan_release(
     changed_paths = list_changed_paths(repo_root, resolved_base, head_ref)
     changes = classify_changes(changed_paths)
     commits = tuple(list_commit_subjects(repo_root, resolved_base, head_ref))
+    surface_commits = {
+        surface: tuple(list_commit_subjects(repo_root, resolved_base, head_ref, pathspecs))
+        for surface, pathspecs in SURFACE_COMMIT_PATHSPECS.items()
+    }
 
     if not changes.should_release:
         return ReleasePlan(
@@ -400,6 +585,7 @@ def plan_release(
             next_extension_version=current_ext_version,
             changes=changes,
             commits=commits,
+            surface_commits=surface_commits,
         )
 
     if parse_semver(current_version) > parse_semver(base_version):
@@ -410,13 +596,20 @@ def plan_release(
     if tag_exists(repo_root, next_tag):
         raise WeeklyReleaseError(f"Release tag {next_tag} already exists")
 
-    next_version_code = max(base_version_code, current_version_code, current_ios_build) + 1
+    # Idempotent: preserve an existing manual build-number bump above base_tag; otherwise bump +1.
+    current_max_code = max(current_version_code, current_ios_build)
+    if current_max_code > base_version_code:
+        next_version_code = current_max_code
+    else:
+        next_version_code = base_version_code + 1
+
+    validate_release_bounds(next_version, next_version_code)
 
     if changes.browser_extension_changed:
-        if parse_semver(current_ext_version) > parse_semver(base_ext_version):
+        if _compare_mv3_versions(current_ext_version, base_ext_version) > 0:
             next_ext_version = current_ext_version
         else:
-            next_ext_version = bump_patch(base_ext_version)
+            next_ext_version = bump_mv3_version(base_ext_version)
     else:
         next_ext_version = current_ext_version
 
@@ -449,21 +642,16 @@ def plan_release(
         next_extension_version=next_ext_version,
         changes=changes,
         commits=commits,
+        surface_commits=surface_commits,
     )
 
 
-# ---- Surgical File Updaters ---------------------------------------------------------------
+# ---- Store-Compliant Release Notes Formatting ---------------------------------------------
 
 
-HOUSEKEEPING_SUBJECT_RE = re.compile(
-    r"^(?:chore|docs|ci|test|tests|style|build)(?:\([^)]*\))?!?:",
-    re.IGNORECASE,
-)
-
-
-def _clean_commit_subject(subject: str) -> str:
+def _clean_commit_subject(subject: str, *, store: str) -> str:
     text = subject.strip()
-    if HOUSEKEEPING_SUBJECT_RE.match(text):
+    if not text or HOUSEKEEPING_SUBJECT_RE.match(text):
         return ""
     # Strip trailing PR reference `(#123)` and conventional/subsystem prefix `feat(scope): ` / `db,desktop: `.
     text = re.sub(r"\s*\(#\d+\)\s*$", "", text)
@@ -471,45 +659,75 @@ def _clean_commit_subject(subject: str) -> str:
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return ""
+    if FORBIDDEN_TRADEMARK_RE.search(text):
+        return ""
+    if store in ("ios", "macos-safari") and APPLE_FORBIDDEN_PLATFORM_RE.search(text):
+        return ""
+    if store == "android" and ANDROID_FORBIDDEN_PLATFORM_RE.search(text):
+        return ""
     return text[0].upper() + text[1:]
+
+
+def _fit_text_with_newline(text: str, max_chars: int) -> str:
+    if max_chars < 2:
+        raise WeeklyReleaseError(f"max_chars must be at least 2, got {max_chars}")
+    cleaned = text.strip()
+    if not cleaned:
+        raise WeeklyReleaseError("Release notes text cannot be empty")
+    limit = max_chars - 1
+    if len(cleaned) <= limit:
+        return cleaned + "\n"
+    if limit <= 1:
+        return cleaned[:limit] + "\n"
+    return cleaned[: limit - 1].rstrip() + "…\n"
 
 
 def format_release_notes(
     version: str,
     commits: Sequence[str],
     *,
+    store: str,
     max_chars: int,
     fallback: str,
 ) -> str:
-    header = f"Suzaku {version} weekly update:"
+    if max_chars < 2:
+        raise WeeklyReleaseError(f"max_chars must be at least 2, got {max_chars}")
+    header = f"Suzaku {version} update:"
     bullets: list[str] = []
     seen: set[str] = set()
     for raw in commits:
-        cleaned = _clean_commit_subject(raw)
+        cleaned = _clean_commit_subject(raw, store=store)
         if not cleaned:
             continue
         key = cleaned.lower()
         if key in seen:
             continue
         seen.add(key)
-        bullets.append(f"• {cleaned}")
+        bullets.append(f"- {cleaned}")
 
     if not bullets:
-        return fallback.strip()[:max_chars] + "\n"
+        return _fit_text_with_newline(fallback, max_chars)
 
+    limit = max_chars - 1
     lines = [header, ""]
     for bullet in bullets:
         candidate = "\n".join(lines + [bullet])
-        if len(candidate) > max_chars - 1:
+        if len(candidate) > limit:
             break
         lines.append(bullet)
 
     if len(lines) <= 2:
-        # Even the first bullet was too long; truncate gracefully.
-        room = max(20, max_chars - len(header) - 4)
-        lines.append(bullets[0][:room].rstrip() + "…")
+        # Even the first bullet did not fit alongside the header; fall back cleanly within limit.
+        room = limit - len(header) - 2
+        if room >= 12:
+            truncated = bullets[0][: room - 1].rstrip() + "…"
+            return f"{header}\n\n{truncated}\n"
+        return _fit_text_with_newline(fallback, max_chars)
 
     return "\n".join(lines) + "\n"
+
+
+# ---- Surgical File Updaters ---------------------------------------------------------------
 
 
 def update_cargo_toml_version(text: str, new_version: str) -> str:
@@ -526,17 +744,78 @@ def update_cargo_toml_version(text: str, new_version: str) -> str:
     return text[: match.start(2)] + new_body + text[match.end(2) :]
 
 
+def _strip_toml_comments(text: str) -> str:
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        in_str = False
+        escaped = False
+        cut = len(line)
+        for idx, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_str:
+                escaped = True
+            elif ch == '"':
+                in_str = not in_str
+            elif ch == "#" and not in_str:
+                cut = idx
+                break
+        out_lines.append(line[:cut])
+    return "\n".join(out_lines)
+
+
+def _expand_workspace_members(repo_root: Path, patterns: Sequence[str], excludes: Sequence[str]) -> list[str]:
+    expanded: list[str] = []
+    for pat in patterns:
+        if any(ch in pat for ch in "*?["):
+            for candidate in sorted(repo_root.glob(pat)):
+                if candidate.is_dir() and (candidate / "Cargo.toml").is_file():
+                    rel = candidate.relative_to(repo_root).as_posix()
+                    expanded.append(rel)
+        else:
+            expanded.append(normalize_rel_path(pat))
+
+    filtered: list[str] = []
+    for rel in expanded:
+        if any(fnmatch.fnmatch(rel, normalize_rel_path(ex)) for ex in excludes):
+            continue
+        if rel not in filtered:
+            filtered.append(rel)
+    return filtered
+
+
 def read_workspace_member_names(repo_root: Path) -> set[str]:
     cargo_text = (repo_root / CARGO_TOML).read_text(encoding="utf-8")
-    ws_match = re.search(r"^\[workspace\]\s*$(.*?)(?=^\[|\Z)", cargo_text, re.M | re.S)
-    if not ws_match:
-        raise WeeklyReleaseError(f"{CARGO_TOML} has no [workspace] section")
-    members_match = re.search(r"members\s*=\s*\[(.*?)\]", ws_match.group(1), re.S)
-    if not members_match:
-        raise WeeklyReleaseError(f"{CARGO_TOML} has no workspace members list")
-    member_dirs = re.findall(r'"([^"]+)"', members_match.group(1))
+    if tomllib is not None:
+        root_data = tomllib.loads(cargo_text)
+        ws = root_data.get("workspace")
+        if not isinstance(ws, dict):
+            raise WeeklyReleaseError(f"{CARGO_TOML} has no [workspace] section")
+        raw_members = ws.get("members") or []
+        raw_excludes = ws.get("exclude") or []
+        if not isinstance(raw_members, list) or not raw_members:
+            raise WeeklyReleaseError(f"{CARGO_TOML} workspace members list is empty")
+        member_dirs = _expand_workspace_members(
+            repo_root,
+            [str(m) for m in raw_members],
+            [str(e) for e in raw_excludes] if isinstance(raw_excludes, list) else (),
+        )
+    else:
+        uncommented = _strip_toml_comments(cargo_text)
+        ws_match = re.search(r"^\[workspace\]\s*$(.*?)(?=^\[|\Z)", uncommented, re.M | re.S)
+        if not ws_match:
+            raise WeeklyReleaseError(f"{CARGO_TOML} has no [workspace] section")
+        members_match = re.search(r"members\s*=\s*\[(.*?)\]", ws_match.group(1), re.S)
+        if not members_match:
+            raise WeeklyReleaseError(f"{CARGO_TOML} has no workspace members list")
+        raw_members = re.findall(r'"([^"]+)"', members_match.group(1))
+        excludes_match = re.search(r"exclude\s*=\s*\[(.*?)\]", ws_match.group(1), re.S)
+        raw_excludes = re.findall(r'"([^"]+)"', excludes_match.group(1)) if excludes_match else []
+        member_dirs = _expand_workspace_members(repo_root, raw_members, raw_excludes)
+
     if not member_dirs:
-        raise WeeklyReleaseError(f"{CARGO_TOML} workspace members list is empty")
+        raise WeeklyReleaseError(f"{CARGO_TOML} workspace members list resolved to 0 crates")
 
     names: set[str] = set()
     for rel in member_dirs:
@@ -544,20 +823,35 @@ def read_workspace_member_names(repo_root: Path) -> set[str]:
         if not member_toml.is_file():
             raise WeeklyReleaseError(f"Workspace member manifest missing: {rel}/Cargo.toml")
         pkg_text = member_toml.read_text(encoding="utf-8")
-        pkg_section = re.search(r"^\[package\]\s*$(.*?)(?=^\[|\Z)", pkg_text, re.M | re.S)
-        if not pkg_section:
-            raise WeeklyReleaseError(f"{rel}/Cargo.toml has no [package] section")
-        name_match = re.search(r'^name\s*=\s*"([^"]+)"', pkg_section.group(1), re.M)
-        if not name_match:
-            raise WeeklyReleaseError(f"{rel}/Cargo.toml has no package name")
-        names.add(name_match.group(1))
+        if tomllib is not None:
+            pkg_data = tomllib.loads(pkg_text)
+            pkg = pkg_data.get("package")
+            if not isinstance(pkg, dict) or not pkg.get("name"):
+                raise WeeklyReleaseError(f"{rel}/Cargo.toml has no [package].name")
+            ver = pkg.get("version")
+            # Only bump crates that actually inherit `[workspace.package].version`.
+            if isinstance(ver, dict) and ver.get("workspace") is True:
+                names.add(str(pkg["name"]))
+        else:
+            uncommented_pkg = _strip_toml_comments(pkg_text)
+            pkg_section = re.search(r"^\[package\]\s*$(.*?)(?=^\[|\Z)", uncommented_pkg, re.M | re.S)
+            if not pkg_section:
+                raise WeeklyReleaseError(f"{rel}/Cargo.toml has no [package] section")
+            name_match = re.search(r'^name\s*=\s*"([^"]+)"', pkg_section.group(1), re.M)
+            if not name_match:
+                raise WeeklyReleaseError(f"{rel}/Cargo.toml has no package name")
+            inherits = re.search(r"^version\.workspace\s*=\s*true\b", pkg_section.group(1), re.M) or re.search(
+                r"^version\s*=\s*\{\s*workspace\s*=\s*true\s*\}", pkg_section.group(1), re.M
+            )
+            if inherits:
+                names.add(name_match.group(1))
     return names
 
 
 def update_cargo_lock_versions(text: str, member_names: set[str], new_version: str) -> str:
     # Split preserving exact [[package]] delimiters so formatting stays identical.
     parts = re.split(r"(?=^\[\[package\]\]\s*$)", text, flags=re.M)
-    updated: set[str] = set()
+    old_versions: dict[str, str] = {}
     out: list[str] = []
 
     for block in parts:
@@ -567,22 +861,40 @@ def update_cargo_lock_versions(text: str, member_names: set[str], new_version: s
         name_match = re.search(r'^name\s*=\s*"([^"]+)"', block, re.M)
         has_source = re.search(r"^source\s*=", block, re.M) is not None
         if name_match and name_match.group(1) in member_names and not has_source:
+            crate_name = name_match.group(1)
             ver_matches = list(re.finditer(r'^(version\s*=\s*")([^"]+)(")', block, re.M))
             if len(ver_matches) != 1:
                 raise WeeklyReleaseError(
-                    f"Expected 1 version line for workspace crate {name_match.group(1)} in {CARGO_LOCK}"
+                    f"Expected 1 version line for workspace crate {crate_name} in {CARGO_LOCK}"
                 )
             vm = ver_matches[0]
+            old_versions[crate_name] = vm.group(2)
             block = block[: vm.start(2)] + new_version + block[vm.end(2) :]
-            updated.add(name_match.group(1))
         out.append(block)
 
-    missing = sorted(member_names - updated)
+    missing = sorted(member_names - set(old_versions))
     if missing:
         raise WeeklyReleaseError(
             f"Workspace crate(s) missing from {CARGO_LOCK}: {', '.join(missing)}"
         )
-    return "".join(out)
+
+    # Also update version-disambiguated dependency references (`"member <old_version>"`)
+    # inside any package's `dependencies = [...]` block if Cargo emitted them.
+    def _rewrite_deps(block: str) -> str:
+        deps_match = re.search(r"(^dependencies\s*=\s*\[)(.*?)(\n\])", block, re.M | re.S)
+        if not deps_match:
+            return block
+        deps_body = deps_match.group(2)
+        for crate_name, old_ver in old_versions.items():
+            if old_ver == new_version:
+                continue
+            deps_body = deps_body.replace(
+                f'"{crate_name} {old_ver}"',
+                f'"{crate_name} {new_version}"',
+            )
+        return block[: deps_match.start(2)] + deps_body + block[deps_match.end(2) :]
+
+    return "".join(_rewrite_deps(block) if block.startswith("[[package]]") else block for block in out)
 
 
 def update_json_version(text: str, new_version: str, label: str) -> str:
@@ -590,7 +902,6 @@ def update_json_version(text: str, new_version: str, label: str) -> str:
     if not isinstance(data, dict) or "version" not in data:
         raise WeeklyReleaseError(f"{label} has no top-level version field")
     old_version = str(data["version"])
-    # Surgical replacement preserves key order and formatting; fall back to dump if needed.
     pattern = re.compile(r'^(\s*"version"\s*:\s*")' + re.escape(old_version) + r'(")', re.M)
     matches = list(pattern.finditer(text))
     if len(matches) == 1:
@@ -645,7 +956,18 @@ def prepare_release(
     custom_notes: str | None = None,
     keep_notes: bool = False,
 ) -> PrepareResult:
-    plan = plan_release(repo_root, base_tag=base_tag, head_ref=head_ref)
+    head_commit = _git(repo_root, "rev-parse", f"{head_ref}^{{commit}}").strip()
+    actual_head = _git(repo_root, "rev-parse", "HEAD^{commit}").strip()
+    if head_commit != actual_head:
+        raise WeeklyReleaseError(
+            f"prepare only operates on the checked-out HEAD ({actual_head[:8]}), "
+            f"got --head {head_ref!r} ({head_commit[:8]})"
+        )
+
+    if custom_notes is not None and not custom_notes.strip():
+        raise WeeklyReleaseError("--notes cannot be empty or whitespace-only")
+
+    plan = plan_release(repo_root, base_tag=base_tag, head_ref="HEAD")
     if not plan.should_release:
         return PrepareResult(plan=plan, dry_run=dry_run, modified_files=())
 
@@ -719,30 +1041,39 @@ def prepare_release(
         )
 
     android_changelog_rel = f"{ANDROID_CHANGELOG_DIR}/{plan.next_version_code}.txt"
-    android_fallback = f"Bug fixes and reliability improvements for Suzaku {plan.next_version}."
     if custom_notes is not None:
-        android_notes = custom_notes.strip()[:ANDROID_CHANGELOG_MAX_CHARS] + "\n"
-        apple_notes = custom_notes.strip()[:APPLE_RELEASE_NOTES_MAX_CHARS] + "\n"
+        android_notes = _fit_text_with_newline(custom_notes, ANDROID_CHANGELOG_MAX_CHARS)
+        ios_notes = _fit_text_with_newline(custom_notes, APPLE_RELEASE_NOTES_MAX_CHARS)
+        safari_notes = _fit_text_with_newline(custom_notes, APPLE_RELEASE_NOTES_MAX_CHARS)
     else:
         android_notes = format_release_notes(
             plan.next_version,
-            plan.commits,
+            plan.surface_commits.get("android", ()),
+            store="android",
             max_chars=ANDROID_CHANGELOG_MAX_CHARS,
-            fallback=android_fallback,
+            fallback=f"Keeps Suzaku for Android in sync with Suzaku Desktop {plan.next_version}.",
         )
-        apple_notes = format_release_notes(
+        ios_notes = format_release_notes(
             plan.next_version,
-            plan.commits,
+            plan.surface_commits.get("ios", ()),
+            store="ios",
             max_chars=APPLE_RELEASE_NOTES_MAX_CHARS,
-            fallback=android_fallback,
+            fallback=f"Bug fixes and reliability improvements for Suzaku {plan.next_version}.",
+        )
+        safari_notes = format_release_notes(
+            plan.next_version,
+            plan.surface_commits.get("macos-safari", ()),
+            store="macos-safari",
+            max_chars=APPLE_RELEASE_NOTES_MAX_CHARS,
+            fallback=f"Bug fixes and compatibility improvements for Suzaku Clipper {plan.next_version}.",
         )
 
     if not keep_notes:
         stage(android_changelog_rel, android_notes)
         if (repo_root / IOS_RELEASE_NOTES).is_file():
-            stage(IOS_RELEASE_NOTES, apple_notes)
+            stage(IOS_RELEASE_NOTES, ios_notes)
         if (repo_root / MACOS_SAFARI_RELEASE_NOTES).is_file():
-            stage(MACOS_SAFARI_RELEASE_NOTES, apple_notes)
+            stage(MACOS_SAFARI_RELEASE_NOTES, safari_notes)
     elif not (repo_root / android_changelog_rel).is_file():
         stage(android_changelog_rel, android_notes)
 
@@ -776,7 +1107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     prep_cmd = sub.add_parser("prepare", help="Bump versions and changelogs when releasable changes exist")
     prep_cmd.add_argument("--repo-root", default=str(REPO_ROOT), help="Path to repository root")
     prep_cmd.add_argument("--base-tag", default=None, help="Override previous vMAJOR.MINOR.PATCH tag")
-    prep_cmd.add_argument("--head", default="HEAD", help="Target git ref to compare against base tag")
+    prep_cmd.add_argument("--head", default="HEAD", help="Target git ref (must match checked-out HEAD)")
     prep_cmd.add_argument("--dry-run", action="store_true", help="Plan updates without writing files")
     prep_cmd.add_argument("--notes", default=None, help="Override generated release notes text")
     prep_cmd.add_argument("--keep-notes", action="store_true", help="Keep existing iOS/macOS release notes untouched")
