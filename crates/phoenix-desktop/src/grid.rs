@@ -759,6 +759,7 @@ pub fn grid_view(state: &DesktopState, theme: &PhoenixTheme, cx: &mut Cx<Desktop
     }
     let (window_w, window_h) = cx.window_size();
     state.cover_columns.set(None);
+    state.justified_visible_cols.set(None);
     state.side_dock_reserved.set(0.0);
     let mut canvas = col()
         .key("grid-canvas")
@@ -1840,15 +1841,43 @@ pub(crate) fn active_columns(state: &DesktopState) -> u32 {
     }
 }
 
+/// Formatted column readout matching what is actually rendered on screen: exact column count in
+/// fixed-column layouts (`Grid`, `Masonry`, `SetsGrid`), and the actual visible per-row count (or
+/// `min–max` range) in `Justified` layout so wide 16:9 rows never misreport a higher count.
+pub(crate) fn active_columns_label(state: &DesktopState) -> String {
+    if matches!(
+        state.active_view,
+        ActiveView::SetDetail | ActiveView::AllItems
+    ) && state.layout_mode == LayoutMode::Justified
+        && let Some((lo, hi)) = state.justified_visible_cols.get()
+    {
+        return if lo == hi {
+            if lo == 1 {
+                "1 col".to_string()
+            } else {
+                format!("{lo} cols")
+            }
+        } else {
+            format!("{lo}–{hi} cols")
+        };
+    }
+    let cols = active_columns(state);
+    if cols == 1 {
+        "1 col".to_string()
+    } else {
+        format!("{cols} cols")
+    }
+}
+
 /// The status bar's right-hand density readout: a column count, or `List` for the details view.
 fn status_columns_label(state: &DesktopState) -> String {
     match state.active_view {
-        ActiveView::SetsGrid => format!("{} cols", active_columns(state)),
+        ActiveView::SetsGrid => active_columns_label(state),
         ActiveView::Duplicates | ActiveView::Board => String::new(),
         ActiveView::SetDetail | ActiveView::AllItems => match state.layout_mode {
             LayoutMode::List => "List".to_string(),
-            LayoutMode::Justified => format!("Justified · {} cols", active_columns(state)),
-            LayoutMode::Grid | LayoutMode::Masonry => format!("{} cols", active_columns(state)),
+            LayoutMode::Justified => format!("Justified · {}", active_columns_label(state)),
+            LayoutMode::Grid | LayoutMode::Masonry => active_columns_label(state),
         },
     }
 }
@@ -3656,7 +3685,7 @@ fn caption_skeleton(theme: &PhoenixTheme, index: u32) -> El {
         )
 }
 
-/// Wires the muted hover-scrub onto a video cover: after the 120 ms dwell the strip is
+/// Wires the muted hover-scrub onto a video cover: after the 25 ms dwell the strip is
 /// extracted, then the pointer's x over the cover picks the frame (touching only shared
 /// pixels and live values, so moving across the card rebuilds nothing). While this card is the
 /// hovered one the frame overlay is part of the cover.
@@ -5954,6 +5983,25 @@ fn justified_grid(state: &DesktopState, theme: &PhoenixTheme, window_w: f32, hea
     state.store.request_range(prefetch_lo, prefetch_hi, focus);
 
     let snapshot = state.store.snapshot();
+    // Measure actual items per visible full row so the zoom badge and status bar reflect the real
+    // visible column count (skipping a potentially partial final row when earlier rows exist).
+    let (vis_start, vis_end, _) = layout.visible_rows(scroll, viewport.viewport_height, 0);
+    let total_rows = layout.rows();
+    let mut min_cols = u32::MAX;
+    let mut max_cols = 0u32;
+    for r in vis_start..vis_end {
+        if total_rows > 1 && r + 1 == total_rows && vis_end - vis_start > 1 {
+            continue;
+        }
+        let count = layout.row_end(r).saturating_sub(layout.starts[r] as usize) as u32;
+        if count > 0 {
+            min_cols = min_cols.min(count);
+            max_cols = max_cols.max(count);
+        }
+    }
+    if max_cols > 0 {
+        state.justified_visible_cols.set(Some((min_cols, max_cols)));
+    }
     let mut body = col().key("grid-rows").w_full();
     for row_index in start..end {
         let height = layout.heights[row_index];

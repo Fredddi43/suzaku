@@ -1,6 +1,6 @@
 //! Folder hover-scrub on subfolder cards and set cards.
 //!
-//! Hovering a folder card for ~120 ms loads up to [`FOLDER_SCRUB_MAX_FRAMES`] preview thumbnails
+//! Hovering a folder card for ~25 ms loads up to [`FOLDER_SCRUB_MAX_FRAMES`] preview thumbnails
 //! from the folder (and its non-locked descendants) off the UI thread, then maps the pointer's
 //! horizontal position across the cover to one of those thumbnails. Moving across the card only
 //! updates a shared [`rune::Pixels`] handle and [`rune::Live`] values, so scrubbing never rebuilds
@@ -23,9 +23,9 @@ pub const FOLDER_SCRUB_MAX_FRAMES: usize = 16;
 /// Longest edge of a decoded folder scrub preview in pixels.
 pub const FOLDER_SCRUB_MAX_EDGE: u32 = 320;
 /// Pointer dwell before starting folder preview loading.
-pub const FOLDER_HOVER_DWELL: Duration = Duration::from_millis(120);
+pub const FOLDER_HOVER_DWELL: Duration = Duration::from_millis(25);
 /// Quiet window after a wheel tick so scrolling never kicks off background decodes.
-pub const FOLDER_SCROLL_QUIET: Duration = Duration::from_millis(80);
+pub const FOLDER_SCROLL_QUIET: Duration = Duration::from_millis(20);
 const _: () = assert!(FOLDER_SCROLL_QUIET.as_millis() < FOLDER_HOVER_DWELL.as_millis());
 /// Maximum folders kept in the LRU cache.
 pub const FOLDER_CACHE_MAX_FOLDERS: usize = 24;
@@ -35,30 +35,46 @@ pub const FOLDER_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Decodes a batch of preview paths into a [`ScrubStrip`] off the UI thread.
 pub type FolderLoader = Arc<dyn Fn(&[PathBuf], &AtomicBool) -> ScrubStrip + Send + Sync>;
 
-/// Default folder preview decoder: decodes up to [`FOLDER_SCRUB_MAX_FRAMES`] images through
-/// [`crate::assets::decode_preview_rgba`], stopping early if cancelled.
-pub fn default_folder_loader() -> FolderLoader {
-    Arc::new(|paths, cancel| {
-        let mut frames = Vec::with_capacity(paths.len().min(FOLDER_SCRUB_MAX_FRAMES));
-        for path in paths {
-            if cancel.load(Ordering::Acquire) {
-                return ScrubStrip::default();
-            }
-            if frames.len() >= FOLDER_SCRUB_MAX_FRAMES {
-                break;
-            }
-            if let Some((width, height, rgba)) =
-                crate::assets::decode_preview_rgba(path, FOLDER_SCRUB_MAX_EDGE)
-            {
-                frames.push(ScrubFrameData {
-                    width,
-                    height,
-                    rgba: rgba.into(),
+type FolderStreamLoader =
+    Arc<dyn Fn(&[PathBuf], &AtomicBool, &dyn Fn(ScrubStrip)) -> ScrubStrip + Send + Sync>;
+
+fn default_folder_stream_loader() -> FolderStreamLoader {
+    Arc::new(|paths, cancel, on_progress| decode_folder_strip(paths, cancel, on_progress))
+}
+
+fn decode_folder_strip(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(ScrubStrip),
+) -> ScrubStrip {
+    let target = paths.len().min(FOLDER_SCRUB_MAX_FRAMES);
+    let mut frames = Vec::with_capacity(target);
+    for path in paths {
+        if cancel.load(Ordering::Acquire) {
+            return ScrubStrip::default();
+        }
+        if frames.len() >= FOLDER_SCRUB_MAX_FRAMES {
+            break;
+        }
+        if let Some((width, height, rgba)) =
+            crate::assets::decode_preview_rgba(path, FOLDER_SCRUB_MAX_EDGE)
+        {
+            frames.push(ScrubFrameData {
+                width,
+                height,
+                rgba: rgba.into(),
+            });
+            // Stream partial strips immediately on frame 1, frame 2, and every 2nd frame so folder
+            // hover-scrub activates on the first decoded thumbnail instead of waiting for all 16.
+            let n = frames.len();
+            if n < target && (n == 1 || n % 2 == 0) {
+                on_progress(ScrubStrip {
+                    frames: frames.clone(),
                 });
             }
         }
-        ScrubStrip { frames }
-    })
+    }
+    ScrubStrip { frames }
 }
 
 #[derive(Debug)]
@@ -133,6 +149,9 @@ struct Job {
 
 struct Inner {
     cache: FolderStripCache,
+    /// Transient in-flight partial strip for the currently hovered folder (never stored in the
+    /// LRU `cache`, so cancelling or leaving before all frames finish never poisons `cache`).
+    partial: Option<(FolderId, ScrubStrip)>,
     hovered: Option<FolderId>,
     hover_fraction: f32,
     pending_pointer: Option<(FolderId, f32)>,
@@ -260,7 +279,14 @@ impl FolderWorker {
                                     hub.finish_job(task.id, task.epoch, &task.cancel, None);
                                     return;
                                 }
-                                let strip = (hub.loader)(&paths, &task.cancel);
+                                let strip = (hub.loader)(&paths, &task.cancel, &|partial| {
+                                    hub.update_partial_strip(
+                                        task.id,
+                                        task.epoch,
+                                        &task.cancel,
+                                        partial,
+                                    );
+                                });
                                 if task.cancel.load(Ordering::Acquire) || strip.is_empty() {
                                     hub.finish_job(task.id, task.epoch, &task.cancel, None);
                                 } else {
@@ -291,7 +317,7 @@ impl FolderWorker {
 #[derive(Clone)]
 pub struct FolderScrubHub {
     inner: Arc<Mutex<Inner>>,
-    loader: FolderLoader,
+    loader: FolderStreamLoader,
     worker: Arc<FolderWorker>,
     waker: Arc<Mutex<Option<Waker>>>,
     dirty: Arc<AtomicU64>,
@@ -313,15 +339,20 @@ impl std::fmt::Debug for FolderScrubHub {
 
 impl Default for FolderScrubHub {
     fn default() -> Self {
-        Self::with_loader(default_folder_loader())
+        Self::with_stream_loader(default_folder_stream_loader())
     }
 }
 
 impl FolderScrubHub {
     pub fn with_loader(loader: FolderLoader) -> Self {
+        Self::with_stream_loader(Arc::new(move |paths, cancel, _| loader(paths, cancel)))
+    }
+
+    fn with_stream_loader(loader: FolderStreamLoader) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 cache: FolderStripCache::default(),
+                partial: None,
                 hovered: None,
                 hover_fraction: 0.0,
                 pending_pointer: None,
@@ -404,6 +435,9 @@ impl FolderScrubHub {
         } else if !same {
             inner.hover_fraction = 0.0;
         }
+        if !same {
+            inner.partial = None;
+        }
         inner.shown = None;
         self.progress.set(inner.hover_fraction);
         if inner.cache.contains(id) {
@@ -412,7 +446,11 @@ impl FolderScrubHub {
             self.wake();
             return;
         }
-        self.visible.set(0.0);
+        if inner.partial.as_ref().is_some_and(|(pid, _)| *pid == id) {
+            self.show_hover_frame(&mut inner);
+        } else {
+            self.visible.set(0.0);
+        }
         if let Some(job) = inner.job.as_ref() {
             if job.id == id {
                 return;
@@ -482,6 +520,7 @@ impl FolderScrubHub {
             job.cancel.store(true, Ordering::Release);
         }
         inner.cache.clear();
+        inner.partial = None;
         self.clear_hover(&mut inner);
         self.display.set_shared(1, 1, Arc::from([0u8, 0, 0, 0]));
     }
@@ -494,6 +533,7 @@ impl FolderScrubHub {
             inner.job = None;
         }
         inner.hovered = None;
+        inner.partial = None;
         inner.shown = None;
         self.visible.set(0.0);
         self.progress.set(0.0);
@@ -505,22 +545,63 @@ impl FolderScrubHub {
         };
         let frac = inner.hover_fraction;
         let shown = inner.shown;
-        let Some(strip) = inner.cache.get(id) else {
-            return;
-        };
-        if strip.is_empty() {
+        let frame_choice = inner
+            .cache
+            .get(id)
+            .or_else(|| {
+                inner
+                    .partial
+                    .as_ref()
+                    .filter(|(pid, _)| *pid == id)
+                    .map(|(_, s)| s)
+            })
+            .filter(|s| !s.is_empty())
+            .and_then(|strip| {
+                let idx = frame_index(frac, 1.0, strip.len());
+                strip
+                    .frames
+                    .get(idx)
+                    .map(|f| (idx, f.width, f.height, Arc::clone(&f.rgba)))
+            });
+        let Some((idx, width, height, rgba)) = frame_choice else {
             self.visible.set(0.0);
             return;
-        }
-        let idx = frame_index(frac, 1.0, strip.len());
-        if shown != Some((id, idx))
-            && let Some(frame) = strip.frames.get(idx)
-        {
-            self.display
-                .set_shared(frame.width, frame.height, Arc::clone(&frame.rgba));
+        };
+        if shown != Some((id, idx)) {
+            self.display.set_shared(width, height, rgba);
             inner.shown = Some((id, idx));
         }
         self.visible.set(1.0);
+    }
+
+    fn update_partial_strip(
+        &self,
+        id: FolderId,
+        epoch: u64,
+        cancel: &Arc<AtomicBool>,
+        strip: ScrubStrip,
+    ) {
+        if strip.is_empty() || cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let mut inner = self.lock();
+        if inner.epoch != epoch || cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let owns = inner
+            .job
+            .as_ref()
+            .is_some_and(|j| j.id == id && Arc::ptr_eq(&j.cancel, cancel));
+        if !owns {
+            return;
+        }
+        inner.partial = Some((id, strip));
+        inner.shown = None;
+        if inner.hovered == Some(id) {
+            self.show_hover_frame(&mut inner);
+        }
+        drop(inner);
+        self.wake();
     }
 
     fn finish_job(
@@ -537,18 +618,22 @@ impl FolderScrubHub {
             .is_some_and(|j| j.id == id && Arc::ptr_eq(&j.cancel, cancel));
         if owns {
             inner.job = None;
+            if inner.partial.as_ref().is_some_and(|(pid, _)| *pid == id) {
+                inner.partial = None;
+            }
         }
         if inner.epoch != epoch || cancel.load(Ordering::Acquire) {
             return;
         }
         if let Some(strip) = strip.filter(|s| !s.is_empty()) {
             inner.cache.insert(id, strip);
+            inner.shown = None;
             if inner.hovered == Some(id) {
                 self.show_hover_frame(&mut inner);
             }
             drop(inner);
             self.wake();
-        } else if owns && inner.hovered == Some(id) {
+        } else if owns && inner.hovered == Some(id) && !inner.cache.contains(id) {
             self.clear_hover(&mut inner);
             drop(inner);
             self.wake();
@@ -620,5 +705,69 @@ mod tests {
         assert!(!hub.has_strip(id));
         assert_eq!(hub.hovered(), None);
         assert_eq!(hub.visible.get(), 0.0);
+    }
+
+    #[test]
+    fn partial_strip_displays_immediately_and_cancelling_never_poisons_cache() {
+        use std::sync::mpsc;
+        let (started_tx, started_rx) = mpsc::channel::<u32>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_worker = Arc::clone(&calls);
+        let hub = FolderScrubHub::with_loader(Arc::new(move |paths, cancel| {
+            let n = calls_worker.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+            let _ = started_tx.send(n);
+            if n == 1 {
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                if cancel.load(Ordering::Acquire) {
+                    return ScrubStrip { frames: Vec::new() };
+                }
+            }
+            test_strip(paths.len(), 40)
+        }));
+
+        let id = FolderId(11);
+        let paths = vec![
+            PathBuf::from("1.jpg"),
+            PathBuf::from("2.jpg"),
+            PathBuf::from("3.jpg"),
+            PathBuf::from("4.jpg"),
+        ];
+        hub.hover_enter_paths(id, paths.clone());
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        let (epoch, cancel) = {
+            let inner = hub.lock();
+            (inner.epoch, Arc::clone(&inner.job.as_ref().unwrap().cancel))
+        };
+        hub.update_partial_strip(id, epoch, &cancel, test_strip(1, 77));
+        assert_eq!(hub.visible.get(), 1.0, "partial strip is visible at once");
+        assert_eq!(hub.display.rgba()[0], 77);
+        assert!(
+            !hub.has_strip(id),
+            "partial strip must stay transient and never populate the LRU cache"
+        );
+
+        hub.leave(id);
+        let _ = release_tx.send(());
+        assert_eq!(hub.visible.get(), 0.0);
+        assert!(
+            !hub.has_strip(id),
+            "leaving mid-partial must not leave a 1-frame strip cached"
+        );
+
+        hub.hover_enter_paths(id, paths);
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+        wait_for(|| hub.has_strip(id));
+        hub.pointer(id, 100.0, 100.0);
+        assert_eq!(
+            hub.display.rgba()[0],
+            43,
+            "re-hovering extracts the full 4-frame strip"
+        );
     }
 }

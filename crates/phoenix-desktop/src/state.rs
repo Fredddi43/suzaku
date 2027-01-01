@@ -1893,6 +1893,13 @@ pub struct DesktopState {
     pub grid_columns_manual: bool,
     /// Responsive cover count measured before building the zoom controls.
     pub cover_columns: Cell<Option<u32>>,
+    /// Actual `(min, max)` items per visible row rendered by the Justified layout, so the zoom
+    /// badge and status bar report the true visible column count instead of the abstract slider step.
+    pub justified_visible_cols: Cell<Option<(u32, u32)>>,
+    /// Measured unpadded height of the sidebar's top navigation section and its scroll viewport,
+    /// so the bottom fade and end padding only appear when the top section actually overflows.
+    pub sidebar_top_content_h: Cell<f32>,
+    pub sidebar_top_viewport_h: Cell<f32>,
     pub scope_worker: Arc<CoalescingWorker>,
     pub scope_summary: Option<ScopeSummary>,
     pub scope_request: Option<(FolderId, i64)>,
@@ -1983,7 +1990,7 @@ pub struct DesktopState {
     pub backup: crate::backup_ui::BackupRuntime,
     /// Off-thread plugin install from a URL / repo: installed plugin names or an error, drained
     /// by `plugins::drain_plugin_install`.
-    pub plugin_install_job: Option<JobSlot<Result<Vec<String>, String>>>,
+    pub plugin_install_job: Option<JobSlot<crate::plugins::PluginInstallJobResult>>,
     /// Multi-source Plugin Store & repository sources state (Settings → Plugins).
     pub plugin_store_ui: crate::plugin_store_ui::PluginStoreUiState,
     pub plugin_folder_job: Option<Arc<std::sync::OnceLock<Option<PathBuf>>>>,
@@ -2025,6 +2032,9 @@ pub struct DesktopState {
     pub thumb_scale: f32,
     pub hovered_set: Option<FolderId>,
     pub hovered_suggested_tag: Option<TagId>,
+    /// 1-based rating star currently hovered in the Inspector (single or batch) for half-active
+    /// hover preview before click locks it in.
+    pub hovered_rating_star: Option<u8>,
     pub recent_count: u32,
     pub unsorted_count: u32,
     pub favourites_count: u32,
@@ -3961,6 +3971,9 @@ impl Default for DesktopState {
             grid_columns: 4,
             grid_columns_manual: false,
             cover_columns: Cell::new(None),
+            justified_visible_cols: Cell::new(None),
+            sidebar_top_content_h: Cell::new(0.0),
+            sidebar_top_viewport_h: Cell::new(0.0),
             scope_worker: CoalescingWorker::new("suzaku-folder-unseen"),
             scope_summary: None,
             scope_request: None,
@@ -4038,6 +4051,7 @@ impl Default for DesktopState {
             thumb_scale: 0.75,
             hovered_set: None,
             hovered_suggested_tag: None,
+            hovered_rating_star: None,
             recent_count: 0,
             unsorted_count: 0,
             favourites_count: 0,
@@ -4328,6 +4342,7 @@ impl DesktopState {
     /// Inspector detail synchronized so clicking any item immediately populates the Info panel.
     pub fn select_single(&mut self, id: ItemId) {
         if self.selected_item != Some(id) {
+            self.hovered_rating_star = None;
             self.viewer_tap = Default::default();
             if self.any_viewer_open() {
                 crate::viewer::reset_zoom(self);
@@ -9242,6 +9257,9 @@ impl DesktopState {
     /// Opens or closes the Info (inspector) panel independently of the AI assistant.
     pub fn toggle_inspector(&mut self) {
         self.inspector_open = !self.inspector_open;
+        if !self.inspector_open {
+            self.hovered_rating_star = None;
+        }
     }
 
     /// Opens or closes the AI assistant panel independently so Info, AI and Viewer can all

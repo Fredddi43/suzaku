@@ -1,6 +1,6 @@
 //! Muted video hover-scrub on grid cards and real frame previews in the viewer.
 //!
-//! Hovering a video card for ~120 ms (Rune's delayed hover) extracts a strip of
+//! Hovering a video card for ~25 ms (Rune's delayed hover) extracts a strip of
 //! [`SCRUB_FRAMES`] evenly spaced still frames off the UI thread and then maps the pointer's
 //! horizontal position over the card to one of them. Nothing plays and nothing is audible: the
 //! "video" is a handful of cached stills.
@@ -30,12 +30,12 @@ pub const SCRUB_FRAMES: usize = 16;
 /// Longest edge of a strip frame in pixels.
 pub const SCRUB_MAX_EDGE: u32 = 320;
 /// How long the pointer must rest on a card before extraction starts.
-pub const HOVER_DWELL: Duration = Duration::from_millis(120);
+pub const HOVER_DWELL: Duration = Duration::from_millis(25);
 /// A hover that arrives within this long of a wheel tick is ignored (the grid is scrolling).
 /// Shorter than [`HOVER_DWELL`] on purpose: a card that scrolls under a stationary pointer
 /// restarts its dwell, so by the time that hover fires the quiet window has always passed and
 /// the card starts scrubbing instead of being swallowed.
-pub const SCROLL_QUIET: Duration = Duration::from_millis(80);
+pub const SCROLL_QUIET: Duration = Duration::from_millis(20);
 const _: () = assert!(SCROLL_QUIET.as_millis() < HOVER_DWELL.as_millis());
 /// How often the UI is woken while a clip plays in the viewer, so the transport and the preview
 /// frame advance even when nothing else is repainting (about 15 Hz).
@@ -205,6 +205,10 @@ pub const MISSING_FFMPEG_TOAST: &str = "Video preview scrubbing needs ffmpeg on 
 /// Produces a strip for a request. Runs on a worker thread.
 pub type Extractor = Arc<dyn Fn(&ExtractRequest) -> Result<ScrubStrip, ExtractError> + Send + Sync>;
 
+type StreamExtractor = Arc<
+    dyn Fn(&ExtractRequest, &dyn Fn(ScrubStrip)) -> Result<ScrubStrip, ExtractError> + Send + Sync,
+>;
+
 /// Probes a video's duration off the UI thread when SQLite does not have `duration_ms` yet.
 fn probe_duration_ms(path: &Path) -> Option<u64> {
     if phoenix_media::video::ffmpeg_available()
@@ -218,39 +222,51 @@ fn probe_duration_ms(path: &Path) -> Option<u64> {
 
 /// The platform extractor: native `rune::Thumbnails` on Windows/macOS, `ffmpeg` elsewhere and as
 /// the fallback when the native decoder fails for a file.
+#[cfg(test)]
 pub fn default_extractor() -> Extractor {
-    Arc::new(|request| {
-        let probed_request;
-        let request = if request.duration_ms == 0 {
-            if request.cancelled() {
-                return Err(ExtractError::Cancelled);
-            }
-            let Some(ms) = probe_duration_ms(&request.path) else {
-                return Err(ExtractError::TimedOut);
-            };
-            probed_request = ExtractRequest {
-                path: request.path.clone(),
-                duration_ms: ms,
-                cancel: Arc::clone(&request.cancel),
-            };
-            &probed_request
-        } else {
-            request
-        };
-        #[cfg(any(windows, target_os = "macos"))]
-        match native_extract(request) {
-            Ok(strip) => return Ok(strip),
-            Err(failure) => {
-                if let Some(outcome) =
-                    native_failure_outcome(failure, phoenix_media::video::ffmpeg_available())
-                {
-                    return Err(outcome);
-                }
-                // A per-file native failure with ffmpeg on PATH: try ffmpeg below.
-            }
+    Arc::new(|request| run_default_extractor(request, &|_| {}))
+}
+
+fn default_stream_extractor() -> StreamExtractor {
+    Arc::new(|request, on_progress| run_default_extractor(request, on_progress))
+}
+
+fn run_default_extractor(
+    request: &ExtractRequest,
+    on_progress: &dyn Fn(ScrubStrip),
+) -> Result<ScrubStrip, ExtractError> {
+    let probed_request;
+    let request = if request.duration_ms == 0 {
+        if request.cancelled() {
+            return Err(ExtractError::Cancelled);
         }
-        ffmpeg_extract(request)
-    })
+        let Some(ms) = probe_duration_ms(&request.path) else {
+            return Err(ExtractError::TimedOut);
+        };
+        probed_request = ExtractRequest {
+            path: request.path.clone(),
+            duration_ms: ms,
+            cancel: Arc::clone(&request.cancel),
+        };
+        &probed_request
+    } else {
+        request
+    };
+    #[cfg(any(windows, target_os = "macos"))]
+    match native_extract(request, on_progress) {
+        Ok(strip) => return Ok(strip),
+        Err(failure) => {
+            if let Some(outcome) =
+                native_failure_outcome(failure, phoenix_media::video::ffmpeg_available())
+            {
+                return Err(outcome);
+            }
+            // A per-file native failure with ffmpeg on PATH: try ffmpeg below.
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = on_progress;
+    ffmpeg_extract(request)
 }
 
 /// What a failed native decode means. `None` means "try ffmpeg"; `Some(error)` is the final
@@ -283,28 +299,42 @@ fn fill_gaps(slots: Vec<Option<ScrubFrameData>>) -> Option<Vec<ScrubFrameData>> 
 #[cfg(any(windows, target_os = "macos"))]
 const NATIVE_EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Media Foundation / AVFoundation through Rune: 16 stills at 320 px.
-/// Uses [`rune::ThumbnailPrecision::Exact`] for short clips (`<= 30 s`, where long-GOP clips can
-/// have only 1–2 keyframes) and [`rune::ThumbnailPrecision::NearestKeyframe`] for longer clips
-/// so Media Foundation / AVFoundation seek quickly instead of decoding hundreds of intermediate
-/// frames and timing out.
+/// Media Foundation / AVFoundation through Rune: 16 stills at 320 px using fast keyframe seeking
+/// (`NearestKeyframe`), streaming progressive strips to the UI as soon as the first frame decodes
+/// so hover-scrub activates immediately instead of waiting for all 16 frames to finish.
 #[cfg(any(windows, target_os = "macos"))]
-const EXACT_PRECISION_MAX_MS: u64 = 30_000;
-
-#[cfg(any(windows, target_os = "macos"))]
-fn native_extract(request: &ExtractRequest) -> Result<ScrubStrip, ExtractError> {
+fn native_extract(
+    request: &ExtractRequest,
+    on_progress: &dyn Fn(ScrubStrip),
+) -> Result<ScrubStrip, ExtractError> {
     let started = Instant::now();
     let times = phoenix_media::video::scrub_times(request.duration_ms, SCRUB_FRAMES);
-    let precision = if request.duration_ms <= EXACT_PRECISION_MAX_MS {
-        rune::ThumbnailPrecision::Exact
-    } else {
-        rune::ThumbnailPrecision::NearestKeyframe
-    };
     let batch = rune::Thumbnails::request(request.path.clone())
         .times(times)
         .max_size(SCRUB_MAX_EDGE)
-        .precision(precision)
+        .precision(rune::ThumbnailPrecision::NearestKeyframe)
         .start();
+    let slot_count = batch.frames().len();
+    let mut slots: Vec<Option<ScrubFrameData>> = vec![None; slot_count];
+    let mut decoded_count = 0usize;
+    let mut last_published = 0usize;
+
+    let collect_ready = |slots: &mut [Option<ScrubFrameData>], decoded_count: &mut usize| {
+        for (i, slot) in batch.frames().iter().enumerate() {
+            if slots[i].is_none()
+                && slot.is_ready()
+                && let Some((width, height, rgba)) = slot.pixels().to_rgba()
+            {
+                slots[i] = Some(ScrubFrameData {
+                    width,
+                    height,
+                    rgba: rgba.into(),
+                });
+                *decoded_count += 1;
+            }
+        }
+    };
+
     while !batch.is_done() {
         if request.cancelled() {
             batch.cancel();
@@ -314,28 +344,24 @@ fn native_extract(request: &ExtractRequest) -> Result<ScrubStrip, ExtractError> 
             batch.cancel();
             return Err(ExtractError::TimedOut);
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut first_error = None;
-    let slots: Vec<Option<ScrubFrameData>> = batch
-        .frames()
-        .iter()
-        .map(|slot| {
-            let decoded = slot
-                .is_ready()
-                .then(|| slot.pixels().to_rgba())
-                .flatten()
-                .map(|(width, height, rgba)| ScrubFrameData {
-                    width,
-                    height,
-                    rgba: rgba.into(),
-                });
-            if decoded.is_none() && first_error.is_none() {
-                first_error = Some(slot.error().unwrap_or("frame not decoded").to_string());
+        collect_ready(&mut slots, &mut decoded_count);
+        if decoded_count > last_published
+            && (last_published == 0 || decoded_count.saturating_sub(last_published) >= 2)
+        {
+            last_published = decoded_count;
+            if let Some(frames) = fill_gaps(slots.clone()) {
+                on_progress(ScrubStrip { frames });
             }
-            decoded
-        })
-        .collect();
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    collect_ready(&mut slots, &mut decoded_count);
+    let mut first_error = None;
+    for (i, slot) in batch.frames().iter().enumerate() {
+        if slots[i].is_none() && first_error.is_none() {
+            first_error = Some(slot.error().unwrap_or("frame not decoded").to_string());
+        }
+    }
     // Keep what decoded; only a clip with no decodable frame at all is a failure.
     match fill_gaps(slots) {
         Some(frames) => Ok(ScrubStrip { frames }),
@@ -389,6 +415,11 @@ enum Slot {
 
 struct Inner {
     cache: StripCache,
+    /// Transient in-flight partial strip for the grid hover slot (never inserted into the LRU
+    /// `cache`, so leaving or cancelling mid-decode never poisons `cache` with a 1-frame strip).
+    partial: Option<(ItemId, ScrubStrip)>,
+    /// Transient in-flight partial strip for the viewer slot.
+    viewer_partial: Option<(ItemId, ScrubStrip)>,
     /// The video card the pointer rests on (after the dwell).
     hovered: Option<ItemId>,
     /// Pointer fraction across the hovered card.
@@ -542,7 +573,9 @@ impl SlotWorker {
                                         duration_ms: task.duration_ms,
                                         cancel: task.cancel,
                                     };
-                                    let result = (hub.extractor)(&request);
+                                    let result = (hub.extractor)(&request, &|partial| {
+                                        hub.update_partial_strip(task.id, &request, partial);
+                                    });
                                     hub.finish_job(task.id, &request, result);
                                 } else {
                                     // Path could not be resolved (e.g. unmounted volume): cancel the
@@ -583,7 +616,7 @@ impl SlotWorker {
 #[derive(Clone)]
 pub struct ScrubHub {
     inner: Arc<Mutex<Inner>>,
-    extractor: Extractor,
+    extractor: StreamExtractor,
     grid_worker: Arc<SlotWorker>,
     viewer_worker: Arc<SlotWorker>,
     waker: Arc<Mutex<Option<Waker>>>,
@@ -614,15 +647,21 @@ impl std::fmt::Debug for ScrubHub {
 
 impl Default for ScrubHub {
     fn default() -> Self {
-        Self::with_extractor(default_extractor())
+        Self::with_stream_extractor(default_stream_extractor())
     }
 }
 
 impl ScrubHub {
     pub fn with_extractor(extractor: Extractor) -> Self {
+        Self::with_stream_extractor(Arc::new(move |req, _| extractor(req)))
+    }
+
+    fn with_stream_extractor(extractor: StreamExtractor) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 cache: StripCache::default(),
+                partial: None,
+                viewer_partial: None,
                 hovered: None,
                 hover_fraction: 0.0,
                 pending_pointer: None,
@@ -827,6 +866,7 @@ impl ScrubHub {
             inner.job = None;
         }
         inner.hovered = None;
+        inner.partial = None;
         inner.shown = None;
         self.visible.set(0.0);
         self.progress.set(0.0);
@@ -838,15 +878,29 @@ impl ScrubHub {
         };
         let fraction = inner.hover_fraction;
         let shown = inner.shown;
-        let Some(strip) = inner.cache.get(id) else {
+        let frame_choice = inner
+            .cache
+            .get(id)
+            .or_else(|| {
+                inner
+                    .partial
+                    .as_ref()
+                    .filter(|(pid, _)| *pid == id)
+                    .map(|(_, s)| s)
+            })
+            .filter(|s| !s.is_empty())
+            .and_then(|strip| {
+                let index = frame_index(fraction, 1.0, strip.len());
+                strip
+                    .frames
+                    .get(index)
+                    .map(|f| (index, f.width, f.height, Arc::clone(&f.rgba)))
+            });
+        let Some((index, width, height, rgba)) = frame_choice else {
             return;
         };
-        let index = frame_index(fraction, 1.0, strip.len());
-        if shown != Some((id, index))
-            && let Some(frame) = strip.frames.get(index)
-        {
-            self.display
-                .set_shared(frame.width, frame.height, Arc::clone(&frame.rgba));
+        if shown != Some((id, index)) {
+            self.display.set_shared(width, height, rgba);
             inner.shown = Some((id, index));
         }
         self.visible.set(1.0);
@@ -956,6 +1010,40 @@ impl ScrubHub {
         );
     }
 
+    fn update_partial_strip(&self, id: ItemId, request: &ExtractRequest, strip: ScrubStrip) {
+        if strip.is_empty() || request.cancelled() {
+            return;
+        }
+        let mut inner = self.lock();
+        let owns = |job: &Option<Job>| {
+            job.as_ref()
+                .is_some_and(|job| job.id == id && Arc::ptr_eq(&job.cancel, &request.cancel))
+        };
+        let owns_grid = owns(&inner.job);
+        let owns_viewer = owns(&inner.viewer_job);
+        if !owns_grid && !owns_viewer {
+            return;
+        }
+        inner.retry_decoder_at = None;
+        inner.pending_unavailable_notice = false;
+        if owns_grid {
+            inner.partial = Some((id, strip.clone()));
+            inner.shown = None;
+            if inner.hovered == Some(id) {
+                self.show_hover_frame(&mut inner);
+            }
+        }
+        if owns_viewer {
+            inner.viewer_partial = Some((id, strip));
+            inner.viewer_shown = None;
+            if inner.viewer_item == Some(id) {
+                self.show_viewer_frame(&mut inner);
+            }
+        }
+        drop(inner);
+        self.wake();
+    }
+
     fn finish_job(
         &self,
         id: ItemId,
@@ -972,10 +1060,20 @@ impl ScrubHub {
         let mut still_current = false;
         if owns(&inner.job) {
             inner.job = None;
+            if inner.partial.as_ref().is_some_and(|(pid, _)| *pid == id) {
+                inner.partial = None;
+            }
             still_current = true;
         }
         if owns(&inner.viewer_job) {
             inner.viewer_job = None;
+            if inner
+                .viewer_partial
+                .as_ref()
+                .is_some_and(|(pid, _)| *pid == id)
+            {
+                inner.viewer_partial = None;
+            }
             still_current = true;
         }
         match result {
@@ -983,6 +1081,8 @@ impl ScrubHub {
                 inner.retry_decoder_at = None;
                 inner.pending_unavailable_notice = false;
                 inner.cache.insert(id, strip);
+                inner.shown = None;
+                inner.viewer_shown = None;
                 if inner.hovered == Some(id) {
                     self.show_hover_frame(&mut inner);
                 }
@@ -1059,6 +1159,7 @@ impl ScrubHub {
             inner.viewer_item = Some(id);
             inner.viewer_fraction = 0.0;
             inner.viewer_shown = None;
+            inner.viewer_partial = None;
         }
         if inner.cache.contains(id) {
             self.show_viewer_frame(&mut inner);
@@ -1082,6 +1183,7 @@ impl ScrubHub {
     pub fn viewer_close(&self) {
         let mut inner = self.lock();
         inner.viewer_item = None;
+        inner.viewer_partial = None;
         inner.viewer_shown = None;
         if let Some(job) = inner.viewer_job.take() {
             job.cancel.store(true, Ordering::Release);
@@ -1135,15 +1237,29 @@ impl ScrubHub {
         };
         let fraction = inner.viewer_fraction;
         let shown = inner.viewer_shown;
-        let Some(strip) = inner.cache.get(id) else {
+        let frame_choice = inner
+            .cache
+            .get(id)
+            .or_else(|| {
+                inner
+                    .viewer_partial
+                    .as_ref()
+                    .filter(|(pid, _)| *pid == id)
+                    .map(|(_, s)| s)
+            })
+            .filter(|s| !s.is_empty())
+            .and_then(|strip| {
+                let index = frame_index(fraction, 1.0, strip.len());
+                strip
+                    .frames
+                    .get(index)
+                    .map(|f| (index, f.width, f.height, Arc::clone(&f.rgba)))
+            });
+        let Some((index, width, height, rgba)) = frame_choice else {
             return;
         };
-        let index = frame_index(fraction, 1.0, strip.len());
-        if shown != Some((id, index))
-            && let Some(frame) = strip.frames.get(index)
-        {
-            self.viewer_display
-                .set_shared(frame.width, frame.height, Arc::clone(&frame.rgba));
+        if shown != Some((id, index)) {
+            self.viewer_display.set_shared(width, height, rgba);
             inner.viewer_shown = Some((id, index));
         }
     }
@@ -1814,5 +1930,67 @@ mod tests {
         wait_for(|| hub.has_strip(ItemId(2)));
         assert!(!hub.is_unavailable());
         assert!(!hub.take_unavailable_notice());
+    }
+
+    #[test]
+    fn partial_strip_displays_without_poisoning_lru_cache_on_cancel() {
+        let (started_tx, started_rx) = mpsc::channel::<u32>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_worker = Arc::clone(&calls);
+        let hub = ScrubHub::with_extractor(Arc::new(move |request| {
+            let n = calls_worker.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+            let _ = started_tx.send(n);
+            if n == 1 {
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                if request.cancelled() {
+                    return Err(ExtractError::Cancelled);
+                }
+            }
+            Ok(strip_of(SCRUB_FRAMES, 50))
+        }));
+
+        let id = ItemId(88);
+        hub.hover_enter(id, PathBuf::from("clip.mp4"), 10_000);
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        let cancel = {
+            let inner = hub.lock();
+            Arc::clone(&inner.job.as_ref().unwrap().cancel)
+        };
+        let req = ExtractRequest {
+            path: PathBuf::from("clip.mp4"),
+            duration_ms: 10_000,
+            cancel,
+        };
+        hub.update_partial_strip(id, &req, strip_of(2, 90));
+        assert_eq!(hub.visible.get(), 1.0, "partial frames show immediately");
+        assert_eq!(hub.display.rgba()[0], 90);
+        assert!(
+            !hub.has_strip(id),
+            "partial strip must stay out of the LRU cache"
+        );
+
+        hub.leave(id);
+        let _ = release_tx.send(());
+        assert_eq!(hub.visible.get(), 0.0);
+        assert!(
+            !hub.has_strip(id),
+            "cancelling after partial publish must not poison the LRU cache"
+        );
+
+        hub.hover_enter(id, PathBuf::from("clip.mp4"), 10_000);
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+        wait_for(|| hub.has_strip(id));
+        hub.pointer(id, 200.0, 200.0);
+        assert_eq!(
+            hub.display.rgba()[0],
+            50 + (SCRUB_FRAMES - 1) as u8,
+            "re-hovering extracts the complete strip"
+        );
     }
 }

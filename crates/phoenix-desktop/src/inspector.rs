@@ -927,7 +927,11 @@ fn multi_panel(state: &DesktopState, theme: &PhoenixTheme) -> El {
                         .color(theme.text_tertiary),
                 ),
         )
-        .child(batch_rating_row(common_rating, theme))
+        .child(batch_rating_row(
+            common_rating,
+            state.hovered_rating_star,
+            theme,
+        ))
         .child(section_head("multi-tags-head", "TAGS", theme))
         .child(multi_applied_tags(state, theme))
         .child(batch_tag_row(count, state, theme))
@@ -1174,13 +1178,56 @@ fn batch_tag_row(count: usize, state: &DesktopState, theme: &PhoenixTheme) -> El
         )
 }
 
-/// Batch five-star row: clicking a star applies that rating to every selected item, clicking the
-/// highest filled star clears them all, exactly like the single-item stars.
-fn batch_rating_row(rating: u8, theme: &PhoenixTheme) -> El {
+/// Visual appearance `(glyph, color)` of one rating star at 0-based `index` given the current
+/// persisted `rating` and optional 1-based `hovered` star preview.
+fn rating_star_visual(
+    index: u8,
+    rating: u8,
+    hovered: Option<u8>,
+    theme: &PhoenixTheme,
+) -> (&'static rune::Icon, Color) {
+    let stars = index + 1;
+    let filled = index < rating;
+    match hovered {
+        Some(hover) => {
+            if hover == rating {
+                // Hovering the active top star previews clearing on click.
+                if filled {
+                    (&assets::STAR_FILLED, theme.star.alpha(0.45))
+                } else {
+                    (&assets::STAR_OUTLINE, theme.text_tertiary)
+                }
+            } else if stars <= hover {
+                // Half-active hover preview for newly illuminated stars; full gold for already-set ones.
+                let color = if filled {
+                    theme.star
+                } else {
+                    theme.star.alpha(0.55)
+                };
+                (&assets::STAR_FILLED, color)
+            } else if filled {
+                // Dim stars above the hovered target so lowering a rating is obvious before clicking.
+                (&assets::STAR_FILLED, theme.star.alpha(0.28))
+            } else {
+                (&assets::STAR_OUTLINE, theme.text_tertiary)
+            }
+        }
+        None => {
+            if filled {
+                (&assets::STAR_FILLED, theme.star)
+            } else {
+                (&assets::STAR_OUTLINE, theme.text_tertiary)
+            }
+        }
+    }
+}
+
+/// Batch five-star row: hovering previews stars in a half-active hover state and clicking locks
+/// the rating in for every selected item (clicking the highest filled star clears them all).
+fn batch_rating_row(rating: u8, hovered: Option<u8>, theme: &PhoenixTheme) -> El {
     let star_els: Vec<El> = (0..MAX_RATING)
         .map(|index| {
             let stars = index + 1;
-            let filled = index < rating;
             let clears = stars == rating;
             let label = if clears {
                 format!("Clear rating on every selected item, currently {rating}")
@@ -1189,6 +1236,7 @@ fn batch_rating_row(rating: u8, theme: &PhoenixTheme) -> El {
             } else {
                 format!("Rate every selected item {stars} stars")
             };
+            let (glyph, color) = rating_star_visual(index, rating, hovered, theme);
             el().key(format!("multi-rating-star-{index}"))
                 .size(18.0, 18.0)
                 .radius(3.0)
@@ -1196,24 +1244,18 @@ fn batch_rating_row(rating: u8, theme: &PhoenixTheme) -> El {
                 .role("button")
                 .label(label)
                 .focusable(true)
+                .on_hover_change(move |state: &mut DesktopState, over: bool, _tx: &mut Tx| {
+                    if over {
+                        state.hovered_rating_star = Some(stars);
+                    } else if state.hovered_rating_star == Some(stars) {
+                        state.hovered_rating_star = None;
+                    }
+                })
                 .on_press(move |state: &mut DesktopState| {
+                    state.hovered_rating_star = None;
                     batch_set_rating(state, if clears { 0 } else { stars });
                 })
-                .child(
-                    icon(
-                        if filled {
-                            &assets::STAR_FILLED
-                        } else {
-                            &assets::STAR_OUTLINE
-                        },
-                        16.0,
-                    )
-                    .color(if filled {
-                        theme.star
-                    } else {
-                        theme.text_tertiary
-                    }),
-                )
+                .child(icon(glyph, 16.0).color(color))
         })
         .collect();
 
@@ -1223,6 +1265,11 @@ fn batch_rating_row(rating: u8, theme: &PhoenixTheme) -> El {
         .h(22.0)
         .gap(3.0)
         .center_y()
+        .on_hover_change(|state: &mut DesktopState, over: bool, _tx: &mut Tx| {
+            if !over {
+                state.hovered_rating_star = None;
+            }
+        })
         .children(star_els)
 }
 
@@ -1435,7 +1482,7 @@ fn item_panel(
         sections.push(section);
     }
     if let Some(extra) = extra.filter(|extra| !extra.similar_paths.is_empty()) {
-        sections.push(similar_section(extra, state.waker.clone(), theme));
+        sections.push(similar_section(item.id, extra, state.waker.clone(), theme));
     }
     let has_prompt = metadata
         .iter()
@@ -2016,7 +2063,7 @@ fn preview_card(
     if !item.palettes.is_empty() {
         section = section.child(color_bar(item, state, theme).mt(8.0));
     }
-    if !state.trash_view {
+    if !state.trash_view && item.kind != MediaKind::Image {
         let is_video = item.kind == MediaKind::Video;
         let set_label = if is_video {
             "Set Cover…"
@@ -2341,7 +2388,7 @@ fn name_meta_card(
                 .color(theme.text_tertiary)
                 .mt(2.0),
         )
-        .child(rating_row(item, theme).mt(4.0))
+        .child(rating_row(item, state.hovered_rating_star, theme).mt(4.0))
 }
 
 /// Inline rename field: Enter commits through `apply_item_rename`, Escape cancels, and the bound
@@ -2466,14 +2513,13 @@ fn format_duration(ms: u64) -> String {
 }
 
 /// Compact inline rating row: five crisp stars and the content-rating pill on the right.
-/// Clicking the highest filled star clears the rating, the way Eagle does; any other star sets
-/// that rating. Every click persists through `apply_item_rating`.
-fn rating_row(item: &Item, theme: &PhoenixTheme) -> El {
+/// Hovering previews stars in a half-active hover state and clicking locks the rating in
+/// (clicking the highest filled star clears it). Every click persists through `apply_item_rating`.
+fn rating_row(item: &Item, hovered: Option<u8>, theme: &PhoenixTheme) -> El {
     let rating = item.rating;
     let item_id = item.id;
     let star_els = (0..MAX_RATING).map(move |index| {
         let stars = index + 1;
-        let filled = index < rating;
         let clears = stars == rating;
         let label = if clears {
             format!("Clear rating, currently {rating}")
@@ -2482,6 +2528,7 @@ fn rating_row(item: &Item, theme: &PhoenixTheme) -> El {
         } else {
             format!("Rate {stars} stars")
         };
+        let (glyph, color) = rating_star_visual(index, rating, hovered, theme);
         el().key(format!("rating-star-{index}"))
             .size(18.0, 18.0)
             .radius(3.0)
@@ -2489,24 +2536,18 @@ fn rating_row(item: &Item, theme: &PhoenixTheme) -> El {
             .role("button")
             .label(label)
             .focusable(true)
+            .on_hover_change(move |state: &mut DesktopState, over: bool, _tx: &mut Tx| {
+                if over {
+                    state.hovered_rating_star = Some(stars);
+                } else if state.hovered_rating_star == Some(stars) {
+                    state.hovered_rating_star = None;
+                }
+            })
             .on_press(move |state: &mut DesktopState| {
+                state.hovered_rating_star = None;
                 set_rating(state, item_id, if clears { 0 } else { stars })
             })
-            .child(
-                icon(
-                    if filled {
-                        &assets::STAR_FILLED
-                    } else {
-                        &assets::STAR_OUTLINE
-                    },
-                    16.0,
-                )
-                .color(if filled {
-                    theme.star
-                } else {
-                    theme.text_tertiary
-                }),
-            )
+            .child(icon(glyph, 16.0).color(color))
     });
 
     row()
@@ -2515,7 +2556,19 @@ fn rating_row(item: &Item, theme: &PhoenixTheme) -> El {
         .h(22.0)
         .gap(3.0)
         .center_y()
-        .children(star_els)
+        .child(
+            row()
+                .key("meta-rating-stars")
+                .h(22.0)
+                .gap(3.0)
+                .center_y()
+                .on_hover_change(|state: &mut DesktopState, over: bool, _tx: &mut Tx| {
+                    if !over {
+                        state.hovered_rating_star = None;
+                    }
+                })
+                .children(star_els),
+        )
         .child(el().grow(1.0))
         .child(content_rating_pill(item, theme))
 }
@@ -2679,37 +2732,80 @@ fn details_section(
         .child(folders_section(item, state, theme))
 }
 
-/// The folders an item lives in as clickable pills; a click jumps to that folder.
+/// Full slash-separated folder hierarchy path (`Parent / Child / Leaf`) for an inspector pill,
+/// cycle-safe against malformed parent links.
+fn folder_full_path(state: &DesktopState, folder_id: FolderId) -> String {
+    let mut parts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = Some(folder_id);
+    while let Some(fid) = cur {
+        if !seen.insert(fid) {
+            break;
+        }
+        let Some(folder) = state.folder(fid) else {
+            break;
+        };
+        parts.push(folder.name.as_str());
+        cur = folder.parent_id;
+    }
+    if parts.is_empty() {
+        return format!("Folder {}", folder_id.0);
+    }
+    parts.reverse();
+    parts.join(" / ")
+}
+
+/// The folders an item lives in as clickable pills showing the full parent hierarchy; a click
+/// jumps straight to that folder.
 fn folders_section(item: &Item, state: &DesktopState, theme: &PhoenixTheme) -> El {
-    let mut pills = row().key("kv-folders").w_full().flex_wrap().gap(5.0).child(
-        text(state.tr("inspector.folders"))
-            .font(TYPE_MICRO)
-            .color(theme.text_tertiary)
-            .w(64.0),
-    );
-    if item.folders.is_empty() {
+    let label = row()
+        .key("kv-folders-label")
+        .w(64.0)
+        .h(20.0)
+        .center_y()
+        .child(
+            text(state.tr("inspector.folders"))
+                .font(TYPE_MICRO)
+                .color(theme.text_tertiary),
+        );
+    let mut pills = row()
+        .key("kv-folders-pills")
+        .grow(1.0)
+        .min_w(0.0)
+        .flex_wrap()
+        .items_center()
+        .gap(5.0);
+    let visible_folders: Vec<FolderId> = item
+        .folders
+        .iter()
+        .copied()
+        .filter(|&fid| !state.is_folder_locked(fid))
+        .collect();
+    if visible_folders.is_empty() {
         pills = pills.child(
-            text(state.tr("filter.unfiled"))
-                .key("kv-folders-none")
-                .font(TYPE_META)
-                .color(theme.text_secondary),
+            row().h(20.0).center_y().child(
+                text(state.tr("filter.unfiled"))
+                    .key("kv-folders-none")
+                    .font(TYPE_META)
+                    .color(theme.text_secondary),
+            ),
         );
     }
-    for folder_id in &item.folders {
-        let folder_id = *folder_id;
-        let name = state
-            .folder(folder_id)
-            .map(|folder| folder.name.clone())
-            .unwrap_or_else(|| format!("Folder {}", folder_id.0));
+    for folder_id in visible_folders {
+        let full_path = folder_full_path(state, folder_id);
         pills = pills.child(
-            el().key(format!("folder-pill-{}", folder_id.0))
+            row()
+                .key(format!("folder-pill-{}", folder_id.0))
                 .h(20.0)
+                .max_w_full()
+                .min_w(0.0)
                 .px(7.0)
                 .gap(4.0)
                 .radius(10.0)
                 .center_y()
                 .role("button")
-                .label(format!("Open folder {name}"))
+                .label(format!("Open folder {full_path}"))
+                .help(full_path.clone())
                 .focusable(true)
                 .fill(theme.ctl)
                 .hover_fill(theme.ctl_strong)
@@ -2717,14 +2813,22 @@ fn folders_section(item: &Item, state: &DesktopState, theme: &PhoenixTheme) -> E
                 .on_press(move |state: &mut DesktopState| state.open_folder_generic(folder_id))
                 .child(icon(&assets::FOLDER_SIMPLE, 11.0).color(theme.text_tertiary))
                 .child(
-                    text(name)
+                    text(full_path)
+                        .min_w(0.0)
+                        .shrink()
                         .font(TYPE_MICRO_CONTROL)
                         .color(theme.text_secondary)
                         .truncate(),
                 ),
         );
     }
-    pills
+    row()
+        .key("kv-folders")
+        .w_full()
+        .items_start()
+        .gap(5.0)
+        .child(label)
+        .child(pills)
 }
 
 /// One crisp property row (`h: 26.0`, `12.5 pt` labels and tabular values) inside the Properties
@@ -3614,6 +3718,7 @@ fn editor_section(item: &Item, state: &DesktopState, theme: &PhoenixTheme) -> El
 // ── Similar strip ───────────────────────────────────────────────────────────────────────────
 
 fn similar_section(
+    item_id: ItemId,
     extra: &InspectorExtraMeta,
     waker: Option<rune::Waker>,
     theme: &PhoenixTheme,
@@ -3663,11 +3768,27 @@ fn similar_section(
         )
         .child(el().grow(1.0));
     if extra.similar_more_count > 0 {
+        let label = format!("+{} more", extra.similar_more_count);
         head = head.child(
-            text(format!("+{} more", extra.similar_more_count))
+            row()
                 .key("similar-more")
-                .font(TYPE_MICRO)
-                .color(theme.text_tertiary),
+                .h(18.0)
+                .px(6.0)
+                .radius(4.0)
+                .center_y()
+                .role("button")
+                .label(format!("Show all similar items ({label})"))
+                .help("Show all similar items in the library")
+                .focusable(true)
+                .press_scale(0.96)
+                .hover_fill(theme.hover)
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                    if !s.reject_if_item_locked(item_id, "find similar items") {
+                        crate::viewer::leave_for_panel(s, tx);
+                        s.start_image_search(crate::image_search::ImageSource::Item(item_id));
+                    }
+                })
+                .child(text(label).font(TYPE_MICRO).color(theme.text_secondary)),
         );
     }
 
@@ -3764,22 +3885,10 @@ fn tags_section(
         let dot = group_color(group_name, theme);
         let mut chips = row()
             .key(format!("tag-chips-{group_index}"))
-            .grow(1.0)
+            .w_full()
             .min_w(0.0)
             .flex_wrap()
             .gap(5.0);
-        const GROUP_COLUMN: f32 = 86.0;
-        let inline = inner_w >= 280.0
-            && tags.iter().all(|grouped| {
-                catalog
-                    .name(grouped.tag.tag_id)
-                    .is_some_and(|name| name.chars().take(11).count() <= 10)
-            });
-        let chip_width = if inline {
-            inner_w - GROUP_COLUMN - ui::GAP_INLINE
-        } else {
-            inner_w
-        };
         for grouped in tags {
             let chip = if grouped.tag.suggested {
                 let active = hovered_valid == Some(grouped.tag.tag_id)
@@ -3788,14 +3897,14 @@ fn tags_section(
             } else {
                 confirmed_chip(grouped.index, grouped.tag, item.id, theme, catalog)
             };
-            chips = chips.child(chip.max_w(chip_width));
+            chips = chips.child(chip.max_w(inner_w));
         }
-        // A shared leading column leaves one row per short group. Large chips
-        // use the full width instead of being cut off by the group name.
-        let line = if inline { row().items_start() } else { col() };
+        // Keep every category visually uniform: category header on its own row,
+        // full-width wrapped tag chips directly underneath.
         let head = row()
             .key(format!("tag-group-head-{group_index}"))
-            .h(if inline { 26.0 } else { 16.0 })
+            .w_full()
+            .h(16.0)
             .gap(5.0)
             .center_y()
             .child(el().size(6.0, 6.0).radius(3.0).fill(dot))
@@ -3809,15 +3918,12 @@ fn tags_section(
                     .color(theme.text_secondary),
             );
         section = section.child(
-            line.key(format!("tag-group-{group_index}"))
+            col()
+                .key(format!("tag-group-{group_index}"))
                 .w_full()
                 .gap(ui::GAP_INLINE)
-                .child(if inline {
-                    head.w(GROUP_COLUMN)
-                } else {
-                    head.w_full()
-                })
-                .child(if inline { chips } else { chips.w_full() }),
+                .child(head)
+                .child(chips),
         );
     }
     section = section.child(add_tag_row(item.id, state, theme));
@@ -5852,6 +5958,62 @@ mod tests {
     }
 
     #[test]
+    fn tag_groups_always_stack_chips_below_category_header() {
+        let mut state = state_with_item();
+        let detail = state.selected_item_detail.as_mut().expect("selected item");
+        detail.tags = vec![
+            TagAssignment {
+                tag_id: TagId(101),
+                suggested: false,
+                provenance: provenance("user", None),
+            },
+            TagAssignment {
+                tag_id: TagId(102),
+                suggested: false,
+                provenance: provenance("user", None),
+            },
+        ];
+        state.tag_catalog.insert(
+            TagId(101),
+            crate::state::TagDisplayInfo {
+                name: "stark".to_string(),
+                group: "Character".to_string(),
+            },
+        );
+        state.tag_catalog.insert(
+            TagId(102),
+            crate::state::TagDisplayInfo {
+                name: "anime illustration".to_string(),
+                group: "Medium".to_string(),
+            },
+        );
+
+        let mut rt = Runtime::new(state, view, (420.0, 1200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        for idx in 0..2 {
+            let (head, _) = rt
+                .presented(&format!("tag-group-head-{idx}"))
+                .expect("tag group header");
+            let (chips, _) = rt
+                .presented(&format!("tag-chips-{idx}"))
+                .expect("tag group chips");
+            assert!(
+                chips[1] >= head[1] + head[3] - 0.5,
+                "group {idx} chips should render below header: chips={chips:?}, head={head:?}"
+            );
+            assert!(
+                (chips[0] - head[0]).abs() < 0.5,
+                "group {idx} chips should align with header left edge: chips={chips:?}, head={head:?}"
+            );
+            assert!(
+                (chips[2] - head[2]).abs() < 0.5,
+                "group {idx} chips should span full header width: chips={chips:?}, head={head:?}"
+            );
+        }
+    }
+
+    #[test]
     fn accept_all_button_clears_wcag_aa_in_both_themes() {
         for (mode, theme) in [
             ("dark", PhoenixTheme::for_mode(true)),
@@ -6853,7 +7015,10 @@ mod tests {
 
         let pills = texts_under(&rt, "kv-folders");
         assert!(pills.contains(&"Holiday".to_string()), "{pills:?}");
-        assert!(pills.contains(&"Day one".to_string()), "{pills:?}");
+        assert!(
+            pills.contains(&"Holiday / Day one".to_string()),
+            "{pills:?}"
+        );
 
         click(&mut rt, "folder-pill-2");
         assert_eq!(rt.state.active_folder, Some(FolderId(2)));
@@ -7540,12 +7705,23 @@ mod tests {
 
     #[test]
     fn preview_card_shows_set_and_reset_thumbnail_actions_outside_trash() {
-        let mut rt = Runtime::new(
+        // Plain static images do not offer custom thumbnail override buttons.
+        let mut rt_img = Runtime::new(
             state_with_item(),
             view,
             (420.0, 1200.0),
             Env::new(true, 1.0),
         );
+        rt_img.frame(0.0);
+        assert!(
+            rt_img.presented("inspector-thumb-actions").is_none(),
+            "plain static images must not show Set Thumbnail / Reset Thumbnail"
+        );
+
+        // Non-image items (videos, documents, 3D, fonts) show cover/thumbnail controls outside Trash.
+        let mut video_state = state_with_item();
+        video_state.selected_item_detail.as_mut().unwrap().kind = MediaKind::Video;
+        let mut rt = Runtime::new(video_state, view, (420.0, 1200.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(rt.presented("inspector-thumb-actions").is_some());
         assert!(rt.presented("inspector-set-thumbnail").is_some());
@@ -7558,12 +7734,128 @@ mod tests {
             Some("Open a Suzaku library to reset a thumbnail")
         );
 
-        // In Trash view, custom thumbnail controls are hidden.
+        // In Trash view, custom thumbnail controls are hidden even for videos.
         rt.state.trash_view = true;
         rt.invalidate();
         rt.frame(0.0);
         rt.frame(1.0);
         assert!(rt.presented("inspector-thumb-actions").is_none());
+    }
+
+    #[test]
+    fn rating_stars_preview_half_active_on_hover_and_lock_in_on_click() {
+        let mut state = state_with_item();
+        state.selected_item_detail.as_mut().unwrap().rating = 0;
+        let mut rt = Runtime::new(state, view, (420.0, 1200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let theme = PhoenixTheme::for_mode(true);
+        // Hover star 4 (index 3) -> stars 1..=4 preview half-active gold.
+        let (sx, sy) = rt.find("rating-star-3").expect("4th rating star");
+        rt.pointer_move(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.hovered_rating_star, Some(4));
+        let (glyph, color) = rating_star_visual(2, 0, rt.state.hovered_rating_star, &theme);
+        assert_eq!(glyph.name, assets::STAR_FILLED.name);
+        assert!((color.a - 0.55).abs() < 0.01);
+        let (glyph_after, _) = rating_star_visual(4, 0, rt.state.hovered_rating_star, &theme);
+        assert_eq!(glyph_after.name, assets::STAR_OUTLINE.name);
+
+        // Clicking locks in rating 4 and clears hover preview.
+        click(&mut rt, "rating-star-3");
+        assert_eq!(rt.state.selected_item_detail.as_ref().unwrap().rating, 4);
+        assert_eq!(rt.state.hovered_rating_star, None);
+    }
+
+    #[test]
+    fn folder_pills_show_full_parent_path_and_center_with_label() {
+        let mut state = state_with_item();
+        state.folders = vec![
+            phoenix_core::Folder {
+                id: FolderId(1),
+                eagle_id: None,
+                parent_id: None,
+                name: "Anime".into(),
+                description: None,
+                tags: Vec::new(),
+                modified_at_ms: 0,
+                sort_order: 0,
+                item_count: 10,
+                unseen_count: 0,
+                cover_item_id: None,
+                pinned: false,
+                eagle_extra_json: None,
+            },
+            phoenix_core::Folder {
+                id: FolderId(2),
+                eagle_id: None,
+                parent_id: Some(FolderId(1)),
+                name: "Oshi no Ko".into(),
+                description: None,
+                tags: Vec::new(),
+                modified_at_ms: 0,
+                sort_order: 0,
+                item_count: 5,
+                unseen_count: 0,
+                cover_item_id: None,
+                pinned: false,
+                eagle_extra_json: None,
+            },
+            phoenix_core::Folder {
+                id: FolderId(3),
+                eagle_id: None,
+                parent_id: Some(FolderId(2)),
+                name: "Ai Hoshino".into(),
+                description: None,
+                tags: Vec::new(),
+                modified_at_ms: 0,
+                sort_order: 0,
+                item_count: 3,
+                unseen_count: 0,
+                cover_item_id: None,
+                pinned: false,
+                eagle_extra_json: None,
+            },
+        ];
+        state.selected_item_detail.as_mut().unwrap().folders = vec![FolderId(3)];
+        let mut rt = Runtime::new(state, view, (420.0, 1200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let texts = texts_under(&rt, "folder-pill-3");
+        assert!(
+            texts.iter().any(|t| t == "Anime / Oshi no Ko / Ai Hoshino"),
+            "folder pill must display full ancestor path, got {texts:?}"
+        );
+        let (label_rect, _) = rt.presented("kv-folders-label").expect("folders label");
+        let (pill_rect, _) = rt.presented("folder-pill-3").expect("folder pill");
+        let label_cy = label_rect[1] + label_rect[3] * 0.5;
+        let pill_cy = pill_rect[1] + pill_rect[3] * 0.5;
+        assert!(
+            (label_cy - pill_cy).abs() < 1.0,
+            "Folders label must vertically align with folder pill: label_cy={label_cy} pill_cy={pill_cy}"
+        );
+    }
+
+    #[test]
+    fn similar_more_count_is_clickable_and_starts_similar_search() {
+        let mut state = state_with_item();
+        let mut extra = extra_meta();
+        extra.similar_paths = vec![PathBuf::from("/tmp/sim-1.jpg")];
+        extra.similar_more_count = 19;
+        state.inspector_extra = Some(extra);
+        state.viewer_open = true;
+        let mut rt = Runtime::new(state, view, (420.0, 1200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        assert!(rt.presented("similar-more").is_some());
+        click(&mut rt, "similar-more");
+        assert!(
+            !rt.state.viewer_open,
+            "clicking +N more should close lightbox viewer to reveal results"
+        );
+        assert!(
+            rt.state.filter_ui.image_note.is_some() || rt.state.filter_ui.image_busy,
+            "clicking +N more must invoke start_image_search"
+        );
     }
 
     #[test]

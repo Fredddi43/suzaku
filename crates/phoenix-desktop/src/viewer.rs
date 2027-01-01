@@ -517,6 +517,9 @@ struct NativeVideoSession {
     volume: f32,
     rate: f32,
     looping: bool,
+    /// Set once the native player has rendered its first decoded frame so subsequent seeks never
+    /// flash the Frame-0 poster thumbnail back onto the stage.
+    ever_ready: bool,
 }
 
 /// A–B section repeat state for one clip: off, `A` marked, or looping `A..B`.
@@ -657,6 +660,10 @@ struct AnimatedSession {
     frame_idx: usize,
     playing: bool,
     last_step_s: f64,
+    /// Set when `Loading -> Ready|Failed` is promoted so the very next `tick_animated_session`
+    /// triggers a repaint (even for single-frame or failed animations, and even if
+    /// `video_wake_interval` promoted the entry earlier in the same poll).
+    needs_paint: bool,
 }
 
 #[derive(Default)]
@@ -748,6 +755,20 @@ thread_local! {
     /// Timeline fraction under the pointer while the playhead is dragged, so the thumb follows
     /// the pointer instead of snapping back to the (still seeking) player position.
     static SCRUB_DRAG: Cell<Option<(ItemId, f32)>> = const { Cell::new(None) };
+    /// Whether the active timeline drag moved off its initial press point (so a simple click only
+    /// fires one exact seek instead of exact -> keyframe -> exact).
+    static SCRUB_DRAG_MOVED: Cell<bool> = const { Cell::new(false) };
+    /// Last fast-seek timestamp during timeline dragging to avoid flooding the decoder queue.
+    static LAST_FAST_SEEK: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    /// Recent seek target `(item_id, ms, at)` so rapid ±5s/±10s skips accumulate cleanly instead
+    /// of re-seeking relative to a stale pre-seek position.
+    static PENDING_SEEK_TARGET: Cell<Option<(ItemId, u64, std::time::Instant)>> = const { Cell::new(None) };
+    /// Last pointer coordinates observed over the video stage so synthetic same-coordinate
+    /// `WM_MOUSEMOVE` events (e.g. when the dock hides on unpause) do not reset the idle timer.
+    static LAST_VIDEO_POINTER_POS: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+    /// Set when a newly opened video starts in autoplay mode so its overlay stays hidden until
+    /// the user moves the pointer or pauses.
+    static AUTOPLAY_OVERLAY_HIDDEN: Cell<Option<ItemId>> = const { Cell::new(None) };
     /// Whether the pointer is over the timeline (thickens the rail).
     static TIMELINE_HOVER: Cell<bool> = const { Cell::new(false) };
 }
@@ -761,6 +782,13 @@ fn sync_ab_item(active: Option<ItemId>) {
     });
     SCRUB_DRAG.with(|cell| {
         if cell.get().is_some_and(|(id, _)| Some(id) != active) {
+            cell.set(None);
+            SCRUB_DRAG_MOVED.with(|m| m.set(false));
+            LAST_FAST_SEEK.with(|t| t.set(None));
+        }
+    });
+    PENDING_SEEK_TARGET.with(|cell| {
+        if cell.get().is_some_and(|(id, _, _)| Some(id) != active) {
             cell.set(None);
         }
     });
@@ -1499,8 +1527,73 @@ fn decode_anim_entry(path: &Path, edit: phoenix_core::ItemEdit) -> AnimLoadState
     }
 }
 
+/// Whether `item` should play through the animated image frame player (covers both items ingested
+/// as `MediaKind::AnimatedImage` and `.gif` / `.apng` items imported as `MediaKind::Image`).
+pub(super) fn is_animated_image_item(item: &ItemSummary) -> bool {
+    item.kind == MediaKind::AnimatedImage
+        || item.ext.eq_ignore_ascii_case("gif")
+        || item.ext.eq_ignore_ascii_case("apng")
+}
+
+/// Promotes a finished decode from `anim_cache()` into `ANIM_SESSION` so `on_poll` and
+/// `video_wake_interval` see `AnimLoadState::Ready`/`Failed` immediately on the wake after decode
+/// completes. Sets `needs_paint = true` so `tick_animated_session` always triggers a repaint and
+/// anchors `last_step_s` to the poll clock before advancing Frame 0.
+fn promote_loaded_anim_into_session() -> bool {
+    ANIM_SESSION.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(sess) = guard.as_mut() else {
+            return false;
+        };
+        if !matches!(sess.load, AnimLoadState::Loading) {
+            return false;
+        }
+        let key = (sess.path.clone(), sess.edit);
+        let ready = {
+            let cache = anim_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .entries
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, load)| load.clone())
+        };
+        if let Some(load) = ready
+            && !matches!(load, AnimLoadState::Loading)
+        {
+            sess.load = load;
+            sess.needs_paint = true;
+            return true;
+        }
+        false
+    })
+}
+
+/// Next wake interval needed to step the active animated image (GIF / APNG / animated WebP), or
+/// `None` if paused, single-frame, or no animated image is open.
+fn animated_wake_interval(item_id: ItemId, now_s: f64) -> Option<std::time::Duration> {
+    promote_loaded_anim_into_session();
+    ANIM_SESSION.with(|slot| {
+        let guard = slot.borrow();
+        let sess = guard.as_ref().filter(|s| s.item_id == item_id)?;
+        let AnimLoadState::Ready { frames, .. } = &sess.load else {
+            return None;
+        };
+        if !sess.playing || frames.len() <= 1 {
+            return None;
+        }
+        let delay_s = f64::from(frames[sess.frame_idx].1.max(20)) / 1000.0;
+        let remaining = if sess.needs_paint {
+            delay_s
+        } else {
+            let elapsed = (now_s - sess.last_step_s).max(0.0);
+            (delay_s - elapsed).clamp(0.016, delay_s)
+        };
+        Some(std::time::Duration::from_secs_f64(remaining))
+    })
+}
+
 fn sync_animated_session(state: &DesktopState, active: Option<&ItemSummary>) {
-    let Some(item) = active.filter(|it| it.kind == MediaKind::AnimatedImage) else {
+    let Some(item) = active.filter(|it| is_animated_image_item(it)) else {
         ANIM_SESSION.with(|slot| *slot.borrow_mut() = None);
         return;
     };
@@ -1574,6 +1667,10 @@ fn sync_animated_session(state: &DesktopState, active: Option<&ItemSummary>) {
             }
             return;
         }
+        let should_wake = matches!(
+            &cached_state,
+            AnimLoadState::Ready { frames, .. } if frames.len() > 1
+        );
         *guard = Some(AnimatedSession {
             item_id: item.id,
             path,
@@ -1582,16 +1679,25 @@ fn sync_animated_session(state: &DesktopState, active: Option<&ItemSummary>) {
             frame_idx: 0,
             playing: true,
             last_step_s: state.viewer_clock_s,
+            needs_paint: false,
         });
+        if should_wake && let Some(wake) = state.waker.as_ref() {
+            wake();
+        }
     });
 }
 
 fn tick_animated_session(now_s: f64) -> bool {
+    promote_loaded_anim_into_session();
     ANIM_SESSION.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(sess) = guard.as_mut() else {
             return false;
         };
+        if std::mem::take(&mut sess.needs_paint) {
+            sess.last_step_s = now_s;
+            return true;
+        }
         let AnimLoadState::Ready { frames, .. } = &sess.load else {
             return false;
         };
@@ -1601,11 +1707,14 @@ fn tick_animated_session(now_s: f64) -> bool {
         let delay_s = f64::from(frames[sess.frame_idx].1.max(20)) / 1000.0;
         if now_s < sess.last_step_s {
             sess.last_step_s = now_s;
+            false
         } else if now_s - sess.last_step_s >= delay_s {
             sess.frame_idx = (sess.frame_idx + 1) % frames.len();
             sess.last_step_s = now_s;
+            true
+        } else {
+            false
         }
-        true
     })
 }
 
@@ -1923,16 +2032,23 @@ fn sync_native_video_player(state: &DesktopState, active: Option<&ItemSummary>) 
             volume,
             rate,
             looping,
+            ever_ready: false,
         });
         false
     });
+    if !reused && state.prefs.preview.video_autoplay {
+        // Auto-playing clips start with the video overlay hidden until pointer movement.
+        AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.set(Some(item.id)));
+    } else if !reused {
+        AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.set(None));
+    }
     if reused {
         apply_prefs_to_native(state);
     }
 }
 
 /// Stops and releases the active native video player (called when leaving the viewer or switching
-/// away from a video so audio stops immediately).
+/// away from a video so audio stops immediately) and resets transient seek/pointer thread-locals.
 pub fn stop_video_player() {
     NATIVE_PLAYER.with(|slot| {
         if let Some(old) = slot.borrow_mut().take() {
@@ -1940,6 +2056,12 @@ pub fn stop_video_player() {
             old.player.pause();
         }
     });
+    SCRUB_DRAG.with(|c| c.set(None));
+    SCRUB_DRAG_MOVED.with(|c| c.set(false));
+    LAST_FAST_SEEK.with(|c| c.set(None));
+    PENDING_SEEK_TARGET.with(|c| c.set(None));
+    LAST_VIDEO_POINTER_POS.with(|c| c.set(None));
+    AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.set(None));
 }
 
 /// True when the viewer's active item is a video.
@@ -2023,6 +2145,7 @@ pub(crate) fn seek_video_to(state: &DesktopState, item: &ItemSummary, ms: u64) {
 /// keyframe (fast scrubbing). Drives the native player when attached, else the fallback session
 /// and the scrub preview. Returns the settled position.
 fn seek_item_to(state: &DesktopState, id: ItemId, duration_ms: u64, ms: u64, exact: bool) -> u64 {
+    PENDING_SEEK_TARGET.with(|c| c.set(None));
     let native = NATIVE_PLAYER.with(|slot| {
         let guard = slot.borrow();
         let sess = guard
@@ -2063,10 +2186,17 @@ pub fn seek_active_video_by(state: &mut DesktopState, delta_ms: i64) -> bool {
     };
     let id = item.id;
     let t = transport_for(state, item);
+    let base_pos = PENDING_SEEK_TARGET.with(|cell| {
+        cell.get()
+            .filter(|(pid, _, at)| {
+                *pid == id && t.seeking && at.elapsed() < std::time::Duration::from_millis(500)
+            })
+            .map_or(t.pos_ms, |(_, ms, _)| ms)
+    });
     let target = if delta_ms < 0 {
-        t.pos_ms.saturating_sub(delta_ms.unsigned_abs())
+        base_pos.saturating_sub(delta_ms.unsigned_abs())
     } else {
-        t.pos_ms.saturating_add(delta_ms as u64)
+        base_pos.saturating_add(delta_ms as u64)
     };
     let target = if t.dur_ms > 0 {
         target.min(t.dur_ms)
@@ -2074,6 +2204,7 @@ pub fn seek_active_video_by(state: &mut DesktopState, delta_ms: i64) -> bool {
         target
     };
     let pos_ms = seek_item_to(state, id, t.dur_ms, target, true);
+    PENDING_SEEK_TARGET.with(|cell| cell.set(Some((id, pos_ms, std::time::Instant::now()))));
     let sign = if delta_ms < 0 { "−" } else { "+" };
     let secs = delta_ms.unsigned_abs() / 1000;
     state.status_toast_filter = None;
@@ -2512,13 +2643,20 @@ pub fn handle_viewer_key(state: &mut DesktopState, event: &rune::KeyEvent, tx: &
 }
 
 /// [`VIDEO_WAKE_INTERVAL`] while the active video plays or seeks (so the poll keeps the
-/// timeline and A–B repeat moving at 30 Hz), or the remaining idle-fade wait while hidden-chrome
-/// controls are temporarily awake over a paused video, otherwise `None`.
+/// timeline and A–B repeat moving at 30 Hz), the frame delay while an animated image (GIF/APNG)
+/// plays, or the remaining idle-fade wait while controls are awake over a paused hidden-chrome
+/// video, otherwise `None`.
 pub fn video_wake_interval(state: &DesktopState) -> Option<std::time::Duration> {
     if !state.any_viewer_open() {
         return None;
     }
-    let item = active_summary(state).filter(|it| it.kind == MediaKind::Video)?;
+    let item = active_summary(state)?;
+    if is_animated_image_item(item) {
+        return animated_wake_interval(item.id, state.viewer_clock_s);
+    }
+    if item.kind != MediaKind::Video {
+        return None;
+    }
     let t = transport_for(state, item);
     if t.playing || t.seeking {
         return Some(VIDEO_WAKE_INTERVAL);
@@ -2548,7 +2686,7 @@ pub fn set_active_video_playing(state: &mut DesktopState, play: bool) -> bool {
 /// Toggles Play/Pause on the currently open video (Space / K shortcut & stage click).
 pub fn toggle_active_video_playback(state: &mut DesktopState) -> bool {
     if let Some(item) = active_summary(state)
-        && item.kind == MediaKind::AnimatedImage
+        && is_animated_image_item(item)
     {
         return toggle_animated_play(state.viewer_clock_s);
     }
@@ -2557,28 +2695,43 @@ pub fn toggle_active_video_playback(state: &mut DesktopState) -> bool {
     };
     let id = item.id;
     let duration = item.duration_ms.unwrap_or(0);
-    let handled_native = NATIVE_PLAYER.with(|slot| {
+    let native_now_playing = NATIVE_PLAYER.with(|slot| {
         let guard = slot.borrow();
-        let Some(sess) = guard.as_ref().filter(|s| s.item_id == id) else {
-            return false;
-        };
+        let sess = guard.as_ref().filter(|s| s.item_id == id)?;
         if matches!(sess.player.state(), PlayerState::Failed(_)) {
-            return false;
+            return None;
         }
         if sess.player.is_playing() {
             sess.player.pause();
+            Some(false)
         } else {
             sess.player.play();
+            Some(true)
         }
-        true
     });
-    if !handled_native {
-        with_playback(id, duration, |playback| {
-            playback.toggle();
-        });
-        let playing =
-            PLAYBACK.with(|sessions| sessions.borrow().get(&id).is_some_and(|p| p.playing));
-        state.scrub.set_playing(playing);
+    let now_playing = match native_now_playing {
+        Some(playing) => playing,
+        None => {
+            with_playback(id, duration, |playback| {
+                playback.toggle();
+            });
+            let playing =
+                PLAYBACK.with(|sessions| sessions.borrow().get(&id).is_some_and(|p| p.playing));
+            state.scrub.set_playing(playing);
+            playing
+        }
+    };
+    if now_playing {
+        // Unpausing hides the video overlay immediately; pointer movement reveals it again and
+        // fades it out after `VIDEO_IDLE_FADE_S`.
+        AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.set(None));
+        state.last_viewer_pointer_move_s = state.viewer_clock_s - VIDEO_IDLE_FADE_S - 1.0;
+        player_ui::with_ui(|u| u.menu = None);
+    } else {
+        AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.set(None));
+        if !state.viewer_chrome_hidden {
+            state.last_viewer_pointer_move_s = state.viewer_clock_s;
+        }
     }
     true
 }
@@ -2620,6 +2773,11 @@ pub fn reset_playback_sessions() {
     PAN_ANCHOR.with(|anchor| anchor.set(None));
     AB_LOOP.with(|cell| cell.set(None));
     SCRUB_DRAG.with(|cell| cell.set(None));
+    SCRUB_DRAG_MOVED.with(|cell| cell.set(false));
+    LAST_FAST_SEEK.with(|cell| cell.set(None));
+    PENDING_SEEK_TARGET.with(|cell| cell.set(None));
+    LAST_VIDEO_POINTER_POS.with(|cell| cell.set(None));
+    AUTOPLAY_OVERLAY_HIDDEN.with(|cell| cell.set(None));
     TIMELINE_HOVER.with(|cell| cell.set(false));
 }
 
@@ -2695,9 +2853,11 @@ pub fn step_active_video_frame(state: &mut DesktopState, frames: i32) -> bool {
         with_playback(id, duration, |p| {
             let next =
                 (p.position_ms as i64 + i64::from(frames) * 33).clamp(0, duration as i64) as u64;
+            p.playing = false;
             p.position_ms = next;
             pos = p.position_ms;
         });
+        state.scrub.set_playing(false);
         state.status_toast_filter = None;
         state.status_toast = Some(if frames > 0 {
             format!(
@@ -3429,9 +3589,8 @@ pub fn tick_playback(state: &DesktopState, now_s: f64) -> bool {
         state.scrub.set_playing(false);
         return inspector_changed;
     }
-    let anim_playing = active_summary(state)
-        .is_some_and(|item| item.kind == MediaKind::AnimatedImage)
-        && tick_animated_session(now_s);
+    let anim_playing =
+        active_summary(state).is_some_and(is_animated_image_item) && tick_animated_session(now_s);
     let active_video = active_summary(state).filter(|item| is_playable_media(item));
     sync_ab_item(active_video.map(|it| it.id));
     let Some(item) = active_video else {
@@ -3690,9 +3849,7 @@ fn stage_media(
         None if item.kind == MediaKind::Video => {
             video_stage(state, theme, colors, item, stage, surface, fullscreen)
         }
-        None if item.kind == MediaKind::AnimatedImage => {
-            animated_stage(state, theme, colors, item, stage)
-        }
+        None if is_animated_image_item(item) => animated_stage(state, theme, colors, item, stage),
         None if is_file_card_kind(item.kind) => file_card(state, theme, colors, item, stage),
         None => media_box("viewer-media", state, colors, Some(item), stage)
             .children(crate::comments_ui::viewer_regions(state, item, theme)),
@@ -3730,27 +3887,33 @@ fn video_stage(
     let compact_overlay = surface == ViewerSurface::Pane;
     let id = item.id;
     let native_info = NATIVE_PLAYER.with(|slot| {
-        let guard = slot.borrow();
-        guard.as_ref().filter(|s| s.item_id == id).map(|s| {
+        let mut guard = slot.borrow_mut();
+        guard.as_mut().filter(|s| s.item_id == id).map(|s| {
+            let pstate = s.player.state();
+            let ns = s.player.natural_size();
+            if !matches!(pstate, PlayerState::Loading | PlayerState::Failed(_)) && ns.is_some() {
+                s.ever_ready = true;
+            }
             (
                 s.player.clone(),
-                s.player.state(),
-                s.player.natural_size(),
+                pstate,
+                ns,
                 s.player.is_playing(),
+                s.ever_ready,
             )
         })
     });
     let fallback_pb = playback_state_for(item);
     let playing = match &native_info {
-        Some((_, PlayerState::Failed(_), _, _)) | None => fallback_pb.playing,
-        Some((_, _, _, is_playing)) => *is_playing,
+        Some((_, PlayerState::Failed(_), _, _, _)) | None => fallback_pb.playing,
+        Some((_, _, _, is_playing, _)) => *is_playing,
     };
 
     // Prefer real decoded video dimensions (`natural_size`) so portrait/square videos never squash
     // into 16:9 when SQLite dimensions were 0×0.
     let (vid_w, vid_h) = native_info
         .as_ref()
-        .and_then(|(_, _, ns, _)| *ns)
+        .and_then(|(_, _, ns, _, _)| *ns)
         .filter(|(w, h)| *w > 0 && *h > 0)
         .or_else(|| {
             state
@@ -3776,17 +3939,37 @@ fn video_stage(
         .clip_rounded(ui::RADIUS_SMALL)
         .fill(rgba(0, 0, 0, 1.0))
         .shadow(10.0, 32.0, colors.shadow)
-        .on_hover_change(|s: &mut DesktopState, over: bool, tx: &mut Tx| {
+        .on_hover_change(move |s: &mut DesktopState, over: bool, tx: &mut Tx| {
+            let was_over = s.viewer_video_hovering;
             s.viewer_video_hovering = over;
-            s.last_viewer_pointer_move_s = s.viewer_clock_s;
-            if s.viewer_chrome_hidden && over {
-                tx.wake_after(std::time::Duration::from_secs_f64(VIDEO_IDLE_FADE_S + 0.05));
+            if !over {
+                LAST_VIDEO_POINTER_POS.with(|c| c.set(None));
+            } else if !was_over && AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.get() != Some(id)) {
+                s.last_viewer_pointer_move_s = s.viewer_clock_s;
+                if s.viewer_chrome_hidden || playing {
+                    tx.wake_after(std::time::Duration::from_secs_f64(VIDEO_IDLE_FADE_S + 0.05));
+                }
             }
         })
-        .on_pointer_move_local(|s: &mut DesktopState, _p, tx: &mut Tx| {
-            s.last_viewer_pointer_move_s = s.viewer_clock_s;
-            if s.viewer_chrome_hidden {
-                tx.wake_after(std::time::Duration::from_secs_f64(VIDEO_IDLE_FADE_S + 0.05));
+        .on_pointer_move_local(move |s: &mut DesktopState, p: PointerEvent, tx: &mut Tx| {
+            let pos = (p.x, p.y);
+            let autoplay_suppressed = AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.get() == Some(id));
+            let moved = LAST_VIDEO_POINTER_POS.with(|cell| {
+                let changed = match cell.get() {
+                    Some((lx, ly)) => (lx - pos.0).abs() > 0.5 || (ly - pos.1).abs() > 0.5,
+                    // When an autoplaying video just mounted under the cursor, treat the initial
+                    // hit position as an anchor and wait for real pointer displacement.
+                    None => !autoplay_suppressed,
+                };
+                cell.set(Some(pos));
+                changed
+            });
+            if moved {
+                AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.set(None));
+                s.last_viewer_pointer_move_s = s.viewer_clock_s;
+                if s.viewer_chrome_hidden || playing {
+                    tx.wake_after(std::time::Duration::from_secs_f64(VIDEO_IDLE_FADE_S + 0.05));
+                }
             }
         });
     // Click-to-play/pause lives on a sibling hit layer *behind* the transport dock rather than on
@@ -3810,7 +3993,7 @@ fn video_stage(
 
     let mut failed_err: Option<String> = None;
     match native_info {
-        Some((_player, PlayerState::Failed(err), _, _)) => {
+        Some((_player, PlayerState::Failed(err), _, _, _)) => {
             failed_err = Some(err);
             box_el = box_el.child(poster_box);
             if state.scrub.viewer_frame(id).is_some() {
@@ -3821,8 +4004,10 @@ fn video_stage(
                 );
             }
         }
-        Some((player, pstate, natural_size, _)) => {
-            if matches!(pstate, PlayerState::Loading) || natural_size.is_none() {
+        Some((player, pstate, natural_size, _, ever_ready)) => {
+            // Only show the poster before the first decoded frame renders; never flash Frame 0
+            // back onto the stage if a seek transiently reports Loading.
+            if !ever_ready && (matches!(pstate, PlayerState::Loading) || natural_size.is_none()) {
                 box_el = box_el.child(poster_box);
             }
             box_el = box_el.child(
@@ -3864,16 +4049,26 @@ fn video_stage(
     box_el = box_el.child(hit_layer);
 
     // Auto-hiding / hover-revealed in-stage overlay controls directly over the bottom of the
-    // video; when chrome is hidden they fade after `VIDEO_IDLE_FADE_S` of pointer stillness (both
-    // windowed and fullscreen, playing or paused) and hide immediately on Tab / Hide overlay.
-    let dock_visible = video_overlay_visible(
-        state.viewer_chrome_hidden,
-        state.viewer_video_hovering,
-        fullscreen,
-        playing,
-        state.viewer_clock_s,
-        state.last_viewer_pointer_move_s,
-    );
+    // video: hides immediately on unpause, reveals on pointer movement, and fades out after
+    // `VIDEO_IDLE_FADE_S` of stillness (while staying open during active seek drags or open menus).
+    let keep_overlay_open = SCRUB_DRAG.with(|c| c.get().is_some_and(|(pid, _)| pid == id))
+        || player_ui::with_ui(|u| u.menu.is_some())
+        || crate::funscript::with_session(|s| s.panel_open);
+    let autoplay_hidden = playing && AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.get() == Some(id));
+    let effective_last_move = if autoplay_hidden {
+        state.viewer_clock_s - VIDEO_IDLE_FADE_S - 1.0
+    } else {
+        state.last_viewer_pointer_move_s
+    };
+    let dock_visible = keep_overlay_open
+        || video_overlay_visible(
+            state.viewer_chrome_hidden,
+            state.viewer_video_hovering,
+            fullscreen,
+            playing,
+            state.viewer_clock_s,
+            effective_last_move,
+        );
 
     // The dock already has Play. A second indicator is useful only if it fits
     // above the transport and its gradient, including on a stacked video pane.
@@ -3988,18 +4183,20 @@ pub fn toggle_viewer_overlay(state: &mut DesktopState) {
     }
 }
 
-/// Whether the in-stage video controls show. When chrome is visible they always show; when chrome
-/// is hidden they fade out after [`VIDEO_IDLE_FADE_S`] of pointer stillness (whether windowed or
-/// fullscreen, playing or paused) and wake smoothly on pointer movement.
+/// Whether the in-stage video controls show.
+/// - While paused with chrome visible (`!chrome_hidden && !playing`), controls stay shown.
+/// - While playing (`playing`) or when chrome is explicitly hidden (`chrome_hidden`), controls
+///   auto-hide immediately on unpause / hide and after [`VIDEO_IDLE_FADE_S`] of pointer stillness,
+///   revealing smoothly on pointer movement while hovering.
 pub fn video_overlay_visible(
     chrome_hidden: bool,
     hovering: bool,
     _fullscreen: bool,
-    _playing: bool,
+    playing: bool,
     now_s: f64,
     last_move_s: f64,
 ) -> bool {
-    if !chrome_hidden {
+    if !chrome_hidden && !playing {
         return true;
     }
     hovering && now_s - last_move_s < VIDEO_IDLE_FADE_S
@@ -6263,7 +6460,7 @@ fn loupe_hover_change(surface: ViewerSurface, geom: Option<LoupeGeom>, inside: b
 /// Returns the active displayable pixel buffer for `item`, using the live animated frame when
 /// an animation is decoded so the optical loupe matches the animated stage frame-for-frame.
 fn active_loupe_pixels(state: &DesktopState, item: &ItemSummary) -> Option<rune::Pixels> {
-    if item.kind == MediaKind::AnimatedImage {
+    if is_animated_image_item(item) {
         let anim_frame = ANIM_SESSION.with(|slot| {
             let guard = slot.borrow();
             guard
@@ -8578,39 +8775,55 @@ fn timeline(
                 player_ui::set_hover(id, ev.x, ev.w);
             },
         )
-        .on_any_press(
-            move |state: &mut DesktopState, button: PointerButton, event: PointerEvent, _tx| {
-                // `on_any_press` observes every press in the window: only seek when the primary
-                // click lands strictly inside the timeline.
-                if button == PointerButton::Primary
-                    && event.w.is_finite()
-                    && event.w > 0.0
-                    && (0.0..=event.w).contains(&event.x)
-                    && (0.0..=event.h).contains(&event.y)
-                {
-                    let frac = (event.x / event.w).clamp(0.0, 1.0);
-                    let ms = crate::comments_ui::snap_to_pin(event.x, event.w, &pin_ms, duration)
-                        .unwrap_or_else(|| (f64::from(frac) * duration as f64).round() as u64);
-                    seek_item_to(state, id, duration, ms, true);
-                }
-            },
-        )
         .on_drag(move |state: &mut DesktopState, drag: &mut Drag, _tx| {
             if drag.cancelled() {
                 SCRUB_DRAG.with(|c| c.set(None));
+                SCRUB_DRAG_MOVED.with(|c| c.set(false));
                 return;
             }
             if !(drag.w.is_finite() && drag.w > 0.0) {
                 return;
             }
             let frac = (drag.x / drag.w).clamp(0.0, 1.0);
-            let ms = (f64::from(frac) * duration as f64).round() as u64;
-            if matches!(drag.phase, Phase::Up) {
-                SCRUB_DRAG.with(|c| c.set(None));
-                seek_item_to(state, id, duration, ms, true);
-            } else {
-                SCRUB_DRAG.with(|c| c.set(Some((id, frac))));
-                seek_item_to(state, id, duration, ms, false);
+            match drag.phase {
+                Phase::Down => {
+                    // Single exact seek on initial press (with comment-pin snap), avoiding the
+                    // exact -> fast-keyframe -> exact triple-seek that caused seek flicker.
+                    let ms = crate::comments_ui::snap_to_pin(drag.x, drag.w, &pin_ms, duration)
+                        .unwrap_or_else(|| (f64::from(frac) * duration as f64).round() as u64);
+                    SCRUB_DRAG.with(|c| c.set(Some((id, frac))));
+                    SCRUB_DRAG_MOVED.with(|c| c.set(false));
+                    LAST_FAST_SEEK.with(|c| c.set(Some(std::time::Instant::now())));
+                    seek_item_to(state, id, duration, ms, true);
+                }
+                Phase::Move => {
+                    let prev_frac = SCRUB_DRAG.with(|c| c.get().map(|(_, f)| f)).unwrap_or(frac);
+                    if (frac - prev_frac).abs() <= 0.002 {
+                        return;
+                    }
+                    SCRUB_DRAG.with(|c| c.set(Some((id, frac))));
+                    SCRUB_DRAG_MOVED.with(|c| c.set(true));
+                    // Throttle fast keyframe seeks during drag so the decoder queue never thrashes.
+                    let now = std::time::Instant::now();
+                    let due = LAST_FAST_SEEK.with(|c| {
+                        c.get().is_none_or(|at| {
+                            now.duration_since(at) >= std::time::Duration::from_millis(60)
+                        })
+                    });
+                    if due {
+                        LAST_FAST_SEEK.with(|c| c.set(Some(now)));
+                        let ms = (f64::from(frac) * duration as f64).round() as u64;
+                        seek_item_to(state, id, duration, ms, false);
+                    }
+                }
+                Phase::Up => {
+                    let moved = SCRUB_DRAG_MOVED.with(|c| c.replace(false));
+                    SCRUB_DRAG.with(|c| c.set(None));
+                    if moved {
+                        let ms = (f64::from(frac) * duration as f64).round() as u64;
+                        seek_item_to(state, id, duration, ms, true);
+                    }
+                }
             }
         })
         .child(rail)
@@ -9699,11 +9912,15 @@ mod tests {
 
     #[test]
     fn fullscreen_video_controls_fade_after_idle_and_wake_on_move() {
-        // Visible chrome: always shown regardless of play/pause or fullscreen.
-        assert!(video_overlay_visible(false, false, true, true, 100.0, 0.0));
+        // Visible chrome + paused: shown until hidden.
         assert!(video_overlay_visible(
             false, false, false, false, 100.0, 0.0
         ));
+        // Visible chrome + playing: hides on timeout or when not hovering, reveals on pointer move!
+        assert!(!video_overlay_visible(false, false, false, true, 10.0, 8.0));
+        assert!(video_overlay_visible(false, true, false, true, 10.0, 8.0));
+        assert!(!video_overlay_visible(false, true, false, true, 10.6, 8.0));
+        assert!(!video_overlay_visible(false, false, true, true, 100.0, 0.0));
         // Hidden chrome: fades 2.5 s after the last pointer move whether playing or paused,
         // windowed or fullscreen, and wakes immediately on pointer move.
         assert!(video_overlay_visible(true, true, true, true, 10.0, 8.0));
@@ -9725,6 +9942,139 @@ mod tests {
         );
         assert!(!note_viewer_clock(&mut s, 11.0));
         assert_eq!(s.viewer_clock_s, 11.0);
+    }
+
+    #[test]
+    fn unpausing_video_hides_overlay_immediately_and_mouse_move_reveals_with_timeout() {
+        reset_playback_sessions();
+        player_ui::reset();
+        let mut rt = runtime(long_clip_state(1920, 1080));
+        rt.state.viewer_clock_s = 10.0;
+        rt.state.last_viewer_pointer_move_s = 10.0;
+        rt.state.viewer_video_hovering = true;
+        rt.frame(0.0);
+        // Paused with chrome visible: overlay shows.
+        assert!(rt.presented("viewer-transport-capsule").is_some());
+
+        // Unpause -> overlay hides immediately even while hovering and windowed!
+        toggle_active_video_playback(&mut rt.state);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            rt.presented("viewer-transport-capsule").is_none(),
+            "video overlay must hide immediately when unpaused"
+        );
+
+        // Moving pointer reveals overlay, and after VIDEO_IDLE_FADE_S of stillness it hides again.
+        let stage = element(&rt, "viewer-video-stage").rect;
+        rt.pointer_move(stage[0] + stage[2] * 0.5, stage[1] + stage[3] * 0.5);
+        rt.frame(0.0);
+        assert!(
+            rt.presented("viewer-transport-capsule").is_some(),
+            "moving pointer over playing video must reveal overlay"
+        );
+
+        // Synthetic same-coordinate pointer move does not reset idle timer.
+        rt.state.viewer_clock_s = 13.0;
+        rt.pointer_move(stage[0] + stage[2] * 0.5, stage[1] + stage[3] * 0.5);
+        rt.frame(0.0);
+        assert!(
+            rt.presented("viewer-transport-capsule").is_none(),
+            "overlay must hide after timeout even if synthetic same-pos move fires"
+        );
+
+        // Pausing restores overlay when chrome is visible.
+        toggle_active_video_playback(&mut rt.state);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.presented("viewer-transport-capsule").is_some());
+        reset_playback_sessions();
+        player_ui::reset();
+    }
+
+    #[test]
+    fn animated_gif_schedules_wake_interval_and_recognizes_image_kind_gif() {
+        let mut gif_item = summary(88, MediaKind::Image, None);
+        gif_item.ext = "gif".into();
+        assert!(
+            is_animated_image_item(&gif_item),
+            "GIFs stored as MediaKind::Image must still animate"
+        );
+        let mut state = DesktopState {
+            viewer_open: true,
+            selected_item: Some(gif_item.id),
+            viewer_clock_s: 5.0,
+            ..DesktopState::default()
+        };
+        state.set_window_items(vec![gif_item.clone()]);
+        let frames = Arc::new(vec![
+            (Pixels::from_rgba(1, 1, vec![255, 0, 0, 255]), 100),
+            (Pixels::from_rgba(1, 1, vec![0, 255, 0, 255]), 100),
+        ]);
+        ANIM_SESSION.with(|slot| {
+            *slot.borrow_mut() = Some(AnimatedSession {
+                item_id: gif_item.id,
+                path: PathBuf::from("demo.gif"),
+                edit: phoenix_core::ItemEdit::default(),
+                load: AnimLoadState::Ready {
+                    frames,
+                    truncated: false,
+                },
+                frame_idx: 0,
+                playing: true,
+                last_step_s: 5.0,
+                needs_paint: false,
+            });
+        });
+        assert!(
+            video_wake_interval(&state).is_some(),
+            "playing animated GIF must schedule a poll wake interval"
+        );
+        assert!(
+            tick_animated_session(5.15),
+            "GIF must advance after frame delay"
+        );
+        let idx = ANIM_SESSION.with(|slot| slot.borrow().as_ref().unwrap().frame_idx);
+        assert_eq!(idx, 1);
+
+        // Single-frame GIF decode completion promoted during `video_wake_interval` must still
+        // trigger a repaint in `tick_animated_session`.
+        let single_path = PathBuf::from("single-frame-promote-test.gif");
+        let edit = phoenix_core::ItemEdit::default();
+        let single_frames = Arc::new(vec![(Pixels::from_rgba(1, 1, vec![0, 0, 255, 255]), 100)]);
+        {
+            let mut cache = anim_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.entries.push_back((
+                (single_path.clone(), edit),
+                AnimLoadState::Ready {
+                    frames: single_frames,
+                    truncated: false,
+                },
+            ));
+        }
+        ANIM_SESSION.with(|slot| {
+            *slot.borrow_mut() = Some(AnimatedSession {
+                item_id: gif_item.id,
+                path: single_path.clone(),
+                edit,
+                load: AnimLoadState::Loading,
+                frame_idx: 0,
+                playing: true,
+                last_step_s: 0.0,
+                needs_paint: false,
+            });
+        });
+        assert!(video_wake_interval(&state).is_none());
+        assert!(
+            tick_animated_session(6.0),
+            "promoted single-frame GIF must still request a repaint"
+        );
+        assert!(!tick_animated_session(6.1));
+        {
+            let mut cache = anim_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.entries.retain(|(k, _)| k.0 != single_path);
+        }
+        ANIM_SESSION.with(|slot| *slot.borrow_mut() = None);
     }
 
     fn right_click(rt: &mut Runtime<DesktopState>, key: &str) {
@@ -10952,6 +11302,11 @@ mod tests {
 
         click(&mut rt, "viewer-play");
         assert!(playback_state_for(&item).playing);
+        // Unpausing hides the overlay immediately; moving the pointer over the stage reveals it.
+        assert!(rt.presented("viewer-play").is_none());
+        let stage = element(&rt, "viewer-video-stage").rect;
+        rt.pointer_move(stage[0] + stage[2] * 0.5, stage[1] + stage[3] * 0.5);
+        rt.frame(0.0);
         assert_eq!(
             element(&rt, "viewer-play").label.as_deref(),
             Some("Pause (Space)")
@@ -11801,7 +12156,10 @@ mod tests {
             Some(((position as f64 / 150_000.0) * 15.0).floor() as usize)
         );
 
-        // Pausing stops the ticking; the video stage and external open button stay available.
+        // Move pointer over the stage to reveal the overlay while playing, then click Pause.
+        let stage = element(&rt, "viewer-video-stage").rect;
+        rt.pointer_move(stage[0] + stage[2] * 0.5, stage[1] + stage[3] * 0.5);
+        rt.frame(0.0);
         click(&mut rt, "viewer-play");
         assert!(!tick_playback(&rt.state, 99.0));
         assert!(rt.presented("viewer-video-stage").is_some());
@@ -13216,6 +13574,7 @@ mod tests {
                 frame_idx: 0,
                 playing: true,
                 last_step_s: 0.0,
+                needs_paint: false,
             });
         });
 

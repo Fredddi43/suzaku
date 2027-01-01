@@ -113,6 +113,15 @@ fn store_data_dir() -> Option<PathBuf> {
     LiveLibrary::user_dir()
 }
 
+/// Worker envelope bundling the store result with an optional pre-scanned plugin registry
+/// snapshot so publication happens on the UI thread strictly after `disable_reinstalled` /
+/// `cleanup_uninstalled_plugins`.
+#[derive(Debug, Clone)]
+pub struct PluginStoreJobEnvelope {
+    pub result: PluginStoreJobResult,
+    pub staged_scan: Option<crate::plugins::StagedPluginScan>,
+}
+
 /// UI state for Settings → Plugins → Sources & Store.
 #[derive(Debug, Clone)]
 pub struct PluginStoreUiState {
@@ -124,7 +133,7 @@ pub struct PluginStoreUiState {
     pub search_edit: TextEdit,
     /// Chosen `source_id` per `plugin_id` when multiple sources offer the same plugin ID.
     pub selected_source_for_plugin: BTreeMap<String, String>,
-    pub busy_job: Option<JobSlot<PluginStoreJobResult>>,
+    pub busy_job: Option<JobSlot<PluginStoreJobEnvelope>>,
     pub busy_label: Option<String>,
     pub last_error: Option<String>,
     /// Verified manifest awaiting explicit user confirmation before installing a `CommandHook` plugin.
@@ -212,9 +221,13 @@ pub fn drain_job(state: &mut DesktopState) -> bool {
     let Some(slot) = state.plugin_store_ui.busy_job.clone() else {
         return false;
     };
-    let Some(result) = slot.lock().ok().and_then(|mut g| g.take()) else {
+    let Some(envelope) = slot.lock().ok().and_then(|mut g| g.take()) else {
         return false;
     };
+    let PluginStoreJobEnvelope {
+        result,
+        staged_scan,
+    } = envelope;
     state.plugin_store_ui.busy_job = None;
     state.plugin_store_ui.busy_label = None;
     if result.clear_install_review {
@@ -237,7 +250,13 @@ pub fn drain_job(state: &mut DesktopState) -> bool {
             if !result.uninstalled_ids.is_empty() {
                 crate::plugins::cleanup_uninstalled_plugins(state, &result.uninstalled_ids);
             }
-            if result.rescan_plugins {
+            // Publish the pre-scanned manifest snapshot strictly AFTER disabling reinstalled IDs
+            // and cleaning up uninstalled IDs so no UI repaint or MCP call can see an unrevoked
+            // manifest as enabled.
+            if let Some(staged) = staged_scan {
+                crate::plugins::publish_staged_scan(staged);
+                crate::plugins::refresh_theme_cache(state);
+            } else if result.rescan_plugins {
                 crate::plugins::begin_plugin_scan(state, false);
             }
             if let Some(msg) = result.toast {
@@ -282,7 +301,7 @@ fn spawn_store_job(
             Some("Could not locate Suzaku data directory.".to_string());
         return;
     };
-    let slot: JobSlot<PluginStoreJobResult> = Arc::new(Mutex::new(None));
+    let slot: JobSlot<PluginStoreJobEnvelope> = Arc::new(Mutex::new(None));
     state.plugin_store_ui.busy_job = Some(slot.clone());
     state.plugin_store_ui.busy_label = Some(label.to_string());
     state.plugin_store_ui.last_error = None;
@@ -301,8 +320,15 @@ fn spawn_store_job(
                     pending_install_review: None,
                     clear_install_review: false,
                 });
+            // Pre-scan the plugins folder on this worker thread without publishing yet; `drain_job`
+            // publishes strictly after `disable_reinstalled` / `cleanup_uninstalled_plugins`.
+            let staged_scan = (outcome.rescan_plugins && outcome.config.is_ok())
+                .then(crate::plugins::scan_plugins_staged);
             if let Ok(mut guard) = slot.lock() {
-                *guard = Some(outcome);
+                *guard = Some(PluginStoreJobEnvelope {
+                    result: outcome,
+                    staged_scan,
+                });
             }
             if let Some(wake) = waker {
                 wake();
@@ -1309,7 +1335,7 @@ pub fn plugin_store_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
     } else {
         let mut list = col().w_full().min_w(0.0).gap(10.0);
         for plugin in filtered {
-            list = list.child(store_plugin_row(store_ui, plugin, theme));
+            list = list.child(store_plugin_row(state, store_ui, plugin, theme));
         }
         c = c.child(list);
     }
@@ -1372,6 +1398,7 @@ fn bounded_installed_badge(label: &str, theme: &PhoenixTheme) -> El {
 }
 
 fn store_plugin_row(
+    state: &DesktopState,
     store_ui: &PluginStoreUiState,
     plugin: &AggregatedStorePlugin,
     theme: &PhoenixTheme,
@@ -1712,6 +1739,78 @@ fn store_plugin_row(
                         .truncate(),
                 ),
         );
+
+    if crate::plugins::is_plugin_installed(&plugin.id) {
+        let is_enabled = crate::plugins::is_plugin_enabled(state, &plugin.id);
+        let pid_toggle = plugin.id.clone();
+        let next_enabled = !is_enabled;
+        let (ok_bg, ok_hover, ok_border, ok_fg) = if theme.dark {
+            (
+                rgba(34, 197, 94, 0.16),
+                rgba(34, 197, 94, 0.26),
+                rgba(74, 222, 128, 0.45),
+                rgba(134, 239, 172, 1.0),
+            )
+        } else {
+            (
+                rgba(22, 163, 74, 0.12),
+                rgba(22, 163, 74, 0.20),
+                rgba(22, 163, 74, 0.40),
+                rgba(21, 128, 61, 1.0),
+            )
+        };
+        actions = actions.child(
+            row()
+                .key(format!("store-plugin-toggle-{}", plugin.id))
+                .h(28.0)
+                .px(11.0)
+                .gap(6.0)
+                .center_y()
+                .radius(7.0)
+                .role("switch")
+                .label(if is_enabled {
+                    format!("Disable {}", plugin.name)
+                } else {
+                    format!("Enable {}", plugin.name)
+                })
+                .focusable(true)
+                .press_scale(0.96)
+                .fill(if is_enabled { ok_bg } else { theme.ctl })
+                .hover_fill(if is_enabled {
+                    ok_hover
+                } else {
+                    theme.ctl_strong
+                })
+                .border(1.0, if is_enabled { ok_border } else { theme.border })
+                .on_press(move |s: &mut DesktopState| {
+                    crate::plugins::set_plugin_enabled(s, &pid_toggle, next_enabled);
+                })
+                .child(
+                    icon(
+                        if is_enabled {
+                            &assets::CHECK
+                        } else {
+                            &assets::PLAY_FILLED
+                        },
+                        12.0,
+                    )
+                    .color(if is_enabled {
+                        ok_fg
+                    } else {
+                        theme.text_primary
+                    }),
+                )
+                .child(
+                    text(if is_enabled { "Enabled" } else { "Enable" })
+                        .font(TYPE_META_MEDIUM)
+                        .color(if is_enabled {
+                            ok_fg
+                        } else {
+                            theme.text_primary
+                        }),
+                ),
+        );
+    }
 
     if plugin.installed_from.is_some() {
         let pid_uninstall = plugin.id.clone();
