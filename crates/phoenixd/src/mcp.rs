@@ -178,13 +178,63 @@ pub fn list_mcp_tools() -> Vec<Value> {
         ),
         tool_definition(
             TOOL_LIST_FOLDERS,
-            "List every folder with its parent, pinned state, counts, and imported metadata.",
-            no_argument_schema(),
+            "List folders with parent, pinned state, counts, and imported metadata. Optionally \
+             filter by `parent_id` or case-insensitive `query`, or paginate with `offset` and `limit`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "parent_id": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "maximum": u32::MAX,
+                        "description": "Filter to direct children of this folder id (pass `null` for top-level folders)."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Case-insensitive substring match against folder name."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": u32::MAX,
+                        "description": "Folders to skip after filtering."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5000,
+                        "description": "Maximum number of folders to return."
+                    }
+                },
+                "additionalProperties": false
+            }),
         ),
         tool_definition(
             TOOL_LIST_TAGS,
-            "List every tag with its optional tag-group membership.",
-            no_argument_schema(),
+            "List tags with optional tag-group membership and parent hierarchy. Optionally filter \
+             by case-insensitive `query` or paginate with `offset` and `limit`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Case-insensitive substring match against tag name."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": u32::MAX,
+                        "description": "Tags to skip after filtering."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5000,
+                        "description": "Maximum number of tags to return."
+                    }
+                },
+                "additionalProperties": false
+            }),
         ),
         tool_definition(
             TOOL_SEARCH,
@@ -413,8 +463,9 @@ pub fn list_mcp_tools() -> Vec<Value> {
         ),
         tool_definition(
             TOOL_SUZAKU_GET_APP_STATE,
-            "Inspect live Suzaku Desktop state: active view, folder, filters, selection, viewer, \
-             loupe, theme, panels, settings, and loaded plugins.",
+            "Inspect live Suzaku Desktop state (active view, folder, filters, selection, viewer, \
+             loupe, theme, panels, settings, and loaded plugins) when Desktop is running, or \
+             daemon library stats and MCP policy headlessly when Desktop is closed.",
             no_argument_schema(),
         ),
         tool_definition(
@@ -436,8 +487,9 @@ pub fn list_mcp_tools() -> Vec<Value> {
         ),
         tool_definition(
             TOOL_SUZAKU_SEARCH,
-            "Set or clear the live search query in Suzaku Desktop. Supports the search DSL: \
-             `tag:<name>` / `#<name>`, `-tag:<name>` / `-#<name>`, `ext:<fmt>`, \
+            "Set or clear the live search query in Suzaku Desktop when running, or execute the \
+             DSL search directly against the daemon database when Desktop is closed. Supports the \
+             search DSL: `tag:<name>` / `#<name>`, `-tag:<name>` / `-#<name>`, `ext:<fmt>`, \
              `kind:video|image|gif`, `rating:>=N|>N|<=N|<N|=N|N`, `is:fav|unseen|untagged|unsorted`, \
              `folder:<name>`, `sort:newest|oldest|size|rating|name|random`; everything else is \
              free text. The result echoes how the query was interpreted under `parsed`.",
@@ -581,7 +633,10 @@ pub fn list_mcp_tools() -> Vec<Value> {
         ),
         tool_definition(
             TOOL_SUZAKU_MUTATE_ITEMS,
-            "Mutate metadata, tags, folder membership, or trash state on selected or specified items in Suzaku Desktop.",
+            "Mutate metadata, tags, folder membership, or trash state on selected or specified \
+             items. Forwards to live Suzaku Desktop when running, or applies directly to the \
+             library database via an undoable ChangeSet when Desktop is closed (explicit \
+             `item_ids` is required when Desktop is not running).",
             json!({
                 "type": "object",
                 "properties": {
@@ -614,9 +669,10 @@ pub fn list_mcp_tools() -> Vec<Value> {
         ),
         tool_definition(
             TOOL_SUZAKU_SETTINGS,
-            "Open Suzaku Desktop Settings modal to a tab or update a safe persistent setting \
-             (`viewer_wheel_mode`, `viewer_preload_radius`, `loupe_shape`, `viewer_loupe_zoom`, \
-             `subfolders_expanded`, `sticky_multiselect`, `auto_tag_character_threshold`, `auto_tag_threshold`, `dark`).",
+            "Open Suzaku Desktop Settings modal to a tab (or read safe settings headlessly when \
+             Desktop is closed) or update a safe persistent setting (`viewer_wheel_mode`, \
+             `viewer_preload_radius`, `loupe_shape`, `viewer_loupe_zoom`, `subfolders_expanded`, \
+             `sticky_multiselect`, `auto_tag_character_threshold`, `auto_tag_threshold`, `dark`).",
             json!({
                 "type": "object",
                 "properties": {
@@ -696,11 +752,7 @@ pub fn dispatch_mcp_tool_with_state(state: &DaemonState, call: &McpToolCall) -> 
         TOOL_ADD_COMMENT | TOOL_UPDATE_COMMENT | TOOL_REMOVE_COMMENT => ok_or_error(
             require_full_control(state, &call.name).and_then(|()| run_write_comment(state, call)),
         ),
-        TOOL_SUZAKU_GET_APP_STATE => ok_or_error(run_desktop_action(
-            state,
-            TOOL_SUZAKU_GET_APP_STATE,
-            json!({ "type": "get_app_state" }),
-        )),
+        TOOL_SUZAKU_GET_APP_STATE => ok_or_error(run_suzaku_get_app_state(state, call)),
         TOOL_SUZAKU_NAVIGATE => ok_or_error(run_desktop_tagged(state, call, "navigate")),
         TOOL_SUZAKU_SEARCH => ok_or_error(run_suzaku_search(state, call)),
         TOOL_SUZAKU_SET_FILTER => ok_or_error(run_desktop_tagged(state, call, "set_filter")),
@@ -723,7 +775,7 @@ pub fn dispatch_mcp_tool_with_state(state: &DaemonState, call: &McpToolCall) -> 
                 if !crate::api::read_only_mode(state) {
                     crate::maintenance::maybe_create_pre_ai_backup(state);
                 }
-                run_desktop_tagged(state, call, "mutate_items")
+                run_suzaku_mutate_items(state, call)
             }))
         }
         TOOL_SUZAKU_AUTO_TAG => {
@@ -792,16 +844,27 @@ pub fn handle_mcp_jsonrpc(state: &DaemonState, request: &Value) -> Option<Value>
                     arguments,
                 },
             );
-            let text = serde_json::to_string_pretty(&res.payload)
-                .unwrap_or_else(|_| res.payload.to_string());
-            Some(jsonrpc_ok(
-                id,
-                json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "structuredContent": res.payload,
-                    "isError": !res.ok
-                }),
-            ))
+            let compact =
+                serde_json::to_string(&res.payload).unwrap_or_else(|_| res.payload.to_string());
+            let compact_len = compact.len();
+            // Keep small responses pretty-printed for human readability, while compacting large
+            // payloads (without cloning) and omitting the duplicate `structuredContent` copy above
+            // 256 KiB so huge folder/tag lists never blow up stdio MCP clients.
+            const PRETTY_LIMIT_BYTES: usize = 16 * 1024;
+            const STRUCTURED_DUPLICATE_LIMIT_BYTES: usize = 256 * 1024;
+            let text = if compact_len <= PRETTY_LIMIT_BYTES {
+                serde_json::to_string_pretty(&res.payload).unwrap_or(compact)
+            } else {
+                compact
+            };
+            let mut result_obj = json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": !res.ok
+            });
+            if compact_len <= STRUCTURED_DUPLICATE_LIMIT_BYTES {
+                result_obj["structuredContent"] = res.payload;
+            }
+            Some(jsonrpc_ok(id, result_obj))
         }
         "resources/list" => Some(jsonrpc_ok(
             id,
@@ -858,8 +921,13 @@ pub fn handle_mcp_jsonrpc(state: &DaemonState, request: &Value) -> Option<Value>
                     arguments: json!({}),
                 },
             );
-            let text = serde_json::to_string_pretty(&res.payload)
-                .unwrap_or_else(|_| res.payload.to_string());
+            let compact =
+                serde_json::to_string(&res.payload).unwrap_or_else(|_| res.payload.to_string());
+            let text = if compact.len() <= 16 * 1024 {
+                serde_json::to_string_pretty(&res.payload).unwrap_or(compact)
+            } else {
+                compact
+            };
             Some(jsonrpc_ok(
                 id,
                 json!({
@@ -935,8 +1003,36 @@ fn run_stats(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
 }
 
 fn run_list_folders(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
-    let args = ToolArgs::parse(&call.name, &call.arguments)?;
-    args.ensure_no_arguments()?;
+    let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_only(&["parent_id", "query", "offset", "limit"])?;
+    let has_parent_filter = args.map.contains_key("parent_id");
+    let parent_filter = if has_parent_filter {
+        Some(args.optional_u32("parent_id")?.map(FolderId))
+    } else {
+        None
+    };
+    let query_filter = args
+        .optional_string("query")?
+        .map(|q| q.trim().to_ascii_lowercase())
+        .filter(|q| !q.is_empty());
+    let offset = args.optional_u32("offset")?;
+    let limit = match args.optional_u32("limit")? {
+        Some(0) => {
+            return Err(field_error(
+                TOOL_LIST_FOLDERS,
+                "limit",
+                "`limit` must be between 1 and 5000",
+            ));
+        }
+        Some(n) if n > 5000 => {
+            return Err(field_error(
+                TOOL_LIST_FOLDERS,
+                "limit",
+                "`limit` must be between 1 and 5000",
+            ));
+        }
+        other => other,
+    };
 
     let mut folders = match rpc_request(state, TOOL_LIST_FOLDERS, RpcRequest::ListFolders)? {
         RpcResponse::Folders(folders) => folders,
@@ -963,18 +1059,65 @@ fn run_list_folders(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
         // Never expose raw `eagle_extra_json` (which stores Eagle password verifiers) over MCP.
         folder.eagle_extra_json = None;
     }
-    let count = folders.len();
-    Ok(json!({
-        "folders": serialize(TOOL_LIST_FOLDERS, "folder list", &folders)?,
+    if let Some(parent_id) = parent_filter {
+        folders.retain(|f| f.parent_id == parent_id);
+    }
+    if let Some(ref needle) = query_filter {
+        folders.retain(|f| f.name.to_ascii_lowercase().contains(needle));
+    }
+    let total_count = folders.len();
+    let sliced = if offset.is_some() || limit.is_some() {
+        let start = usize::try_from(offset.unwrap_or(0))
+            .unwrap_or(usize::MAX)
+            .min(folders.len());
+        let end = match limit {
+            Some(lim) => start
+                .saturating_add(usize::try_from(lim).unwrap_or(usize::MAX))
+                .min(folders.len()),
+            None => folders.len(),
+        };
+        folders[start..end].to_vec()
+    } else {
+        folders
+    };
+    let count = sliced.len();
+    let mut payload = json!({
+        "folders": serialize(TOOL_LIST_FOLDERS, "folder list", &sliced)?,
         "count": count,
-    }))
+    });
+    if has_parent_filter || query_filter.is_some() || offset.is_some() || limit.is_some() {
+        payload["total_count"] = json!(total_count);
+    }
+    Ok(payload)
 }
 
 fn run_list_tags(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
-    let args = ToolArgs::parse(&call.name, &call.arguments)?;
-    args.ensure_no_arguments()?;
+    let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_only(&["query", "offset", "limit"])?;
+    let query_filter = args
+        .optional_string("query")?
+        .map(|q| q.trim().to_ascii_lowercase())
+        .filter(|q| !q.is_empty());
+    let offset = args.optional_u32("offset")?;
+    let limit = match args.optional_u32("limit")? {
+        Some(0) => {
+            return Err(field_error(
+                TOOL_LIST_TAGS,
+                "limit",
+                "`limit` must be between 1 and 5000",
+            ));
+        }
+        Some(n) if n > 5000 => {
+            return Err(field_error(
+                TOOL_LIST_TAGS,
+                "limit",
+                "`limit` must be between 1 and 5000",
+            ));
+        }
+        other => other,
+    };
 
-    let tags = {
+    let mut tags = {
         let db =
             crate::api::read_db(state).map_err(|err| comment_api_error(TOOL_LIST_TAGS, err))?;
         let locked_ids = state
@@ -983,17 +1126,39 @@ fn run_list_tags(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
         crate::api::visible_tags(&db, &locked_ids)
             .map_err(|err| comment_api_error(TOOL_LIST_TAGS, err))?
     };
-    let count = tags.len();
-    Ok(json!({
-        "tags": serialize(TOOL_LIST_TAGS, "tag list", &tags)?,
+    if let Some(ref needle) = query_filter {
+        tags.retain(|t| t.name.to_ascii_lowercase().contains(needle));
+    }
+    let total_count = tags.len();
+    let sliced = if offset.is_some() || limit.is_some() {
+        let start = usize::try_from(offset.unwrap_or(0))
+            .unwrap_or(usize::MAX)
+            .min(tags.len());
+        let end = match limit {
+            Some(lim) => start
+                .saturating_add(usize::try_from(lim).unwrap_or(usize::MAX))
+                .min(tags.len()),
+            None => tags.len(),
+        };
+        tags[start..end].to_vec()
+    } else {
+        tags
+    };
+    let count = sliced.len();
+    let mut payload = json!({
+        "tags": serialize(TOOL_LIST_TAGS, "tag list", &sliced)?,
         "count": count,
-    }))
+    });
+    if query_filter.is_some() || offset.is_some() || limit.is_some() {
+        payload["total_count"] = json!(total_count);
+    }
+    Ok(payload)
 }
 
 fn run_search(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
     let parsed = parse_search_args(TOOL_SEARCH, &call.arguments)?;
     if parsed.needs_extended_sql() {
-        return run_extended_search(state, parsed);
+        return run_extended_search(state, TOOL_SEARCH, parsed);
     }
 
     let query = parsed.to_index_query();
@@ -1327,6 +1492,75 @@ fn run_write_comment(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
     Ok(payload)
 }
 
+enum FolderLookup {
+    Found(FolderId),
+    NotFound,
+    Ambiguous(Vec<FolderId>),
+}
+
+/// Deterministic folder lookup by numeric/Eagle ID, exact case-insensitive name, or substring
+/// (`ORDER BY id ASC`). Callers can decide whether ambiguous matches fail closed (lock checks) or
+/// return an `invalid_input` error (headless mutation).
+fn resolve_folder_ref(
+    db: &phoenix_db::PhoenixDb,
+    tool: &str,
+    raw: &str,
+) -> Result<FolderLookup, McpToolResult> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(FolderLookup::NotFound);
+    }
+    if let Some(id) =
+        crate::api::resolve_folder_id(db, trimmed).map_err(|err| comment_api_error(tool, err))?
+    {
+        return Ok(FolderLookup::Found(FolderId(id)));
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let mut stmt = db
+        .conn()
+        .prepare_cached("SELECT id, name FROM folders ORDER BY id ASC")
+        .map_err(|e| tool_error(tool, "storage", format!("scan folders: {e}")))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| tool_error(tool, "storage", format!("query folders: {e}")))?;
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
+    for row in rows {
+        let (id, name) =
+            row.map_err(|e| tool_error(tool, "storage", format!("read folder: {e}")))?;
+        let lower = name.to_ascii_lowercase();
+        if lower == needle {
+            exact.push(FolderId(id));
+        } else if lower.contains(&needle) {
+            partial.push(FolderId(id));
+        }
+    }
+    if exact.len() == 1 {
+        Ok(FolderLookup::Found(exact[0]))
+    } else if exact.len() > 1 {
+        Ok(FolderLookup::Ambiguous(exact))
+    } else if partial.len() == 1 {
+        Ok(FolderLookup::Found(partial[0]))
+    } else if partial.len() > 1 {
+        Ok(FolderLookup::Ambiguous(partial))
+    } else {
+        Ok(FolderLookup::NotFound)
+    }
+}
+
+fn folder_lookup_hits_locked(
+    lookup: &FolderLookup,
+    locked_folders: &std::collections::HashSet<FolderId>,
+) -> bool {
+    match lookup {
+        FolderLookup::Found(fid) => locked_folders.contains(fid),
+        FolderLookup::Ambiguous(ids) => ids.iter().any(|fid| locked_folders.contains(fid)),
+        FolderLookup::NotFound => false,
+    }
+}
+
 /// Defense-in-depth MCP-strict folder-lock check before forwarding a desktop bridge action:
 /// rejects explicit locked item IDs and protected folder targets at the daemon boundary in
 /// addition to Suzaku Desktop's own `app_control` enforcement.
@@ -1345,40 +1579,6 @@ fn enforce_mcp_desktop_action_locks(
     if locked_folders.is_empty() {
         return Ok(());
     }
-    let resolve_folder_for_lock = |raw: &str| -> Result<Option<FolderId>, McpToolResult> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        if let Some(id) = crate::api::resolve_folder_id(&db, trimmed)
-            .map_err(|err| comment_api_error(tool, err))?
-        {
-            return Ok(Some(FolderId(id)));
-        }
-        let needle = trimmed.to_ascii_lowercase();
-        let mut stmt = db
-            .conn()
-            .prepare_cached("SELECT id, name FROM folders")
-            .map_err(|e| tool_error(tool, "storage", format!("scan folders: {e}")))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|e| tool_error(tool, "storage", format!("query folders: {e}")))?;
-        let mut partial = None;
-        for row in rows {
-            let (id, name) =
-                row.map_err(|e| tool_error(tool, "storage", format!("read folder: {e}")))?;
-            let lower = name.to_ascii_lowercase();
-            if lower == needle {
-                return Ok(Some(FolderId(id)));
-            }
-            if partial.is_none() && lower.contains(&needle) {
-                partial = Some(FolderId(id));
-            }
-        }
-        Ok(partial)
-    };
 
     let mut check_items: Vec<ItemId> = Vec::new();
     let collect_u32 = |val: &Value, out: &mut Vec<ItemId>| {
@@ -1405,8 +1605,7 @@ fn enforce_mcp_desktop_action_locks(
     let action_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
     if action_type == "mutate_items"
         && let Some(folder_str) = obj.get("add_folder").and_then(Value::as_str)
-        && let Some(fid) = resolve_folder_for_lock(folder_str)?
-        && locked_folders.contains(&fid)
+        && folder_lookup_hits_locked(&resolve_folder_ref(&db, tool, folder_str)?, &locked_folders)
     {
         return Err(tool_error(
             tool,
@@ -1441,9 +1640,10 @@ fn enforce_mcp_desktop_action_locks(
                 .strip_prefix("folder:")
                 .or_else(|| t.strip_prefix("FOLDER:"))
                 .unwrap_or(t);
-            if let Some(fid) = resolve_folder_for_lock(folder_query)?
-                && locked_folders.contains(&fid)
-            {
+            if folder_lookup_hits_locked(
+                &resolve_folder_ref(&db, tool, folder_query)?,
+                &locked_folders,
+            ) {
                 return Err(tool_error(
                     tool,
                     "forbidden",
@@ -1455,15 +1655,41 @@ fn enforce_mcp_desktop_action_locks(
     Ok(())
 }
 
-fn run_desktop_action(state: &DaemonState, tool: &str, action: Value) -> ToolOutcome {
-    enforce_mcp_desktop_action_locks(state, tool, &action)?;
+enum DesktopActionError {
+    NotConnected(McpToolResult),
+    Failed(McpToolResult),
+}
+
+impl DesktopActionError {
+    fn into_tool_error(self) -> McpToolResult {
+        match self {
+            Self::NotConnected(err) | Self::Failed(err) => err,
+        }
+    }
+}
+
+fn run_desktop_action_typed(
+    state: &DaemonState,
+    tool: &str,
+    action: Value,
+) -> Result<Value, DesktopActionError> {
+    enforce_mcp_desktop_action_locks(state, tool, &action).map_err(DesktopActionError::Failed)?;
     match state
         .desktop_bridge
-        .enqueue_and_wait(action, DESKTOP_BRIDGE_TIMEOUT)
+        .enqueue_and_wait_typed(action, DESKTOP_BRIDGE_TIMEOUT)
     {
         Ok(result) => Ok(result),
-        Err(detail) => Err(tool_error(tool, "desktop_unavailable", detail)),
+        Err(crate::state::DesktopBridgeError::NotConnected(detail)) => Err(
+            DesktopActionError::NotConnected(tool_error(tool, "desktop_unavailable", detail)),
+        ),
+        Err(crate::state::DesktopBridgeError::Failed(detail)) => Err(DesktopActionError::Failed(
+            tool_error(tool, "desktop_unavailable", detail),
+        )),
     }
+}
+
+fn run_desktop_action(state: &DaemonState, tool: &str, action: Value) -> ToolOutcome {
+    run_desktop_action_typed(state, tool, action).map_err(DesktopActionError::into_tool_error)
 }
 
 fn run_desktop_tagged(state: &DaemonState, call: &McpToolCall, action_type: &str) -> ToolOutcome {
@@ -1482,25 +1708,528 @@ fn run_desktop_tagged(state: &DaemonState, call: &McpToolCall, action_type: &str
     run_desktop_action(state, &call.name, Value::Object(obj))
 }
 
+/// `suzaku_get_app_state`: returns live Suzaku Desktop state when Desktop is connected, or a
+/// daemon-backed headless library & policy summary when Desktop is closed.
+fn run_suzaku_get_app_state(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_no_arguments()?;
+    match run_desktop_action_typed(
+        state,
+        TOOL_SUZAKU_GET_APP_STATE,
+        json!({ "type": "get_app_state" }),
+    ) {
+        Ok(result) => return Ok(result),
+        Err(DesktopActionError::NotConnected(_)) => {}
+        Err(DesktopActionError::Failed(err)) => return Err(err),
+    }
+    let stats = state
+        .stats_for_session(None)
+        .map_err(|err| tool_error(TOOL_SUZAKU_GET_APP_STATE, "storage", err.to_string()))?;
+    let policy = read_mcp_policy(state);
+    Ok(json!({
+        "ok": true,
+        "desktop_connected": false,
+        "mode": "daemon",
+        "daemon_version": env!("CARGO_PKG_VERSION"),
+        "read_only_mode": crate::api::read_only_mode(state),
+        "mcp_policy": {
+            "enabled": policy.enabled,
+            "full_control": policy.full_control,
+        },
+        "stats": serialize(TOOL_SUZAKU_GET_APP_STATE, "library stats", &stats)?,
+        "message": "Suzaku Desktop is not running; suzakud is serving the library headlessly."
+    }))
+}
+
 /// `suzaku_search`: interprets the query with the shared DSL parser (the same lenient parse
-/// Suzaku Desktop applies to its search box), forwards it, and echoes the interpretation.
+/// Suzaku Desktop applies to its search box). Forwards to the live Suzaku Desktop UI when
+/// connected, and executes directly against `suzakud`'s SQLite library when Desktop is closed.
 fn run_suzaku_search(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
     let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
     args.ensure_only(&["query"])?;
     let query = args.required_string("query")?;
-    let parsed = parsed_query_json(&ParsedQuery::parse_lenient(&query));
-    let result = run_desktop_action(
+    let dsl = ParsedQuery::parse_lenient(&query);
+    let parsed = parsed_query_json(&dsl);
+    match run_desktop_action_typed(
         state,
         TOOL_SUZAKU_SEARCH,
         json!({ "type": "set_search", "query": query }),
-    )?;
-    Ok(match result {
-        Value::Object(mut map) => {
-            map.insert("parsed".to_string(), parsed);
-            Value::Object(map)
+    ) {
+        Ok(result) => {
+            return Ok(match result {
+                Value::Object(mut map) => {
+                    map.insert("parsed".to_string(), parsed);
+                    Value::Object(map)
+                }
+                other => json!({ "result": other, "parsed": parsed }),
+            });
         }
-        other => json!({ "result": other, "parsed": parsed }),
-    })
+        Err(DesktopActionError::NotConnected(_)) => {}
+        Err(DesktopActionError::Failed(err)) => return Err(err),
+    }
+    let trimmed = query.trim();
+    let search_args = ParsedSearchArgs {
+        text_query: None,
+        dsl: (!trimmed.is_empty()).then_some(dsl),
+        folder_id: None,
+        include_subfolders: false,
+        tags: Vec::new(),
+        exclude_tags: Vec::new(),
+        exact_tags: Vec::new(),
+        exact_exclude_tags: Vec::new(),
+        untagged_only: false,
+        unsorted_only: false,
+        kinds: Vec::new(),
+        extensions: Vec::new(),
+        min_rating: None,
+        max_rating: None,
+        shape: None,
+        panoramic: false,
+        after_ms: None,
+        before_ms: None,
+        has_gps: None,
+        gps_bbox: None,
+        favourite_only: false,
+        unseen_only: false,
+        include_trashed: false,
+        explicit_sort: None,
+        sort_key: SortKey::CreatedAt,
+        sort_dir: SortDir::Desc,
+        offset: 0,
+        limit: DEFAULT_SEARCH_LIMIT,
+    };
+    let mut window = run_extended_search(state, TOOL_SUZAKU_SEARCH, search_args)?;
+    if let Value::Object(ref mut map) = window {
+        map.insert("ok".to_string(), json!(true));
+        map.insert("desktop_connected".to_string(), json!(false));
+        map.insert("mode".to_string(), json!("daemon"));
+        map.insert("query".to_string(), json!(query));
+        map.insert("parsed".to_string(), parsed);
+    }
+    Ok(window)
+}
+
+/// `suzaku_mutate_items`: forwards to Suzaku Desktop when connected so live UI state updates
+/// immediately; when Desktop is closed, executes directly against `suzakud` via an atomic
+/// reversible `ChangeSet` (requiring explicit `item_ids` and enforcing Direct Control,
+/// Read-Only Mode, and locked-folder guards).
+fn run_suzaku_mutate_items(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    if state.desktop_bridge.is_desktop_connected() {
+        let mut obj = match &call.arguments {
+            Value::Object(map) => map.clone(),
+            Value::Null => Map::new(),
+            _ => {
+                return Err(tool_error(
+                    &call.name,
+                    "invalid_arguments",
+                    "tool arguments must be a JSON object",
+                ));
+            }
+        };
+        obj.insert(
+            "type".to_string(),
+            Value::String("mutate_items".to_string()),
+        );
+        match run_desktop_action_typed(state, &call.name, Value::Object(obj)) {
+            Ok(result) => return Ok(result),
+            Err(DesktopActionError::NotConnected(_)) => {}
+            Err(DesktopActionError::Failed(err)) => return Err(err),
+        }
+    }
+    crate::api::require_writable(state)
+        .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+
+    let mut args = ToolArgs::parse(TOOL_SUZAKU_MUTATE_ITEMS, &call.arguments)?;
+    args.ensure_only(&[
+        "item_ids",
+        "rating",
+        "favourite",
+        "seen",
+        "add_tags",
+        "remove_tags",
+        "rename",
+        "annotation",
+        "url",
+        "add_folder",
+        "trash",
+        "restore",
+    ])?;
+
+    let raw_ids = args.optional_u32_array("item_ids")?.unwrap_or_default();
+    if raw_ids.is_empty() {
+        return Err(field_error(
+            TOOL_SUZAKU_MUTATE_ITEMS,
+            "item_ids",
+            "`item_ids` is required when Suzaku Desktop is not running",
+        ));
+    }
+    let mut item_ids: Vec<ItemId> = Vec::with_capacity(raw_ids.len());
+    for id in raw_ids {
+        let item_id = ItemId(id);
+        if !item_ids.contains(&item_id) {
+            item_ids.push(item_id);
+        }
+    }
+
+    let rating = match args.optional_u32("rating")? {
+        Some(r) if r > u32::from(MAX_RATING) => {
+            return Err(field_error(
+                TOOL_SUZAKU_MUTATE_ITEMS,
+                "rating",
+                format!("`rating` must be between 0 and {MAX_RATING}"),
+            ));
+        }
+        r => r.map(|v| v as u8),
+    };
+    let favourite = args.optional_bool("favourite")?;
+    let seen = args.optional_bool("seen")?;
+    let raw_add_tags = args.optional_string_array("add_tags")?.unwrap_or_default();
+    let raw_remove_tags = args
+        .optional_string_array("remove_tags")?
+        .unwrap_or_default();
+    let rename = match args.optional_string("rename")? {
+        Some(name) => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(field_error(
+                    TOOL_SUZAKU_MUTATE_ITEMS,
+                    "rename",
+                    "`rename` must not be empty",
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let annotation = args.optional_string("annotation")?;
+    let url = args.optional_string("url")?;
+    let add_folder = args.optional_string("add_folder")?;
+    let trash = args.optional_bool("trash")?;
+    let restore = args.optional_bool("restore")?;
+
+    if trash == Some(true) && restore == Some(true) {
+        return Err(tool_error(
+            TOOL_SUZAKU_MUTATE_ITEMS,
+            "invalid_input",
+            "`trash: true` and `restore: true` cannot be combined in the same call",
+        ));
+    }
+
+    // Deduplicate tag names case-insensitively and reject add/remove overlap before any DB write.
+    let mut add_tags: Vec<String> = Vec::new();
+    let mut add_tags_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in raw_add_tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if add_tags_lower.insert(lower) {
+            add_tags.push(trimmed.to_string());
+        }
+    }
+    let mut remove_tags: Vec<String> = Vec::new();
+    let mut remove_tags_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in raw_remove_tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if add_tags_lower.contains(&lower) {
+            return Err(tool_error(
+                TOOL_SUZAKU_MUTATE_ITEMS,
+                "invalid_input",
+                format!("tag `{trimmed}` cannot appear in both `add_tags` and `remove_tags`"),
+            ));
+        }
+        if remove_tags_lower.insert(lower) {
+            remove_tags.push(trimmed.to_string());
+        }
+    }
+
+    // Validate locks, item existence, folder resolution, and existing remove_tags BEFORE creating
+    // any tags or writing to SQLite so invalid calls leave zero partial state or orphan tags.
+    let (resolved_folder_id, remove_tag_ids) = {
+        let db = crate::api::read_db(state)
+            .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        let locked_folders = state
+            .locked_folder_set_for(&db, None)
+            .map_err(|err| tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "storage", err.to_string()))?;
+        if !locked_folders.is_empty() {
+            crate::api::ensure_items_unlocked(state, &db, None, &item_ids)
+                .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        }
+        for &item_id in &item_ids {
+            let exists: bool = db
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)",
+                    [i64::from(item_id.0)],
+                    |row| row.get(0),
+                )
+                .map_err(|e| tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "storage", e.to_string()))?;
+            if !exists {
+                return Err(tool_error(
+                    TOOL_SUZAKU_MUTATE_ITEMS,
+                    "not_found",
+                    format!("item {} not found", item_id.0),
+                ));
+            }
+        }
+        let resolved_folder = if let Some(ref folder_str) = add_folder {
+            let trimmed = folder_str.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let lookup = resolve_folder_ref(&db, TOOL_SUZAKU_MUTATE_ITEMS, trimmed)?;
+                if folder_lookup_hits_locked(&lookup, &locked_folders) {
+                    return Err(tool_error(
+                        TOOL_SUZAKU_MUTATE_ITEMS,
+                        "forbidden",
+                        crate::api::FORBID_LOCKED_FOLDER,
+                    ));
+                }
+                match lookup {
+                    FolderLookup::Found(fid) => Some(fid),
+                    FolderLookup::NotFound => {
+                        return Err(tool_error(
+                            TOOL_SUZAKU_MUTATE_ITEMS,
+                            "not_found",
+                            format!("folder not found: `{trimmed}`"),
+                        ));
+                    }
+                    FolderLookup::Ambiguous(_) => {
+                        return Err(field_error(
+                            TOOL_SUZAKU_MUTATE_ITEMS,
+                            "add_folder",
+                            format!(
+                                "folder `{trimmed}` matches multiple folders; pass a numeric folder id or unique name"
+                            ),
+                        ));
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        let mut remove_ids = Vec::new();
+        if !remove_tags.is_empty() {
+            let locked_ids: Vec<FolderId> = locked_folders.iter().copied().collect();
+            let visible = crate::api::visible_tags(&db, &locked_ids)
+                .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+            for raw in &remove_tags {
+                if let Some(tag) = visible.iter().find(|t| t.name.eq_ignore_ascii_case(raw))
+                    && !remove_ids.contains(&tag.id)
+                {
+                    remove_ids.push(tag.id);
+                }
+            }
+        }
+        (resolved_folder, remove_ids)
+    };
+
+    // Create all `add_tags` in a single atomic transaction so a conflict on any hidden vault tag
+    // rolls back the whole batch instead of leaving orphan tags behind.
+    let mut add_tag_ids: Vec<TagId> = Vec::new();
+    if !add_tags.is_empty() {
+        let entries: Vec<Value> = add_tags
+            .iter()
+            .map(|name| json!({ "name": name }))
+            .collect();
+        let created =
+            crate::tag_api::create_tags_impl(state, &json!({ "tags": entries }), None, true)
+                .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        if let Some(arr) = created["tags"].as_array() {
+            for entry in arr {
+                if let Some(id) = entry["id"].as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    let tid = TagId(id);
+                    if !add_tag_ids.contains(&tid) {
+                        add_tag_ids.push(tid);
+                    }
+                }
+            }
+        }
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut ops: Vec<ChangeOp> = Vec::new();
+    for &item_id in &item_ids {
+        if let Some(r) = rating {
+            ops.push(ChangeOp::SetRating { item_id, rating: r });
+        }
+        if let Some(fav) = favourite {
+            ops.push(ChangeOp::SetFavourite {
+                item_id,
+                favourite: fav,
+            });
+        }
+        if let Some(s) = seen {
+            ops.push(ChangeOp::SetSeen { item_id, seen: s });
+        }
+        for &tag_id in &add_tag_ids {
+            ops.push(ChangeOp::AddTag {
+                item_id,
+                tag_id,
+                suggested: false,
+                provenance: phoenix_core::Provenance {
+                    source: "mcp".to_string(),
+                    updated_at_ms: now_ms,
+                    confidence_bps: None,
+                },
+            });
+        }
+        for &tag_id in &remove_tag_ids {
+            ops.push(ChangeOp::RemoveTag { item_id, tag_id });
+        }
+        if let Some(folder_id) = resolved_folder_id {
+            ops.push(ChangeOp::AddToFolder { item_id, folder_id });
+        }
+        if trash == Some(true) {
+            ops.push(ChangeOp::MoveToTrash { item_id });
+        }
+        if restore == Some(true) {
+            ops.push(ChangeOp::RestoreFromTrash { item_id });
+        }
+    }
+    if let Some(first) = item_ids.first().copied() {
+        if let Some(new_name) = rename {
+            ops.push(ChangeOp::RenameItem {
+                item_id: first,
+                name: new_name,
+            });
+        }
+        if let Some(note) = annotation {
+            let trimmed = note.trim();
+            ops.push(ChangeOp::SetAnnotation {
+                item_id: first,
+                annotation: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+            });
+        }
+    }
+
+    // Apply the reversible ChangeSet FIRST (validated before any write), then apply any `url`
+    // update so a rejected ChangeSet never leaves a partial `url` mutation committed.
+    let change_set_result = if !ops.is_empty() {
+        let change_set = ChangeSet {
+            id: allocate_mcp_change_set_id(now_ms),
+            summary: format!("MCP mutate {} item(s)", item_ids.len()),
+            actor: "mcp".to_string(),
+            created_at_ms: now_ms,
+            state: ChangeSetState::Proposed,
+            ops,
+        };
+        validate_change_set(&change_set).map_err(|error| {
+            tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "invalid_input", error.to_string())
+        })?;
+        match state.apply_change_set_guarded(change_set, |db, ops| {
+            state.ensure_change_ops_unlocked(db, None, ops)
+        }) {
+            Ok(Some(RpcResponse::ChangeSetApplied {
+                id,
+                epoch,
+                applied_ops,
+            })) => Some((id, epoch, applied_ops)),
+            Ok(_) => {
+                return Err(unexpected_response(
+                    TOOL_SUZAKU_MUTATE_ITEMS,
+                    "change set applied",
+                ));
+            }
+            Err(phoenix_core::PhoenixError::Unauthorized(detail)) => {
+                return Err(tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "forbidden", detail));
+            }
+            Err(phoenix_core::PhoenixError::ReadOnly(detail)) => {
+                return Err(tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "read_only", detail));
+            }
+            Err(phoenix_core::PhoenixError::NotFound(detail)) => {
+                return Err(tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "not_found", detail));
+            }
+            Err(phoenix_core::PhoenixError::InvalidInput(detail)) => {
+                return Err(tool_error(
+                    TOOL_SUZAKU_MUTATE_ITEMS,
+                    "invalid_input",
+                    detail,
+                ));
+            }
+            Err(err) => {
+                return Err(tool_error(
+                    TOOL_SUZAKU_MUTATE_ITEMS,
+                    "storage",
+                    err.to_string(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut url_updated = false;
+    if let Some(u) = url
+        && let Some(first) = item_ids.first().copied()
+    {
+        let db = crate::api::lock_db_writable(state)
+            .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        crate::api::ensure_items_unlocked(state, &db, None, &item_ids)
+            .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        let tx = crate::api::begin_item_update(&db)
+            .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        let mut item = phoenix_db::items::ItemRepository::get_item(&*db, first)
+            .map_err(|e| tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "storage", e.to_string()))?
+            .ok_or_else(|| {
+                tool_error(
+                    TOOL_SUZAKU_MUTATE_ITEMS,
+                    "not_found",
+                    format!("item {} not found", first.0),
+                )
+            })?;
+        let previous_tags = item.tags.clone();
+        let trimmed = u.trim();
+        let next_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        if item.url != next_url {
+            item.url = next_url;
+            item.modified_at_ms = now_ms;
+            phoenix_db::items::update_metadata_in_tx(&tx, &item, &previous_tags)
+                .map_err(|e| tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "storage", e.to_string()))?;
+            tx.commit()
+                .map_err(|e| tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "storage", e.to_string()))?;
+            let _ = crate::api::finish_write(state, db);
+            url_updated = true;
+        }
+    }
+
+    match change_set_result {
+        Some((id, _epoch, applied_ops)) => Ok(json!({
+            "ok": true,
+            "desktop_connected": false,
+            "mode": "daemon",
+            "applied": true,
+            "change_set_id": id.0,
+            "epoch": state.current_epoch(),
+            "applied_ops": applied_ops + u32::from(url_updated),
+            "url_updated": url_updated,
+            "item_ids": item_ids.iter().map(|i| i.0).collect::<Vec<_>>(),
+            "message": format!("Updated {} item(s) directly in library database", item_ids.len()),
+        })),
+        None => Ok(json!({
+            "ok": true,
+            "desktop_connected": false,
+            "mode": "daemon",
+            "applied": url_updated,
+            "applied_ops": usize::from(url_updated),
+            "epoch": state.current_epoch(),
+            "url_updated": url_updated,
+            "item_ids": item_ids.iter().map(|i| i.0).collect::<Vec<_>>(),
+            "message": if url_updated {
+                format!("Updated {} item(s) directly in library database", item_ids.len())
+            } else {
+                "No changes specified".to_string()
+            }
+        })),
+    }
 }
 
 /// JSON echo of a parsed search string: the operators applied structurally and the residual
@@ -1561,32 +2290,333 @@ pub(crate) fn require_full_control(state: &DaemonState, tool: &str) -> Result<()
     ))
 }
 
+/// Serializes headless read-modify-write updates to `desktop_settings.json` so concurrent MCP
+/// calls cannot clobber each other's changes.
+static HEADLESS_SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn run_desktop_settings(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
-    let obj = call.arguments.as_object().cloned().unwrap_or_default();
-    if let (Some(key), Some(value)) = (
-        obj.get("key").and_then(Value::as_str),
-        obj.get("value").and_then(Value::as_str),
-    ) {
-        require_full_control(state, TOOL_SUZAKU_SETTINGS)?;
-        return run_desktop_action(
+    let mut args = ToolArgs::parse(TOOL_SUZAKU_SETTINGS, &call.arguments)?;
+    args.ensure_only(&["open_tab", "key", "value"])?;
+    let key = args.optional_string("key")?;
+    let value = args.optional_string("value")?;
+    let tab = args.optional_string("open_tab")?;
+    match (key, value) {
+        (Some(key), Some(value)) => {
+            require_full_control(state, TOOL_SUZAKU_SETTINGS)?;
+            match run_desktop_action_typed(
+                state,
+                TOOL_SUZAKU_SETTINGS,
+                json!({
+                    "type": "update_setting",
+                    "key": key,
+                    "value": value,
+                }),
+            ) {
+                Ok(result) => Ok(result),
+                Err(DesktopActionError::NotConnected(_)) => {
+                    run_headless_update_setting(state, &key, &value)
+                }
+                Err(DesktopActionError::Failed(err)) => Err(err),
+            }
+        }
+        (Some(_), None) => Err(field_error(
+            TOOL_SUZAKU_SETTINGS,
+            "value",
+            "`value` is required when `key` is provided",
+        )),
+        (None, Some(_)) => Err(field_error(
+            TOOL_SUZAKU_SETTINGS,
+            "key",
+            "`key` is required when `value` is provided",
+        )),
+        (None, None) => match run_desktop_action_typed(
             state,
             TOOL_SUZAKU_SETTINGS,
             json!({
-                "type": "update_setting",
-                "key": key,
-                "value": value,
+                "type": "open_settings",
+                "tab": tab,
             }),
-        );
+        ) {
+            Ok(result) => Ok(result),
+            Err(DesktopActionError::NotConnected(_)) => {
+                run_headless_read_settings(state, tab.as_deref())
+            }
+            Err(DesktopActionError::Failed(err)) => Err(err),
+        },
     }
-    let tab = obj.get("open_tab").and_then(Value::as_str);
-    run_desktop_action(
-        state,
-        TOOL_SUZAKU_SETTINGS,
-        json!({
-            "type": "open_settings",
-            "tab": tab,
-        }),
+}
+
+const HEADLESS_SAFE_READ_SETTINGS: [&str; 15] = [
+    "dark",
+    "mcp_enabled",
+    "mcp_write_mode",
+    "read_only_mode",
+    "viewer_wheel_mode",
+    "viewer_preload_radius",
+    "viewer_loupe_zoom",
+    "viewer_loupe_square",
+    "subfolders_expanded_default",
+    "sticky_multiselect",
+    "auto_tag_character_threshold",
+    "auto_tag_general_threshold",
+    "keep_running_in_background",
+    "start_at_boot",
+    "start_minimized",
+];
+
+fn run_headless_read_settings(state: &DaemonState, tab: Option<&str>) -> ToolOutcome {
+    let Some(path) = state.mcp_settings.as_deref() else {
+        return Err(tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "unavailable",
+            "Desktop settings file path is not configured",
+        ));
+    };
+    let _settings_guard = HEADLESS_SETTINGS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "storage",
+            format!("could not read desktop settings: {err}"),
+        )
+    })?;
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let parsed: Value = serde_json::from_str(trimmed).map_err(|err| {
+        tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "storage",
+            format!("malformed desktop settings JSON: {err}"),
+        )
+    })?;
+    let mut safe = Map::new();
+    if let Some(map) = parsed.as_object() {
+        for key in HEADLESS_SAFE_READ_SETTINGS {
+            if let Some(v) = map.get(key) {
+                safe.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "desktop_connected": false,
+        "mode": "daemon",
+        "requested_tab": tab,
+        "settings": Value::Object(safe),
+    }))
+}
+
+fn run_headless_update_setting(state: &DaemonState, key: &str, raw_value: &str) -> ToolOutcome {
+    let sensitive = matches!(
+        key,
+        "llm_endpoint_url"
+            | "llm_model"
+            | "llm_api_key_env"
+            | "llm_allow_direct_actions"
+            | "auto_tag_endpoint_url"
+            | "auto_tag_on_import"
+            | "wd3_review_on_import"
+            | "mcp_enabled"
+            | "mcp_write_mode"
+            | "mcp_port"
+            | "read_only_mode"
+            | "enabled_plugins"
+            | "disabled_plugins"
+            | "lock"
+    );
+    if sensitive {
+        return Err(tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "forbidden",
+            format!(
+                "Setting `{key}` cannot be modified via MCP for security; change it in Suzaku Settings."
+            ),
+        ));
+    }
+    let parse_bool = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Some(true),
+        "false" | "0" | "off" | "no" => Some(false),
+        _ => None,
+    };
+    let (disk_key, disk_val): (&str, Value) = match key {
+        "dark" => {
+            let b = parse_bool(raw_value).ok_or_else(|| {
+                field_error(TOOL_SUZAKU_SETTINGS, "value", "`dark` must be a boolean")
+            })?;
+            ("dark", json!(b))
+        }
+        "viewer_wheel_mode" => {
+            let lower = raw_value.trim().to_ascii_lowercase();
+            let mode = if lower.contains("nav") || lower.contains("prev") || lower.contains("next")
+            {
+                "Navigate"
+            } else {
+                "Zoom"
+            };
+            ("viewer_wheel_mode", json!(mode))
+        }
+        "viewer_preload_radius" => {
+            let n = raw_value.trim().parse::<u64>().map_err(|_| {
+                field_error(
+                    TOOL_SUZAKU_SETTINGS,
+                    "value",
+                    "`viewer_preload_radius` must be an integer between 1 and 5",
+                )
+            })?;
+            ("viewer_preload_radius", json!(n.clamp(1, 5)))
+        }
+        "viewer_loupe_zoom" => {
+            let f = raw_value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    field_error(
+                        TOOL_SUZAKU_SETTINGS,
+                        "value",
+                        "`viewer_loupe_zoom` must be a finite number between 1.5 and 8.0",
+                    )
+                })?;
+            ("viewer_loupe_zoom", json!(f.clamp(1.5, 8.0)))
+        }
+        "viewer_loupe_square" => {
+            let b = parse_bool(raw_value).ok_or_else(|| {
+                field_error(
+                    TOOL_SUZAKU_SETTINGS,
+                    "value",
+                    "`viewer_loupe_square` must be a boolean",
+                )
+            })?;
+            ("viewer_loupe_square", json!(b))
+        }
+        "loupe_shape" => {
+            let lower = raw_value.trim().to_ascii_lowercase();
+            let square = lower.contains("squ") || lower.contains("rect") || lower == "true";
+            ("viewer_loupe_square", json!(square))
+        }
+        "subfolders_expanded" | "subfolders_expanded_default" => {
+            let b = parse_bool(raw_value).ok_or_else(|| {
+                field_error(
+                    TOOL_SUZAKU_SETTINGS,
+                    "value",
+                    "`subfolders_expanded` must be a boolean",
+                )
+            })?;
+            ("subfolders_expanded_default", json!(b))
+        }
+        "sticky_multiselect" => {
+            let b = parse_bool(raw_value).ok_or_else(|| {
+                field_error(
+                    TOOL_SUZAKU_SETTINGS,
+                    "value",
+                    "`sticky_multiselect` must be a boolean",
+                )
+            })?;
+            ("sticky_multiselect", json!(b))
+        }
+        "auto_tag_character_threshold" => {
+            let f = raw_value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    field_error(
+                        TOOL_SUZAKU_SETTINGS,
+                        "value",
+                        "`auto_tag_character_threshold` must be a finite number between 0.05 and 0.99",
+                    )
+                })?;
+            ("auto_tag_character_threshold", json!(f.clamp(0.05, 0.99)))
+        }
+        "auto_tag_threshold" | "auto_tag_general_threshold" => {
+            let f = raw_value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    field_error(
+                        TOOL_SUZAKU_SETTINGS,
+                        "value",
+                        "`auto_tag_threshold` must be a finite number between 0.05 and 0.95",
+                    )
+                })?;
+            ("auto_tag_general_threshold", json!(f.clamp(0.05, 0.95)))
+        }
+        other => {
+            return Err(field_error(
+                TOOL_SUZAKU_SETTINGS,
+                "key",
+                format!("setting `{other}` cannot be updated headlessly"),
+            ));
+        }
+    };
+
+    let Some(path) = state.mcp_settings.as_deref() else {
+        return Err(tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "unavailable",
+            "Desktop settings file path is not configured",
+        ));
+    };
+    let _settings_guard = HEADLESS_SETTINGS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "storage",
+            format!("could not read desktop settings: {err}"),
+        )
+    })?;
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut doc: Value = serde_json::from_str(trimmed).map_err(|err| {
+        tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "storage",
+            format!("malformed desktop settings JSON: {err}"),
+        )
+    })?;
+    let Some(map) = doc.as_object_mut() else {
+        return Err(tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "storage",
+            "desktop settings file is not a JSON object",
+        ));
+    };
+    map.insert(disk_key.to_string(), disk_val.clone());
+    let serialized = serde_json::to_vec_pretty(&doc).map_err(|err| {
+        tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "internal",
+            format!("encode desktop settings: {err}"),
+        )
+    })?;
+    phoenix_core::atomic_fs::write(
+        path,
+        &serialized,
+        phoenix_core::atomic_fs::WriteOptions::DURABLE
+            .private()
+            .create_parent(),
     )
+    .map_err(|err| {
+        tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "storage",
+            format!("could not save desktop settings: {err}"),
+        )
+    })?;
+    Ok(json!({
+        "ok": true,
+        "desktop_connected": false,
+        "mode": "daemon",
+        "key": disk_key,
+        "value": disk_val,
+        "persisted": true,
+    }))
 }
 
 /// Builds the Desktop `AppAction::ManagePlugin` payload for `suzaku_plugins`, remapping the
@@ -2004,7 +3034,7 @@ fn parse_search_args(tool: &str, arguments: &Value) -> Result<ParsedSearchArgs, 
 /// Runs extended `suzaku_query` filters (`dsl`, `unsorted_only`, `max_rating`, `shape`,
 /// `after_ms`/`before_ms`, `has_gps`, `gps_bbox`) directly against SQLite with strict MCP
 /// locked-folder exclusion (`session_id = None`).
-fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome {
+fn run_extended_search(state: &DaemonState, tool: &str, p: ParsedSearchArgs) -> ToolOutcome {
     use rusqlite::types::Value as SqlValue;
     let epoch = state.current_epoch();
     let empty_window = || {
@@ -2017,10 +3047,10 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
         }))
     };
 
-    let db = crate::api::read_db(state).map_err(|err| comment_api_error(TOOL_SEARCH, err))?;
+    let db = crate::api::read_db(state).map_err(|err| comment_api_error(tool, err))?;
     let locked_ids = state
         .locked_folder_ids_for(&db, None)
-        .map_err(|err| tool_error(TOOL_SEARCH, "storage", err.to_string()))?;
+        .map_err(|err| tool_error(tool, "storage", err.to_string()))?;
 
     let mut sql = String::from("FROM items i WHERE 1 = 1");
     let mut args: Vec<SqlValue> = Vec::new();
@@ -2035,12 +3065,12 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
         let mut stmt = db
             .conn()
             .prepare_cached("SELECT id FROM tags WHERE lower(name) = lower(?1)")
-            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?;
+            .map_err(|e| tool_error(tool, "storage", e.to_string()))?;
         let rows = stmt
             .query_map([name], |r| r.get::<_, i64>(0))
-            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?;
+            .map_err(|e| tool_error(tool, "storage", e.to_string()))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))
+            .map_err(|e| tool_error(tool, "storage", e.to_string()))
     };
 
     // Explicit folder_id filter
@@ -2069,12 +3099,12 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
         let mut stmt = db
             .conn()
             .prepare_cached("SELECT id FROM folders WHERE lower(name) = lower(?1)")
-            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?;
+            .map_err(|e| tool_error(tool, "storage", e.to_string()))?;
         let ids: Vec<i64> = stmt
             .query_map([folder_name], |r| r.get::<_, i64>(0))
-            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?
+            .map_err(|e| tool_error(tool, "storage", e.to_string()))?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?;
+            .map_err(|e| tool_error(tool, "storage", e.to_string()))?;
         if ids.is_empty() {
             return empty_window();
         }
@@ -2096,7 +3126,7 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
     for tid in &p.tags {
         let ids =
             phoenix_db::tags::list_descendant_tag_ids_for_roots(db.conn(), &[i64::from(tid.0)])
-                .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?;
+                .map_err(|e| tool_error(tool, "storage", e.to_string()))?;
         if ids.is_empty() {
             return empty_window();
         }
@@ -2109,7 +3139,7 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
     for tid in &p.exclude_tags {
         excluded_tag_ids.extend(
             phoenix_db::tags::list_descendant_tag_ids_for_roots(db.conn(), &[i64::from(tid.0)])
-                .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?,
+                .map_err(|e| tool_error(tool, "storage", e.to_string()))?,
         );
     }
     for tid in &p.exact_exclude_tags {
@@ -2122,7 +3152,7 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
                 return empty_window();
             }
             let ids = phoenix_db::tags::list_descendant_tag_ids_for_roots(db.conn(), &roots)
-                .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?;
+                .map_err(|e| tool_error(tool, "storage", e.to_string()))?;
             if ids.is_empty() {
                 return empty_window();
             }
@@ -2140,7 +3170,7 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
             if !roots.is_empty() {
                 excluded_tag_ids.extend(
                     phoenix_db::tags::list_descendant_tag_ids_for_roots(db.conn(), &roots)
-                        .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?,
+                        .map_err(|e| tool_error(tool, "storage", e.to_string()))?,
                 );
             }
         }
@@ -2384,7 +3414,7 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
             .query_row(&count_sql, rusqlite::params_from_iter(args.clone()), |r| {
                 r.get(0)
             })
-            .map_err(|e| tool_error(TOOL_SEARCH, "storage", format!("count query: {e}")))?;
+            .map_err(|e| tool_error(tool, "storage", format!("count query: {e}")))?;
         u64::try_from(count).unwrap_or(0)
     };
 
@@ -2431,27 +3461,27 @@ fn run_extended_search(state: &DaemonState, p: ParsedSearchArgs) -> ToolOutcome 
     let mut stmt = db
         .conn()
         .prepare(&page_sql)
-        .map_err(|e| tool_error(TOOL_SEARCH, "storage", format!("prepare query page: {e}")))?;
+        .map_err(|e| tool_error(tool, "storage", format!("prepare query page: {e}")))?;
     let page_ids: Vec<ItemId> = stmt
         .query_map(rusqlite::params_from_iter(args), |r| {
             r.get::<_, u32>(0).map(ItemId)
         })
-        .map_err(|e| tool_error(TOOL_SEARCH, "storage", format!("query page: {e}")))?
+        .map_err(|e| tool_error(tool, "storage", format!("query page: {e}")))?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| tool_error(TOOL_SEARCH, "storage", format!("read page row: {e}")))?;
+        .map_err(|e| tool_error(tool, "storage", format!("read page row: {e}")))?;
 
     let items: Vec<phoenix_protocol::ItemSummary> = if page_ids.is_empty() {
         Vec::new()
     } else {
         db.get_item_summaries(&page_ids)
-            .map_err(|e| tool_error(TOOL_SEARCH, "storage", e.to_string()))?
+            .map_err(|e| tool_error(tool, "storage", e.to_string()))?
             .into_iter()
             .map(crate::state::summary_from_row)
             .collect()
     };
 
     Ok(json!({
-        "items": serialize(TOOL_SEARCH, "search window", &items)?,
+        "items": serialize(tool, "search window", &items)?,
         "total_count": total_count,
         "epoch": epoch,
         "offset": p.offset,
@@ -4543,5 +5573,265 @@ mod tests {
         );
         let land_res = assert_ok(&land_outcome);
         assert_eq!(land_res["total_count"], json!(4));
+    }
+
+    #[test]
+    fn suzaku_mcp_tools_work_headlessly_without_desktop_open() {
+        let (_library, state) = adopted_state();
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let settings_path = data_dir.path().join("desktop_settings.json");
+        fs::write(
+            &settings_path,
+            r#"{ "mcp_enabled": true, "mcp_write_mode": "DirectControl", "dark": true, "custom_keep": 42 }"#,
+        )
+        .expect("write settings");
+        let state = state.with_mcp_settings(settings_path.clone());
+        assert!(!state.desktop_bridge.is_desktop_connected());
+
+        // 1. suzaku_get_app_state succeeds headlessly with daemon stats and policy.
+        let app_state =
+            dispatch_mcp_tool_with_state(&state, &call(TOOL_SUZAKU_GET_APP_STATE, json!({})));
+        let app_payload = assert_ok(&app_state);
+        assert_eq!(app_payload["desktop_connected"], json!(false));
+        assert_eq!(app_payload["mode"], json!("daemon"));
+        assert_eq!(app_payload["stats"]["total_items"], json!(2));
+
+        // 2. suzaku_search runs DSL directly against SQLite when Desktop is closed.
+        let search = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_SUZAKU_SEARCH, json!({ "query": "rating:>=3" })),
+        );
+        let search_payload = assert_ok(&search);
+        assert_eq!(search_payload["desktop_connected"], json!(false));
+        assert_eq!(search_payload["mode"], json!("daemon"));
+        assert_eq!(search_payload["parsed"]["min_rating"], json!(3));
+        assert!(search_payload["total_count"].as_u64().unwrap_or(0) >= 1);
+
+        // 3. suzaku_mutate_items requires explicit item_ids headlessly and rejects missing items
+        //    without creating orphan tags.
+        let missing_ids = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_SUZAKU_MUTATE_ITEMS, json!({ "rating": 5 })),
+        );
+        assert_tool_error(&missing_ids, "invalid_input");
+
+        let bad_item = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_MUTATE_ITEMS,
+                json!({ "item_ids": [999999], "add_tags": ["should_not_exist"] }),
+            ),
+        );
+        assert_tool_error(&bad_item, "not_found");
+        let tags_after_bad = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_LIST_TAGS, json!({ "query": "should_not_exist" })),
+        );
+        assert_eq!(assert_ok(&tags_after_bad)["count"], json!(0));
+
+        // 4. suzaku_mutate_items applies an undoable ChangeSet directly in daemon mode.
+        let mutated = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_MUTATE_ITEMS,
+                json!({
+                    "item_ids": [1],
+                    "rating": 5,
+                    "favourite": true,
+                    "add_tags": ["headless_tag"]
+                }),
+            ),
+        );
+        let mutated_payload = assert_ok(&mutated);
+        assert_eq!(mutated_payload["desktop_connected"], json!(false));
+        assert_eq!(mutated_payload["applied"], json!(true));
+        let cs_id = mutated_payload["change_set_id"]
+            .as_u64()
+            .expect("change_set_id");
+        let updated_item = item_row(&state, ItemId(1));
+        assert_eq!(updated_item.rating, 5);
+        assert!(updated_item.favourite);
+
+        // Undo works cleanly on the headless mutation.
+        let undone = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_UNDO_CHANGE_SET, json!({ "change_set_id": cs_id })),
+        );
+        assert_eq!(assert_ok(&undone)["undone"], json!(true));
+        assert_eq!(item_row(&state, ItemId(1)).rating, 3);
+
+        // 5. suzaku_settings reads and updates safe keys atomically while preserving unrelated keys
+        //    and blocking security-sensitive keys.
+        let read_settings =
+            dispatch_mcp_tool_with_state(&state, &call(TOOL_SUZAKU_SETTINGS, json!({})));
+        let read_payload = assert_ok(&read_settings);
+        assert_eq!(read_payload["desktop_connected"], json!(false));
+        assert_eq!(read_payload["settings"]["dark"], json!(true));
+
+        let blocked = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_SETTINGS,
+                json!({ "key": "mcp_enabled", "value": "false" }),
+            ),
+        );
+        assert_tool_error(&blocked, "forbidden");
+
+        let updated = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_SETTINGS,
+                json!({ "key": "subfolders_expanded", "value": "false" }),
+            ),
+        );
+        let updated_payload = assert_ok(&updated);
+        assert_eq!(updated_payload["key"], json!("subfolders_expanded_default"));
+        assert_eq!(updated_payload["value"], json!(false));
+        let persisted: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).expect("read settings"))
+                .expect("parse settings");
+        assert_eq!(persisted["subfolders_expanded_default"], json!(false));
+        assert_eq!(persisted["custom_keep"], json!(42));
+    }
+
+    #[test]
+    fn list_folders_and_tags_support_filtering_and_pagination() {
+        let (_library, state) = adopted_state();
+        let all = assert_ok(&dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_LIST_FOLDERS, json!({})),
+        ))
+        .clone();
+        let total = all["count"].as_u64().unwrap_or(0);
+        assert!(total >= 1);
+
+        let paged = assert_ok(&dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_LIST_FOLDERS, json!({ "offset": 0, "limit": 1 })),
+        ))
+        .clone();
+        assert_eq!(paged["count"], json!(1));
+        assert_eq!(paged["total_count"], json!(total));
+
+        let tags_paged = assert_ok(&dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_LIST_TAGS, json!({ "offset": 0, "limit": 1 })),
+        ))
+        .clone();
+        assert_eq!(tags_paged["count"], json!(1));
+        assert!(tags_paged["total_count"].as_u64().unwrap_or(0) >= 1);
+    }
+
+    #[test]
+    fn headless_mutate_validates_atomically_trims_and_rejects_bad_settings_args() {
+        let (_library, state) = adopted_state();
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let settings_path = data_dir.path().join("desktop_settings.json");
+        fs::write(
+            &settings_path,
+            r#"{ "mcp_enabled": true, "mcp_write_mode": "DirectControl", "dark": true }"#,
+        )
+        .expect("write settings");
+        let state = state.with_mcp_settings(settings_path);
+
+        // Blank rename + url + add_tags must reject BEFORE mutating url or creating tags.
+        let before_url = item_row(&state, ItemId(1)).url.clone();
+        let bad = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_MUTATE_ITEMS,
+                json!({
+                    "item_ids": [1],
+                    "rename": "   ",
+                    "url": "https://should-not-commit.example",
+                    "add_tags": ["should_not_be_created"]
+                }),
+            ),
+        );
+        assert_tool_error(&bad, "invalid_input");
+        assert_eq!(item_row(&state, ItemId(1)).url, before_url);
+        let orphan_tags = assert_ok(&dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_LIST_TAGS, json!({ "query": "should_not_be_created" })),
+        ))
+        .clone();
+        assert_eq!(orphan_tags["count"], json!(0));
+
+        // trash + restore conflict and overlapping add_tags/remove_tags are rejected cleanly.
+        let conflict = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_MUTATE_ITEMS,
+                json!({ "item_ids": [1], "trash": true, "restore": true }),
+            ),
+        );
+        assert_tool_error(&conflict, "invalid_input");
+        let tag_overlap = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_MUTATE_ITEMS,
+                json!({ "item_ids": [1], "add_tags": ["Foo"], "remove_tags": ["foo"] }),
+            ),
+        );
+        assert_tool_error(&tag_overlap, "invalid_input");
+
+        // Case-insensitive duplicate add_tags deduplicate cleanly; whitespace annotation & url
+        // clear to None (matching Desktop).
+        let ok = assert_ok(&dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_MUTATE_ITEMS,
+                json!({
+                    "item_ids": [1],
+                    "add_tags": ["DupTag", "duptag"],
+                    "annotation": "   ",
+                    "url": "   "
+                }),
+            ),
+        ))
+        .clone();
+        assert_eq!(ok["applied"], json!(true));
+        let after = item_row(&state, ItemId(1));
+        assert_eq!(after.annotation, None);
+        assert_eq!(after.url, None);
+
+        // suzaku_settings rejects missing value / non-string value / sensitive keys, and clamps
+        // auto_tag_character_threshold to Desktop's 0.05..=0.99 range.
+        assert_tool_error(
+            &dispatch_mcp_tool_with_state(
+                &state,
+                &call(TOOL_SUZAKU_SETTINGS, json!({ "key": "dark" })),
+            ),
+            "invalid_input",
+        );
+        assert_tool_error(
+            &dispatch_mcp_tool_with_state(
+                &state,
+                &call(
+                    TOOL_SUZAKU_SETTINGS,
+                    json!({ "key": "dark", "value": true }),
+                ),
+            ),
+            "invalid_input",
+        );
+        assert_tool_error(
+            &dispatch_mcp_tool_with_state(
+                &state,
+                &call(
+                    TOOL_SUZAKU_SETTINGS,
+                    json!({ "key": "read_only_mode", "value": "false" }),
+                ),
+            ),
+            "forbidden",
+        );
+        let clamped = assert_ok(&dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_SETTINGS,
+                json!({ "key": "auto_tag_character_threshold", "value": "0.98" }),
+            ),
+        ))
+        .clone();
+        assert_eq!(clamped["value"], json!(0.98));
     }
 }

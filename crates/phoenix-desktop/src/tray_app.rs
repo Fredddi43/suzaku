@@ -3,8 +3,9 @@
 //!
 //! The menu also carries the local Suzaku Server (`suzakud`) controls on every platform: its
 //! status, the mobile LAN access toggle, copying the mobile pairing link and opening the pairing
-//! dialog. The desktop starts its server with `--no-tray`, so these replace the daemon's own
-//! (Windows-only) tray icon instead of adding a second one.
+//! dialog. The desktop starts its server with `--tray-fallback`, so these replace the daemon's
+//! own (Windows-only) tray icon while Desktop owns a visible tray icon, and the daemon seamlessly
+//! takes over the Windows tray if Desktop exits or cannot register an icon.
 //!
 //! The tray lives on the UI thread (a thread-local), is created in `on_setup` once the event
 //! loop runs, and never exists in headless runs (`--snap`, `--demo`, `--scene`) or tests, so
@@ -291,6 +292,32 @@ fn menu_key(
 struct LiveTray {
     tray: Tray,
     shown: MenuKey,
+    #[cfg(target_os = "windows")]
+    installed_at_s: Option<f64>,
+    #[cfg(target_os = "windows")]
+    last_reg_retry_s: Option<f64>,
+}
+
+/// Cross-thread flag advertising whether Suzaku Desktop currently owns a visible native tray
+/// icon, so the background MCP bridge thread can tell `suzakud` via `/api/desktop/poll?tray=0|1`.
+static DESKTOP_TRAY_VISIBLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set when Suzaku launches `.windowless()` (`--minimized` / Start Minimized) so that if the OS
+/// later confirms no tray host exists (e.g. Linux without AppIndicator once `HostChanged(false)`
+/// arrives), the window opens automatically instead of leaving the app unreachable.
+static STARTED_MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether this launch started hidden in the tray (`.windowless()`).
+#[cfg_attr(test, allow(dead_code))]
+pub fn set_started_minimized(minimized: bool) {
+    STARTED_MINIMIZED.store(minimized, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether Suzaku Desktop currently owns a visible native tray icon (safe to call from any thread).
+#[cfg_attr(test, allow(dead_code))]
+pub fn tray_visible_for_bridge() -> bool {
+    DESKTOP_TRAY_VISIBLE.load(std::sync::atomic::Ordering::Acquire)
 }
 
 thread_local! {
@@ -304,9 +331,19 @@ pub fn prepare(handle: AppHandle<DesktopState>) {
     HANDLE.with(|h| *h.borrow_mut() = Some(handle));
 }
 
-/// The decoded tray icon.
+/// The decoded multi-resolution tray icon (crisp `16`, `24`, `32`, `44`, `64` px bitmaps so
+/// Windows `SM_CXSMICON` at 100%/150%/200% DPI, macOS menu bar, and Linux SNI each pick an exact
+/// representation instead of scaling a single 64×64 bitmap).
 pub fn tray_icon() -> Result<TrayIcon, String> {
-    TrayIcon::from_png(TRAY_ICON_PNG).map_err(|e| e.to_string())
+    let mut icon = TrayIcon::from_png_resized(TRAY_ICON_PNG, 32)
+        .or_else(|_| TrayIcon::from_png(TRAY_ICON_PNG))
+        .map_err(|e| e.to_string())?;
+    for size in [16u32, 24, 44, 64] {
+        if let Ok(variant) = TrayIcon::from_png_resized(TRAY_ICON_PNG, size) {
+            icon = icon.with_representation(variant);
+        }
+    }
+    Ok(icon)
 }
 
 /// Creates the native tray icon (on the UI thread, inside the running event loop). Without a
@@ -330,19 +367,89 @@ pub fn install_tray(
             ready_update,
             click_through,
         ));
+    let wake_handle = handle.clone();
     let tray = Tray::new(spec, move |event| {
+        if let TrayEvent::HostChanged(shown) = event {
+            DESKTOP_TRAY_VISIBLE.store(shown, std::sync::atomic::Ordering::Release);
+            if !shown
+                && STARTED_MINIMIZED.swap(false, std::sync::atomic::Ordering::AcqRel)
+                && cfg!(target_os = "linux")
+            {
+                // Started windowless on Linux, and the D-Bus probe confirmed no tray host is
+                // available to reopen the app: show the window now.
+                handle.open();
+            }
+            handle.wake();
+            return;
+        }
         if let Some(command) = tray_command(&event) {
             dispatch(&handle, command);
         }
     })
     .map_err(|e| e.to_string())?;
+    let visible = tray.host_shown() != Some(false);
+    DESKTOP_TRAY_VISIBLE.store(visible, std::sync::atomic::Ordering::Release);
+    if !visible {
+        // Ensure `on_poll` runs `poll_tray_registration` promptly even when `.windowless()`.
+        wake_handle.wake();
+    }
     TRAY.with(|t| {
         *t.borrow_mut() = Some(LiveTray {
             tray,
             shown: menu_key(prefs, has_eagle, server, ready_update, click_through),
+            #[cfg(target_os = "windows")]
+            installed_at_s: None,
+            #[cfg(target_os = "windows")]
+            last_reg_retry_s: None,
         });
     });
     Ok(())
+}
+
+/// Keeps `DESKTOP_TRAY_VISIBLE` in sync on every platform and, on Windows, re-attempts native
+/// tray registration while `Shell_NotifyIconW(NIM_ADD)` stays in `IconState::Pending` (e.g., at
+/// boot before Explorer is ready, since `set_menu` does not post an `UPDATE` retry).
+/// Returns the remaining wake duration while Windows registration is still pending.
+#[cfg_attr(test, allow(dead_code))]
+pub fn poll_tray_registration(now_s: f64) -> Option<std::time::Duration> {
+    TRAY.with(|t| {
+        let mut guard = t.borrow_mut();
+        let live = guard.as_mut()?;
+        let shown = live.tray.host_shown();
+        let visible = shown != Some(false);
+        DESKTOP_TRAY_VISIBLE.store(visible, std::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "windows")]
+        {
+            if shown != Some(false) {
+                live.installed_at_s = None;
+                live.last_reg_retry_s = None;
+                return None;
+            }
+            let installed_at = *live.installed_at_s.get_or_insert(now_s);
+            let interval_s = if now_s - installed_at < 30.0 {
+                2.0
+            } else {
+                15.0
+            };
+            let wait_s = match live.last_reg_retry_s {
+                Some(last) if now_s >= last && now_s - last < interval_s => {
+                    (interval_s - (now_s - last)).max(0.1)
+                }
+                _ => {
+                    live.last_reg_retry_s = Some(now_s);
+                    // Triggers Rune's `UPDATE` (`NIM_ADD` while `IconState::Pending` on Windows).
+                    live.tray.set_tooltip("Suzaku");
+                    interval_s
+                }
+            };
+            Some(std::time::Duration::from_secs_f64(wait_s))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = now_s;
+            None
+        }
+    })
 }
 
 /// The prepared app handle, for showing the window when the tray could not be created.
@@ -363,17 +470,23 @@ pub fn show_window() {
 
 /// Removes the tray icon (after `run` returns).
 pub fn remove_tray() {
+    DESKTOP_TRAY_VISIBLE.store(false, std::sync::atomic::Ordering::Release);
     TRAY.with(|t| t.borrow_mut().take());
     HANDLE.with(|h| h.borrow_mut().take());
 }
 
-/// Whether a native tray icon is up, so a closed window can still be reopened.
+/// Whether a native tray icon is up and shown by the OS tray host, so a closed window can still
+/// be reopened.
 pub fn tray_is_live() -> bool {
     #[cfg(test)]
     if let Some(live) = TEST_TRAY_LIVE.with(std::cell::Cell::get) {
         return live;
     }
-    TRAY.with(|t| t.borrow().is_some())
+    TRAY.with(|t| {
+        t.borrow()
+            .as_ref()
+            .is_some_and(|live| live.tray.host_shown() != Some(false))
+    })
 }
 
 /// Cached availability of a native system tray host capable of showing the tray icon.
@@ -1528,7 +1641,16 @@ mod tests {
 
     #[test]
     fn the_tray_icon_decodes() {
-        assert!(tray_icon().is_ok());
+        let icon = tray_icon().expect("tray icon decodes");
+        let mut sizes: Vec<u32> = icon.bitmaps().map(|b| b.width).collect();
+        sizes.sort_unstable();
+        sizes.dedup();
+        for expected in [16, 24, 32, 44, 64] {
+            assert!(
+                sizes.contains(&expected),
+                "expected {expected}px tray icon bitmap in {sizes:?}"
+            );
+        }
     }
 
     #[test]

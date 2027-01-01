@@ -162,13 +162,14 @@ const EXTENSION_CAPTURE_PATHS: [&str; 5] = [
 /// token (never accepted over LAN or with a mobile pairing token). The RPC routes belong here
 /// because their handlers run every daemon command without the [`api::Caller`] trust checks
 /// the library API applies; paired phones use `/api/*` instead.
-const LOCAL_DESKTOP_PATHS: [&str; 15] = [
+const LOCAL_DESKTOP_PATHS: [&str; 16] = [
     "/rpc",
     "/rpc/bin",
     "/mcp",
     "/api/desktop/poll",
     "/api/desktop/result",
     "/api/desktop/command",
+    "/api/desktop/disconnect",
     DEVICES_PATH,
     REVOKE_DEVICE_PATH,
     "/api/plugins/sources/add",
@@ -181,7 +182,7 @@ const LOCAL_DESKTOP_PATHS: [&str; 15] = [
 ];
 
 /// Routes that require the bearer token whenever one is configured.
-const AUTH_REQUIRED_PATHS: [&str; 18] = [
+const AUTH_REQUIRED_PATHS: [&str; 19] = [
     "/api/item/infos",
     "/api/item/check-hashes",
     "/api/item/checkUrls",
@@ -198,6 +199,7 @@ const AUTH_REQUIRED_PATHS: [&str; 18] = [
     "/api/desktop/poll",
     "/api/desktop/result",
     "/api/desktop/command",
+    "/api/desktop/disconnect",
     DEVICES_PATH,
     REVOKE_DEVICE_PATH,
 ];
@@ -585,6 +587,7 @@ pub fn build_router_with_options(state: DaemonState, options: RouterOptions) -> 
         .route("/api/desktop/poll", get(desktop_poll))
         .route("/api/desktop/result", post(desktop_result))
         .route("/api/desktop/command", post(desktop_command))
+        .route("/api/desktop/disconnect", post(desktop_disconnect))
         .route(PAIRING_PATH, get(server_pairing).post(set_server_pairing))
         .route(DEVICES_PATH, get(server_devices))
         .route(REVOKE_DEVICE_PATH, post(revoke_server_device))
@@ -1426,18 +1429,42 @@ async fn mcp_tool(State(state): State<DaemonState>, Json(payload): Json<Value>) 
     Json(result).into_response()
 }
 
+#[derive(serde::Deserialize, Default)]
+struct DesktopPollQuery {
+    tray: Option<String>,
+}
+
+fn parse_desktop_tray_param(raw: Option<&str>) -> Option<bool> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// `GET /api/desktop/poll` — long-polls up to 1.5 s for queued `AppAction` commands so Suzaku
 /// Desktop executes external MCP requests with near-zero latency and minimal CPU wakeups.
-async fn desktop_poll(State(state): State<DaemonState>) -> Json<Value> {
+async fn desktop_poll(
+    State(state): State<DaemonState>,
+    axum::extract::Query(query): axum::extract::Query<DesktopPollQuery>,
+) -> Json<Value> {
+    let owns_tray = parse_desktop_tray_param(query.tray.as_deref());
     let commands = state
         .desktop_bridge
-        .poll_commands(std::time::Duration::from_millis(1500))
+        .poll_commands_with_tray(std::time::Duration::from_millis(1500), owns_tray)
         .await;
     let list: Vec<Value> = commands
         .into_iter()
         .map(|(id, action)| json!({ "id": id, "action": action }))
         .collect();
     Json(json!({ "commands": list }))
+}
+
+/// `POST /api/desktop/disconnect` — called when Suzaku Desktop exits cleanly so the daemon can
+/// immediately switch headless MCP tools and (on Windows) take over the system tray icon.
+async fn desktop_disconnect(State(state): State<DaemonState>) -> Json<Value> {
+    state.desktop_bridge.disconnect_desktop();
+    Json(json!({ "ok": true }))
 }
 
 /// `POST /api/desktop/result` — receives the execution result from Suzaku Desktop for a queued command.
@@ -3541,5 +3568,101 @@ mod tests {
                 .unwrap();
             assert_eq!(mismatch.status(), StatusCode::CONFLICT);
         }
+    }
+
+    #[tokio::test]
+    async fn desktop_poll_tray_param_and_disconnect_update_bridge_state() {
+        let state = DaemonState::open_in_memory().expect("open in-memory state");
+        let token = "bridge-tray-token".to_string();
+        let auth = format!("Bearer {token}");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let router = build_router_with_auth(state.clone(), Some(token));
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .expect("serve router");
+        });
+        let client = reqwest::Client::new();
+
+        assert!(!state.desktop_bridge.is_desktop_connected());
+        assert!(!state.desktop_bridge.desktop_owns_tray());
+
+        let poll_no_tray = client
+            .get(rpc_url(addr, "/api/desktop/poll?tray=0"))
+            .header(header::AUTHORIZATION, &auth)
+            .send()
+            .await
+            .expect("poll tray=0");
+        assert_eq!(poll_no_tray.status(), StatusCode::OK);
+        assert!(state.desktop_bridge.is_desktop_connected());
+        assert!(!state.desktop_bridge.desktop_owns_tray());
+
+        let poll_with_tray = client
+            .get(rpc_url(addr, "/api/desktop/poll?tray=1"))
+            .header(header::AUTHORIZATION, &auth)
+            .send()
+            .await
+            .expect("poll tray=1");
+        assert_eq!(poll_with_tray.status(), StatusCode::OK);
+        assert!(state.desktop_bridge.is_desktop_connected());
+        assert!(state.desktop_bridge.desktop_owns_tray());
+
+        // Clean disconnect immediately clears both connected and tray ownership.
+        let disc = client
+            .post(rpc_url(addr, "/api/desktop/disconnect"))
+            .header(header::AUTHORIZATION, &auth)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("disconnect");
+        assert_eq!(disc.status(), StatusCode::OK);
+        assert!(!state.desktop_bridge.is_desktop_connected());
+        assert!(!state.desktop_bridge.desktop_owns_tray());
+
+        // Regression test (disconnect race): an in-flight long-poll parked on `/api/desktop/poll?tray=1`
+        // must be woken and exit WITHOUT resurrecting `is_desktop_connected()` or `desktop_owns_tray()`.
+        let inflight_client = client.clone();
+        let inflight_auth = auth.clone();
+        let inflight = tokio::spawn(async move {
+            inflight_client
+                .get(rpc_url(addr, "/api/desktop/poll?tray=1"))
+                .header(header::AUTHORIZATION, &inflight_auth)
+                .send()
+                .await
+                .expect("in-flight poll")
+        });
+        // Wait until the long-poll has registered Desktop as connected.
+        for _ in 0..50 {
+            if state.desktop_bridge.desktop_owns_tray() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(state.desktop_bridge.desktop_owns_tray());
+
+        let disc2 = client
+            .post(rpc_url(addr, "/api/desktop/disconnect"))
+            .header(header::AUTHORIZATION, &auth)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("second disconnect");
+        assert_eq!(disc2.status(), StatusCode::OK);
+        let inflight_resp = inflight.await.expect("join inflight");
+        assert_eq!(inflight_resp.status(), StatusCode::OK);
+        assert!(
+            !state.desktop_bridge.is_desktop_connected(),
+            "in-flight long-poll must not resurrect disconnected Desktop"
+        );
+        assert!(
+            !state.desktop_bridge.desktop_owns_tray(),
+            "in-flight long-poll must not re-claim tray after disconnect"
+        );
     }
 }

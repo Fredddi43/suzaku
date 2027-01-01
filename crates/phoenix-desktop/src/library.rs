@@ -8196,9 +8196,10 @@ pub(crate) fn mcp_daemon_command_for(
 /// server reads the per-run token itself and forwards to the running background server, so the
 /// config keeps working across restarts without carrying a secret. `db` and `data_dir` match how
 /// the desktop starts the background server. When the client starts before Suzaku (no server
-/// answering), the stdio server starts that same background server itself (detached, `--no-tray
-/// --db --data-dir`) and forwards to it; the server keeps running after the client quits, and
-/// the desktop's own start-up then finds it already listening instead of a locked library.
+/// answering), the stdio server starts that same background server itself (detached,
+/// `--tray-fallback --db --data-dir`) and forwards to it; the server keeps running after the
+/// client quits, and the desktop's own start-up then finds it already listening instead of a
+/// locked library.
 pub fn mcp_stdio_config(daemon: &Path, db: Option<&Path>, data_dir: Option<&Path>) -> String {
     mcp_stdio_config_for(daemon, db, data_dir, crate::MICROSOFT_STORE)
 }

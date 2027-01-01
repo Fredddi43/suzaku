@@ -98,12 +98,32 @@ impl QueryCache {
 /// Maximum number of queued desktop control commands before rejecting new callers.
 const MAX_PENDING_DESKTOP_COMMANDS: usize = 64;
 
+/// Typed failure from [`DesktopControlBridge::enqueue_and_wait_typed`], allowing MCP callers to
+/// distinguish a disconnected Desktop (eligible for headless daemon fallback) from timeouts,
+/// queue-full, or disconnected waiters on a live Desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopBridgeError {
+    /// No Suzaku Desktop instance has polled recently.
+    NotConnected(String),
+    /// Desktop was connected, but timed out, disconnected mid-flight, or the queue was full.
+    Failed(String),
+}
+
+impl DesktopBridgeError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::NotConnected(msg) | Self::Failed(msg) => msg,
+        }
+    }
+}
+
 /// Bidirectional loopback command queue connecting the always-on `phoenixd` MCP server to a
 /// running Suzaku Desktop instance (`/api/desktop/poll`, `/api/desktop/result`, `/api/desktop/command`).
 pub struct DesktopControlBridge {
     inner: Mutex<DesktopBridgeInner>,
     next_id: AtomicU64,
     notify: tokio::sync::Notify,
+    tray_notify: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -111,6 +131,15 @@ struct DesktopBridgeInner {
     pending: VecDeque<(String, serde_json::Value)>,
     waiters: HashMap<String, mpsc::Sender<serde_json::Value>>,
     last_poll_at: Option<Instant>,
+    /// Whether the connected Suzaku Desktop instance currently owns a visible native tray icon.
+    /// Defaults to `true` for older desktop builds that do not send `?tray=0|1`.
+    desktop_owns_tray: bool,
+    /// Monotonic generation bumped on every explicit `disconnect_desktop()` call so an in-flight
+    /// long-poll that was already parked before disconnect cannot resurrect Desktop liveness.
+    disconnect_gen: u64,
+    /// Monotonic sequence bumped on every new poll arrival so an older in-flight long-poll
+    /// completing later cannot overwrite a newer `?tray=0|1` reading.
+    poll_seq: u64,
 }
 
 impl Default for DesktopControlBridge {
@@ -125,6 +154,7 @@ impl DesktopControlBridge {
             inner: Mutex::new(DesktopBridgeInner::default()),
             next_id: AtomicU64::new(1),
             notify: tokio::sync::Notify::new(),
+            tray_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -137,6 +167,49 @@ impl DesktopControlBridge {
             .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
     }
 
+    /// True if a connected Suzaku Desktop process currently owns a visible system tray icon.
+    pub fn desktop_owns_tray(&self) -> bool {
+        self.inner.lock().ok().is_some_and(|g| {
+            g.desktop_owns_tray
+                && g.last_poll_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+        })
+    }
+
+    /// Marks the desktop bridge as disconnected immediately (called when Suzaku Desktop quits
+    /// cleanly so the daemon can take over the system tray icon without waiting for poll expiry).
+    /// Also fails any in-flight command waiters and wakes parked long-polls so they exit without
+    /// resurrecting `last_poll_at` or `desktop_owns_tray`.
+    pub fn disconnect_desktop(&self) {
+        let changed = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            let was_tray = guard.desktop_owns_tray
+                && guard
+                    .last_poll_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+            guard.disconnect_gen = guard.disconnect_gen.wrapping_add(1);
+            guard.last_poll_at = None;
+            guard.desktop_owns_tray = false;
+            guard.pending.clear();
+            // Dropping all senders wakes blocked `enqueue_and_wait` callers immediately.
+            guard.waiters.clear();
+            was_tray
+        };
+        // Wake parked long-polls so they observe the bumped `disconnect_gen` and bail out.
+        self.notify.notify_waiters();
+        if changed {
+            self.tray_notify.notify_waiters();
+        }
+    }
+
+    /// Returns a `Notified` future for Desktop tray ownership changes. Callers should pin and
+    /// `.enable()` this *before* reading [`Self::desktop_owns_tray`] so no transition is missed.
+    pub fn tray_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.tray_notify.notified()
+    }
+
     /// Queues one `AppAction` JSON command for the desktop app and blocks until the desktop posts
     /// its result or `timeout` elapses. Fails fast if no desktop instance has polled recently.
     pub fn enqueue_and_wait(
@@ -144,29 +217,41 @@ impl DesktopControlBridge {
         action: serde_json::Value,
         timeout: Duration,
     ) -> std::result::Result<serde_json::Value, String> {
+        self.enqueue_and_wait_typed(action, timeout)
+            .map_err(DesktopBridgeError::into_message)
+    }
+
+    /// Typed variant of [`Self::enqueue_and_wait`] that distinguishes [`DesktopBridgeError::NotConnected`]
+    /// from timeouts, queue-full, or mid-flight disconnection.
+    pub fn enqueue_and_wait_typed(
+        &self,
+        action: serde_json::Value,
+        timeout: Duration,
+    ) -> std::result::Result<serde_json::Value, DesktopBridgeError> {
         let id = format!("cmd-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = mpsc::channel();
         {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| "desktop control bridge lock poisoned".to_string())?;
+            let mut guard = self.inner.lock().map_err(|_| {
+                DesktopBridgeError::Failed("desktop control bridge lock poisoned".to_string())
+            })?;
             let connected = guard
                 .last_poll_at
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(10));
             if !connected {
-                return Err(
+                return Err(DesktopBridgeError::NotConnected(
                     "Suzaku Desktop is not currently running or connected to suzakud. \
-                     Library MCP tools (suzaku_stats, suzaku_query, suzaku_list_folders, \
-                     suzaku_list_tags, suzaku_get_item, suzaku_propose_change_set) still work \
-                     without the desktop UI open."
+                     Headless library MCP tools (suzaku_stats, suzaku_search, suzaku_query, \
+                     suzaku_list_folders, suzaku_list_tags, suzaku_get_item, suzaku_get_app_state, \
+                     suzaku_mutate_items, suzaku_settings, suzaku_propose_change_set, \
+                     suzaku_apply_change_set, suzaku_undo_change_set, and library management tools) \
+                     still work without the desktop UI open."
                         .to_string(),
-                );
+                ));
             }
             if guard.pending.len() >= MAX_PENDING_DESKTOP_COMMANDS {
-                return Err(format!(
+                return Err(DesktopBridgeError::Failed(format!(
                     "desktop control queue is full ({MAX_PENDING_DESKTOP_COMMANDS} pending commands)"
-                ));
+                )));
             }
             guard.pending.push_back((id.clone(), action));
             guard.waiters.insert(id.clone(), tx);
@@ -179,20 +264,76 @@ impl DesktopControlBridge {
                     guard.waiters.remove(&id);
                     guard.pending.retain(|(queued_id, _)| queued_id != &id);
                 }
-                Err("Suzaku Desktop timed out while executing the command".to_string())
+                Err(DesktopBridgeError::Failed(
+                    "Suzaku Desktop timed out while executing the command".to_string(),
+                ))
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err("desktop command waiter channel closed unexpectedly".to_string())
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(DesktopBridgeError::Failed(
+                "Suzaku Desktop disconnected before completing the command".to_string(),
+            )),
         }
     }
 
     /// Drains any pending commands immediately and records that Suzaku Desktop is alive.
     pub fn drain_pending(&self) -> Vec<(String, serde_json::Value)> {
+        self.drain_pending_with_tray(None)
+    }
+
+    /// Drains any pending commands immediately, recording Desktop liveness and whether Desktop
+    /// currently owns a visible system tray icon (`None` defaults to `true` for older clients).
+    pub fn drain_pending_with_tray(
+        &self,
+        owns_tray: Option<bool>,
+    ) -> Vec<(String, serde_json::Value)> {
+        self.enter_poll(owns_tray).0
+    }
+
+    /// Records a new Desktop poll arrival, returning `(immediate_commands, disconnect_gen, poll_seq)`.
+    fn enter_poll(&self, owns_tray: Option<bool>) -> (Vec<(String, serde_json::Value)>, u64, u64) {
+        let (items, tray_changed, gen_id, seq) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return (Vec::new(), 0, 0);
+            };
+            let prev_connected = guard
+                .last_poll_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+            let prev_owns = prev_connected && guard.desktop_owns_tray;
+            let next_owns = owns_tray.unwrap_or(true);
+            guard.poll_seq = guard.poll_seq.wrapping_add(1);
+            guard.last_poll_at = Some(Instant::now());
+            guard.desktop_owns_tray = next_owns;
+            (
+                guard.pending.drain(..).collect(),
+                prev_owns != next_owns,
+                guard.disconnect_gen,
+                guard.poll_seq,
+            )
+        };
+        if tray_changed {
+            self.tray_notify.notify_waiters();
+        }
+        (items, gen_id, seq)
+    }
+
+    /// Post-wait drain for [`Self::poll_commands_with_tray`]. Bails out without touching
+    /// `last_poll_at` or `desktop_owns_tray` if Desktop disconnected while parked, and never lets
+    /// an older poll overwrite a newer poll's `desktop_owns_tray`.
+    fn finish_poll(
+        &self,
+        gen_at_entry: u64,
+        seq_at_entry: u64,
+    ) -> Vec<(String, serde_json::Value)> {
         let Ok(mut guard) = self.inner.lock() else {
             return Vec::new();
         };
-        guard.last_poll_at = Some(Instant::now());
+        if guard.disconnect_gen != gen_at_entry {
+            return Vec::new();
+        }
+        // Only refresh the heartbeat if no newer poll superseded us, and never re-stamp a stale
+        // `desktop_owns_tray` value from the start of the wait.
+        if guard.poll_seq == seq_at_entry {
+            guard.last_poll_at = Some(Instant::now());
+        }
         guard.pending.drain(..).collect()
     }
 
@@ -200,15 +341,24 @@ impl DesktopControlBridge {
     /// Registers the `Notify` waiter BEFORE draining so no command enqueued in between can lose
     /// its wakeup.
     pub async fn poll_commands(&self, wait: Duration) -> Vec<(String, serde_json::Value)> {
+        self.poll_commands_with_tray(wait, None).await
+    }
+
+    /// Long-polls up to `wait` for pending desktop commands while updating Desktop tray ownership.
+    pub async fn poll_commands_with_tray(
+        &self,
+        wait: Duration,
+        owns_tray: Option<bool>,
+    ) -> Vec<(String, serde_json::Value)> {
         let notified = self.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let immediate = self.drain_pending();
+        let (immediate, gen_at_entry, seq_at_entry) = self.enter_poll(owns_tray);
         if !immediate.is_empty() {
             return immediate;
         }
         let _ = tokio::time::timeout(wait, notified).await;
-        self.drain_pending()
+        self.finish_poll(gen_at_entry, seq_at_entry)
     }
 
     /// Delivers a command result posted by Suzaku Desktop to its waiting caller.

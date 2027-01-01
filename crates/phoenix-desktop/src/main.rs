@@ -4021,26 +4021,19 @@ fn spawn_daemon_if_needed(db: Option<std::path::PathBuf>) {
         return;
     };
     let mut cmd = std::process::Command::new(daemon);
-    // Suzaku shows its own tray icon, which carries the server's status, LAN toggle and pairing
-    // link on every platform; a second one from the daemon would duplicate it.
-    cmd.arg("--no-tray");
+    // Suzaku shows its own tray icon while running; `--tray-fallback` keeps the daemon icon
+    // hidden while Desktop owns a visible tray icon and automatically takes over the Windows tray
+    // if Desktop exits or cannot register a tray icon.
+    cmd.arg("--tray-fallback");
     if let Some(db) = db {
         cmd.arg("--db").arg(db);
         if let Some(dir) = phoenix_db::layout::user_dir() {
             cmd.arg("--data-dir").arg(dir);
         }
     }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW
-        cmd.creation_flags(0x0800_0000);
-    }
-    // Detached: the child is intentionally not waited on and outlives this window.
-    let _ = cmd.spawn();
+    // Detached: breaks away from parent Windows Job Objects and starts a new Unix session so the
+    // background server reliably outlives Suzaku Desktop and keeps MCP & mobile sync alive.
+    let _ = phoenix_proc::spawn_detached(&mut cmd);
 }
 
 fn on_setup(state: &mut DesktopState, waker: Waker) {
@@ -4203,28 +4196,44 @@ fn loopback_http_json(
     serde_json::from_slice(&resp.body).ok()
 }
 
+#[cfg(not(test))]
+static MCP_BRIDGE_STOPPING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Background worker that long-polls `phoenixd`'s `/api/desktop/poll` over loopback so external
 /// MCP clients can inspect and drive the live Suzaku Desktop app with near-zero latency.
 #[cfg(not(test))]
 fn start_mcp_desktop_bridge(waker: Waker) {
+    MCP_BRIDGE_STOPPING.store(false, std::sync::atomic::Ordering::Release);
     let inbox = MCP_INBOX.get_or_init(|| std::sync::Mutex::new(Vec::new()));
     std::thread::Builder::new()
         .name("suzaku-mcp-bridge".to_string())
         .spawn(move || {
-            loop {
+            while !MCP_BRIDGE_STOPPING.load(std::sync::atomic::Ordering::Acquire) {
                 let Some((port, token)) = mcp_daemon_endpoint() else {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                     continue;
                 };
+                if MCP_BRIDGE_STOPPING.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let poll_path = if tray_app::tray_visible_for_bridge() {
+                    "/api/desktop/poll?tray=1"
+                } else {
+                    "/api/desktop/poll?tray=0"
+                };
                 match loopback_http_json(
                     port,
                     "GET",
-                    "/api/desktop/poll",
+                    poll_path,
                     token.as_deref(),
                     None,
                     std::time::Duration::from_secs(4),
                 ) {
                     Some(body) => {
+                        if MCP_BRIDGE_STOPPING.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
                         if let Some(cmds) = body.get("commands").and_then(|v| v.as_array())
                             && !cmds.is_empty()
                         {
@@ -4434,6 +4443,9 @@ fn on_poll(state: &mut DesktopState, now_s: f64, tx: &mut Tx) -> bool {
     }
     let click_through_before = state.click_through;
     let toast_before = state.status_toast.clone();
+    if let Some(wait) = tray_app::poll_tray_registration(now_s) {
+        tx.wake_after(wait);
+    }
     if let Some(wait) = tray_app::poll_click_through_tray_host(state, now_s) {
         tx.wake_after(wait);
     }
@@ -4632,6 +4644,7 @@ fn main() {
             dark: assets::APP_ICON_DARK_256_PNG.to_vec(),
         });
         tray_app::prepare(app.handle());
+        tray_app::set_started_minimized(minimized);
         if minimized {
             app = app.windowless();
         }
@@ -4644,10 +4657,32 @@ fn main() {
     finish_quit();
 }
 
+fn notify_daemon_desktop_disconnect() {
+    #[cfg(not(test))]
+    {
+        // Stop issuing new bridge long-polls before sending disconnect so a concurrent poll cannot
+        // flip `is_desktop_connected()` back to `true` during shutdown.
+        MCP_BRIDGE_STOPPING.store(true, std::sync::atomic::Ordering::Release);
+        if let Some((port, token)) = mcp_daemon_endpoint() {
+            let _ = loopback_http_json(
+                port,
+                "POST",
+                "/api/desktop/disconnect",
+                token.as_deref(),
+                Some(&serde_json::json!({})),
+                std::time::Duration::from_millis(250),
+            );
+        }
+    }
+}
+
 fn finish_quit() {
     // Devices must not keep moving after the window is gone.
     funscript::shutdown();
     tray_app::remove_tray();
+    // Let the background daemon immediately switch headless MCP tools and (on Windows) take over
+    // the system tray icon without waiting for the bridge poll timeout.
+    notify_daemon_desktop_disconnect();
     updates::install_on_exit();
     // Let a launch that arrived while quitting start the next process right away.
     rune::release_instance();

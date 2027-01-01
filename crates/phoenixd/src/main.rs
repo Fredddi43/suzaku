@@ -65,9 +65,16 @@ struct Args {
     data_dir: Option<PathBuf>,
 
     /// Do not show the system-tray icon (on Windows the tray is on by default) and skip the
-    /// per-user single-instance check. The desktop app starts its server this way.
+    /// per-user single-instance check. Used by tests and explicit headless runs.
     #[arg(long)]
     no_tray: bool,
+
+    /// Show the Windows system-tray icon automatically whenever Suzaku Desktop is not running or
+    /// does not own a visible tray icon, and hide it while Desktop owns the tray. Skips the
+    /// per-user single-instance check like `--no-tray`. Used when Suzaku Desktop or `--mcp-stdio`
+    /// launches the background server.
+    #[arg(long)]
+    tray_fallback: bool,
 
     /// Run attached to the launching terminal: no tray icon, logs go to stderr.
     #[arg(long)]
@@ -84,12 +91,13 @@ struct Args {
 
 /// Re-attaches to the launching console so help text and foreground logs are visible even though
 /// release builds on Windows are GUI-subsystem. Must run before `Args::parse()`.
+/// Deliberately excludes `--mcp-stdio`, which always communicates over redirected pipes.
 fn attach_console_if_interactive() {
     if cfg!(windows)
         && std::env::args().skip(1).any(|arg| {
             matches!(
                 arg.as_str(),
-                "--help" | "-h" | "--version" | "-V" | "--foreground" | "--mcp-stdio"
+                "--help" | "-h" | "--version" | "-V" | "--foreground"
             )
         })
     {
@@ -148,10 +156,34 @@ fn init_logging(log_file: Option<&Path>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether this run is the per-user background server (no `--no-tray`, no `--foreground`): it
-/// takes the single-instance lock, and on Windows shows the tray icon.
-fn background_mode(no_tray: bool, foreground: bool) -> bool {
-    !no_tray && !foreground
+/// Whether this run is the per-user standalone background server (no `--no-tray`, no
+/// `--tray-fallback`, no `--foreground`): it takes the single-instance lock, and on Windows shows
+/// its tray icon immediately unless Desktop owns the tray.
+fn background_mode(no_tray: bool, tray_fallback: bool, foreground: bool) -> bool {
+    !no_tray && !tray_fallback && !foreground
+}
+
+/// How `suzakud` manages its Windows system-tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayPolicy {
+    /// Never show a daemon tray icon (non-Windows, `--no-tray`, or `--foreground`).
+    Off,
+    /// Show immediately at startup unless Suzaku Desktop already owns a tray icon, and hide while
+    /// Desktop owns the tray.
+    Immediate,
+    /// Start hidden for a short grace window (so a Desktop-spawned daemon never flickers a second
+    /// icon), then show automatically whenever Desktop is absent or has no visible tray icon.
+    Fallback,
+}
+
+fn resolve_tray_policy(no_tray: bool, tray_fallback: bool, foreground: bool) -> TrayPolicy {
+    if !cfg!(windows) || no_tray || foreground {
+        TrayPolicy::Off
+    } else if tray_fallback {
+        TrayPolicy::Fallback
+    } else {
+        TrayPolicy::Immediate
+    }
 }
 
 /// Whether logs go to `<data_dir>/suzakud.log` instead of stderr: never with `--foreground`;
@@ -220,11 +252,10 @@ fn main() -> anyhow::Result<()> {
         return run_mcp_stdio(&db_path, &data_dir);
     }
 
-    let background = background_mode(args.no_tray, args.foreground);
-    // The daemon tray icon is Windows-only; elsewhere the desktop app's tray carries its controls.
-    let tray_mode = cfg!(windows) && background;
-    // Only one background server per user on every platform; the desktop-spawned server and
-    // custom-port test runs (`--no-tray`/`--foreground`) are exempt.
+    let background = background_mode(args.no_tray, args.tray_fallback, args.foreground);
+    let tray_policy = resolve_tray_policy(args.no_tray, args.tray_fallback, args.foreground);
+    // Only one standalone background server per user on every platform; desktop/stdio-spawned
+    // servers (`--tray-fallback`/`--no-tray`) and foreground runs rely on `DaemonLocks` + port bind.
     if background && !tray::acquire_single_instance() {
         // Exit quietly when detached (login item, background launch); print a hint in a terminal.
         if std::io::stderr().is_terminal() {
@@ -277,7 +308,7 @@ fn main() -> anyhow::Result<()> {
     // A losing startup must never sweep a live upload owned by the running daemon.
     let _catalog = phoenix_db::writer::shared_lease(&db_path)?;
     phoenixd::api::discard_interrupted_streams(&layout.data_dir);
-    let result = rt.block_on(run_daemon(args, db_path, data_dir, layout, tray_mode));
+    let result = rt.block_on(run_daemon(args, db_path, data_dir, layout, tray_policy));
     if let Err(ref error) = result {
         tracing::error!(%error, "suzakud failed");
     }
@@ -370,7 +401,7 @@ async fn run_daemon(
     db_path: PathBuf,
     data_dir: PathBuf,
     layout: phoenix_db::layout::Layout,
-    tray_mode: bool,
+    tray_policy: TrayPolicy,
 ) -> anyhow::Result<()> {
     let explicit_token = args
         .auth_token
@@ -509,17 +540,68 @@ async fn run_daemon(
         phoenix_db::layout::BACKUP_CHECK_INTERVAL,
         quit_rx.clone(),
     ));
-    let tray_handle = if tray_mode {
-        let tray_quit = Arc::clone(&quit_tx);
-        tray::start(tray::TrayActions {
-            on_quit: Box::new(move || {
-                let _ = tray_quit.send(true);
-            }),
-            server: Arc::clone(&control),
-        })
-    } else {
-        None
+    let tray_handle = match tray_policy {
+        TrayPolicy::Off => None,
+        TrayPolicy::Immediate | TrayPolicy::Fallback => {
+            let tray_quit = Arc::clone(&quit_tx);
+            let initially_visible = tray_policy == TrayPolicy::Immediate;
+            tray::start_with_visibility(
+                tray::TrayActions {
+                    on_quit: Box::new(move || {
+                        let _ = tray_quit.send(true);
+                    }),
+                    server: Arc::clone(&control),
+                },
+                initially_visible,
+            )
+        }
     };
+    let tray_handoff_task = tray_handle.as_ref().map(|handle| {
+        let vis = handle.visibility();
+        let bridge = Arc::clone(&app_state.desktop_bridge);
+        let quit_rx = quit_rx.clone();
+        let initially_visible = tray_policy == TrayPolicy::Immediate;
+        let startup_grace = if tray_policy == TrayPolicy::Fallback {
+            Duration::from_secs(3)
+        } else {
+            Duration::ZERO
+        };
+        tokio::spawn(async move {
+            let mut last_visible = initially_visible;
+            if !startup_grace.is_zero() {
+                // Pin & enable notification BEFORE checking current state so no transition is missed.
+                let notified = bridge.tray_notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !bridge.desktop_owns_tray() {
+                    tokio::select! {
+                        () = wait_for_quit(quit_rx.clone()) => return,
+                        () = notified => {}
+                        () = tokio::time::sleep(startup_grace) => {}
+                    }
+                }
+            }
+            loop {
+                // Enable `tray_notified()` BEFORE reading `desktop_owns_tray()` so transitions
+                // between the read and `select!` never get missed.
+                let notified = bridge.tray_notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let want_visible = !bridge.desktop_owns_tray();
+                if want_visible != last_visible {
+                    vis.set_visible(want_visible);
+                    last_visible = want_visible;
+                }
+                tokio::select! {
+                    () = wait_for_quit(quit_rx.clone()) => break,
+                    () = notified => {}
+                    // Fallback tick so a 10 s poll expiry after an unclean Desktop crash still
+                    // promotes the daemon tray icon promptly.
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+            }
+        })
+    });
     if tray_handle.is_none() {
         let ctrl_c_quit = Arc::clone(&quit_tx);
         tokio::spawn(async move {
@@ -682,6 +764,9 @@ async fn run_daemon(
         };
     };
 
+    if let Some(task) = tray_handoff_task {
+        task.abort();
+    }
     if let Some(handle) = tray_handle {
         handle.stop();
     }
@@ -751,7 +836,7 @@ enum ForwardOutcome {
 ///
 /// Forwards each JSON-RPC line to the running background server over loopback (so live Suzaku
 /// Desktop control tools share the running server's bridge). When nothing answers, it starts the
-/// background server itself, detached and the way Suzaku Desktop does (`--no-tray --db
+/// background server itself, detached and the way Suzaku Desktop does (`--tray-fallback --db
 /// --data-dir`), waits for it and forwards to it; that server keeps running after the client
 /// quits, so Suzaku Desktop finds it instead of being locked out by this process. Only when that
 /// server cannot be started does it open `db_path` directly, holding the database writer lock and
@@ -894,7 +979,7 @@ enum ServerStart {
     Failed,
 }
 
-/// Starts the background server the way Suzaku Desktop does (`--no-tray --db --data-dir`,
+/// Starts the background server the way Suzaku Desktop does (`--tray-fallback --db --data-dir`,
 /// detached, null stdio so nothing reaches the MCP stdout) unless the one this client started is
 /// still running, then waits until it answers an authenticated MCP `ping`. A server that loses
 /// the start-up race to another one exits on its own (writer lock, data-dir lock or port).
@@ -912,7 +997,7 @@ fn start_background_server(
             return ServerStart::Failed;
         };
         let mut cmd = std::process::Command::new(exe);
-        cmd.arg("--no-tray")
+        cmd.arg("--tray-fallback")
             .arg("--db")
             .arg(db_path)
             .arg("--data-dir")
@@ -972,6 +1057,7 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::proce
         };
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const ERROR_ACCESS_DENIED: i32 = 5;
         for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
             // SAFETY: plain Win32 calls on this process's own std handles; a null or invalid
             // handle (no console, nothing attached) makes `SetHandleInformation` fail harmlessly.
@@ -982,15 +1068,16 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::proce
                 }
             }
         }
-        // CREATE_NO_WINDOW, as Suzaku Desktop starts it. Breaking away fails the spawn when the
-        // job does not allow it; then start the server inside the job instead.
+        // CREATE_NO_WINDOW, as Suzaku Desktop starts it. Breaking away fails with
+        // ERROR_ACCESS_DENIED when the job does not allow it; then start inside the job instead.
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
         match cmd.spawn() {
             Ok(child) => Ok(child),
-            Err(_) => {
+            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
                 cmd.creation_flags(CREATE_NO_WINDOW);
                 cmd.spawn()
             }
+            Err(err) => Err(err),
         }
     }
     #[cfg(not(windows))]
@@ -1060,71 +1147,126 @@ fn forward_mcp_http_loopback_within(
     const MAX_MCP_STDIO_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
     let cfg = ServerConfig::load(data_dir);
-    let stream = match connect(cfg.port, Duration::from_millis(250)) {
-        Ok(s) => s,
-        Err(_) => return ForwardOutcome::DaemonUnreachable,
-    };
-    let Some(token) = read_rpc_token(data_dir) else {
-        return ForwardOutcome::TransportError("Could not read Suzaku's rpc.token".to_string());
-    };
-    // Check before sending any client bytes, using the very token sent below. Never start
-    // another server or fall back to a local writer on a mismatch or an unverifiable daemon.
-    if let Some(db_path) = expected_db {
-        let matches = rpc_library_id(db_path, &token).is_ok_and(|expected| {
-            std::fs::read(data_dir.join(RPC_LIBRARY_FILE))
-                .is_ok_and(|actual| actual == expected.as_bytes())
-        });
-        if !matches {
-            return ForwardOutcome::TransportError(
-                "Cannot verify that Suzaku's background server is using the configured library. \
-                 Restart the server with the intended library and copy the MCP config again."
-                    .to_string(),
-            );
-        }
-    }
     let body = match serde_json::to_vec(req) {
         Ok(b) => b,
         Err(err) => {
             return ForwardOutcome::TransportError(format!("failed to encode MCP request: {err}"));
         }
     };
-    let resp = match send_request_on_stream(
-        stream,
-        LoopbackRequest {
-            port: cfg.port,
-            method: "POST",
-            path: "/mcp",
-            token: Some(&token),
-            body: Some(&body),
-            connect_timeout: Duration::from_millis(250),
-            read_timeout,
-            write_timeout: Duration::from_secs(5),
-            max_response_bytes: MAX_MCP_STDIO_RESPONSE_BYTES,
-        },
-    ) {
-        Ok(resp) => resp,
-        Err(LoopbackError::Unreachable(_)) => return ForwardOutcome::DaemonUnreachable,
-        Err(LoopbackError::Transport(err) | LoopbackError::InvalidResponse(err)) => {
-            return ForwardOutcome::TransportError(format!("suzakud /mcp error: {err}"));
+
+    // Retry once if the daemon rotated `rpc.token` between reading the file and sending the HTTP
+    // request, and tolerate a brief startup window where `suzakud` bound its TCP listener just
+    // before writing `rpc.token` / `rpc.library`. Returns `(token, slept)` so callers open a fresh
+    // TCP stream if we had to wait.
+    let grace = Duration::from_millis(1500).min(read_timeout);
+    let read_verified_token = |allow_grace: bool| -> Result<(String, bool), String> {
+        let deadline = std::time::Instant::now() + if allow_grace { grace } else { Duration::ZERO };
+        let mut slept = false;
+        loop {
+            let token_opt = read_rpc_token(data_dir);
+            if let Some(token) = token_opt {
+                if let Some(db_path) = expected_db {
+                    let lib_path = data_dir.join(RPC_LIBRARY_FILE);
+                    let matches = rpc_library_id(db_path, &token).is_ok_and(|expected| {
+                        std::fs::read(&lib_path).is_ok_and(|actual| actual == expected.as_bytes())
+                    });
+                    if matches {
+                        return Ok((token, slept));
+                    }
+                    // Only wait when the daemon may still be finishing startup (e.g. rpc.library
+                    // missing or recently modified alongside rpc.token); fail fast on a steady-state
+                    // wrong-library mismatch so we don't stall every request by 1.5 s.
+                    let token_fresh = std::fs::metadata(data_dir.join(RPC_TOKEN_FILE))
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age < Duration::from_secs(3));
+                    let lib_missing = !lib_path.exists();
+                    if (!token_fresh && !lib_missing) || std::time::Instant::now() >= deadline {
+                        return Err(
+                            "Cannot verify that Suzaku's background server is using the configured \
+                             library. Restart the server with the intended library and copy the \
+                             MCP config again."
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    return Ok((token, slept));
+                }
+            } else if std::time::Instant::now() >= deadline {
+                return Err("Could not read Suzaku's rpc.token".to_string());
+            }
+            slept = true;
+            std::thread::sleep(Duration::from_millis(100));
         }
     };
-    if resp.status == 202 {
-        return ForwardOutcome::Replied(None);
-    }
-    if resp.status != 200 {
-        return ForwardOutcome::TransportError(format!(
-            "suzakud /mcp returned `{}`",
-            resp.status_line
-        ));
-    }
-    if resp.body.is_empty() {
-        return ForwardOutcome::Replied(None);
-    }
-    match serde_json::from_slice(&resp.body) {
-        Ok(parsed) => ForwardOutcome::Replied(Some(parsed)),
-        Err(err) => {
-            ForwardOutcome::TransportError(format!("invalid JSON MCP reply from suzakud: {err}"))
+
+    let mut retried_auth = false;
+    loop {
+        let stream = match connect(cfg.port, Duration::from_millis(250)) {
+            Ok(s) => s,
+            Err(_) => return ForwardOutcome::DaemonUnreachable,
+        };
+        // Allow the grace window on both the initial attempt and the 401 token-rotation retry so a
+        // restarting daemon that rotated `rpc.token` before rewriting `rpc.library` still converges.
+        let (token, slept) = match read_verified_token(true) {
+            Ok(res) => res,
+            Err(msg) => return ForwardOutcome::TransportError(msg),
+        };
+        // If we waited for token/library files to appear, open a fresh socket so we never write to
+        // a connection that the previous daemon closed during restart.
+        let stream = if slept {
+            drop(stream);
+            match connect(cfg.port, Duration::from_millis(250)) {
+                Ok(s) => s,
+                Err(_) => return ForwardOutcome::DaemonUnreachable,
+            }
+        } else {
+            stream
+        };
+        let resp = match send_request_on_stream(
+            stream,
+            LoopbackRequest {
+                port: cfg.port,
+                method: "POST",
+                path: "/mcp",
+                token: Some(&token),
+                body: Some(&body),
+                connect_timeout: Duration::from_millis(250),
+                read_timeout,
+                write_timeout: Duration::from_secs(5),
+                max_response_bytes: MAX_MCP_STDIO_RESPONSE_BYTES,
+            },
+        ) {
+            Ok(resp) => resp,
+            Err(LoopbackError::Unreachable(_)) => return ForwardOutcome::DaemonUnreachable,
+            Err(LoopbackError::Transport(err) | LoopbackError::InvalidResponse(err)) => {
+                return ForwardOutcome::TransportError(format!("suzakud /mcp error: {err}"));
+            }
+        };
+        if resp.status == 401 && !retried_auth {
+            retried_auth = true;
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
         }
+        if resp.status == 202 {
+            return ForwardOutcome::Replied(None);
+        }
+        if resp.status != 200 {
+            return ForwardOutcome::TransportError(format!(
+                "suzakud /mcp returned `{}`",
+                resp.status_line
+            ));
+        }
+        if resp.body.is_empty() {
+            return ForwardOutcome::Replied(None);
+        }
+        return match serde_json::from_slice(&resp.body) {
+            Ok(parsed) => ForwardOutcome::Replied(Some(parsed)),
+            Err(err) => ForwardOutcome::TransportError(format!(
+                "invalid JSON MCP reply from suzakud: {err}"
+            )),
+        };
     }
 }
 
@@ -1267,7 +1409,7 @@ fn service_info(
 
 #[cfg(test)]
 mod tests {
-    use super::{background_mode, default_db_path, logs_to_file};
+    use super::{TrayPolicy, background_mode, default_db_path, logs_to_file, resolve_tray_policy};
 
     /// A data dir whose `server.json` names a free loopback port, so nothing answers there.
     #[cfg(unix)]
@@ -1327,12 +1469,39 @@ mod tests {
 
     #[test]
     fn only_the_plain_launch_is_the_single_instance_background_server() {
-        assert!(background_mode(false, false), "login item / plain launch");
         assert!(
-            !background_mode(true, false),
-            "desktop-spawned --no-tray server"
+            background_mode(false, false, false),
+            "login item / plain launch"
         );
-        assert!(!background_mode(false, true), "--foreground run");
+        assert!(
+            !background_mode(true, false, false),
+            "explicit --no-tray server"
+        );
+        assert!(
+            !background_mode(false, true, false),
+            "desktop/stdio-spawned --tray-fallback server"
+        );
+        assert!(!background_mode(false, false, true), "--foreground run");
+    }
+
+    #[test]
+    fn tray_policy_matches_platform_and_flags() {
+        assert_eq!(resolve_tray_policy(true, false, false), TrayPolicy::Off);
+        assert_eq!(resolve_tray_policy(false, false, true), TrayPolicy::Off);
+        assert_eq!(resolve_tray_policy(true, true, false), TrayPolicy::Off);
+        if cfg!(windows) {
+            assert_eq!(
+                resolve_tray_policy(false, false, false),
+                TrayPolicy::Immediate
+            );
+            assert_eq!(
+                resolve_tray_policy(false, true, false),
+                TrayPolicy::Fallback
+            );
+        } else {
+            assert_eq!(resolve_tray_policy(false, false, false), TrayPolicy::Off);
+            assert_eq!(resolve_tray_policy(false, true, false), TrayPolicy::Off);
+        }
     }
 
     #[test]

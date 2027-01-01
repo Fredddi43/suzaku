@@ -119,6 +119,53 @@ impl TreeChild {
     }
 }
 
+/// Spawns `cmd` detached from this process's terminal/session/job with null stdio so a background
+/// daemon outlives the desktop app even when the desktop was launched from a terminal, IDE, or
+/// Windows Job Object with `KILL_ON_JOB_CLOSE`.
+pub fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Start a new session (and process group with no controlling terminal) so closing a
+        // parent terminal or session leaves the daemon alive.
+        // SAFETY: `setsid` is async-signal-safe and touches no memory of the parent.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        win::clear_std_handle_inheritance();
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
+        match cmd.spawn() {
+            Ok(child) => Ok(child),
+            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                // Some parent job objects disallow breakaway; fall back cleanly to CREATE_NO_WINDOW.
+                cmd.creation_flags(CREATE_NO_WINDOW);
+                cmd.spawn()
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        cmd.spawn()
+    }
+}
+
 impl Drop for TreeChild {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
