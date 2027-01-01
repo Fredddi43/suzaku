@@ -3434,7 +3434,6 @@ fn viewer_view_inner(
     // Ensure native OS window controls (minimize/maximize/close) paint in crisp white over the
     // dark-room viewer titlebar even when Windows is in Light Mode!
     cx.caption_color(viewer_theme.glass_text_primary);
-    let chrome = !state.viewer_chrome_hidden;
     let inspector_open = state.viewer_inspector_open;
     // The window, not the requested state, says whether the viewer is full screen: leaving
     // full screen from the OS (green button, F11, Win+Up) never runs a viewer handler, so the
@@ -3447,6 +3446,14 @@ fn viewer_view_inner(
         0.0
     };
     let active = active_summary(state);
+    sync_native_video_player(state, active);
+    sync_viewer_scrub(state, active);
+    let video_active =
+        active.filter(|it| it.kind == MediaKind::Video && comparison_partner(state, it).is_none());
+    let video_playing = video_active.is_some_and(active_video_playing);
+    let video_overlay_shown = video_active
+        .is_none_or(|it| active_video_overlay_visible(state, it, fullscreen, video_playing));
+    let chrome = !state.viewer_chrome_hidden && video_overlay_shown;
     let layout = StageLayout::new(state, active, stage_bounds(cx.window_size(), inspector_w));
     let stage = layout.size;
     // The window's own controls sit over the top bar: the macOS traffic lights on the left,
@@ -3465,8 +3472,6 @@ fn viewer_view_inner(
             },
         )
     };
-    sync_native_video_player(state, active);
-    sync_viewer_scrub(state, active);
     let index = state.selected_item.and_then(|id| state.store.index_of(id));
     if let Some(index) = index {
         // Rows around the active item (stage neighbours and the filmstrip) hydrate on demand.
@@ -3505,6 +3510,15 @@ fn viewer_view_inner(
         .w_full()
         .h_full()
         .fill(edit::canvas_fill(state));
+    if let Some(video_id) = video_active.map(|it| it.id) {
+        let stage_w = stage_bounds(cx.window_size(), inspector_w).0;
+        root = attach_video_overlay_pointer_handlers(
+            root,
+            video_id,
+            video_playing,
+            inspector_open.then_some(stage_w),
+        );
+    }
     root = root.child(content);
 
     if chrome {
@@ -3825,6 +3839,16 @@ fn stage_row(
     bar
 }
 
+/// The active comparison partner when side-by-side compare is active and resolves to a distinct,
+/// still-present item. Shared by `viewer_view_inner` and `stage_media` so pointer tracking and
+/// video-stage rendering never diverge.
+fn comparison_partner<'a>(state: &'a DesktopState, item: &ItemSummary) -> Option<&'a ItemSummary> {
+    state
+        .viewer_compare_item
+        .filter(|id| *id != item.id)
+        .and_then(|id| state.store.get_by_id(id))
+}
+
 /// What fills the media stage: the active photo, the side-by-side comparator, or the empty hint.
 fn stage_media(
     state: &DesktopState,
@@ -3838,10 +3862,7 @@ fn stage_media(
     let Some(item) = active else {
         return media_box("viewer-media", state, colors, None, stage);
     };
-    let comparison = state
-        .viewer_compare_item
-        .filter(|id| *id != item.id)
-        .and_then(|id| state.store.get_by_id(id));
+    let comparison = comparison_partner(state, item);
     match comparison {
         Some(other) => compare_stage(state, colors, item, other, stage),
         // Videos play directly on the full GPU stage via `rune::Player` + `El::video` with
@@ -3938,40 +3959,13 @@ fn video_stage(
         .radius(ui::RADIUS_SMALL)
         .clip_rounded(ui::RADIUS_SMALL)
         .fill(rgba(0, 0, 0, 1.0))
-        .shadow(10.0, 32.0, colors.shadow)
-        .on_hover_change(move |s: &mut DesktopState, over: bool, tx: &mut Tx| {
-            let was_over = s.viewer_video_hovering;
-            s.viewer_video_hovering = over;
-            if !over {
-                LAST_VIDEO_POINTER_POS.with(|c| c.set(None));
-            } else if !was_over && AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.get() != Some(id)) {
-                s.last_viewer_pointer_move_s = s.viewer_clock_s;
-                if s.viewer_chrome_hidden || playing {
-                    tx.wake_after(std::time::Duration::from_secs_f64(VIDEO_IDLE_FADE_S + 0.05));
-                }
-            }
-        })
-        .on_pointer_move_local(move |s: &mut DesktopState, p: PointerEvent, tx: &mut Tx| {
-            let pos = (p.x, p.y);
-            let autoplay_suppressed = AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.get() == Some(id));
-            let moved = LAST_VIDEO_POINTER_POS.with(|cell| {
-                let changed = match cell.get() {
-                    Some((lx, ly)) => (lx - pos.0).abs() > 0.5 || (ly - pos.1).abs() > 0.5,
-                    // When an autoplaying video just mounted under the cursor, treat the initial
-                    // hit position as an anchor and wait for real pointer displacement.
-                    None => !autoplay_suppressed,
-                };
-                cell.set(Some(pos));
-                changed
-            });
-            if moved {
-                AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.set(None));
-                s.last_viewer_pointer_move_s = s.viewer_clock_s;
-                if s.viewer_chrome_hidden || playing {
-                    tx.wake_after(std::time::Duration::from_secs_f64(VIDEO_IDLE_FADE_S + 0.05));
-                }
-            }
-        });
+        .shadow(10.0, 32.0, colors.shadow);
+    if compact_overlay {
+        // In the docked preview pane there is no outer lightbox root, so attach pointer
+        // tracking directly to the video stage. In lightbox/detached viewer windows the outer
+        // `viewer` root tracks the entire stage (including letterbox, top bar, and filmstrip).
+        box_el = attach_video_overlay_pointer_handlers(box_el, id, playing, None);
+    }
     // Click-to-play/pause lives on a sibling hit layer *behind* the transport dock rather than on
     // the stage itself, so presses on the timeline, volume or dock buttons can never bubble up
     // into a stray play/pause toggle.
@@ -4029,11 +4023,17 @@ fn video_stage(
         }
     }
 
+    // Auto-hiding / hover-revealed in-stage overlay controls directly over the bottom of the
+    // video: hides immediately on unpause, reveals on pointer movement, and fades out after
+    // `VIDEO_IDLE_FADE_S` of stillness (while staying open during active seek drags or open menus).
+    let dock_visible = active_video_overlay_visible(state, item, fullscreen, playing);
+    let chrome_shown = !compact_overlay && !state.viewer_chrome_hidden && dock_visible;
+
     // Keep the decoded frame fixed. Only lift the controls by the part of each bar
     // that overlaps the fitted picture (letterboxing can already provide clearance).
     let gap = ((stage.1 - fitted.1) * 0.5).max(0.0);
     let overlap = |bar: f32| {
-        if compact_overlay || state.viewer_chrome_hidden {
+        if !chrome_shown {
             0.0
         } else {
             (bar - gap).max(0.0)
@@ -4047,28 +4047,6 @@ fn video_stage(
         .pin(Some(0.0), Some(top), Some(0.0), Some(bottom))
         .instant_changes();
     box_el = box_el.child(hit_layer);
-
-    // Auto-hiding / hover-revealed in-stage overlay controls directly over the bottom of the
-    // video: hides immediately on unpause, reveals on pointer movement, and fades out after
-    // `VIDEO_IDLE_FADE_S` of stillness (while staying open during active seek drags or open menus).
-    let keep_overlay_open = SCRUB_DRAG.with(|c| c.get().is_some_and(|(pid, _)| pid == id))
-        || player_ui::with_ui(|u| u.menu.is_some())
-        || crate::funscript::with_session(|s| s.panel_open);
-    let autoplay_hidden = playing && AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.get() == Some(id));
-    let effective_last_move = if autoplay_hidden {
-        state.viewer_clock_s - VIDEO_IDLE_FADE_S - 1.0
-    } else {
-        state.last_viewer_pointer_move_s
-    };
-    let dock_visible = keep_overlay_open
-        || video_overlay_visible(
-            state.viewer_chrome_hidden,
-            state.viewer_video_hovering,
-            fullscreen,
-            playing,
-            state.viewer_clock_s,
-            effective_last_move,
-        );
 
     // The dock already has Play. A second indicator is useful only if it fits
     // above the transport and its gradient, including on a stacked video pane.
@@ -4166,6 +4144,107 @@ fn video_stage(
 
 /// Seconds of pointer stillness before hidden-chrome video controls fade out.
 pub const VIDEO_IDLE_FADE_S: f64 = 2.5;
+
+/// Whether the active video is currently playing (checking native GPU player first, then fallback).
+fn active_video_playing(item: &ItemSummary) -> bool {
+    let id = item.id;
+    let native = NATIVE_PLAYER.with(|slot| {
+        let guard = slot.borrow();
+        guard
+            .as_ref()
+            .filter(|s| s.item_id == id && !matches!(s.player.state(), PlayerState::Failed(_)))
+            .map(|s| s.player.is_playing())
+    });
+    native.unwrap_or_else(|| playback_state_for(item).playing)
+}
+
+/// Unified visibility of the video player overlay: controls both the in-stage transport dock and
+/// (when `!state.viewer_chrome_hidden`) all surrounding viewer chrome (top bar, filmstrip,
+/// prev/next steppers, and floating edit overlays) so nothing stays half-hidden during playback.
+fn active_video_overlay_visible(
+    state: &DesktopState,
+    item: &ItemSummary,
+    fullscreen: bool,
+    playing: bool,
+) -> bool {
+    let id = item.id;
+    let keep_overlay_open = SCRUB_DRAG.with(|c| c.get().is_some_and(|(pid, _)| pid == id))
+        || player_ui::with_ui(|u| u.menu.is_some())
+        || crate::funscript::with_session(|s| s.panel_open)
+        || state.viewer_slideshow_menu_open
+        || state.viewer_edit.menu.is_some()
+        || state.active_crop().is_some();
+    if keep_overlay_open {
+        return true;
+    }
+    let autoplay_hidden = playing && AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.get() == Some(id));
+    let effective_last_move = if autoplay_hidden {
+        state.viewer_clock_s - VIDEO_IDLE_FADE_S - 1.0
+    } else {
+        state.last_viewer_pointer_move_s
+    };
+    video_overlay_visible(
+        state.viewer_chrome_hidden,
+        state.viewer_video_hovering,
+        fullscreen,
+        playing,
+        state.viewer_clock_s,
+        effective_last_move,
+    )
+}
+
+/// Attaches hover and pointer-movement tracking for video overlay auto-hide/reveal.
+/// `stage_max_x` excludes the docked right inspector pane so moving the pointer inside the
+/// inspector does not pop the video overlay back over the stage.
+fn attach_video_overlay_pointer_handlers(
+    el: El,
+    id: ItemId,
+    playing: bool,
+    stage_max_x: Option<f32>,
+) -> El {
+    el.on_hover_change(move |s: &mut DesktopState, over: bool, tx: &mut Tx| {
+        if !over {
+            s.viewer_video_hovering = false;
+            LAST_VIDEO_POINTER_POS.with(|c| c.set(None));
+        } else if stage_max_x.is_none() {
+            let was_over = s.viewer_video_hovering;
+            s.viewer_video_hovering = true;
+            if !was_over && AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.get() != Some(id)) {
+                s.last_viewer_pointer_move_s = s.viewer_clock_s;
+                if s.viewer_chrome_hidden || playing {
+                    tx.wake_after(std::time::Duration::from_secs_f64(VIDEO_IDLE_FADE_S + 0.05));
+                }
+            }
+        }
+    })
+    .on_pointer_move_local(move |s: &mut DesktopState, p: PointerEvent, tx: &mut Tx| {
+        if stage_max_x.is_some_and(|max_x| p.x >= max_x) {
+            s.viewer_video_hovering = false;
+            LAST_VIDEO_POINTER_POS.with(|c| c.set(None));
+            return;
+        }
+        s.viewer_video_hovering = true;
+        let pos = (p.window_x, p.window_y);
+        let autoplay_suppressed = AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.get() == Some(id));
+        let moved = LAST_VIDEO_POINTER_POS.with(|cell| {
+            let changed = match cell.get() {
+                Some((lx, ly)) => (lx - pos.0).abs() > 0.5 || (ly - pos.1).abs() > 0.5,
+                // When an autoplaying video just mounted under the cursor, treat the initial
+                // hit position as an anchor and wait for real pointer displacement.
+                None => !autoplay_suppressed,
+            };
+            cell.set(Some(pos));
+            changed
+        });
+        if moved {
+            AUTOPLAY_OVERLAY_HIDDEN.with(|c| c.set(None));
+            s.last_viewer_pointer_move_s = s.viewer_clock_s;
+            if s.viewer_chrome_hidden || playing {
+                tx.wake_after(std::time::Duration::from_secs_f64(VIDEO_IDLE_FADE_S + 0.05));
+            }
+        }
+    })
+}
 
 /// Toggles the viewer chrome and video overlay immediately (Tab, top-bar Hide button, More menu).
 pub fn toggle_viewer_overlay(state: &mut DesktopState) {
@@ -8599,10 +8678,6 @@ fn video_overlay_controls(
         .center()
         .raise()
         .on_press(|_s: &mut DesktopState| {})
-        // Moving over the controls themselves (scrubbing, volume) keeps them awake.
-        .on_pointer_move_local(|s: &mut DesktopState, _p, _tx: &mut Tx| {
-            s.last_viewer_pointer_move_s = s.viewer_clock_s;
-        })
         .child(dock)
 }
 
@@ -8770,8 +8845,7 @@ fn timeline(
             }
         })
         .on_pointer_move_local(
-            move |s: &mut DesktopState, ev: PointerEvent, _tx: &mut Tx| {
-                s.last_viewer_pointer_move_s = s.viewer_clock_s;
+            move |_s: &mut DesktopState, ev: PointerEvent, _tx: &mut Tx| {
                 player_ui::set_hover(id, ev.x, ev.w);
             },
         )
@@ -9953,41 +10027,97 @@ mod tests {
         rt.state.last_viewer_pointer_move_s = 10.0;
         rt.state.viewer_video_hovering = true;
         rt.frame(0.0);
-        // Paused with chrome visible: overlay shows.
-        assert!(rt.presented("viewer-transport-capsule").is_some());
+        // Paused with chrome visible: full overlay (transport dock, top bar, filmstrip, arrows) shows.
+        for key in [
+            "viewer-transport-capsule",
+            "viewer-top-bar",
+            "viewer-filmstrip",
+            "viewer-prev",
+            "viewer-next",
+        ] {
+            assert!(rt.presented(key).is_some(), "{key} must show while paused");
+        }
 
-        // Unpause -> overlay hides immediately even while hovering and windowed!
+        // Unpause -> ENTIRE overlay hides immediately even while hovering and windowed!
         toggle_active_video_playback(&mut rt.state);
         rt.invalidate();
         rt.frame(0.0);
-        assert!(
-            rt.presented("viewer-transport-capsule").is_none(),
-            "video overlay must hide immediately when unpaused"
-        );
+        for key in [
+            "viewer-transport-capsule",
+            "viewer-top-bar",
+            "viewer-filmstrip",
+            "viewer-prev",
+            "viewer-next",
+        ] {
+            assert!(
+                rt.presented(key).is_none(),
+                "{key} must hide immediately when unpaused"
+            );
+        }
 
-        // Moving pointer reveals overlay, and after VIDEO_IDLE_FADE_S of stillness it hides again.
+        // Moving pointer reveals the entire overlay (including top bar, filmstrip, and dock).
         let stage = element(&rt, "viewer-video-stage").rect;
         rt.pointer_move(stage[0] + stage[2] * 0.5, stage[1] + stage[3] * 0.5);
         rt.frame(0.0);
-        assert!(
-            rt.presented("viewer-transport-capsule").is_some(),
-            "moving pointer over playing video must reveal overlay"
-        );
+        for key in [
+            "viewer-transport-capsule",
+            "viewer-top-bar",
+            "viewer-filmstrip",
+            "viewer-prev",
+            "viewer-next",
+        ] {
+            assert!(
+                rt.presented(key).is_some(),
+                "{key} must reveal on pointer movement while playing"
+            );
+        }
 
-        // Synthetic same-coordinate pointer move does not reset idle timer.
-        rt.state.viewer_clock_s = 13.0;
-        rt.pointer_move(stage[0] + stage[2] * 0.5, stage[1] + stage[3] * 0.5);
+        // Moving pointer onto the filmstrip keeps the overlay alive instead of dropping hover.
+        let film = element(&rt, "viewer-filmstrip").rect;
+        rt.state.viewer_clock_s = 11.5;
+        rt.pointer_move(film[0] + film[2] * 0.5, film[1] + film[3] * 0.5);
         rt.frame(0.0);
-        assert!(
-            rt.presented("viewer-transport-capsule").is_none(),
-            "overlay must hide after timeout even if synthetic same-pos move fires"
-        );
+        for key in [
+            "viewer-transport-capsule",
+            "viewer-top-bar",
+            "viewer-filmstrip",
+        ] {
+            assert!(
+                rt.presented(key).is_some(),
+                "{key} must stay visible while moving pointer over the filmstrip"
+            );
+        }
 
-        // Pausing restores overlay when chrome is visible.
+        // Synthetic same-coordinate pointer move past VIDEO_IDLE_FADE_S hides ENTIRE overlay.
+        rt.state.viewer_clock_s = 14.5;
+        rt.pointer_move(film[0] + film[2] * 0.5, film[1] + film[3] * 0.5);
+        rt.frame(0.0);
+        for key in [
+            "viewer-transport-capsule",
+            "viewer-top-bar",
+            "viewer-filmstrip",
+            "viewer-prev",
+            "viewer-next",
+        ] {
+            assert!(
+                rt.presented(key).is_none(),
+                "{key} must hide after timeout even if synthetic same-pos move fires"
+            );
+        }
+
+        // Pausing restores the entire overlay when chrome is visible.
         toggle_active_video_playback(&mut rt.state);
         rt.invalidate();
         rt.frame(0.0);
-        assert!(rt.presented("viewer-transport-capsule").is_some());
+        for key in [
+            "viewer-transport-capsule",
+            "viewer-top-bar",
+            "viewer-filmstrip",
+            "viewer-prev",
+            "viewer-next",
+        ] {
+            assert!(rt.presented(key).is_some(), "{key} must return on pause");
+        }
         reset_playback_sessions();
         player_ui::reset();
     }
