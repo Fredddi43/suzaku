@@ -178,13 +178,63 @@ pub fn list_mcp_tools() -> Vec<Value> {
         ),
         tool_definition(
             TOOL_LIST_FOLDERS,
-            "List every folder with its parent, pinned state, counts, and imported metadata.",
-            no_argument_schema(),
+            "List folders with parent, pinned state, counts, and imported metadata. Optionally \
+             filter by `parent_id` or case-insensitive `query`, or paginate with `offset` and `limit`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "parent_id": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "maximum": u32::MAX,
+                        "description": "Filter to direct children of this folder id (pass `null` for top-level folders)."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Case-insensitive substring match against folder name."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": u32::MAX,
+                        "description": "Folders to skip after filtering."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5000,
+                        "description": "Maximum number of folders to return."
+                    }
+                },
+                "additionalProperties": false
+            }),
         ),
         tool_definition(
             TOOL_LIST_TAGS,
-            "List every tag with its optional tag-group membership.",
-            no_argument_schema(),
+            "List tags with optional tag-group membership and parent hierarchy. Optionally filter \
+             by case-insensitive `query` or paginate with `offset` and `limit`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Case-insensitive substring match against tag name."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": u32::MAX,
+                        "description": "Tags to skip after filtering."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5000,
+                        "description": "Maximum number of tags to return."
+                    }
+                },
+                "additionalProperties": false
+            }),
         ),
         tool_definition(
             TOOL_SEARCH,
@@ -696,11 +746,7 @@ pub fn dispatch_mcp_tool_with_state(state: &DaemonState, call: &McpToolCall) -> 
         TOOL_ADD_COMMENT | TOOL_UPDATE_COMMENT | TOOL_REMOVE_COMMENT => ok_or_error(
             require_full_control(state, &call.name).and_then(|()| run_write_comment(state, call)),
         ),
-        TOOL_SUZAKU_GET_APP_STATE => ok_or_error(run_desktop_action(
-            state,
-            TOOL_SUZAKU_GET_APP_STATE,
-            json!({ "type": "get_app_state" }),
-        )),
+        TOOL_SUZAKU_GET_APP_STATE => ok_or_error(run_suzaku_get_app_state(state, call)),
         TOOL_SUZAKU_NAVIGATE => ok_or_error(run_desktop_tagged(state, call, "navigate")),
         TOOL_SUZAKU_SEARCH => ok_or_error(run_suzaku_search(state, call)),
         TOOL_SUZAKU_SET_FILTER => ok_or_error(run_desktop_tagged(state, call, "set_filter")),
@@ -723,7 +769,7 @@ pub fn dispatch_mcp_tool_with_state(state: &DaemonState, call: &McpToolCall) -> 
                 if !crate::api::read_only_mode(state) {
                     crate::maintenance::maybe_create_pre_ai_backup(state);
                 }
-                run_desktop_tagged(state, call, "mutate_items")
+                run_suzaku_mutate_items(state, call)
             }))
         }
         TOOL_SUZAKU_AUTO_TAG => {
@@ -792,16 +838,26 @@ pub fn handle_mcp_jsonrpc(state: &DaemonState, request: &Value) -> Option<Value>
                     arguments,
                 },
             );
-            let text = serde_json::to_string_pretty(&res.payload)
-                .unwrap_or_else(|_| res.payload.to_string());
-            Some(jsonrpc_ok(
-                id,
-                json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "structuredContent": res.payload,
-                    "isError": !res.ok
-                }),
-            ))
+            let compact =
+                serde_json::to_string(&res.payload).unwrap_or_else(|_| res.payload.to_string());
+            // Keep small responses pretty-printed for human readability, while compacting large
+            // payloads and omitting the duplicate `structuredContent` copy above 256 KiB so huge
+            // folder/tag lists never blow up stdio MCP clients with multi-tens-of-MB lines.
+            const PRETTY_LIMIT_BYTES: usize = 16 * 1024;
+            const STRUCTURED_DUPLICATE_LIMIT_BYTES: usize = 256 * 1024;
+            let text = if compact.len() <= PRETTY_LIMIT_BYTES {
+                serde_json::to_string_pretty(&res.payload).unwrap_or(compact.clone())
+            } else {
+                compact.clone()
+            };
+            let mut result_obj = json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": !res.ok
+            });
+            if compact.len() <= STRUCTURED_DUPLICATE_LIMIT_BYTES {
+                result_obj["structuredContent"] = res.payload;
+            }
+            Some(jsonrpc_ok(id, result_obj))
         }
         "resources/list" => Some(jsonrpc_ok(
             id,
@@ -858,8 +914,13 @@ pub fn handle_mcp_jsonrpc(state: &DaemonState, request: &Value) -> Option<Value>
                     arguments: json!({}),
                 },
             );
-            let text = serde_json::to_string_pretty(&res.payload)
-                .unwrap_or_else(|_| res.payload.to_string());
+            let compact =
+                serde_json::to_string(&res.payload).unwrap_or_else(|_| res.payload.to_string());
+            let text = if compact.len() <= 16 * 1024 {
+                serde_json::to_string_pretty(&res.payload).unwrap_or(compact)
+            } else {
+                compact
+            };
             Some(jsonrpc_ok(
                 id,
                 json!({
@@ -935,8 +996,36 @@ fn run_stats(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
 }
 
 fn run_list_folders(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
-    let args = ToolArgs::parse(&call.name, &call.arguments)?;
-    args.ensure_no_arguments()?;
+    let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_only(&["parent_id", "query", "offset", "limit"])?;
+    let has_parent_filter = args.map.contains_key("parent_id");
+    let parent_filter = if has_parent_filter {
+        Some(args.optional_u32("parent_id")?.map(FolderId))
+    } else {
+        None
+    };
+    let query_filter = args
+        .optional_string("query")?
+        .map(|q| q.trim().to_ascii_lowercase())
+        .filter(|q| !q.is_empty());
+    let offset = args.optional_u32("offset")?;
+    let limit = match args.optional_u32("limit")? {
+        Some(0) => {
+            return Err(field_error(
+                TOOL_LIST_FOLDERS,
+                "limit",
+                "`limit` must be between 1 and 5000",
+            ));
+        }
+        Some(n) if n > 5000 => {
+            return Err(field_error(
+                TOOL_LIST_FOLDERS,
+                "limit",
+                "`limit` must be between 1 and 5000",
+            ));
+        }
+        other => other,
+    };
 
     let mut folders = match rpc_request(state, TOOL_LIST_FOLDERS, RpcRequest::ListFolders)? {
         RpcResponse::Folders(folders) => folders,
@@ -963,18 +1052,65 @@ fn run_list_folders(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
         // Never expose raw `eagle_extra_json` (which stores Eagle password verifiers) over MCP.
         folder.eagle_extra_json = None;
     }
-    let count = folders.len();
-    Ok(json!({
-        "folders": serialize(TOOL_LIST_FOLDERS, "folder list", &folders)?,
+    if let Some(parent_id) = parent_filter {
+        folders.retain(|f| f.parent_id == parent_id);
+    }
+    if let Some(ref needle) = query_filter {
+        folders.retain(|f| f.name.to_ascii_lowercase().contains(needle));
+    }
+    let total_count = folders.len();
+    let sliced = if offset.is_some() || limit.is_some() {
+        let start = usize::try_from(offset.unwrap_or(0))
+            .unwrap_or(usize::MAX)
+            .min(folders.len());
+        let end = match limit {
+            Some(lim) => start
+                .saturating_add(usize::try_from(lim).unwrap_or(usize::MAX))
+                .min(folders.len()),
+            None => folders.len(),
+        };
+        folders[start..end].to_vec()
+    } else {
+        folders
+    };
+    let count = sliced.len();
+    let mut payload = json!({
+        "folders": serialize(TOOL_LIST_FOLDERS, "folder list", &sliced)?,
         "count": count,
-    }))
+    });
+    if has_parent_filter || query_filter.is_some() || offset.is_some() || limit.is_some() {
+        payload["total_count"] = json!(total_count);
+    }
+    Ok(payload)
 }
 
 fn run_list_tags(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
-    let args = ToolArgs::parse(&call.name, &call.arguments)?;
-    args.ensure_no_arguments()?;
+    let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_only(&["query", "offset", "limit"])?;
+    let query_filter = args
+        .optional_string("query")?
+        .map(|q| q.trim().to_ascii_lowercase())
+        .filter(|q| !q.is_empty());
+    let offset = args.optional_u32("offset")?;
+    let limit = match args.optional_u32("limit")? {
+        Some(0) => {
+            return Err(field_error(
+                TOOL_LIST_TAGS,
+                "limit",
+                "`limit` must be between 1 and 5000",
+            ));
+        }
+        Some(n) if n > 5000 => {
+            return Err(field_error(
+                TOOL_LIST_TAGS,
+                "limit",
+                "`limit` must be between 1 and 5000",
+            ));
+        }
+        other => other,
+    };
 
-    let tags = {
+    let mut tags = {
         let db =
             crate::api::read_db(state).map_err(|err| comment_api_error(TOOL_LIST_TAGS, err))?;
         let locked_ids = state
@@ -983,11 +1119,33 @@ fn run_list_tags(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
         crate::api::visible_tags(&db, &locked_ids)
             .map_err(|err| comment_api_error(TOOL_LIST_TAGS, err))?
     };
-    let count = tags.len();
-    Ok(json!({
-        "tags": serialize(TOOL_LIST_TAGS, "tag list", &tags)?,
+    if let Some(ref needle) = query_filter {
+        tags.retain(|t| t.name.to_ascii_lowercase().contains(needle));
+    }
+    let total_count = tags.len();
+    let sliced = if offset.is_some() || limit.is_some() {
+        let start = usize::try_from(offset.unwrap_or(0))
+            .unwrap_or(usize::MAX)
+            .min(tags.len());
+        let end = match limit {
+            Some(lim) => start
+                .saturating_add(usize::try_from(lim).unwrap_or(usize::MAX))
+                .min(tags.len()),
+            None => tags.len(),
+        };
+        tags[start..end].to_vec()
+    } else {
+        tags
+    };
+    let count = sliced.len();
+    let mut payload = json!({
+        "tags": serialize(TOOL_LIST_TAGS, "tag list", &sliced)?,
         "count": count,
-    }))
+    });
+    if query_filter.is_some() || offset.is_some() || limit.is_some() {
+        payload["total_count"] = json!(total_count);
+    }
+    Ok(payload)
 }
 
 fn run_search(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
@@ -1482,25 +1640,481 @@ fn run_desktop_tagged(state: &DaemonState, call: &McpToolCall, action_type: &str
     run_desktop_action(state, &call.name, Value::Object(obj))
 }
 
+/// `suzaku_get_app_state`: returns live Suzaku Desktop state when Desktop is connected, or a
+/// daemon-backed headless library & policy summary when Desktop is closed.
+fn run_suzaku_get_app_state(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    let args = ToolArgs::parse(&call.name, &call.arguments)?;
+    args.ensure_no_arguments()?;
+    if state.desktop_bridge.is_desktop_connected()
+        && let Ok(result) = run_desktop_action(
+            state,
+            TOOL_SUZAKU_GET_APP_STATE,
+            json!({ "type": "get_app_state" }),
+        )
+    {
+        return Ok(result);
+    }
+    let stats = state
+        .stats_for_session(None)
+        .map_err(|err| tool_error(TOOL_SUZAKU_GET_APP_STATE, "storage", err.to_string()))?;
+    let policy = read_mcp_policy(state);
+    Ok(json!({
+        "ok": true,
+        "desktop_connected": false,
+        "mode": "daemon",
+        "daemon_version": env!("CARGO_PKG_VERSION"),
+        "read_only_mode": crate::api::read_only_mode(state),
+        "mcp_policy": {
+            "enabled": policy.enabled,
+            "full_control": policy.full_control,
+        },
+        "stats": serialize(TOOL_SUZAKU_GET_APP_STATE, "library stats", &stats)?,
+        "message": "Suzaku Desktop is not running; suzakud is serving the library headlessly."
+    }))
+}
+
 /// `suzaku_search`: interprets the query with the shared DSL parser (the same lenient parse
-/// Suzaku Desktop applies to its search box), forwards it, and echoes the interpretation.
+/// Suzaku Desktop applies to its search box). Forwards to the live Suzaku Desktop UI when
+/// connected, and executes directly against `suzakud`'s SQLite library when Desktop is closed.
 fn run_suzaku_search(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
     let mut args = ToolArgs::parse(&call.name, &call.arguments)?;
     args.ensure_only(&["query"])?;
     let query = args.required_string("query")?;
-    let parsed = parsed_query_json(&ParsedQuery::parse_lenient(&query));
-    let result = run_desktop_action(
-        state,
-        TOOL_SUZAKU_SEARCH,
-        json!({ "type": "set_search", "query": query }),
-    )?;
-    Ok(match result {
-        Value::Object(mut map) => {
-            map.insert("parsed".to_string(), parsed);
-            Value::Object(map)
+    let dsl = ParsedQuery::parse_lenient(&query);
+    let parsed = parsed_query_json(&dsl);
+    if state.desktop_bridge.is_desktop_connected()
+        && let Ok(result) = run_desktop_action(
+            state,
+            TOOL_SUZAKU_SEARCH,
+            json!({ "type": "set_search", "query": query }),
+        )
+    {
+        return Ok(match result {
+            Value::Object(mut map) => {
+                map.insert("parsed".to_string(), parsed);
+                Value::Object(map)
+            }
+            other => json!({ "result": other, "parsed": parsed }),
+        });
+    }
+    let trimmed = query.trim();
+    let search_args = ParsedSearchArgs {
+        text_query: None,
+        dsl: (!trimmed.is_empty()).then_some(dsl),
+        folder_id: None,
+        include_subfolders: false,
+        tags: Vec::new(),
+        exclude_tags: Vec::new(),
+        exact_tags: Vec::new(),
+        exact_exclude_tags: Vec::new(),
+        untagged_only: false,
+        unsorted_only: false,
+        kinds: Vec::new(),
+        extensions: Vec::new(),
+        min_rating: None,
+        max_rating: None,
+        shape: None,
+        panoramic: false,
+        after_ms: None,
+        before_ms: None,
+        has_gps: None,
+        gps_bbox: None,
+        favourite_only: false,
+        unseen_only: false,
+        include_trashed: false,
+        explicit_sort: None,
+        sort_key: SortKey::CreatedAt,
+        sort_dir: SortDir::Desc,
+        offset: 0,
+        limit: DEFAULT_SEARCH_LIMIT,
+    };
+    let mut window = run_extended_search(state, search_args)?;
+    if let Value::Object(ref mut map) = window {
+        map.insert("ok".to_string(), json!(true));
+        map.insert("desktop_connected".to_string(), json!(false));
+        map.insert("mode".to_string(), json!("daemon"));
+        map.insert("query".to_string(), json!(query));
+        map.insert("parsed".to_string(), parsed);
+    }
+    Ok(window)
+}
+
+/// `suzaku_mutate_items`: forwards to Suzaku Desktop when connected so live UI state updates
+/// immediately; when Desktop is closed, executes directly against `suzakud` via an atomic
+/// reversible `ChangeSet` (requiring explicit `item_ids` and enforcing Direct Control,
+/// Read-Only Mode, and locked-folder guards).
+fn run_suzaku_mutate_items(state: &DaemonState, call: &McpToolCall) -> ToolOutcome {
+    if state.desktop_bridge.is_desktop_connected() {
+        return run_desktop_tagged(state, call, "mutate_items");
+    }
+    crate::api::require_writable(state)
+        .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+
+    let mut args = ToolArgs::parse(TOOL_SUZAKU_MUTATE_ITEMS, &call.arguments)?;
+    args.ensure_only(&[
+        "item_ids",
+        "rating",
+        "favourite",
+        "seen",
+        "add_tags",
+        "remove_tags",
+        "rename",
+        "annotation",
+        "url",
+        "add_folder",
+        "trash",
+        "restore",
+    ])?;
+
+    let raw_ids = args.optional_u32_array("item_ids")?.unwrap_or_default();
+    if raw_ids.is_empty() {
+        return Err(field_error(
+            TOOL_SUZAKU_MUTATE_ITEMS,
+            "item_ids",
+            "`item_ids` is required when Suzaku Desktop is not running",
+        ));
+    }
+    let mut item_ids: Vec<ItemId> = Vec::with_capacity(raw_ids.len());
+    for id in raw_ids {
+        let item_id = ItemId(id);
+        if !item_ids.contains(&item_id) {
+            item_ids.push(item_id);
         }
-        other => json!({ "result": other, "parsed": parsed }),
-    })
+    }
+
+    let rating = match args.optional_u32("rating")? {
+        Some(r) if r > u32::from(MAX_RATING) => {
+            return Err(field_error(
+                TOOL_SUZAKU_MUTATE_ITEMS,
+                "rating",
+                format!("`rating` must be between 0 and {MAX_RATING}"),
+            ));
+        }
+        r => r.map(|v| v as u8),
+    };
+    let favourite = args.optional_bool("favourite")?;
+    let seen = args.optional_bool("seen")?;
+    let add_tags = args.optional_string_array("add_tags")?.unwrap_or_default();
+    let remove_tags = args
+        .optional_string_array("remove_tags")?
+        .unwrap_or_default();
+    let rename = args.optional_string("rename")?;
+    let annotation = args.optional_string("annotation")?;
+    let url = args.optional_string("url")?;
+    let add_folder = args.optional_string("add_folder")?;
+    let trash = args.optional_bool("trash")?;
+    let restore = args.optional_bool("restore")?;
+
+    // Check locked items/folder and item existence at the daemon boundary before creating any tags
+    // or mutating the database so a failed call never leaves orphaned tags behind.
+    let mut lock_payload = call.arguments.clone();
+    if let Value::Object(ref mut map) = lock_payload {
+        map.insert("type".to_string(), json!("mutate_items"));
+    }
+    enforce_mcp_desktop_action_locks(state, TOOL_SUZAKU_MUTATE_ITEMS, &lock_payload)?;
+    {
+        let db = crate::api::read_db(state)
+            .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        for &item_id in &item_ids {
+            let exists: bool = db
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)",
+                    [i64::from(item_id.0)],
+                    |row| row.get(0),
+                )
+                .map_err(|e| tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "storage", e.to_string()))?;
+            if !exists {
+                return Err(tool_error(
+                    TOOL_SUZAKU_MUTATE_ITEMS,
+                    "not_found",
+                    format!("item {} not found", item_id.0),
+                ));
+            }
+        }
+    }
+
+    let resolved_folder_id = if let Some(ref folder_str) = add_folder {
+        let trimmed = folder_str.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            let db = crate::api::read_db(state)
+                .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+            let fid = if let Some(id) = crate::api::resolve_folder_id(&db, trimmed)
+                .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?
+            {
+                Some(FolderId(id))
+            } else {
+                let needle = trimmed.to_ascii_lowercase();
+                let mut stmt = db
+                    .conn()
+                    .prepare_cached("SELECT id, name FROM folders")
+                    .map_err(|e| {
+                        tool_error(
+                            TOOL_SUZAKU_MUTATE_ITEMS,
+                            "storage",
+                            format!("scan folders: {e}"),
+                        )
+                    })?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| {
+                        tool_error(
+                            TOOL_SUZAKU_MUTATE_ITEMS,
+                            "storage",
+                            format!("query folders: {e}"),
+                        )
+                    })?;
+                let mut partial = None;
+                let mut exact = None;
+                for row in rows {
+                    let (id, name) = row.map_err(|e| {
+                        tool_error(
+                            TOOL_SUZAKU_MUTATE_ITEMS,
+                            "storage",
+                            format!("read folder: {e}"),
+                        )
+                    })?;
+                    let lower = name.to_ascii_lowercase();
+                    if lower == needle {
+                        exact = Some(FolderId(id));
+                        break;
+                    }
+                    if partial.is_none() && lower.contains(&needle) {
+                        partial = Some(FolderId(id));
+                    }
+                }
+                exact.or(partial)
+            };
+            let Some(fid) = fid else {
+                return Err(tool_error(
+                    TOOL_SUZAKU_MUTATE_ITEMS,
+                    "not_found",
+                    format!("folder not found: `{trimmed}`"),
+                ));
+            };
+            let locked = state
+                .locked_folder_set_for(&db, None)
+                .map_err(|err| tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "storage", err.to_string()))?;
+            if locked.contains(&fid) {
+                return Err(tool_error(
+                    TOOL_SUZAKU_MUTATE_ITEMS,
+                    "forbidden",
+                    crate::api::FORBID_LOCKED_FOLDER,
+                ));
+            }
+            Some(fid)
+        }
+    } else {
+        None
+    };
+
+    let mut add_tag_ids = Vec::new();
+    for raw in &add_tags {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let created = crate::tag_api::create_tags_impl(state, &json!({ "name": name }), None, true)
+            .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        if let Some(id) = created["tags"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|entry| entry["id"].as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            add_tag_ids.push(TagId(id));
+        }
+    }
+
+    let mut remove_tag_ids = Vec::new();
+    if !remove_tags.is_empty() {
+        let db = crate::api::read_db(state)
+            .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        let locked_ids = state
+            .locked_folder_ids_for(&db, None)
+            .map_err(|err| tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "storage", err.to_string()))?;
+        let visible = crate::api::visible_tags(&db, &locked_ids)
+            .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        for raw in &remove_tags {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(tag) = visible
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(trimmed))
+            {
+                remove_tag_ids.push(tag.id);
+            }
+        }
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut ops: Vec<ChangeOp> = Vec::new();
+    for &item_id in &item_ids {
+        if let Some(r) = rating {
+            ops.push(ChangeOp::SetRating { item_id, rating: r });
+        }
+        if let Some(fav) = favourite {
+            ops.push(ChangeOp::SetFavourite {
+                item_id,
+                favourite: fav,
+            });
+        }
+        if let Some(s) = seen {
+            ops.push(ChangeOp::SetSeen { item_id, seen: s });
+        }
+        for &tag_id in &add_tag_ids {
+            ops.push(ChangeOp::AddTag {
+                item_id,
+                tag_id,
+                suggested: false,
+                provenance: phoenix_core::Provenance {
+                    source: "mcp".to_string(),
+                    updated_at_ms: now_ms,
+                    confidence_bps: None,
+                },
+            });
+        }
+        for &tag_id in &remove_tag_ids {
+            ops.push(ChangeOp::RemoveTag { item_id, tag_id });
+        }
+        if let Some(folder_id) = resolved_folder_id {
+            ops.push(ChangeOp::AddToFolder { item_id, folder_id });
+        }
+        if trash == Some(true) {
+            ops.push(ChangeOp::MoveToTrash { item_id });
+        }
+        if restore == Some(true) {
+            ops.push(ChangeOp::RestoreFromTrash { item_id });
+        }
+    }
+    if let Some(first) = item_ids.first().copied() {
+        if let Some(new_name) = rename {
+            ops.push(ChangeOp::RenameItem {
+                item_id: first,
+                name: new_name,
+            });
+        }
+        if let Some(note) = annotation {
+            ops.push(ChangeOp::SetAnnotation {
+                item_id: first,
+                annotation: Some(note),
+            });
+        }
+    }
+
+    let mut url_updated = false;
+    if let Some(u) = url
+        && let Some(first) = item_ids.first().copied()
+    {
+        let db = crate::api::lock_db_writable(state)
+            .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        crate::api::ensure_items_unlocked(state, &db, None, &[first])
+            .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        let tx = crate::api::begin_item_update(&db)
+            .map_err(|err| comment_api_error(TOOL_SUZAKU_MUTATE_ITEMS, err))?;
+        let mut item = phoenix_db::items::ItemRepository::get_item(&*db, first)
+            .map_err(|e| tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "storage", e.to_string()))?
+            .ok_or_else(|| {
+                tool_error(
+                    TOOL_SUZAKU_MUTATE_ITEMS,
+                    "not_found",
+                    format!("item {} not found", first.0),
+                )
+            })?;
+        let previous_tags = item.tags.clone();
+        let next_url = (!u.is_empty()).then_some(u);
+        if item.url != next_url {
+            item.url = next_url;
+            item.modified_at_ms = now_ms;
+            phoenix_db::items::update_metadata_in_tx(&tx, &item, &previous_tags)
+                .map_err(|e| tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "storage", e.to_string()))?;
+            tx.commit()
+                .map_err(|e| tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "storage", e.to_string()))?;
+            let _ = crate::api::finish_write(state, db);
+            url_updated = true;
+        }
+    }
+
+    if ops.is_empty() {
+        return Ok(json!({
+            "ok": true,
+            "desktop_connected": false,
+            "mode": "daemon",
+            "applied": url_updated,
+            "applied_ops": usize::from(url_updated),
+            "epoch": state.current_epoch(),
+            "item_ids": item_ids.iter().map(|i| i.0).collect::<Vec<_>>(),
+            "message": if url_updated {
+                format!("Updated {} item(s) directly in library database", item_ids.len())
+            } else {
+                "No changes specified".to_string()
+            }
+        }));
+    }
+
+    let change_set = ChangeSet {
+        id: allocate_mcp_change_set_id(now_ms),
+        summary: format!("MCP mutate {} item(s)", item_ids.len()),
+        actor: "mcp".to_string(),
+        created_at_ms: now_ms,
+        state: ChangeSetState::Proposed,
+        ops,
+    };
+    validate_change_set(&change_set).map_err(|error| {
+        tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "invalid_input", error.to_string())
+    })?;
+
+    match state.apply_change_set_guarded(change_set, |db, ops| {
+        state.ensure_change_ops_unlocked(db, None, ops)
+    }) {
+        Ok(Some(RpcResponse::ChangeSetApplied {
+            id,
+            epoch,
+            applied_ops,
+        })) => Ok(json!({
+            "ok": true,
+            "desktop_connected": false,
+            "mode": "daemon",
+            "applied": true,
+            "change_set_id": id.0,
+            "epoch": epoch,
+            "applied_ops": applied_ops,
+            "item_ids": item_ids.iter().map(|i| i.0).collect::<Vec<_>>(),
+            "message": format!("Updated {} item(s) directly in library database", item_ids.len()),
+        })),
+        Ok(_) => Err(unexpected_response(
+            TOOL_SUZAKU_MUTATE_ITEMS,
+            "change set applied",
+        )),
+        Err(phoenix_core::PhoenixError::Unauthorized(detail)) => {
+            Err(tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "forbidden", detail))
+        }
+        Err(phoenix_core::PhoenixError::ReadOnly(detail)) => {
+            Err(tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "read_only", detail))
+        }
+        Err(phoenix_core::PhoenixError::NotFound(detail)) => {
+            Err(tool_error(TOOL_SUZAKU_MUTATE_ITEMS, "not_found", detail))
+        }
+        Err(phoenix_core::PhoenixError::InvalidInput(detail)) => Err(tool_error(
+            TOOL_SUZAKU_MUTATE_ITEMS,
+            "invalid_input",
+            detail,
+        )),
+        Err(err) => Err(tool_error(
+            TOOL_SUZAKU_MUTATE_ITEMS,
+            "storage",
+            err.to_string(),
+        )),
+    }
 }
 
 /// JSON echo of a parsed search string: the operators applied structurally and the residual
@@ -1568,25 +2182,291 @@ fn run_desktop_settings(state: &DaemonState, call: &McpToolCall) -> ToolOutcome 
         obj.get("value").and_then(Value::as_str),
     ) {
         require_full_control(state, TOOL_SUZAKU_SETTINGS)?;
+        if state.desktop_bridge.is_desktop_connected() {
+            return run_desktop_action(
+                state,
+                TOOL_SUZAKU_SETTINGS,
+                json!({
+                    "type": "update_setting",
+                    "key": key,
+                    "value": value,
+                }),
+            );
+        }
+        return run_headless_update_setting(state, key, value);
+    }
+    let tab = obj.get("open_tab").and_then(Value::as_str);
+    if state.desktop_bridge.is_desktop_connected() {
         return run_desktop_action(
             state,
             TOOL_SUZAKU_SETTINGS,
             json!({
-                "type": "update_setting",
-                "key": key,
-                "value": value,
+                "type": "open_settings",
+                "tab": tab,
             }),
         );
     }
-    let tab = obj.get("open_tab").and_then(Value::as_str);
-    run_desktop_action(
-        state,
-        TOOL_SUZAKU_SETTINGS,
-        json!({
-            "type": "open_settings",
-            "tab": tab,
-        }),
+    run_headless_read_settings(state, tab)
+}
+
+const HEADLESS_SAFE_READ_SETTINGS: [&str; 15] = [
+    "dark",
+    "mcp_enabled",
+    "mcp_write_mode",
+    "read_only_mode",
+    "viewer_wheel_mode",
+    "viewer_preload_radius",
+    "viewer_loupe_zoom",
+    "viewer_loupe_square",
+    "subfolders_expanded_default",
+    "sticky_multiselect",
+    "auto_tag_character_threshold",
+    "auto_tag_general_threshold",
+    "keep_running_in_background",
+    "start_at_boot",
+    "start_minimized",
+];
+
+fn run_headless_read_settings(state: &DaemonState, tab: Option<&str>) -> ToolOutcome {
+    let Some(path) = state.mcp_settings.as_deref() else {
+        return Err(tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "unavailable",
+            "Desktop settings file path is not configured",
+        ));
+    };
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "storage",
+            format!("could not read desktop settings: {err}"),
+        )
+    })?;
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let parsed: Value = serde_json::from_str(trimmed).map_err(|err| {
+        tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "storage",
+            format!("malformed desktop settings JSON: {err}"),
+        )
+    })?;
+    let mut safe = Map::new();
+    if let Some(map) = parsed.as_object() {
+        for key in HEADLESS_SAFE_READ_SETTINGS {
+            if let Some(v) = map.get(key) {
+                safe.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "desktop_connected": false,
+        "mode": "daemon",
+        "requested_tab": tab,
+        "settings": Value::Object(safe),
+    }))
+}
+
+fn run_headless_update_setting(state: &DaemonState, key: &str, raw_value: &str) -> ToolOutcome {
+    let sensitive = matches!(
+        key,
+        "llm_endpoint_url"
+            | "llm_model"
+            | "auto_tag_endpoint_url"
+            | "auto_tag_on_import"
+            | "wd3_review_on_import"
+            | "mcp_enabled"
+            | "mcp_write_mode"
+    );
+    if sensitive {
+        return Err(tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "forbidden",
+            format!(
+                "Setting `{key}` cannot be modified via MCP for security; change it in Suzaku Settings."
+            ),
+        ));
+    }
+    let parse_bool = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Some(true),
+        "false" | "0" | "off" | "no" => Some(false),
+        _ => None,
+    };
+    let (disk_key, disk_val): (&str, Value) = match key {
+        "dark" => {
+            let b = parse_bool(raw_value).ok_or_else(|| {
+                field_error(TOOL_SUZAKU_SETTINGS, "value", "`dark` must be a boolean")
+            })?;
+            ("dark", json!(b))
+        }
+        "viewer_wheel_mode" => {
+            let lower = raw_value.trim().to_ascii_lowercase();
+            let mode = if lower.contains("nav") || lower.contains("prev") || lower.contains("next")
+            {
+                "Navigate"
+            } else {
+                "Zoom"
+            };
+            ("viewer_wheel_mode", json!(mode))
+        }
+        "viewer_preload_radius" => {
+            let n = raw_value.trim().parse::<u64>().map_err(|_| {
+                field_error(
+                    TOOL_SUZAKU_SETTINGS,
+                    "value",
+                    "`viewer_preload_radius` must be an integer between 1 and 5",
+                )
+            })?;
+            ("viewer_preload_radius", json!(n.clamp(1, 5)))
+        }
+        "viewer_loupe_zoom" => {
+            let f = raw_value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    field_error(
+                        TOOL_SUZAKU_SETTINGS,
+                        "value",
+                        "`viewer_loupe_zoom` must be a finite number between 1.5 and 8.0",
+                    )
+                })?;
+            ("viewer_loupe_zoom", json!(f.clamp(1.5, 8.0)))
+        }
+        "viewer_loupe_square" => {
+            let b = parse_bool(raw_value).ok_or_else(|| {
+                field_error(
+                    TOOL_SUZAKU_SETTINGS,
+                    "value",
+                    "`viewer_loupe_square` must be a boolean",
+                )
+            })?;
+            ("viewer_loupe_square", json!(b))
+        }
+        "loupe_shape" => {
+            let lower = raw_value.trim().to_ascii_lowercase();
+            let square = lower.contains("squ") || lower.contains("rect") || lower == "true";
+            ("viewer_loupe_square", json!(square))
+        }
+        "subfolders_expanded" | "subfolders_expanded_default" => {
+            let b = parse_bool(raw_value).ok_or_else(|| {
+                field_error(
+                    TOOL_SUZAKU_SETTINGS,
+                    "value",
+                    "`subfolders_expanded` must be a boolean",
+                )
+            })?;
+            ("subfolders_expanded_default", json!(b))
+        }
+        "sticky_multiselect" => {
+            let b = parse_bool(raw_value).ok_or_else(|| {
+                field_error(
+                    TOOL_SUZAKU_SETTINGS,
+                    "value",
+                    "`sticky_multiselect` must be a boolean",
+                )
+            })?;
+            ("sticky_multiselect", json!(b))
+        }
+        "auto_tag_character_threshold" => {
+            let f = raw_value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    field_error(
+                        TOOL_SUZAKU_SETTINGS,
+                        "value",
+                        "`auto_tag_character_threshold` must be a finite number between 0.05 and 0.95",
+                    )
+                })?;
+            ("auto_tag_character_threshold", json!(f.clamp(0.05, 0.95)))
+        }
+        "auto_tag_threshold" | "auto_tag_general_threshold" => {
+            let f = raw_value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    field_error(
+                        TOOL_SUZAKU_SETTINGS,
+                        "value",
+                        "`auto_tag_threshold` must be a finite number between 0.05 and 0.95",
+                    )
+                })?;
+            ("auto_tag_general_threshold", json!(f.clamp(0.05, 0.95)))
+        }
+        other => {
+            return Err(field_error(
+                TOOL_SUZAKU_SETTINGS,
+                "key",
+                format!("setting `{other}` cannot be updated headlessly"),
+            ));
+        }
+    };
+
+    let Some(path) = state.mcp_settings.as_deref() else {
+        return Err(tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "unavailable",
+            "Desktop settings file path is not configured",
+        ));
+    };
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "storage",
+            format!("could not read desktop settings: {err}"),
+        )
+    })?;
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut doc: Value = serde_json::from_str(trimmed).map_err(|err| {
+        tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "storage",
+            format!("malformed desktop settings JSON: {err}"),
+        )
+    })?;
+    let Some(map) = doc.as_object_mut() else {
+        return Err(tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "storage",
+            "desktop settings file is not a JSON object",
+        ));
+    };
+    map.insert(disk_key.to_string(), disk_val.clone());
+    let serialized = serde_json::to_vec_pretty(&doc).map_err(|err| {
+        tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "internal",
+            format!("encode desktop settings: {err}"),
+        )
+    })?;
+    phoenix_core::atomic_fs::write(
+        path,
+        &serialized,
+        phoenix_core::atomic_fs::WriteOptions::DURABLE
+            .private()
+            .create_parent(),
     )
+    .map_err(|err| {
+        tool_error(
+            TOOL_SUZAKU_SETTINGS,
+            "storage",
+            format!("could not save desktop settings: {err}"),
+        )
+    })?;
+    Ok(json!({
+        "ok": true,
+        "desktop_connected": false,
+        "mode": "daemon",
+        "key": disk_key,
+        "value": disk_val,
+        "persisted": true,
+    }))
 }
 
 /// Builds the Desktop `AppAction::ManagePlugin` payload for `suzaku_plugins`, remapping the
@@ -4543,5 +5423,152 @@ mod tests {
         );
         let land_res = assert_ok(&land_outcome);
         assert_eq!(land_res["total_count"], json!(4));
+    }
+
+    #[test]
+    fn suzaku_mcp_tools_work_headlessly_without_desktop_open() {
+        let (_library, state) = adopted_state();
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let settings_path = data_dir.path().join("desktop_settings.json");
+        fs::write(
+            &settings_path,
+            r#"{ "mcp_enabled": true, "mcp_write_mode": "DirectControl", "dark": true, "custom_keep": 42 }"#,
+        )
+        .expect("write settings");
+        let state = state.with_mcp_settings(settings_path.clone());
+        assert!(!state.desktop_bridge.is_desktop_connected());
+
+        // 1. suzaku_get_app_state succeeds headlessly with daemon stats and policy.
+        let app_state =
+            dispatch_mcp_tool_with_state(&state, &call(TOOL_SUZAKU_GET_APP_STATE, json!({})));
+        let app_payload = assert_ok(&app_state);
+        assert_eq!(app_payload["desktop_connected"], json!(false));
+        assert_eq!(app_payload["mode"], json!("daemon"));
+        assert_eq!(app_payload["stats"]["total_items"], json!(2));
+
+        // 2. suzaku_search runs DSL directly against SQLite when Desktop is closed.
+        let search = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_SUZAKU_SEARCH, json!({ "query": "rating:>=3" })),
+        );
+        let search_payload = assert_ok(&search);
+        assert_eq!(search_payload["desktop_connected"], json!(false));
+        assert_eq!(search_payload["mode"], json!("daemon"));
+        assert_eq!(search_payload["parsed"]["min_rating"], json!(3));
+        assert!(search_payload["total_count"].as_u64().unwrap_or(0) >= 1);
+
+        // 3. suzaku_mutate_items requires explicit item_ids headlessly and rejects missing items
+        //    without creating orphan tags.
+        let missing_ids = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_SUZAKU_MUTATE_ITEMS, json!({ "rating": 5 })),
+        );
+        assert_tool_error(&missing_ids, "invalid_input");
+
+        let bad_item = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_MUTATE_ITEMS,
+                json!({ "item_ids": [999999], "add_tags": ["should_not_exist"] }),
+            ),
+        );
+        assert_tool_error(&bad_item, "not_found");
+        let tags_after_bad = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_LIST_TAGS, json!({ "query": "should_not_exist" })),
+        );
+        assert_eq!(assert_ok(&tags_after_bad)["count"], json!(0));
+
+        // 4. suzaku_mutate_items applies an undoable ChangeSet directly in daemon mode.
+        let mutated = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_MUTATE_ITEMS,
+                json!({
+                    "item_ids": [1],
+                    "rating": 5,
+                    "favourite": true,
+                    "add_tags": ["headless_tag"]
+                }),
+            ),
+        );
+        let mutated_payload = assert_ok(&mutated);
+        assert_eq!(mutated_payload["desktop_connected"], json!(false));
+        assert_eq!(mutated_payload["applied"], json!(true));
+        let cs_id = mutated_payload["change_set_id"]
+            .as_u64()
+            .expect("change_set_id");
+        let updated_item = item_row(&state, ItemId(1));
+        assert_eq!(updated_item.rating, 5);
+        assert!(updated_item.favourite);
+
+        // Undo works cleanly on the headless mutation.
+        let undone = dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_UNDO_CHANGE_SET, json!({ "change_set_id": cs_id })),
+        );
+        assert_eq!(assert_ok(&undone)["undone"], json!(true));
+        assert_eq!(item_row(&state, ItemId(1)).rating, 3);
+
+        // 5. suzaku_settings reads and updates safe keys atomically while preserving unrelated keys
+        //    and blocking security-sensitive keys.
+        let read_settings =
+            dispatch_mcp_tool_with_state(&state, &call(TOOL_SUZAKU_SETTINGS, json!({})));
+        let read_payload = assert_ok(&read_settings);
+        assert_eq!(read_payload["desktop_connected"], json!(false));
+        assert_eq!(read_payload["settings"]["dark"], json!(true));
+
+        let blocked = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_SETTINGS,
+                json!({ "key": "mcp_enabled", "value": "false" }),
+            ),
+        );
+        assert_tool_error(&blocked, "forbidden");
+
+        let updated = dispatch_mcp_tool_with_state(
+            &state,
+            &call(
+                TOOL_SUZAKU_SETTINGS,
+                json!({ "key": "subfolders_expanded", "value": "false" }),
+            ),
+        );
+        let updated_payload = assert_ok(&updated);
+        assert_eq!(updated_payload["key"], json!("subfolders_expanded_default"));
+        assert_eq!(updated_payload["value"], json!(false));
+        let persisted: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).expect("read settings"))
+                .expect("parse settings");
+        assert_eq!(persisted["subfolders_expanded_default"], json!(false));
+        assert_eq!(persisted["custom_keep"], json!(42));
+    }
+
+    #[test]
+    fn list_folders_and_tags_support_filtering_and_pagination() {
+        let (_library, state) = adopted_state();
+        let all = assert_ok(&dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_LIST_FOLDERS, json!({})),
+        ))
+        .clone();
+        let total = all["count"].as_u64().unwrap_or(0);
+        assert!(total >= 1);
+
+        let paged = assert_ok(&dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_LIST_FOLDERS, json!({ "offset": 0, "limit": 1 })),
+        ))
+        .clone();
+        assert_eq!(paged["count"], json!(1));
+        assert_eq!(paged["total_count"], json!(total));
+
+        let tags_paged = assert_ok(&dispatch_mcp_tool_with_state(
+            &state,
+            &call(TOOL_LIST_TAGS, json!({ "offset": 0, "limit": 1 })),
+        ))
+        .clone();
+        assert_eq!(tags_paged["count"], json!(1));
+        assert!(tags_paged["total_count"].as_u64().unwrap_or(0) >= 1);
     }
 }

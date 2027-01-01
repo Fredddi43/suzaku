@@ -65,9 +65,16 @@ struct Args {
     data_dir: Option<PathBuf>,
 
     /// Do not show the system-tray icon (on Windows the tray is on by default) and skip the
-    /// per-user single-instance check. The desktop app starts its server this way.
+    /// per-user single-instance check. Used by tests and explicit headless runs.
     #[arg(long)]
     no_tray: bool,
+
+    /// Show the Windows system-tray icon automatically whenever Suzaku Desktop is not running or
+    /// does not own a visible tray icon, and hide it while Desktop owns the tray. Skips the
+    /// per-user single-instance check like `--no-tray`. Used when Suzaku Desktop or `--mcp-stdio`
+    /// launches the background server.
+    #[arg(long)]
+    tray_fallback: bool,
 
     /// Run attached to the launching terminal: no tray icon, logs go to stderr.
     #[arg(long)]
@@ -84,12 +91,13 @@ struct Args {
 
 /// Re-attaches to the launching console so help text and foreground logs are visible even though
 /// release builds on Windows are GUI-subsystem. Must run before `Args::parse()`.
+/// Deliberately excludes `--mcp-stdio`, which always communicates over redirected pipes.
 fn attach_console_if_interactive() {
     if cfg!(windows)
         && std::env::args().skip(1).any(|arg| {
             matches!(
                 arg.as_str(),
-                "--help" | "-h" | "--version" | "-V" | "--foreground" | "--mcp-stdio"
+                "--help" | "-h" | "--version" | "-V" | "--foreground"
             )
         })
     {
@@ -148,10 +156,34 @@ fn init_logging(log_file: Option<&Path>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether this run is the per-user background server (no `--no-tray`, no `--foreground`): it
-/// takes the single-instance lock, and on Windows shows the tray icon.
-fn background_mode(no_tray: bool, foreground: bool) -> bool {
-    !no_tray && !foreground
+/// Whether this run is the per-user standalone background server (no `--no-tray`, no
+/// `--tray-fallback`, no `--foreground`): it takes the single-instance lock, and on Windows shows
+/// its tray icon immediately unless Desktop owns the tray.
+fn background_mode(no_tray: bool, tray_fallback: bool, foreground: bool) -> bool {
+    !no_tray && !tray_fallback && !foreground
+}
+
+/// How `suzakud` manages its Windows system-tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayPolicy {
+    /// Never show a daemon tray icon (non-Windows, `--no-tray`, or `--foreground`).
+    Off,
+    /// Show immediately at startup unless Suzaku Desktop already owns a tray icon, and hide while
+    /// Desktop owns the tray.
+    Immediate,
+    /// Start hidden for a short grace window (so a Desktop-spawned daemon never flickers a second
+    /// icon), then show automatically whenever Desktop is absent or has no visible tray icon.
+    Fallback,
+}
+
+fn resolve_tray_policy(no_tray: bool, tray_fallback: bool, foreground: bool) -> TrayPolicy {
+    if !cfg!(windows) || no_tray || foreground {
+        TrayPolicy::Off
+    } else if tray_fallback {
+        TrayPolicy::Fallback
+    } else {
+        TrayPolicy::Immediate
+    }
 }
 
 /// Whether logs go to `<data_dir>/suzakud.log` instead of stderr: never with `--foreground`;
@@ -220,11 +252,10 @@ fn main() -> anyhow::Result<()> {
         return run_mcp_stdio(&db_path, &data_dir);
     }
 
-    let background = background_mode(args.no_tray, args.foreground);
-    // The daemon tray icon is Windows-only; elsewhere the desktop app's tray carries its controls.
-    let tray_mode = cfg!(windows) && background;
-    // Only one background server per user on every platform; the desktop-spawned server and
-    // custom-port test runs (`--no-tray`/`--foreground`) are exempt.
+    let background = background_mode(args.no_tray, args.tray_fallback, args.foreground);
+    let tray_policy = resolve_tray_policy(args.no_tray, args.tray_fallback, args.foreground);
+    // Only one standalone background server per user on every platform; desktop/stdio-spawned
+    // servers (`--tray-fallback`/`--no-tray`) and foreground runs rely on `DaemonLocks` + port bind.
     if background && !tray::acquire_single_instance() {
         // Exit quietly when detached (login item, background launch); print a hint in a terminal.
         if std::io::stderr().is_terminal() {
@@ -277,7 +308,7 @@ fn main() -> anyhow::Result<()> {
     // A losing startup must never sweep a live upload owned by the running daemon.
     let _catalog = phoenix_db::writer::shared_lease(&db_path)?;
     phoenixd::api::discard_interrupted_streams(&layout.data_dir);
-    let result = rt.block_on(run_daemon(args, db_path, data_dir, layout, tray_mode));
+    let result = rt.block_on(run_daemon(args, db_path, data_dir, layout, tray_policy));
     if let Err(ref error) = result {
         tracing::error!(%error, "suzakud failed");
     }
@@ -370,7 +401,7 @@ async fn run_daemon(
     db_path: PathBuf,
     data_dir: PathBuf,
     layout: phoenix_db::layout::Layout,
-    tray_mode: bool,
+    tray_policy: TrayPolicy,
 ) -> anyhow::Result<()> {
     let explicit_token = args
         .auth_token
@@ -509,17 +540,49 @@ async fn run_daemon(
         phoenix_db::layout::BACKUP_CHECK_INTERVAL,
         quit_rx.clone(),
     ));
-    let tray_handle = if tray_mode {
-        let tray_quit = Arc::clone(&quit_tx);
-        tray::start(tray::TrayActions {
-            on_quit: Box::new(move || {
-                let _ = tray_quit.send(true);
-            }),
-            server: Arc::clone(&control),
-        })
-    } else {
-        None
+    let tray_handle = match tray_policy {
+        TrayPolicy::Off => None,
+        TrayPolicy::Immediate | TrayPolicy::Fallback => {
+            let tray_quit = Arc::clone(&quit_tx);
+            let initially_visible = tray_policy == TrayPolicy::Immediate;
+            tray::start_with_visibility(
+                tray::TrayActions {
+                    on_quit: Box::new(move || {
+                        let _ = tray_quit.send(true);
+                    }),
+                    server: Arc::clone(&control),
+                },
+                initially_visible,
+            )
+        }
     };
+    let tray_handoff_task = tray_handle.as_ref().map(|handle| {
+        let vis = handle.visibility();
+        let bridge = Arc::clone(&app_state.desktop_bridge);
+        let quit_rx = quit_rx.clone();
+        let startup_grace = if tray_policy == TrayPolicy::Fallback {
+            Duration::from_secs(3)
+        } else {
+            Duration::ZERO
+        };
+        tokio::spawn(async move {
+            if !startup_grace.is_zero() {
+                tokio::select! {
+                    () = wait_for_quit(quit_rx.clone()) => return,
+                    () = bridge.wait_tray_change() => {}
+                    () = tokio::time::sleep(startup_grace) => {}
+                }
+            }
+            loop {
+                vis.set_visible(!bridge.desktop_owns_tray());
+                tokio::select! {
+                    () = wait_for_quit(quit_rx.clone()) => break,
+                    () = bridge.wait_tray_change() => {}
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+            }
+        })
+    });
     if tray_handle.is_none() {
         let ctrl_c_quit = Arc::clone(&quit_tx);
         tokio::spawn(async move {
@@ -682,6 +745,9 @@ async fn run_daemon(
         };
     };
 
+    if let Some(task) = tray_handoff_task {
+        task.abort();
+    }
     if let Some(handle) = tray_handle {
         handle.stop();
     }
@@ -912,7 +978,7 @@ fn start_background_server(
             return ServerStart::Failed;
         };
         let mut cmd = std::process::Command::new(exe);
-        cmd.arg("--no-tray")
+        cmd.arg("--tray-fallback")
             .arg("--db")
             .arg(db_path)
             .arg("--data-dir")
@@ -1060,71 +1126,105 @@ fn forward_mcp_http_loopback_within(
     const MAX_MCP_STDIO_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
     let cfg = ServerConfig::load(data_dir);
-    let stream = match connect(cfg.port, Duration::from_millis(250)) {
-        Ok(s) => s,
-        Err(_) => return ForwardOutcome::DaemonUnreachable,
-    };
-    let Some(token) = read_rpc_token(data_dir) else {
-        return ForwardOutcome::TransportError("Could not read Suzaku's rpc.token".to_string());
-    };
-    // Check before sending any client bytes, using the very token sent below. Never start
-    // another server or fall back to a local writer on a mismatch or an unverifiable daemon.
-    if let Some(db_path) = expected_db {
-        let matches = rpc_library_id(db_path, &token).is_ok_and(|expected| {
-            std::fs::read(data_dir.join(RPC_LIBRARY_FILE))
-                .is_ok_and(|actual| actual == expected.as_bytes())
-        });
-        if !matches {
-            return ForwardOutcome::TransportError(
-                "Cannot verify that Suzaku's background server is using the configured library. \
-                 Restart the server with the intended library and copy the MCP config again."
-                    .to_string(),
-            );
-        }
-    }
     let body = match serde_json::to_vec(req) {
         Ok(b) => b,
         Err(err) => {
             return ForwardOutcome::TransportError(format!("failed to encode MCP request: {err}"));
         }
     };
-    let resp = match send_request_on_stream(
-        stream,
-        LoopbackRequest {
-            port: cfg.port,
-            method: "POST",
-            path: "/mcp",
-            token: Some(&token),
-            body: Some(&body),
-            connect_timeout: Duration::from_millis(250),
-            read_timeout,
-            write_timeout: Duration::from_secs(5),
-            max_response_bytes: MAX_MCP_STDIO_RESPONSE_BYTES,
-        },
-    ) {
-        Ok(resp) => resp,
-        Err(LoopbackError::Unreachable(_)) => return ForwardOutcome::DaemonUnreachable,
-        Err(LoopbackError::Transport(err) | LoopbackError::InvalidResponse(err)) => {
-            return ForwardOutcome::TransportError(format!("suzakud /mcp error: {err}"));
+
+    // Retry once if the daemon rotated `rpc.token` between reading the file and sending the HTTP
+    // request, and tolerate a brief startup window where `suzakud` bound its TCP listener just
+    // before writing `rpc.token` / `rpc.library`.
+    let read_verified_token = |wait_for_startup: bool| -> Result<String, String> {
+        let deadline = std::time::Instant::now()
+            + if wait_for_startup {
+                Duration::from_millis(1500)
+            } else {
+                Duration::ZERO
+            };
+        loop {
+            let token_opt = read_rpc_token(data_dir);
+            if let Some(token) = token_opt {
+                if let Some(db_path) = expected_db {
+                    let matches = rpc_library_id(db_path, &token).is_ok_and(|expected| {
+                        std::fs::read(data_dir.join(RPC_LIBRARY_FILE))
+                            .is_ok_and(|actual| actual == expected.as_bytes())
+                    });
+                    if matches {
+                        return Ok(token);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(
+                            "Cannot verify that Suzaku's background server is using the configured \
+                             library. Restart the server with the intended library and copy the \
+                             MCP config again."
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    return Ok(token);
+                }
+            } else if std::time::Instant::now() >= deadline {
+                return Err("Could not read Suzaku's rpc.token".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     };
-    if resp.status == 202 {
-        return ForwardOutcome::Replied(None);
-    }
-    if resp.status != 200 {
-        return ForwardOutcome::TransportError(format!(
-            "suzakud /mcp returned `{}`",
-            resp.status_line
-        ));
-    }
-    if resp.body.is_empty() {
-        return ForwardOutcome::Replied(None);
-    }
-    match serde_json::from_slice(&resp.body) {
-        Ok(parsed) => ForwardOutcome::Replied(Some(parsed)),
-        Err(err) => {
-            ForwardOutcome::TransportError(format!("invalid JSON MCP reply from suzakud: {err}"))
+
+    let mut retried_auth = false;
+    loop {
+        let stream = match connect(cfg.port, Duration::from_millis(250)) {
+            Ok(s) => s,
+            Err(_) => return ForwardOutcome::DaemonUnreachable,
+        };
+        let token = match read_verified_token(!retried_auth) {
+            Ok(t) => t,
+            Err(msg) => return ForwardOutcome::TransportError(msg),
+        };
+        let resp = match send_request_on_stream(
+            stream,
+            LoopbackRequest {
+                port: cfg.port,
+                method: "POST",
+                path: "/mcp",
+                token: Some(&token),
+                body: Some(&body),
+                connect_timeout: Duration::from_millis(250),
+                read_timeout,
+                write_timeout: Duration::from_secs(5),
+                max_response_bytes: MAX_MCP_STDIO_RESPONSE_BYTES,
+            },
+        ) {
+            Ok(resp) => resp,
+            Err(LoopbackError::Unreachable(_)) => return ForwardOutcome::DaemonUnreachable,
+            Err(LoopbackError::Transport(err) | LoopbackError::InvalidResponse(err)) => {
+                return ForwardOutcome::TransportError(format!("suzakud /mcp error: {err}"));
+            }
+        };
+        if resp.status == 401 && !retried_auth {
+            retried_auth = true;
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
         }
+        if resp.status == 202 {
+            return ForwardOutcome::Replied(None);
+        }
+        if resp.status != 200 {
+            return ForwardOutcome::TransportError(format!(
+                "suzakud /mcp returned `{}`",
+                resp.status_line
+            ));
+        }
+        if resp.body.is_empty() {
+            return ForwardOutcome::Replied(None);
+        }
+        return match serde_json::from_slice(&resp.body) {
+            Ok(parsed) => ForwardOutcome::Replied(Some(parsed)),
+            Err(err) => ForwardOutcome::TransportError(format!(
+                "invalid JSON MCP reply from suzakud: {err}"
+            )),
+        };
     }
 }
 
@@ -1267,7 +1367,7 @@ fn service_info(
 
 #[cfg(test)]
 mod tests {
-    use super::{background_mode, default_db_path, logs_to_file};
+    use super::{TrayPolicy, background_mode, default_db_path, logs_to_file, resolve_tray_policy};
 
     /// A data dir whose `server.json` names a free loopback port, so nothing answers there.
     #[cfg(unix)]
@@ -1327,12 +1427,39 @@ mod tests {
 
     #[test]
     fn only_the_plain_launch_is_the_single_instance_background_server() {
-        assert!(background_mode(false, false), "login item / plain launch");
         assert!(
-            !background_mode(true, false),
-            "desktop-spawned --no-tray server"
+            background_mode(false, false, false),
+            "login item / plain launch"
         );
-        assert!(!background_mode(false, true), "--foreground run");
+        assert!(
+            !background_mode(true, false, false),
+            "explicit --no-tray server"
+        );
+        assert!(
+            !background_mode(false, true, false),
+            "desktop/stdio-spawned --tray-fallback server"
+        );
+        assert!(!background_mode(false, false, true), "--foreground run");
+    }
+
+    #[test]
+    fn tray_policy_matches_platform_and_flags() {
+        assert_eq!(resolve_tray_policy(true, false, false), TrayPolicy::Off);
+        assert_eq!(resolve_tray_policy(false, false, true), TrayPolicy::Off);
+        assert_eq!(resolve_tray_policy(true, true, false), TrayPolicy::Off);
+        if cfg!(windows) {
+            assert_eq!(
+                resolve_tray_policy(false, false, false),
+                TrayPolicy::Immediate
+            );
+            assert_eq!(
+                resolve_tray_policy(false, true, false),
+                TrayPolicy::Fallback
+            );
+        } else {
+            assert_eq!(resolve_tray_policy(false, false, false), TrayPolicy::Off);
+            assert_eq!(resolve_tray_policy(false, true, false), TrayPolicy::Off);
+        }
     }
 
     #[test]

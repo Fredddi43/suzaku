@@ -48,7 +48,29 @@ pub struct TrayHandle {
     inner: imp::Inner,
 }
 
+/// Lightweight thread-safe handle for showing or hiding the running daemon tray icon dynamically
+/// (e.g., hiding it while Suzaku Desktop owns a visible tray icon, and showing it as soon as
+/// Desktop exits or cannot register a tray icon).
+#[derive(Clone)]
+pub struct TrayVisibility {
+    inner: imp::Visibility,
+}
+
+impl TrayVisibility {
+    /// Requests that the daemon tray icon be visible (`true`) or hidden (`false`).
+    pub fn set_visible(&self, visible: bool) {
+        imp::set_visible(&self.inner, visible);
+    }
+}
+
 impl TrayHandle {
+    /// Returns a cloneable visibility controller for this tray handle.
+    pub fn visibility(&self) -> TrayVisibility {
+        TrayVisibility {
+            inner: imp::visibility(&self.inner),
+        }
+    }
+
     /// Removes the tray icon and waits for the tray thread to finish.
     pub fn stop(self) {
         imp::stop(self.inner);
@@ -109,7 +131,14 @@ fn try_instance_lock(dir: &Path) -> InstanceLock {
 /// Starts the tray icon on its own thread. Returns `None` off Windows or if the tray window
 /// could not be created.
 pub fn start(actions: TrayActions) -> Option<TrayHandle> {
-    imp::start(actions).map(|inner| TrayHandle { inner })
+    start_with_visibility(actions, true)
+}
+
+/// Starts the tray thread on Windows with explicit initial visibility (`initially_visible`).
+/// When `false`, the hidden tray window stays ready and only adds its notification icon once
+/// [`TrayVisibility::set_visible(true)`] is called. Returns `None` off Windows or on failure.
+pub fn start_with_visibility(actions: TrayActions, initially_visible: bool) -> Option<TrayHandle> {
+    imp::start(actions, initially_visible).map(|inner| TrayHandle { inner })
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -119,6 +148,9 @@ mod imp {
     use super::{InstanceLock, TrayActions, try_instance_lock};
 
     pub struct Inner;
+
+    #[derive(Clone)]
+    pub struct Visibility;
 
     pub fn attach_parent_console() {}
 
@@ -145,9 +177,15 @@ mod imp {
         }
     }
 
-    pub fn start(_actions: TrayActions) -> Option<Inner> {
+    pub fn start(_actions: TrayActions, _initially_visible: bool) -> Option<Inner> {
         None
     }
+
+    pub fn visibility(_inner: &Inner) -> Visibility {
+        Visibility
+    }
+
+    pub fn set_visible(_vis: &Visibility, _visible: bool) {}
 
     pub fn stop(_inner: Inner) {}
 }
@@ -298,6 +336,8 @@ mod imp {
         fn CloseClipboard() -> i32;
         fn EmptyClipboard() -> i32;
         fn SetClipboardData(format: u32, handle: isize) -> isize;
+        fn SetTimer(hwnd: Hwnd, id: usize, elapse_ms: u32, func: *const c_void) -> usize;
+        fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -359,9 +399,13 @@ mod imp {
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
     const WM_CONTEXTMENU: u32 = 0x007B;
+    const WM_TIMER: u32 = 0x0113;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_TRAYICON: u32 = 0x8000 + 1;
+    const WM_SET_TRAY_VISIBLE: u32 = 0x8000 + 2;
+    const TIMER_RETRY_ADD: usize = 1;
+    const RETRY_ADD_MS: u32 = 2000;
 
     const NIM_ADD: u32 = 0;
     const NIM_DELETE: u32 = 2;
@@ -416,6 +460,8 @@ mod imp {
         icon: isize,
         taskbar_created: u32,
         closed: Arc<AtomicBool>,
+        visible: bool,
+        icon_added: bool,
     }
 
     thread_local! {
@@ -428,6 +474,29 @@ mod imp {
         hwnd: Hwnd,
         closed: Arc<AtomicBool>,
         thread: JoinHandle<()>,
+    }
+
+    #[derive(Clone)]
+    pub struct Visibility {
+        hwnd: Hwnd,
+        closed: Arc<AtomicBool>,
+    }
+
+    pub fn visibility(inner: &Inner) -> Visibility {
+        Visibility {
+            hwnd: inner.hwnd,
+            closed: Arc::clone(&inner.closed),
+        }
+    }
+
+    pub fn set_visible(vis: &Visibility, visible: bool) {
+        if !vis.closed.load(Ordering::Acquire) {
+            // SAFETY: window is still live (not yet destroyed by WM_DESTROY), so hwnd cannot have
+            // been recycled by another window.
+            unsafe {
+                PostMessageW(vis.hwnd, WM_SET_TRAY_VISIBLE, usize::from(visible), 0);
+            }
+        }
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -488,13 +557,13 @@ mod imp {
         }
     }
 
-    pub fn start(actions: TrayActions) -> Option<Inner> {
+    pub fn start(actions: TrayActions, initially_visible: bool) -> Option<Inner> {
         let (tx, rx) = mpsc::channel::<Hwnd>();
         let closed = Arc::new(AtomicBool::new(false));
         let thread_closed = Arc::clone(&closed);
         let thread = std::thread::Builder::new()
             .name("suzakud-tray".into())
-            .spawn(move || run_tray(actions, thread_closed, tx))
+            .spawn(move || run_tray(actions, initially_visible, thread_closed, tx))
             .ok()?;
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(hwnd) if hwnd != 0 => Some(Inner {
@@ -520,7 +589,12 @@ mod imp {
         let _ = inner.thread.join();
     }
 
-    fn run_tray(actions: TrayActions, closed: Arc<AtomicBool>, ready: mpsc::Sender<Hwnd>) {
+    fn run_tray(
+        actions: TrayActions,
+        initially_visible: bool,
+        closed: Arc<AtomicBool>,
+        ready: mpsc::Sender<Hwnd>,
+    ) {
         let class_name = wide(CLASS_NAME);
         let title = wide(TOOLTIP);
         // SAFETY: standard Win32 window setup on this thread; all pointers are to locals that
@@ -536,6 +610,8 @@ mod imp {
                     icon,
                     taskbar_created,
                     closed,
+                    visible: initially_visible,
+                    icon_added: false,
                 });
             });
 
@@ -574,7 +650,7 @@ mod imp {
                 STATE.with(|state| *state.borrow_mut() = None);
                 return;
             }
-            add_icon(hwnd);
+            sync_icon(hwnd);
             let _ = ready.send(hwnd);
 
             let mut msg = Msg {
@@ -633,13 +709,11 @@ mod imp {
         data
     }
 
-    fn add_icon(hwnd: Hwnd) {
+    fn add_icon(hwnd: Hwnd) -> bool {
         let icon = STATE.with(|state| state.borrow().as_ref().map_or(0, |s| s.icon));
         let data = notify_data(hwnd, icon);
         // SAFETY: `data` is a fully initialised NOTIFYICONDATAW with the correct `cb_size`.
-        unsafe {
-            Shell_NotifyIconW(NIM_ADD, &data);
-        }
+        unsafe { Shell_NotifyIconW(NIM_ADD, &data) != 0 }
     }
 
     fn remove_icon(hwnd: Hwnd) {
@@ -647,6 +721,51 @@ mod imp {
         // SAFETY: as in `add_icon`.
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+    }
+
+    /// Reconciles the OS notification icon with `TrayState::visible`, arming a Win32 retry timer
+    /// if `Shell_NotifyIconW(NIM_ADD, ...)` fails transiently while Explorer is still starting.
+    fn sync_icon(hwnd: Hwnd) {
+        let (want_visible, already_added) = STATE.with(|state| {
+            state
+                .borrow()
+                .as_ref()
+                .map_or((false, false), |s| (s.visible, s.icon_added))
+        });
+        if want_visible {
+            if !already_added {
+                if add_icon(hwnd) {
+                    STATE.with(|state| {
+                        if let Some(s) = state.borrow_mut().as_mut() {
+                            s.icon_added = true;
+                        }
+                    });
+                    // SAFETY: clearing our own window timer on the tray thread.
+                    unsafe {
+                        KillTimer(hwnd, TIMER_RETRY_ADD);
+                    }
+                } else {
+                    // Explorer may not be ready yet (boot storm); retry periodically until NIM_ADD succeeds.
+                    // SAFETY: arming a timer on our own window on the tray thread.
+                    unsafe {
+                        SetTimer(hwnd, TIMER_RETRY_ADD, RETRY_ADD_MS, null());
+                    }
+                }
+            }
+        } else {
+            // SAFETY: clearing any pending retry timer on the tray thread.
+            unsafe {
+                KillTimer(hwnd, TIMER_RETRY_ADD);
+            }
+            if already_added {
+                remove_icon(hwnd);
+                STATE.with(|state| {
+                    if let Some(s) = state.borrow_mut().as_mut() {
+                        s.icon_added = false;
+                    }
+                });
+            }
         }
     }
 
@@ -667,6 +786,20 @@ mod imp {
                 }
                 0
             }
+            WM_SET_TRAY_VISIBLE => {
+                let visible = wparam != 0;
+                STATE.with(|state| {
+                    if let Some(s) = state.borrow_mut().as_mut() {
+                        s.visible = visible;
+                    }
+                });
+                sync_icon(hwnd);
+                0
+            }
+            WM_TIMER if wparam == TIMER_RETRY_ADD => {
+                sync_icon(hwnd);
+                0
+            }
             WM_CLOSE => {
                 // SAFETY: destroying our own window on its owning thread.
                 unsafe {
@@ -675,12 +808,23 @@ mod imp {
                 0
             }
             WM_DESTROY => {
-                STATE.with(|state| {
-                    if let Some(state) = state.borrow().as_ref() {
-                        state.closed.store(true, Ordering::Release);
+                // SAFETY: killing our own window timer on its owning thread.
+                unsafe {
+                    KillTimer(hwnd, TIMER_RETRY_ADD);
+                }
+                let was_added = STATE.with(|state| {
+                    if let Some(s) = state.borrow_mut().as_mut() {
+                        s.closed.store(true, Ordering::Release);
+                        let added = s.icon_added;
+                        s.icon_added = false;
+                        added
+                    } else {
+                        false
                     }
                 });
-                remove_icon(hwnd);
+                if was_added {
+                    remove_icon(hwnd);
+                }
                 // SAFETY: ends this thread's message loop.
                 unsafe {
                     PostQuitMessage(0);
@@ -688,7 +832,12 @@ mod imp {
                 0
             }
             _ if taskbar_created != 0 && msg == taskbar_created => {
-                add_icon(hwnd);
+                STATE.with(|state| {
+                    if let Some(s) = state.borrow_mut().as_mut() {
+                        s.icon_added = false;
+                    }
+                });
+                sync_icon(hwnd);
                 0
             }
             // SAFETY: forwarding an unhandled message with the original arguments.

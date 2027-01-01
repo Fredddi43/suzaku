@@ -244,6 +244,7 @@ const POST_ROUTES_THAT_ONLY_READ: &[&str] = &[
     // The desktop's own command channel; the desktop checks Read-Only Mode itself.
     "/api/desktop/result",
     "/api/desktop/command",
+    "/api/desktop/disconnect",
     // RPC and MCP carry reads too: their writing calls are checked one by one.
     "/rpc",
     "/rpc/bin",

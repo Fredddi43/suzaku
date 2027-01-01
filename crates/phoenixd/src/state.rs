@@ -104,6 +104,7 @@ pub struct DesktopControlBridge {
     inner: Mutex<DesktopBridgeInner>,
     next_id: AtomicU64,
     notify: tokio::sync::Notify,
+    tray_notify: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -111,6 +112,9 @@ struct DesktopBridgeInner {
     pending: VecDeque<(String, serde_json::Value)>,
     waiters: HashMap<String, mpsc::Sender<serde_json::Value>>,
     last_poll_at: Option<Instant>,
+    /// Whether the connected Suzaku Desktop instance currently owns a visible native tray icon.
+    /// Defaults to `true` for older desktop builds that do not send `?tray=0|1`.
+    desktop_owns_tray: bool,
 }
 
 impl Default for DesktopControlBridge {
@@ -125,6 +129,7 @@ impl DesktopControlBridge {
             inner: Mutex::new(DesktopBridgeInner::default()),
             next_id: AtomicU64::new(1),
             notify: tokio::sync::Notify::new(),
+            tray_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -135,6 +140,36 @@ impl DesktopControlBridge {
             .ok()
             .and_then(|g| g.last_poll_at)
             .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+    }
+
+    /// True if a connected Suzaku Desktop process currently owns a visible system tray icon.
+    pub fn desktop_owns_tray(&self) -> bool {
+        self.inner.lock().ok().is_some_and(|g| {
+            g.desktop_owns_tray
+                && g.last_poll_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+        })
+    }
+
+    /// Marks the desktop bridge as disconnected immediately (called when Suzaku Desktop quits
+    /// cleanly so the daemon can take over the system tray icon without waiting for poll expiry).
+    pub fn disconnect_desktop(&self) {
+        let changed = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            let was = guard.last_poll_at.take().is_some() || guard.desktop_owns_tray;
+            guard.desktop_owns_tray = false;
+            was
+        };
+        if changed {
+            self.tray_notify.notify_waiters();
+        }
+    }
+
+    /// Resolves when Desktop tray ownership changes (connect, disconnect, or `?tray=0|1` flip).
+    pub async fn wait_tray_change(&self) {
+        self.tray_notify.notified().await;
     }
 
     /// Queues one `AppAction` JSON command for the desktop app and blocks until the desktop posts
@@ -157,9 +192,11 @@ impl DesktopControlBridge {
             if !connected {
                 return Err(
                     "Suzaku Desktop is not currently running or connected to suzakud. \
-                     Library MCP tools (suzaku_stats, suzaku_query, suzaku_list_folders, \
-                     suzaku_list_tags, suzaku_get_item, suzaku_propose_change_set) still work \
-                     without the desktop UI open."
+                     Headless library MCP tools (suzaku_stats, suzaku_search, suzaku_query, \
+                     suzaku_list_folders, suzaku_list_tags, suzaku_get_item, suzaku_get_app_state, \
+                     suzaku_mutate_items, suzaku_settings, suzaku_propose_change_set, \
+                     suzaku_apply_change_set, suzaku_undo_change_set, and library management tools) \
+                     still work without the desktop UI open."
                         .to_string(),
                 );
             }
@@ -189,26 +226,56 @@ impl DesktopControlBridge {
 
     /// Drains any pending commands immediately and records that Suzaku Desktop is alive.
     pub fn drain_pending(&self) -> Vec<(String, serde_json::Value)> {
-        let Ok(mut guard) = self.inner.lock() else {
-            return Vec::new();
+        self.drain_pending_with_tray(None)
+    }
+
+    /// Drains any pending commands immediately, recording Desktop liveness and whether Desktop
+    /// currently owns a visible system tray icon (`None` defaults to `true` for older clients).
+    pub fn drain_pending_with_tray(
+        &self,
+        owns_tray: Option<bool>,
+    ) -> Vec<(String, serde_json::Value)> {
+        let (items, tray_changed) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return Vec::new();
+            };
+            let prev_connected = guard
+                .last_poll_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+            let prev_owns = prev_connected && guard.desktop_owns_tray;
+            let next_owns = owns_tray.unwrap_or(true);
+            guard.last_poll_at = Some(Instant::now());
+            guard.desktop_owns_tray = next_owns;
+            (guard.pending.drain(..).collect(), prev_owns != next_owns)
         };
-        guard.last_poll_at = Some(Instant::now());
-        guard.pending.drain(..).collect()
+        if tray_changed {
+            self.tray_notify.notify_waiters();
+        }
+        items
     }
 
     /// Long-polls up to `wait` for pending desktop commands, returning immediately if any exist.
     /// Registers the `Notify` waiter BEFORE draining so no command enqueued in between can lose
     /// its wakeup.
     pub async fn poll_commands(&self, wait: Duration) -> Vec<(String, serde_json::Value)> {
+        self.poll_commands_with_tray(wait, None).await
+    }
+
+    /// Long-polls up to `wait` for pending desktop commands while updating Desktop tray ownership.
+    pub async fn poll_commands_with_tray(
+        &self,
+        wait: Duration,
+        owns_tray: Option<bool>,
+    ) -> Vec<(String, serde_json::Value)> {
         let notified = self.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let immediate = self.drain_pending();
+        let immediate = self.drain_pending_with_tray(owns_tray);
         if !immediate.is_empty() {
             return immediate;
         }
         let _ = tokio::time::timeout(wait, notified).await;
-        self.drain_pending()
+        self.drain_pending_with_tray(owns_tray)
     }
 
     /// Delivers a command result posted by Suzaku Desktop to its waiting caller.
