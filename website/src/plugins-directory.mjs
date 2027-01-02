@@ -234,84 +234,48 @@ export function formatShortDate(iso) {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-function categoryBadgeClass(category) {
-  switch (category) {
-    case 'AI & Tagging':
-      return 'badge-cat-ai';
-    case 'Media & Formats':
-      return 'badge-cat-media';
-    case 'Workflow':
-      return 'badge-cat-workflow';
-    case 'Themes & UI':
-      return 'badge-cat-themes';
-    case 'Integrations':
-      return 'badge-cat-integrations';
-    default:
-      return 'badge-cat-workflow';
-  }
+// "Workflow, official starter" reads the same aloud as it does on screen.
+function pluginKind(plugin) {
+  if (plugin.starterTemplate) return `${plugin.category}, official starter`;
+  return plugin.verified ? `${plugin.category}, verified` : plugin.category;
+}
+
+function starText(stars) {
+  return stars === 1 ? '1 GitHub star' : `${stars} GitHub stars`;
 }
 
 export function renderPluginCardHtml(plugin) {
-  const catCls = categoryBadgeClass(plugin.category);
   const repoUrl = safeGitHubRepoUrl(plugin.repo);
-  const capsHtml = plugin.capabilities
-    .slice(0, 4)
-    .map((c) => `<li class="cap-pill">${escapeHtml(CAPABILITY_LABELS[c] || c)}</li>`)
+  const permissions = plugin.permissions
+    .map((p) => `<li class="perm-pill">${escapeHtml(p)}</li>`)
     .join('');
-  const permsPreview = plugin.permissions.slice(0, 3);
-  const extraPerms = plugin.permissions.length - permsPreview.length;
-  const permsHtml =
-    permsPreview
-      .map((p) => `<li class="perm-pill">${escapeHtml(p)}</li>`)
-      .join('') +
-    (extraPerms > 0 ? `<li class="perm-pill">+${extraPerms}</li>` : '');
 
   return `
-    <article class="plugin-card glass-card" data-plugin-card="${escapeHtml(plugin.id)}">
-      <div class="plugin-card-top">
-        <div class="badge-row">
-          <span class="badge ${catCls}">${escapeHtml(plugin.category)}</span>
-          ${plugin.starterTemplate ? '<span class="badge badge-starter">Official Starter</span>' : plugin.verified ? '<span class="badge badge-verified">Verified</span>' : ''}
-        </div>
-        <span class="version-tag">v${escapeHtml(plugin.version)}</span>
+    <article class="plugin-card" data-plugin-card="${escapeHtml(plugin.id)}">
+      <div class="plugin-card-main">
+        <h3 class="plugin-title">
+          <button
+            type="button"
+            class="plugin-title-btn"
+            data-plugin-id="${escapeHtml(plugin.id)}"
+            aria-label="Inspect ${escapeHtml(plugin.name)} plugin details"
+          >${escapeHtml(plugin.name)}</button>
+        </h3>
+        <p class="plugin-desc">${escapeHtml(plugin.description)}</p>
       </div>
-
-      <h3 class="plugin-title">
-        <button
-          type="button"
-          class="plugin-title-btn"
-          data-plugin-id="${escapeHtml(plugin.id)}"
-          aria-label="Inspect ${escapeHtml(plugin.name)} plugin details"
-        >${escapeHtml(plugin.name)}</button>
-      </h3>
-      <p class="plugin-desc">${escapeHtml(plugin.description)}</p>
-
-      <ul class="pill-list" aria-label="Capabilities">
-        ${capsHtml}
-      </ul>
-
-      ${
-        permsHtml
-          ? `<ul class="pill-list" aria-label="Permissions">${permsHtml}</ul>`
-          : ''
-      }
-
-      <div class="plugin-card-footer">
-        <div class="plugin-author-meta">
-          <span class="plugin-author-name">${escapeHtml(plugin.author)}</span>
-          ${
-            repoUrl
-              ? `<a class="plugin-repo-link" href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" data-stop-card="1">${escapeHtml(plugin.repo)}</a>`
-              : ''
-          }
-        </div>
-        <div class="plugin-card-stats">
-          <span class="star-count" title="GitHub stars">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.3 6.1 20.5l1.2-6.5-4.8-4.6 6.6-.9L12 2.5z"/></svg>
-            <span>${escapeHtml(plugin.stars)}</span>
-          </span>
-          <span>${escapeHtml(formatShortDate(plugin.updatedAt))}</span>
-        </div>
+      <div class="plugin-card-side">
+        <strong>${escapeHtml(pluginKind(plugin))}</strong>
+        ${permissions ? `<ul class="plugin-perms" aria-label="Permissions">${permissions}</ul>` : '<span>No permissions needed</span>'}
+      </div>
+      <div class="plugin-card-side">
+        <strong>${escapeHtml(plugin.author)}</strong>
+        ${
+          repoUrl
+            ? `<a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" data-stop-card="1">${escapeHtml(plugin.repo)}</a>`
+            : ''
+        }
+        <span>Version ${escapeHtml(plugin.version)}, updated ${escapeHtml(formatShortDate(plugin.updatedAt))}</span>
+        ${plugin.stars > 0 ? `<span>${escapeHtml(starText(plugin.stars))}</span>` : ''}
       </div>
     </article>
   `;
@@ -475,8 +439,8 @@ export async function initPluginDirectory() {
       copyTextToClipboard(
         sourceUrl,
         copySourceHeroBtn,
-        'Copy Source JSON URL',
-        'Copied Source JSON URL to clipboard.',
+        'Copy source URL',
+        'Copied the source URL to clipboard.',
       ),
     );
   }
@@ -486,7 +450,7 @@ export async function initPluginDirectory() {
       copyTextToClipboard(
         SUBMISSION_TEMPLATE,
         copyTemplateBtn,
-        'Copy JSON Template',
+        'Copy JSON template',
         'Copied plugin submission JSON template to clipboard.',
       ),
     );
@@ -565,8 +529,8 @@ export async function initPluginDirectory() {
     shortcutsToggleBtn.textContent = 'Single-key shortcuts';
     if (searchInput) {
       searchInput.placeholder = state.shortcutsEnabled
-        ? 'Search by name, tag, author, capability, or permission… (Press /)'
-        : 'Search by name, tag, author, capability, or permission…';
+        ? 'Search plugins (press /)'
+        : 'Search plugins';
     }
   }
 
@@ -583,10 +547,10 @@ export async function initPluginDirectory() {
 
     const summaryText =
       visible.length === 0
-        ? 'No matching plugins found.'
+        ? 'No plugins match.'
         : isFiltered
           ? `Showing ${visible.length} of ${catalog.plugins.length} plugins`
-          : `${catalog.plugins.length} community & starter plugins indexed`;
+          : `${catalog.plugins.length} plugins`;
 
     if (resultsSummary) {
       resultsSummary.textContent = summaryText;
@@ -634,7 +598,6 @@ export async function initPluginDirectory() {
     lastFocusedTrigger = triggerEl || document.activeElement;
     state.selectedId = plugin.id;
 
-    const catCls = categoryBadgeClass(plugin.category);
     const repoUrl = safeGitHubRepoUrl(plugin.repo);
     const homepageUrl = isSafeHttpsUrl(plugin.homepage) ? plugin.homepage : repoUrl;
     const manifestUrl = isSafeHttpsUrl(plugin.manifestUrl) ? plugin.manifestUrl : '';
@@ -650,7 +613,7 @@ export async function initPluginDirectory() {
               (perm) => `
                 <li class="perm-audit-item">
                   <span class="perm-pill">${escapeHtml(perm)}</span>
-                  <span>${escapeHtml(PERMISSION_DESCRIPTIONS[perm] || 'Plugin-declared permission')}</span>
+                  <span>${escapeHtml(PERMISSION_DESCRIPTIONS[perm] || 'Declared by the plugin')}</span>
                 </li>
               `,
             )
@@ -667,13 +630,7 @@ export async function initPluginDirectory() {
     modalBody.innerHTML = `
       <div class="modal-header">
         <div>
-          <div class="badge-row">
-            <span class="badge ${catCls}">${escapeHtml(plugin.category)}</span>
-            ${plugin.starterTemplate ? '<span class="badge badge-starter">Official Starter</span>' : ''}
-            ${plugin.verified ? '<span class="badge badge-verified">Verified</span>' : ''}
-            <span class="version-tag">v${escapeHtml(plugin.version)}</span>
-            ${plugin.license ? `<span class="version-tag">${escapeHtml(plugin.license)}</span>` : ''}
-          </div>
+          <p class="modal-kind">${escapeHtml(pluginKind(plugin))}</p>
           <h2 id="modal-plugin-title" class="modal-title">${escapeHtml(plugin.name)}</h2>
           <div class="modal-meta-row">
             <span>By <strong>${escapeHtml(plugin.author)}</strong></span>
@@ -682,7 +639,9 @@ export async function initPluginDirectory() {
                 ? `<a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(plugin.repo)}</a>`
                 : ''
             }
-            <span>★ ${escapeHtml(plugin.stars)}</span>
+            <span>Version ${escapeHtml(plugin.version)}</span>
+            ${plugin.license ? `<span>${escapeHtml(plugin.license)}</span>` : ''}
+            ${plugin.stars > 0 ? `<span>${escapeHtml(starText(plugin.stars))}</span>` : ''}
             <span>Updated ${escapeHtml(formatShortDate(plugin.updatedAt))}</span>
           </div>
         </div>
@@ -694,34 +653,34 @@ export async function initPluginDirectory() {
       <p id="modal-plugin-desc" class="modal-description">${escapeHtml(plugin.description)}</p>
 
       <div class="modal-panel">
-        <h3>Install via Suzaku Plugin Store</h3>
+        <h3>Install it</h3>
         <div class="modal-install-actions">
-          <a class="btn btn-primary btn-sm" href="${escapeHtml(deepLink)}">
-            Add Source in Suzaku
+          <a class="btn btn-primary" href="${escapeHtml(deepLink)}">
+            Add source to Suzaku
           </a>
-          <button type="button" class="btn btn-glass btn-sm" id="modal-copy-source">
-            <span data-copy-label>Copy Source JSON URL</span>
+          <button type="button" class="btn btn-quiet" id="modal-copy-source">
+            <span data-copy-label>Copy source URL</span>
           </button>
           ${
             manifestUrl
-              ? `<button type="button" class="btn btn-outline btn-sm" id="modal-copy-manifest"><span data-copy-label>Copy Manifest URL</span></button>`
+              ? `<button type="button" class="btn btn-quiet" id="modal-copy-manifest"><span data-copy-label>Copy manifest URL</span></button>`
               : ''
           }
           ${
             homepageUrl && isSafeHttpsUrl(homepageUrl)
-              ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(homepageUrl)}" target="_blank" rel="noopener noreferrer">Open Repo ↗</a>`
+              ? `<a class="btn btn-quiet" href="${escapeHtml(homepageUrl)}" target="_blank" rel="noopener noreferrer">Open repository</a>`
               : ''
           }
         </div>
         <ol class="modal-install-steps">
-          <li>Open Suzaku Desktop → <strong>Settings → Plugins → Plugin Sources</strong>.</li>
-          <li>Paste the Community Registry source URL (or click <em>Add Source in Suzaku</em>).</li>
-          <li>Review capabilities &amp; permissions for <code>${escapeHtml(plugin.id)}</code> and click <strong>Install</strong> — Suzaku never auto-installs plugins when adding a source.</li>
+          <li>In Suzaku Desktop, open <strong>Settings → Plugins → Plugin Sources</strong>.</li>
+          <li>Paste the source URL, or use <em>Add source to Suzaku</em> above.</li>
+          <li>Check what <code>${escapeHtml(plugin.id)}</code> may do, then click <strong>Install</strong>. Adding a source never installs anything by itself.</li>
         </ol>
       </div>
 
       <div class="modal-panel">
-        <h3>Manifest &amp; Integrity</h3>
+        <h3>Manifest and checksum</h3>
         <dl class="manifest-kv">
           <dt>Plugin ID</dt>
           <dd><code>${escapeHtml(plugin.id)}</code></dd>
@@ -734,7 +693,7 @@ export async function initPluginDirectory() {
       </div>
 
       <div class="modal-panel">
-        <h3>Capabilities &amp; Permissions Audit</h3>
+        <h3>What it can do</h3>
         <ul class="pill-list" aria-label="Capabilities">${capsHtml}</ul>
         <ul class="perm-audit-list">${permsAuditHtml}</ul>
       </div>
@@ -755,8 +714,8 @@ export async function initPluginDirectory() {
         copyTextToClipboard(
           sourceUrl,
           copySourceBtn,
-          'Copy Source JSON URL',
-          'Copied Source JSON URL to clipboard.',
+          'Copy source URL',
+          'Copied the source URL to clipboard.',
         ),
       );
     }
@@ -766,8 +725,8 @@ export async function initPluginDirectory() {
         copyTextToClipboard(
           manifestUrl,
           copyManifestBtn,
-          'Copy Manifest URL',
-          'Copied Manifest URL to clipboard.',
+          'Copy manifest URL',
+          'Copied the manifest URL to clipboard.',
         ),
       );
     }

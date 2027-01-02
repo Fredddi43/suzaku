@@ -2,7 +2,7 @@
  * Shared site chrome for Suzaku pages (index.html, plugins.html, privacy.html):
  * - Light/Dark theme switcher with zero-smear transition suppression & localStorage persistence
  * - Live GitHub star counter with 10-minute sessionStorage cache & silent graceful fallback
- * - Bottom-right "Pause animations" controller respecting prefers-reduced-motion + localStorage
+ * - "Pause animation" controller respecting prefers-reduced-motion + localStorage
  * - Mobile navigation drawer with Escape + outside-click close & focus restore
  * - Lightweight IntersectionObserver scroll reveals
  */
@@ -63,7 +63,7 @@ export function applyPageTheme(
 
   const metaTheme = doc.querySelector?.('meta[name="theme-color"]');
   if (metaTheme) {
-    metaTheme.setAttribute('content', resolved === 'light' ? '#f7f4ee' : '#0c0b0e');
+    metaTheme.setAttribute('content', resolved === 'light' ? '#ffffff' : '#000000');
   }
 
   doc.querySelectorAll?.('[data-brand-icon]').forEach((img) => {
@@ -181,7 +181,7 @@ export async function initGitHubStars({
     const starWord = count === 1 ? 'star' : 'stars';
     for (const el of targets) {
       el.textContent = formatted;
-      el.hidden = false;
+      el.hidden = count === 0;
       const link = el.closest?.('a');
       link?.setAttribute?.('aria-label', `GitHub ${formatted} ${starWord} for Suzaku`);
     }

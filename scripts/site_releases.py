@@ -183,9 +183,9 @@ def render(site, versions, links):
             raise ValueError(f"Missing download link for {platform}")
         html = html.replace(marker, f'data-release="{platform}" href="{url}"')
     if "-unnotarized.dmg" in links.get("macos", ""):
-        html = html.replace("Apple Silicon · DMG", "Apple Silicon · Unnotarized DMG")
+        html = html.replace("DMG for Apple Silicon", "Unnotarized DMG for Apple Silicon")
     elif links.get("macos", "").endswith("-macos-arm64.dmg"):
-        html = html.replace("Apple Silicon · DMG", "Apple Silicon · Notarized DMG")
+        html = html.replace("DMG for Apple Silicon", "Notarized DMG for Apple Silicon")
     page.write_text(html, encoding="utf-8")
 
 

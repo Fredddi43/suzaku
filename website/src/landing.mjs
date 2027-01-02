@@ -1,19 +1,16 @@
 /**
- * Suzaku Flagship Landing Page bootstrapper:
- * - Theme-aware Light/Dark subtle ambient canvas with bottom-right Pause/Resume control
- * - Hero real-screenshot switcher & Real Screenshots Showcase (Desktop + iOS)
- * - Offers the matching release and loads the sample library only on request
- * - Live GitHub stars, mobile nav drawer, and AltStore copy toast
+ * Landing page: the live phoenix, the film, the app clips, the theme comparison
+ * and the download suggestion. Everything here adds to markup that works without it.
  */
 
 import {
   SITE_CANONICAL_ORIGIN,
   createHeroMotionController,
   initGitHubStars,
-  initScrollReveals,
   initThemeToggle,
   wireMobileNavDrawer,
 } from './site-chrome.mjs';
+import { createPhoenix } from './phoenix.mjs';
 
 export { createHeroMotionController, wireMobileNavDrawer };
 
@@ -25,20 +22,20 @@ export function suggestedDownload({ platform = '', userAgent = '', maxTouchPoint
   const device = `${platform} ${userAgent}`;
   if (/CrOS|Windows Phone/i.test(device)) return null;
   if (/iPhone|iPad|iPod/i.test(device) || (/Mac/i.test(platform) && maxTouchPoints > 1)) {
-    return ['ios', 'iPhone & iPad', 'iOS 16+ · $3.99 in the US · Free IPA below'];
+    return ['ios', 'iPhone & iPad', 'iOS 16 or newer. $3.99 in the US, or free as an IPA below.'];
   }
   if (/Android/i.test(device)) {
-    return ['android', 'Android', 'Android 8.0+ · ARM64 APK'];
+    return ['android', 'Android', 'Android 8.0 or newer, ARM64 APK'];
   }
   if (/Windows|Win32|Win64/i.test(device)) {
-    return ['windows', 'Windows', 'Windows 10/11 · x64 · Microsoft-signed Store installer'];
+    return ['windows', 'Windows', 'Windows 10 or 11, x64. Signed by Microsoft.'];
   }
   if (/Macintosh|MacIntel|Mac OS X/i.test(device)) {
-    return ['macos', 'macOS', 'Apple Silicon · macOS 13+ · DMG'];
+    return ['macos', 'macOS', 'Apple Silicon, macOS 13 or newer, DMG'];
   }
   if (/Linux/i.test(device)) {
-    if (/aarch64|arm64/i.test(device)) return ['linux-arm-appimage', 'Linux', 'ARM64 AppImage · glibc 2.35+'];
-    if (/x86_64|amd64/i.test(device)) return ['linux-appimage', 'Linux', 'x64 AppImage · glibc 2.35+'];
+    if (/aarch64|arm64/i.test(device)) return ['linux-arm-appimage', 'Linux', 'ARM64 AppImage, glibc 2.35 or newer'];
+    if (/x86_64|amd64/i.test(device)) return ['linux-appimage', 'Linux', 'x64 AppImage, glibc 2.35 or newer'];
   }
   return null;
 }
@@ -70,13 +67,11 @@ export function initDownload(doc, device) {
   const release = url?.match(/^https:\/\/github\.com\/Fredddi43\/suzaku\/releases\/download\/(v\d+\.\d+\.\d+)\/[\w.-]+$/);
   if (!release) return;
   if (key === 'linux-arm-appimage') {
-    // Keep the explicit x64 and ARM64 choices in the full list unchanged.
-    for (const link of doc.querySelectorAll('.hero-platforms .linux, .dl-btn .linux')) {
-      const download = link.closest('a');
+    // The full list keeps its explicit x64 and ARM64 choices.
+    for (const icon of doc.querySelectorAll('.hero-platforms .linux')) {
+      const download = icon.closest('a');
       download.href = url;
       download.setAttribute('aria-label', 'Download for Linux (ARM64 AppImage)');
-      const detail = download.querySelector('small');
-      if (detail) detail.textContent = 'ARM64 · AppImage';
     }
   }
   const version = doc.querySelector('[data-release-version]');
@@ -91,56 +86,7 @@ export function initDownload(doc, device) {
   doc.querySelector('[data-all-downloads]').hidden = false;
 }
 
-const SHOWCASE_ITEMS = {
-  'desktop-dark': {
-    src: './assets/screenshots/desktop-studio-dark.webp',
-    alt: 'Suzaku Desktop Dark Grid showing Studio.library with justified layout, folder sidebar, filter strip, and right-docked Info Inspector',
-    title: 'Suzaku Desktop · Obsidian Studio Dark',
-    desc: 'Justified gallery canvas with OKLab palette extraction, folder tree, filter strip, and docked Info Inspector.',
-    tag: 'macOS / Windows / Linux · Dark Mode',
-    isIos: false,
-  },
-  'desktop-light': {
-    src: './assets/screenshots/desktop-studio-light.webp',
-    alt: 'Suzaku Desktop Light Paper mode showing Studio.library with warm Museum Alabaster surfaces and justified reference grid',
-    title: 'Suzaku Desktop · Museum Alabaster Light',
-    desc: 'Warm daylight paper surfaces tuned for print, architecture, and editorial color evaluation.',
-    tag: 'macOS / Windows / Linux · Light Mode',
-    isIos: false,
-  },
-  'desktop-viewer': {
-    src: './assets/screenshots/desktop-studio-viewer.webp',
-    alt: 'Suzaku Desktop Lightbox Viewer displaying Kyoto Museum Atrium full-bleed with zoom controls and bottom filmstrip',
-    title: 'Suzaku Desktop · Full-Bleed Lightbox & Filmstrip',
-    desc: 'Distraction-free study stage with 1:1 / Fit zoom, grayscale value checks, transform tools, and bottom filmstrip.',
-    tag: 'Lightbox Viewer · Instant Filmstrip',
-    isIos: false,
-  },
-  'ios-light': {
-    src: './assets/screenshots/ios-light-grid.webp',
-    alt: 'Suzaku iOS Companion in Light mode showing justified reference grid and Liquid Glass floating toolbar',
-    title: 'Suzaku iOS · Liquid Glass Light Grid',
-    desc: 'Native iPhone & iPad companion paired over LAN or Tailscale with floating Liquid Glass filters.',
-    tag: 'iOS · Light Mode · Offline Cache',
-    isIos: true,
-  },
-  'ios-dark': {
-    src: './assets/screenshots/ios-dark-grid.webp',
-    alt: 'Suzaku iOS Companion in Dark mode showing justified reference grid and Liquid Glass floating toolbar',
-    title: 'Suzaku iOS · Liquid Glass Dark Grid',
-    desc: 'True obsidian darkroom surfaces for sketching and reviewing reference sets on the go.',
-    tag: 'iOS · Dark Mode · Offline Cache',
-    isIos: true,
-  },
-  'ios-viewer': {
-    src: './assets/screenshots/ios-dark-viewer.webp',
-    alt: 'Suzaku iOS Companion full-screen Dark Viewer with bottom Liquid Glass action bar',
-    title: 'Suzaku iOS · Full-Screen Reference Viewer',
-    desc: 'Pinch-to-zoom inspection with instant star ratings, favorites, tags, and share sheet.',
-    tag: 'iOS · Native Viewer',
-    isIos: true,
-  },
-};
+const clamp = (n, low = 0, high = 1) => Math.min(high, Math.max(low, n));
 
 function initToast() {
   const el = document.getElementById('site-toast');
@@ -148,269 +94,187 @@ function initToast() {
   return function showToast(msg) {
     if (!el) return;
     el.textContent = msg;
-    el.hidden = false;
     clearTimeout(timer);
     timer = setTimeout(() => {
-      el.hidden = true;
-    }, 3200);
+      el.textContent = '';
+    }, 4000);
   };
 }
 
-function initHeroAmbient() {
-  const canvas = document.getElementById('hero-ambient-canvas');
+function initPhoenix() {
+  const canvas = document.getElementById('phoenix');
   const toggleBtn = document.getElementById('hero-motion-toggle');
-  if (!(canvas instanceof HTMLCanvasElement)) {
-    return createHeroMotionController({ toggleBtn });
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return createHeroMotionController({ toggleBtn });
+  const hero = canvas?.closest('.hero');
+  if (!hero) return createHeroMotionController({ toggleBtn });
 
-  const orbsDark = [
-    { x: 0.22, y: 0.24, r: 0.40, vx: 0.00014, vy: 0.00010, color: 'rgba(234, 90, 59, 0.20)' },
-    { x: 0.78, y: 0.26, r: 0.36, vx: -0.00012, vy: 0.00012, color: 'rgba(234, 179, 73, 0.13)' },
-    { x: 0.50, y: 0.62, r: 0.42, vx: 0.00010, vy: -0.00011, color: 'rgba(180, 42, 24, 0.14)' },
-  ];
-  const orbsLight = [
-    { x: 0.22, y: 0.24, r: 0.42, vx: 0.00014, vy: 0.00010, color: 'rgba(201, 59, 29, 0.12)' },
-    { x: 0.78, y: 0.28, r: 0.38, vx: -0.00012, vy: 0.00012, color: 'rgba(217, 155, 55, 0.14)' },
-    { x: 0.50, y: 0.64, r: 0.44, vx: 0.00010, vy: -0.00011, color: 'rgba(136, 134, 114, 0.14)' },
-  ];
+  const art = canvas.parentElement;
+  const FORM_MS = 2600;
+  let bird = null;
+  let onScreen = true;
+  let last = 0;
+  let clock = 0;
+  let formed = 0;
+  let slowFrames = 0;
+  let scatter = 0;
+  let lens = 0;
+  let aim = [0, 0, 0];
+  const pointer = [0, 0];
 
-  let w = 0;
-  let h = 0;
-
-  function resize() {
-    const rect = canvas.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    w = Math.max(320, Math.round(rect.width * dpr));
-    h = Math.max(260, Math.round(rect.height * dpr));
-    canvas.width = w;
-    canvas.height = h;
-  }
-
-  function draw(t) {
-    const isLight = document.documentElement.dataset.pageTheme === 'light';
-    const orbs = isLight ? orbsLight : orbsDark;
-    ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = isLight ? '#f7f4ee' : '#0c0b0e';
-    ctx.fillRect(0, 0, w, h);
-
-    for (let i = 0; i < orbs.length; i++) {
-      const o = orbs[i];
-      const cx = (o.x + Math.sin(t * o.vx * 5 + i * 1.7) * 0.10) * w;
-      const cy = (o.y + Math.cos(t * o.vy * 5 + i * 2.1) * 0.08) * h;
-      const rad = o.r * Math.max(w, h);
-      const grd = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
-      grd.addColorStop(0, o.color);
-      grd.addColorStop(1, isLight ? 'rgba(247, 244, 238, 0)' : 'rgba(12, 11, 14, 0)');
-      ctx.fillStyle = grd;
-      ctx.beginPath();
-      ctx.arc(cx, cy, rad, 0, Math.PI * 2);
-      ctx.fill();
+  function frame(now) {
+    if (!bird) return;
+    if (!now) {
+      // Paused: one still frame of the finished bird.
+      last = 0;
+      formed = FORM_MS;
+      bird.draw({ time: clock / 1000 });
+      return;
     }
+    const gap = last ? now - last : 16;
+    last = now;
+    if (!onScreen || slowFrames > 40) return;
+    // A machine that cannot keep up gets the finished bird, held still.
+    if (formed >= FORM_MS) slowFrames = gap > 90 ? slowFrames + 1 : 0;
+    const step = Math.min(gap, 100);
+    clock += step;
+    formed += step;
+    const ease = 1 - Math.exp(-step / 110);
+    scatter += (clamp(window.scrollY / hero.offsetHeight * 2.4 - 0.08) - scatter) * ease;
+    lens += (aim[2] - lens) * ease;
+    pointer[0] += (aim[0] - pointer[0]) * ease;
+    pointer[1] += (aim[1] - pointer[1]) * ease;
+    bird.draw({ time: clock / 1000, form: clamp(formed / FORM_MS), scatter, pointer, lens });
   }
 
-  resize();
-  const controller = createHeroMotionController({
-    toggleBtn,
-    onDraw: draw,
-  });
+  const controller = createHeroMotionController({ toggleBtn, onDraw: frame });
 
-  window.addEventListener(
-    'resize',
-    () => {
-      resize();
-      if (controller.isPaused()) draw(0);
-    },
-    { passive: true },
-  );
+  const showStill = () => {
+    bird = null;
+    art.classList.add('is-still');
+  };
+  canvas.addEventListener('webglcontextlost', showStill);
+  createPhoenix(canvas, { isPaper: () => document.documentElement.dataset.pageTheme === 'light' })
+    .then((made) => {
+      if (!made) return showStill();
+      bird = made;
+      if (controller.isPaused()) frame(0);
+    })
+    .catch(showStill);
 
-  window.addEventListener('suzaku:themechange', () => {
-    draw(0);
-  });
+  hero.addEventListener('pointermove', (ev) => {
+    if (ev.pointerType === 'touch') return;
+    const box = canvas.getBoundingClientRect();
+    const next = [(ev.clientX - box.left) / box.width * 2 - 1, 1 - (ev.clientY - box.top) / box.height * 2];
+    if (lens < 0.05) pointer.splice(0, 2, ...next);
+    aim = [...next, 1];
+  }, { passive: true });
+  hero.addEventListener('pointerleave', () => { aim[2] = 0; });
 
+  new IntersectionObserver(([entry]) => { onScreen = entry.isIntersecting; }).observe(hero);
+  const redraw = () => {
+    if (controller.isPaused() || slowFrames > 40) frame(0);
+  };
+  window.addEventListener('resize', redraw, { passive: true });
+  window.addEventListener('suzaku:themechange', redraw);
   return controller;
 }
 
-export function initHeroStageSwitcher({
-  doc = typeof document !== 'undefined' ? document : null,
-  win = typeof window !== 'undefined' ? window : null,
-} = {}) {
-  const wrap = doc?.getElementById?.('hero-stage-img-wrap');
-  const label = doc?.getElementById?.('hero-stage-label');
-  const buttons = Array.from(doc?.querySelectorAll?.('[data-hero-shot]') || []);
-  if (!wrap || buttons.length === 0) return null;
+function initFilm() {
+  const video = document.getElementById('film-video');
+  const play = document.getElementById('film-play');
+  if (!video || !play) return;
+  const frame = video.parentElement;
+  const wide = { src: video.getAttribute('src'), poster: video.getAttribute('poster') };
+  const upright = window.matchMedia('(max-aspect-ratio: 4/5)');
 
-  const activeImg = wrap.querySelector('.hero-shot-active');
-  const viewerImg = wrap.querySelector('.hero-shot-override');
-  let currentMode = wrap.dataset?.shotMode || 'auto';
-
-  function setHeroShotVariant(variant) {
-    if (!activeImg) return;
-    const isLight = variant === 'light';
-    const nextSrc = isLight ? activeImg.dataset?.srcLight : activeImg.dataset?.srcDark;
-    const nextAlt = isLight ? activeImg.dataset?.altLight : activeImg.dataset?.altDark;
-    if (nextSrc && activeImg.getAttribute?.('src') !== nextSrc) {
-      activeImg.setAttribute('src', nextSrc);
-    }
-    if (nextAlt && activeImg.getAttribute?.('alt') !== nextAlt) {
-      activeImg.setAttribute('alt', nextAlt);
-    }
-    activeImg.hidden = false;
+  function pickCut() {
+    if (frame.classList.contains('is-playing')) return;
+    const tall = upright.matches;
+    frame.classList.toggle('is-tall', tall);
+    const src = tall ? video.dataset.srcTall : wide.src;
+    if (video.getAttribute('src') === src) return;
+    video.poster = tall ? video.dataset.posterTall : wide.poster;
+    video.src = src;
   }
 
-  function applyMode(mode, { updateLabel = true } = {}) {
-    currentMode = mode;
-    wrap.dataset.shotMode = mode;
-    buttons.forEach((b) => {
-      const active = b.getAttribute('data-hero-shot') === mode;
-      b.classList?.toggle?.('is-active', active);
-      b.setAttribute('aria-pressed', String(active));
-    });
-
-    if (mode === 'dark') {
-      if (viewerImg) viewerImg.hidden = true;
-      setHeroShotVariant('dark');
-      if (updateLabel && label) label.textContent = 'Real Suzaku Desktop · Obsidian Studio Dark';
-    } else if (mode === 'light') {
-      if (viewerImg) viewerImg.hidden = true;
-      setHeroShotVariant('light');
-      if (updateLabel && label) label.textContent = 'Real Suzaku Desktop · Museum Alabaster Light';
-    } else if (mode === 'viewer') {
-      if (activeImg) activeImg.hidden = true;
-      if (viewerImg) viewerImg.hidden = false;
-      if (updateLabel && label) label.textContent = 'Real Suzaku Desktop · Lightbox Viewer + Bottom Filmstrip';
-    } else {
-      if (viewerImg) viewerImg.hidden = true;
-      const pageTheme = doc.documentElement?.dataset?.pageTheme === 'light' ? 'light' : 'dark';
-      setHeroShotVariant(pageTheme);
-      if (updateLabel && label) label.textContent = 'Real Suzaku Desktop · Studio.library (Auto-matched to theme)';
-    }
+  function showCover() {
+    frame.classList.remove('is-playing');
+    video.controls = false;
+    play.hidden = false;
+    pickCut();
   }
 
-  buttons.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      applyMode(btn.getAttribute('data-hero-shot') || 'auto');
-    });
+  function start() {
+    pickCut();
+    frame.classList.add('is-playing');
+    video.controls = true;
+    play.hidden = true;
+    video.focus({ preventScroll: true });
+    video.play().catch(() => {});
+  }
+
+  showCover();
+  upright.addEventListener('change', pickCut);
+  play.addEventListener('click', start);
+  video.addEventListener('ended', () => {
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+    video.load();
+    showCover();
   });
-
-  if (win && typeof win.addEventListener === 'function') {
-    win.addEventListener('suzaku:themechange', (ev) => {
-      if (currentMode !== 'auto') return;
-      const theme = ev?.detail?.theme === 'light' ? 'light' : 'dark';
-      setHeroShotVariant(theme);
-    });
-  }
-
-  applyMode(currentMode, { updateLabel: false });
-  return { applyMode, getMode: () => currentMode };
+  document.querySelectorAll('[data-play-film]').forEach((link) => link.addEventListener('click', start));
 }
 
-function initScreenshotShowcase() {
-  const tabs = Array.from(document.querySelectorAll('[data-showcase-id]'));
-  const img = document.getElementById('showcase-active-img');
-  const titleEl = document.getElementById('showcase-meta-title');
-  const descEl = document.getElementById('showcase-meta-desc');
-  const tagEl = document.getElementById('showcase-meta-tag');
-  if (!img || tabs.length === 0) return;
+// Each clip is shorter than five seconds and plays once when it comes into view.
+function initClips(motion) {
+  const observer = new IntersectionObserver((entries) => {
+    for (const { isIntersecting, target } of entries) {
+      if (!isIntersecting || motion.isPaused()) continue;
+      observer.unobserve(target);
+      void target.play().catch(() => {});
+    }
+  }, { threshold: 0.65 });
 
-  let userPicked = false;
-
-  function selectShot(id) {
-    const item = SHOWCASE_ITEMS[id];
-    if (!item) return;
-    tabs.forEach((t) => {
-      const active = t.getAttribute('data-showcase-id') === id;
-      t.classList.toggle('is-active', active);
-      t.setAttribute('aria-selected', String(active));
+  for (const clip of document.querySelectorAll('[data-clip]')) {
+    const video = clip.querySelector('video');
+    const button = clip.querySelector('[data-clip-play]');
+    observer.observe(video);
+    video.addEventListener('play', () => { button.textContent = 'Replay clip'; });
+    button.addEventListener('click', () => {
+      observer.unobserve(video);
+      video.currentTime = 0;
+      void video.play().catch(() => {});
     });
-    img.src = item.src;
-    img.alt = item.alt;
-    img.className = item.isIos ? 'showcase-img-ios' : 'showcase-img-desktop';
-    img.width = item.isIos ? 720 : 1920;
-    img.height = item.isIos ? 1565 : 1200;
-    if (titleEl) titleEl.textContent = item.title;
-    if (descEl) descEl.textContent = item.desc;
-    if (tagEl) tagEl.textContent = item.tag;
   }
-
-  tabs.forEach((tab) => {
-    tab.addEventListener('click', () => {
-      userPicked = true;
-      selectShot(tab.getAttribute('data-showcase-id'));
-    });
-  });
-
-  // Sync default showcase shot with active Light/Dark theme until user clicks a specific tab
-  const initialTheme = document.documentElement.dataset.pageTheme === 'light' ? 'light' : 'dark';
-  selectShot(initialTheme === 'light' ? 'desktop-light' : 'desktop-dark');
-
-  window.addEventListener('suzaku:themechange', (ev) => {
-    if (userPicked) return;
-    selectShot(ev?.detail?.theme === 'light' ? 'desktop-light' : 'desktop-dark');
-  });
 }
 
-export function createLazyDemoLoader({
-  mountEl,
-  loadDemoModule = () => import('./demo-ui.mjs'),
-  onToast,
-  onError = null,
-  IntersectionObserverImpl = typeof IntersectionObserver === 'function'
-    ? IntersectionObserver
-    : null,
-  rootMargin = '300px 0px',
-} = {}) {
-  let demoPromise = null;
-  let demoInstance = null;
-  let observer = null;
-
-  function disconnectObserver() {
-    if (observer && typeof observer.disconnect === 'function') {
-      observer.disconnect();
-      observer = null;
-    }
-  }
-
-  function ensureLoaded() {
-    if (!mountEl) return Promise.resolve(null);
-    if (demoInstance) return Promise.resolve(demoInstance);
-    if (demoPromise) return demoPromise;
-
-    disconnectObserver();
-    demoPromise = Promise.resolve()
-      .then(() => loadDemoModule())
-      .then((mod) => {
-        demoInstance = mod.mountSuzakuDemo(mountEl, { onToast });
-        return demoInstance;
-      })
-      .catch((err) => {
-        demoPromise = null;
-        throw err;
-      });
-    return demoPromise;
-  }
-
-  if (mountEl && typeof IntersectionObserverImpl === 'function') {
-    observer = new IntersectionObserverImpl(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          ensureLoaded().catch((err) => {
-            if (typeof onError === 'function') onError(err);
-          });
-        }
-      },
-      { rootMargin },
-    );
-    observer.observe(mountEl);
-  }
-
-  return {
-    ensureLoaded,
-    getInstance: () => demoInstance,
-    isLoadingOrLoaded: () => demoPromise !== null || demoInstance !== null,
-    destroy: disconnectObserver,
+function initCompare() {
+  const box = document.querySelector('[data-compare]');
+  const range = box?.querySelector('input');
+  if (!range) return;
+  const show = () => box.style.setProperty('--split', `${range.value}%`);
+  const follow = (ev) => {
+    const rect = box.getBoundingClientRect();
+    range.value = clamp((ev.clientX - rect.left) / rect.width) * 100;
+    show();
   };
+  range.addEventListener('input', show);
+  box.addEventListener('pointerdown', (ev) => {
+    if (ev.button) return;
+    box.setPointerCapture(ev.pointerId);
+    follow(ev);
+  });
+  box.addEventListener('pointermove', (ev) => {
+    if (box.hasPointerCapture(ev.pointerId)) follow(ev);
+  });
+  show();
+}
+
+// Links such as #flatpak point at closed install instructions.
+function openLinkedInstructions() {
+  const target = document.getElementById(window.location.hash.slice(1));
+  if (target instanceof HTMLDetailsElement) {
+    target.open = true;
+    target.scrollIntoView();
+  }
 }
 
 function bootstrap() {
@@ -419,114 +283,15 @@ function bootstrap() {
   initThemeToggle();
   wireMobileNavDrawer();
   void initGitHubStars();
-  initScrollReveals();
-  initHeroAmbient();
-  initHeroStageSwitcher();
-  initScreenshotShowcase();
-
-  const mountEl = document.getElementById('suzaku-demo-shell');
-  const preview = document.getElementById('demo');
-  function reportDemoLoadError() {
-    showToast('Could not load Suzaku Interactive Studio. Please reload and try again.');
-    if (mountEl) {
-      const fallback = mountEl.querySelector('.demo-loading-fallback p');
-      if (fallback) {
-        fallback.textContent = 'Unable to load Interactive Studio right now. Click Launch to retry.';
-      }
-    }
-  }
-
-  const demoLoader = mountEl
-    ? createLazyDemoLoader({
-        mountEl,
-        // Scrolling past a closed preview shouldn't fetch the demo or its media.
-        IntersectionObserverImpl: null,
-        onToast: showToast,
-        onError: reportDemoLoadError,
-      })
-    : null;
-
-  async function loadDemoSafely() {
-    if (!demoLoader) return null;
-    try {
-      return await demoLoader.ensureLoaded();
-    } catch {
-      reportDemoLoadError();
-      return null;
-    }
-  }
-
-  if (preview && demoLoader) {
-    const openLinkedPreview = () => {
-      if (window.location.hash === '#demo') preview.open = true;
-    };
-    preview.addEventListener('toggle', () => {
-      if (preview.open) void loadDemoSafely();
-    });
-    window.addEventListener('hashchange', openLinkedPreview);
-    openLinkedPreview();
-  }
-
-  if (mountEl && demoLoader) {
-    mountEl.addEventListener('click', (ev) => {
-      if (demoLoader.getInstance()) return;
-      const target = ev.target;
-      if (target instanceof Element && target.closest('[data-action="load-demo-now"]')) {
-        void loadDemoSafely();
-      }
-    });
-    mountEl.addEventListener(
-      'focusin',
-      () => {
-        if (!demoLoader.isLoadingOrLoaded()) {
-          void loadDemoSafely();
-        }
-      },
-      { once: true },
-    );
-  }
-
-  document.querySelectorAll('[data-action="jump-demo"]').forEach((link) => {
-    link.addEventListener('click', () => {
-      if (preview) preview.open = true;
-    });
-  });
-
-  document.querySelectorAll('[data-action="launch-fullscreen-demo"]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const demo = await loadDemoSafely();
-      if (demo) demo.runQuickAction('fullscreen');
-    });
-  });
-
-  document.querySelectorAll('[data-quick-demo]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const action = btn.getAttribute('data-quick-demo');
-      if (!demoLoader || !action) return;
-      mountEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      const demo = await loadDemoSafely();
-      if (demo) {
-        demo.runQuickAction(action);
-      }
-    });
-  });
-
-  // Keep the floating control clear of installer links, form fields and footer links.
-  const motionButton = document.getElementById('hero-motion-toggle');
-  if (motionButton && 'IntersectionObserver' in window) {
-    const visible = new Set();
-    const observer = new IntersectionObserver(entries => {
-      for (const entry of entries) {
-        if (entry.isIntersecting) visible.add(entry.target);
-        else visible.delete(entry.target);
-      }
-      motionButton.hidden = visible.size > 0;
-    });
-    document.querySelectorAll('#downloads, #contact, .site-footer').forEach(el => observer.observe(el));
-  }
+  const motion = initPhoenix();
+  initFilm();
+  initClips(motion);
+  initCompare();
+  openLinkedInstructions();
+  window.addEventListener('hashchange', openLinkedInstructions);
 
   document.querySelectorAll('[data-action="copy-package"]').forEach((btn) => {
-    const code = btn.closest('.package-command')?.querySelector('code');
+    const code = btn.closest('.command')?.querySelector('code');
     if (!code) return;
     btn.hidden = false;
     btn.addEventListener('click', async () => {

@@ -146,14 +146,14 @@ class PublicDownloads(unittest.TestCase):
             for platform, value in links.items():
                 self.assertIn(f'href="{value}"', html)
                 self.assertNotIn(f'data-release="{platform}" href="{site.RELEASES}"', html)
-            self.assertEqual(html.count(f'href="{links["windows"]}"'), 4)
+            self.assertEqual(html.count(f'href="{links["windows"]}"'), 3)
             for platform in ("macos", "ios", "android"):
-                self.assertEqual(html.count(f'href="{links[platform]}"'), 3)
+                self.assertEqual(html.count(f'href="{links[platform]}"'), 2)
             app_store = 'href="https://apps.apple.com/app/id6844010636"'
             downloads, _, clipper = html.partition('<section id="clipper"')
-            self.assertEqual(downloads.count(app_store), 3)
+            self.assertEqual(downloads.count(app_store), 2)
             self.assertIn(app_store, clipper.split("</section>", 1)[0])
-            self.assertIn("Unnotarized DMG", html)
+            self.assertIn("<span>Unnotarized DMG for Apple Silicon</span>", html)
 
     def test_refuses_broken_or_untrusted_source_entries(self):
         release, entry = fixture()
