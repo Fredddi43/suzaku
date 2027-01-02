@@ -154,6 +154,11 @@ FORBIDDEN_TRADEMARK_RE = re.compile(
     re.IGNORECASE,
 )
 
+EXCLUDED_RELEASE_NOTE_TERMS_RE = re.compile(
+    r"(?:handy|funscript|intiface|buttplug)",
+    re.IGNORECASE,
+)
+
 APPLE_FORBIDDEN_PLATFORM_RE = re.compile(
     r"\b(?:android|windows|win32|ms\s+store|microsoft|play\s+store|google\s+play|"
     r"firefox|chrome|edge|linux|flatpak|appimage|scoop|winget|chocolatey|homebrew)\b",
@@ -660,6 +665,8 @@ def _clean_commit_subject(subject: str, *, store: str) -> str:
     if not text:
         return ""
     if FORBIDDEN_TRADEMARK_RE.search(text):
+        return ""
+    if EXCLUDED_RELEASE_NOTE_TERMS_RE.search(text):
         return ""
     if store in ("ios", "macos-safari") and APPLE_FORBIDDEN_PLATFORM_RE.search(text):
         return ""

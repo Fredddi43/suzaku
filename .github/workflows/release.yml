@@ -792,7 +792,8 @@ jobs:
           state="$(gh release list --limit 1000 --json tagName,isDraft \
             --jq '.[] | select(.tagName == env.GITHUB_REF_NAME) | if .isDraft then "draft" else "public" end')"
           gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body > "$RUNNER_TEMP/changes.md"
-          cat ../notes.md "$RUNNER_TEMP/changes.md" > "$RUNNER_TEMP/notes.md"
+          grep -vi 'handy' "$RUNNER_TEMP/changes.md" > "$RUNNER_TEMP/changes.filtered.md" || true
+          cat ../notes.md "$RUNNER_TEMP/changes.filtered.md" > "$RUNNER_TEMP/notes.md"
           case "$state" in
             "")
               gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"

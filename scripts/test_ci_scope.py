@@ -99,6 +99,7 @@ class HostedWorkflows(unittest.TestCase):
         self.assertIn("startsWith(github.ref, 'refs/tags/v')", signing)
         self.assertIn("needs.sign-desktop-updates.result == 'success'", publish)
         self.assertLess(publish.index("sha256sum suzaku-update.json"), publish.index("gh release upload"))
+        self.assertIn("grep -vi 'handy' \"$RUNNER_TEMP/changes.md\"", publish)
 
     def test_only_standard_github_runners(self):
         workflows = ROOT / ".github/workflows"

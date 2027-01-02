@@ -415,6 +415,8 @@ class WeeklyReleaseFlowTests(unittest.TestCase):
             "website: fix interactive demo WCAG contrast (#58)",
             "feat(release): add weekly Sunday release planner (#77)",
             "eagle,desktop: add native PureRef 1.x/2.x .pur scene parser (#70)",
+            "fix(desktop): add build-time Handy Application ID (#80)",
+            "feat(funscript): auto-import scripts and Intiface sync (#81)",
             "fix(mobile): clear Android bottom navigation bar (#76)",
             "fix(mobile): refine iOS Liquid Glass sidebar (#78)",
             "fix(mobile): improve moodboard zoom responsiveness (#79)",
@@ -425,6 +427,9 @@ class WeeklyReleaseFlowTests(unittest.TestCase):
         self.assertLessEqual(len(ios_notes), 4000)
         self.assertNotIn("PureRef", ios_notes)
         self.assertNotIn("Eagle", ios_notes)
+        self.assertNotIn("handy", ios_notes.lower())
+        self.assertNotIn("funscript", ios_notes.lower())
+        self.assertNotIn("intiface", ios_notes.lower())
         self.assertNotIn("Android", ios_notes)
         self.assertNotIn("scoop", ios_notes.lower())
         self.assertNotIn("WCAG", ios_notes)
@@ -435,6 +440,9 @@ class WeeklyReleaseFlowTests(unittest.TestCase):
         android_notes = wr.format_release_notes("0.1.4", commits, store="android", max_chars=500, fallback="Android fallback.")
         self.assertLessEqual(len(android_notes), 500)
         self.assertNotIn("PureRef", android_notes)
+        self.assertNotIn("handy", android_notes.lower())
+        self.assertNotIn("funscript", android_notes.lower())
+        self.assertNotIn("intiface", android_notes.lower())
         self.assertNotIn("iOS", android_notes)
         self.assertIn("Clear Android bottom navigation bar", android_notes)
 
