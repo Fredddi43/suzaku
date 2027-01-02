@@ -1556,7 +1556,10 @@ fn general_tab(state: &DesktopState, theme: &PhoenixTheme) -> El {
                         |s: &mut DesktopState| {
                             s.prefs.subfolders_expanded_default =
                                 !s.prefs.subfolders_expanded_default;
-                            s.subfolders_expanded = s.prefs.subfolders_expanded_default;
+                            crate::grid::set_subfolders_expanded(
+                                s,
+                                s.prefs.subfolders_expanded_default,
+                            );
                             s.save_prefs();
                         },
                     ),

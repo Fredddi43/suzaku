@@ -145,6 +145,7 @@ jobs:
       - name: Build native binaries against glibc 2.35
         env:
           ARCH: ${{ matrix.arch }}
+          SUZAKU_HANDY_APPLICATION_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SUZAKU_HANDY_APPLICATION_ID || '' }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$ARCH"
@@ -154,7 +155,7 @@ jobs:
           mkdir -p target
           docker run --rm --volume "$toolchain:/opt/rust:ro" \
             --volume "$PWD:/src:ro" --volume "$PWD/target:/src/target" --workdir /src \
-            --env SUZAKU_OFFICIAL_DESKTOP_BUILD --env SUZAKU_SENTRY_DSN --env CARGO_INCREMENTAL \
+            --env SUZAKU_OFFICIAL_DESKTOP_BUILD --env SUZAKU_SENTRY_DSN --env SUZAKU_HANDY_APPLICATION_ID --env CARGO_INCREMENTAL \
             ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f \
             bash scripts/linux/build.sh
 
@@ -223,6 +224,8 @@ jobs:
 
       - name: Build and package native Windows binaries
         shell: bash
+        env:
+          SUZAKU_HANDY_APPLICATION_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SUZAKU_HANDY_APPLICATION_ID || '' }}
         run: |
           set -euo pipefail
           cargo build --release --locked -p phoenixd -p phoenix-cli -p phoenix-desktop
@@ -394,6 +397,8 @@ jobs:
           persist-credentials: false
 
       - name: Build release binaries (macOS aarch64)
+        env:
+          SUZAKU_HANDY_APPLICATION_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SUZAKU_HANDY_APPLICATION_ID || '' }}
         run: |
           test "$(uname -m)" = arm64
           cargo build --release --locked \
@@ -1078,6 +1083,8 @@ jobs:
           persist-credentials: false
       - name: Build and validate with the Windows SDK
         shell: pwsh
+        env:
+          SUZAKU_HANDY_APPLICATION_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SUZAKU_HANDY_APPLICATION_ID || '' }}
         run: |
           $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
             Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1

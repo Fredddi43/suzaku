@@ -161,18 +161,20 @@ impl Default for PluginStoreUiState {
 }
 
 impl PluginStoreUiState {
-    /// Returns the currently selected offer for `plugin`: explicit user selection if still valid,
-    /// otherwise the installed source (if offered), otherwise the first offer.
-    pub fn selected_offer<'a>(
+    /// Returns the currently selected offer for `plugin` using the reconciled `installed_origin`
+    /// (explicit user selection if still valid, otherwise the live installed source if offered,
+    /// otherwise the first offer).
+    pub fn selected_offer_with_origin<'a>(
         &self,
         plugin: &'a AggregatedStorePlugin,
+        installed_origin: Option<&InstalledPluginOrigin>,
     ) -> Option<&'a PluginSourceOffer> {
         if let Some(chosen) = self.selected_source_for_plugin.get(&plugin.id)
             && let Some(offer) = plugin.offers.iter().find(|o| o.source_id == *chosen)
         {
             return Some(offer);
         }
-        if let Some(ref origin) = plugin.installed_from
+        if let Some(origin) = installed_origin
             && let Some(offer) = plugin
                 .offers
                 .iter()
@@ -1333,9 +1335,16 @@ pub fn plugin_store_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
             .wrap(),
         );
     } else {
+        let discovered = crate::plugins::discover_plugins();
         let mut list = col().w_full().min_w(0.0).gap(10.0);
         for plugin in filtered {
-            list = list.child(store_plugin_row(state, store_ui, plugin, theme));
+            list = list.child(store_plugin_row(
+                state,
+                store_ui,
+                plugin,
+                &discovered,
+                theme,
+            ));
         }
         c = c.child(list);
     }
@@ -1401,14 +1410,23 @@ fn store_plugin_row(
     state: &DesktopState,
     store_ui: &PluginStoreUiState,
     plugin: &AggregatedStorePlugin,
+    discovered: &[crate::plugins::PluginManifest],
     theme: &PhoenixTheme,
 ) -> El {
-    let Some(selected) = store_ui.selected_offer(plugin) else {
+    // Reconcile store metadata with the actual discovered plugins on disk so an uninstalled
+    // plugin can never show an Enable toggle (even with a stale `installed_sources` entry) and a
+    // locally installed plugin without a store origin still displays as installed + uninstallable.
+    let installed_manifest = discovered.iter().find(|p| p.id == plugin.id);
+    let is_installed = installed_manifest.is_some();
+    let installed_origin = is_installed
+        .then_some(plugin.installed_from.as_ref())
+        .flatten();
+    let Some(selected) = store_ui.selected_offer_with_origin(plugin, installed_origin) else {
         return el();
     };
 
-    let mut header = row()
-        .w_full()
+    let mut header_left = row()
+        .grow(1.0)
         .min_w(0.0)
         .center_y()
         .gap(8.0)
@@ -1450,10 +1468,45 @@ fn store_plugin_row(
                 ),
         );
 
-    if let Some(ref origin) = plugin.installed_from {
-        header = header.child(bounded_installed_badge(
-            &format!("Installed · {} v{}", origin.source_name, origin.version),
+    if let Some(manifest) = installed_manifest {
+        let badge_label = match installed_origin {
+            Some(origin) => format!("Installed · {} v{}", origin.source_name, origin.version),
+            None if !manifest.version.trim().is_empty() => {
+                format!("Installed · Local v{}", manifest.version.trim())
+            }
+            None => "Installed · Local".to_string(),
+        };
+        header_left = header_left.child(bounded_installed_badge(&badge_label, theme));
+    }
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .items_start()
+        .gap(8.0)
+        .child(header_left);
+
+    if let Some(manifest) = installed_manifest {
+        let is_enabled = crate::plugins::enabled(state, manifest);
+        let pid_toggle = plugin.id.clone();
+        let display_name_toggle =
+            crate::plugins::plugin_display_name(&plugin.name, &plugin.id).to_string();
+        header = header.child(toggle_switch(
+            format!("store-plugin-toggle-{}", plugin.id),
+            format!("Enable {display_name_toggle}"),
+            is_enabled,
             theme,
+            move |s: &mut DesktopState| {
+                let next = !crate::plugins::is_plugin_enabled(s, &pid_toggle);
+                crate::plugins::set_plugin_enabled(s, &pid_toggle, next);
+                if crate::plugins::is_plugin_enabled(s, &pid_toggle) == next {
+                    s.status_toast_filter = None;
+                    s.status_toast = Some(format!(
+                        "{} plugin “{display_name_toggle}”",
+                        if next { "Enabled" } else { "Disabled" }
+                    ));
+                }
+            },
         ));
     }
 
@@ -1589,10 +1642,8 @@ fn store_plugin_row(
         let mut picker_row = row().w_full().min_w(0.0).flex_wrap().gap(6.0);
         for offer in &plugin.offers {
             let is_selected = offer.source_id == selected.source_id;
-            let is_installed_source = plugin
-                .installed_from
-                .as_ref()
-                .is_some_and(|o| o.source_id == offer.source_id);
+            let is_installed_source =
+                installed_origin.is_some_and(|o| o.source_id == offer.source_id);
             let pid = plugin.id.clone();
             let sid = offer.source_id.clone();
             let label = if is_installed_source {
@@ -1683,15 +1734,15 @@ fn store_plugin_row(
     }
 
     // Explicit Install / Switch Source / Uninstall actions
-    let install_label = match &plugin.installed_from {
-        None => format!("Install from {}", selected.source_name),
-        Some(origin) if origin.source_id != selected.source_id => {
+    let install_label = match (installed_manifest, installed_origin) {
+        (None, _) => format!("Install from {}", selected.source_name),
+        (Some(_), Some(origin)) if origin.source_id != selected.source_id => {
             format!("Switch Source ({})", selected.source_name)
         }
-        Some(origin) if origin.version != selected.version => {
+        (Some(_), Some(origin)) if origin.version != selected.version => {
             format!("Update from {}", selected.source_name)
         }
-        Some(_) => format!("Reinstall from {}", selected.source_name),
+        (Some(_), _) => format!("Reinstall from {}", selected.source_name),
     };
 
     let pid_install = plugin.id.clone();
@@ -1740,81 +1791,12 @@ fn store_plugin_row(
                 ),
         );
 
-    if crate::plugins::is_plugin_installed(&plugin.id) {
-        let is_enabled = crate::plugins::is_plugin_enabled(state, &plugin.id);
-        let pid_toggle = plugin.id.clone();
-        let next_enabled = !is_enabled;
-        let (ok_bg, ok_hover, ok_border, ok_fg) = if theme.dark {
-            (
-                rgba(34, 197, 94, 0.16),
-                rgba(34, 197, 94, 0.26),
-                rgba(74, 222, 128, 0.45),
-                rgba(134, 239, 172, 1.0),
-            )
-        } else {
-            (
-                rgba(22, 163, 74, 0.12),
-                rgba(22, 163, 74, 0.20),
-                rgba(22, 163, 74, 0.40),
-                rgba(21, 128, 61, 1.0),
-            )
-        };
-        actions = actions.child(
-            row()
-                .key(format!("store-plugin-toggle-{}", plugin.id))
-                .h(28.0)
-                .px(11.0)
-                .gap(6.0)
-                .center_y()
-                .radius(7.0)
-                .role("switch")
-                .label(if is_enabled {
-                    format!("Disable {}", plugin.name)
-                } else {
-                    format!("Enable {}", plugin.name)
-                })
-                .focusable(true)
-                .press_scale(0.96)
-                .fill(if is_enabled { ok_bg } else { theme.ctl })
-                .hover_fill(if is_enabled {
-                    ok_hover
-                } else {
-                    theme.ctl_strong
-                })
-                .border(1.0, if is_enabled { ok_border } else { theme.border })
-                .on_press(move |s: &mut DesktopState| {
-                    crate::plugins::set_plugin_enabled(s, &pid_toggle, next_enabled);
-                })
-                .child(
-                    icon(
-                        if is_enabled {
-                            &assets::CHECK
-                        } else {
-                            &assets::PLAY_FILLED
-                        },
-                        12.0,
-                    )
-                    .color(if is_enabled {
-                        ok_fg
-                    } else {
-                        theme.text_primary
-                    }),
-                )
-                .child(
-                    text(if is_enabled { "Enabled" } else { "Enable" })
-                        .font(TYPE_META_MEDIUM)
-                        .color(if is_enabled {
-                            ok_fg
-                        } else {
-                            theme.text_primary
-                        }),
-                ),
-        );
-    }
-
-    if plugin.installed_from.is_some() {
+    if let Some(manifest) = installed_manifest
+        && !manifest.builtin
+    {
         let pid_uninstall = plugin.id.clone();
         let pname_uninstall = plugin.name.clone();
+        let root_uninstall = manifest.root_dir.clone();
         actions = actions.child(
             small_button(
                 format!("store-plugin-uninstall-{}", plugin.id),
@@ -1823,7 +1805,12 @@ fn store_plugin_row(
                 theme,
             )
             .on_press(move |s: &mut DesktopState| {
-                begin_uninstall_plugin(s, pid_uninstall.clone(), pname_uninstall.clone(), None);
+                begin_uninstall_plugin(
+                    s,
+                    pid_uninstall.clone(),
+                    pname_uninstall.clone(),
+                    root_uninstall.clone(),
+                );
             }),
         );
     }
@@ -2517,7 +2504,22 @@ mod tests {
         let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(texts.iter().any(|t| t == "Install from Community Fork"));
 
-        // Once installed from official, selecting community shows "Switch Source (Community Fork)" + "Uninstall"
+        // Once installed from official, selecting community shows "Switch Source (Community Fork)",
+        // "Uninstall", and the top-right enable switch.
+        let _installed_guard = crate::plugins::TestPluginsGuard::with_manifests(vec![
+            crate::plugins::PluginManifest {
+                id: "shared-tagger".to_string(),
+                name: "Shared Tagger".to_string(),
+                version: "1.0.0".to_string(),
+                author: "Official".to_string(),
+                description: "Official tagger".to_string(),
+                capabilities: vec![crate::plugins::PluginCapability::AutoTagger],
+                theme_override: None,
+                actions: Vec::new(),
+                builtin: false,
+                root_dir: None,
+            },
+        ]);
         let mut installed_state = DesktopState {
             settings_open: true,
             settings_tab: SettingsTab::Plugins,
@@ -2674,6 +2676,21 @@ mod tests {
             },
         );
 
+        let _long_plugin_guard = crate::plugins::TestPluginsGuard::with_manifests(vec![
+            crate::plugins::PluginManifest {
+                id: "long-name-plugin".to_string(),
+                name: long_plugin_name.clone(),
+                version: "1.0.0-long-build-tag".to_string(),
+                author: "Author".to_string(),
+                description: "Description".to_string(),
+                capabilities: vec![crate::plugins::PluginCapability::AutoTagger],
+                theme_override: None,
+                actions: Vec::new(),
+                builtin: false,
+                root_dir: None,
+            },
+        ]);
+
         for size in [(1280.0, 720.0), (1440.0, 900.0)] {
             let mut state = DesktopState {
                 settings_open: true,
@@ -2703,6 +2720,7 @@ mod tests {
                 "plugin-source-remove-long-a",
                 "settings-plugin-store",
                 "store-plugin-card-long-name-plugin",
+                "store-plugin-toggle-long-name-plugin",
                 "store-plugin-pick-long-name-plugin-long-a",
                 "store-plugin-pick-long-name-plugin-long-b",
                 "store-plugin-install-long-name-plugin",
@@ -3064,5 +3082,162 @@ mod tests {
                 .join("plugins/stealth-helper/plugin.json")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn uninstalled_store_plugin_never_renders_enable_toggle_even_with_stale_origin() {
+        let _guard = crate::plugins::TestPluginsGuard::clear();
+        let mut cfg = sample_multi_source_config();
+        // Simulate a stale `installed_sources` record pointing to the secondary source whose
+        // plugin folder was removed from disk: card must default back to the first offer.
+        cfg.installed_sources.insert(
+            "shared-tagger".to_string(),
+            InstalledPluginOrigin {
+                source_id: "community".to_string(),
+                source_name: "Community Fork".to_string(),
+                version: "2.0.0".to_string(),
+                installed_at_ms: 300,
+            },
+        );
+        let mut state = DesktopState {
+            settings_open: true,
+            settings_tab: SettingsTab::Plugins,
+            ..DesktopState::default()
+        };
+        state.plugin_store_ui.loaded = true;
+        state.plugin_store_ui.config = cfg;
+
+        let rt = mount_plugins_settings(state);
+        assert!(
+            rt.find("store-plugin-toggle-shared-tagger").is_none(),
+            "uninstalled plugin must never show an enable slider"
+        );
+        assert!(
+            rt.find("store-plugin-uninstall-shared-tagger").is_none(),
+            "uninstalled plugin must not show Uninstall"
+        );
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t == "Install from Official Repo"));
+        assert!(!texts.iter().any(|t| t.starts_with("Installed ·")));
+    }
+
+    #[test]
+    fn installed_store_plugin_renders_top_right_toggle_switch_and_toggles_enabled() {
+        let _guard = crate::plugins::TestPluginsGuard::with_manifests(vec![
+            crate::plugins::PluginManifest {
+                id: "shared-tagger".to_string(),
+                name: "Shared Tagger".to_string(),
+                version: "1.0.0".to_string(),
+                author: "Official".to_string(),
+                description: "Official tagger".to_string(),
+                capabilities: vec![crate::plugins::PluginCapability::AutoTagger],
+                theme_override: None,
+                actions: Vec::new(),
+                builtin: false,
+                root_dir: None,
+            },
+        ]);
+        let mut cfg = sample_multi_source_config();
+        cfg.installed_sources.insert(
+            "shared-tagger".to_string(),
+            InstalledPluginOrigin {
+                source_id: "official".to_string(),
+                source_name: "Official Repo".to_string(),
+                version: "1.0.0".to_string(),
+                installed_at_ms: 300,
+            },
+        );
+        let mut state = DesktopState {
+            settings_open: true,
+            settings_tab: SettingsTab::Plugins,
+            ..DesktopState::default()
+        };
+        state.plugin_store_ui.loaded = true;
+        state.plugin_store_ui.config = cfg;
+
+        let mut rt = mount_plugins_settings(state);
+        let card = rect_of(&rt, "store-plugin-card-shared-tagger");
+        let toggle = rect_of(&rt, "store-plugin-toggle-shared-tagger");
+        let install_btn = rect_of(&rt, "store-plugin-install-shared-tagger");
+
+        // Slider lives in the top-right of the store card (above the bottom action row and
+        // anchored near the card's right edge).
+        assert!(
+            toggle[1] < install_btn[1] - 10.0,
+            "toggle {toggle:?} must sit in the card header above actions {install_btn:?}"
+        );
+        assert!(
+            (card[0] + card[2] - (toggle[0] + toggle[2])).abs() <= 16.0,
+            "toggle {toggle:?} must align to the top-right edge of card {card:?}"
+        );
+        let toggle_info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("store-plugin-toggle-shared-tagger"))
+            .unwrap();
+        assert_eq!(toggle_info.role, "switch");
+        assert!(!crate::plugins::is_plugin_enabled(
+            &rt.state,
+            "shared-tagger"
+        ));
+
+        let [tx, ty, tw, th] = reveal(&mut rt, "store-plugin-toggle-shared-tagger");
+        rt.pointer_move(tx + tw * 0.5, ty + th * 0.5);
+        rt.pointer_down(tx + tw * 0.5, ty + th * 0.5);
+        rt.pointer_up(tx + tw * 0.5, ty + th * 0.5);
+        rt.frame(0.5);
+        assert!(crate::plugins::is_plugin_enabled(
+            &rt.state,
+            "shared-tagger"
+        ));
+
+        let [tx, ty, tw, th] = reveal(&mut rt, "store-plugin-toggle-shared-tagger");
+        rt.pointer_move(tx + tw * 0.5, ty + th * 0.5);
+        rt.pointer_down(tx + tw * 0.5, ty + th * 0.5);
+        rt.pointer_up(tx + tw * 0.5, ty + th * 0.5);
+        rt.frame(0.5);
+        assert!(!crate::plugins::is_plugin_enabled(
+            &rt.state,
+            "shared-tagger"
+        ));
+    }
+
+    #[test]
+    fn local_disk_plugin_without_store_origin_shows_installed_badge_toggle_and_uninstall() {
+        let _guard = crate::plugins::TestPluginsGuard::with_manifests(vec![
+            crate::plugins::PluginManifest {
+                id: "shared-tagger".to_string(),
+                name: "Shared Tagger".to_string(),
+                version: "1.0.0".to_string(),
+                author: "Official".to_string(),
+                description: "Official tagger".to_string(),
+                capabilities: vec![crate::plugins::PluginCapability::AutoTagger],
+                theme_override: None,
+                actions: Vec::new(),
+                builtin: false,
+                root_dir: None,
+            },
+        ]);
+        let mut state = DesktopState {
+            settings_open: true,
+            settings_tab: SettingsTab::Plugins,
+            ..DesktopState::default()
+        };
+        state.plugin_store_ui.loaded = true;
+        // No `installed_sources` entry, even though the plugin is present on disk.
+        state.plugin_store_ui.config = sample_multi_source_config();
+
+        let rt = mount_plugins_settings(state);
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts.iter().any(|t| t == "Installed · Local v1.0.0"),
+            "disk-installed plugin without store origin must show local installed badge"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Reinstall from Official Repo"),
+            "must not show `Install from ...` alongside an enable switch"
+        );
+        assert!(rt.find("store-plugin-toggle-shared-tagger").is_some());
+        assert!(rt.find("store-plugin-uninstall-shared-tagger").is_some());
     }
 }

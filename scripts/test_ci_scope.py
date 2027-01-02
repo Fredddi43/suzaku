@@ -221,6 +221,38 @@ class HostedWorkflows(unittest.TestCase):
         setup = (ROOT / ".github/actions/prepare-apple/action.yml").read_text()
         self.assertNotIn("secrets.", setup)
 
+    def test_handy_application_id_is_tag_release_desktop_build_only(self):
+        workflows = ROOT / ".github/workflows"
+        for path in workflows.glob("*.y*ml"):
+            if path.name != "release.yml":
+                self.assertNotIn("SUZAKU_HANDY_APPLICATION_ID", path.read_text(), path.name)
+        release = (workflows / "release.yml").read_text()
+        header, jobs_body = release.split("\njobs:\n", 1)
+        self.assertNotIn("SUZAKU_HANDY_APPLICATION_ID", header)
+        allowed_jobs = {"build-linux", "build-windows", "build-macos", "build-microsoft-store"}
+        job_matches = list(re.finditer(r"^  ([a-z0-9-]+):\n", jobs_body, re.M))
+        seen_allowed = set()
+        for idx, match in enumerate(job_matches):
+            job_name = match.group(1)
+            start = match.end()
+            end = job_matches[idx + 1].start() if idx + 1 < len(job_matches) else len(jobs_body)
+            block = jobs_body[start:end]
+            if job_name in allowed_jobs:
+                seen_allowed.add(job_name)
+                self.assertEqual(
+                    block.count(
+                        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SUZAKU_HANDY_APPLICATION_ID"
+                    ),
+                    1,
+                    job_name,
+                )
+                self.assertEqual(block.count("secrets.SUZAKU_HANDY_APPLICATION_ID"), 1, job_name)
+                if job_name == "build-linux":
+                    self.assertIn("--env SUZAKU_HANDY_APPLICATION_ID", block)
+            else:
+                self.assertNotIn("SUZAKU_HANDY_APPLICATION_ID", block, job_name)
+        self.assertEqual(seen_allowed, allowed_jobs)
+
     def test_rust_ci_runs_tests_on_windows(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         rust_job = ci.split("\n  rust:\n", 1)[1].split("\n  mobile:\n", 1)[0]

@@ -17,6 +17,44 @@ use super::buttplug::DEFAULT_URL;
 /// Longest latency compensation accepted.
 pub const MAX_LATENCY_MS: i32 = 1_000;
 
+include!(concat!(env!("OUT_DIR"), "/handy_builtin.rs"));
+
+fn decode_masked_id(data: &[u8], mask: &[u8]) -> Option<String> {
+    if data.is_empty() || data.len() != mask.len() {
+        return None;
+    }
+    let decoded: Vec<u8> = data.iter().zip(mask.iter()).map(|(&d, &m)| d ^ m).collect();
+    let text = String::from_utf8(decoded).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Official build-time Handy API v3 Application ID injected at release build time, if any.
+/// Never persisted to `funscript_settings.json` or displayed in plaintext UI fields.
+pub fn builtin_application_id() -> Option<&'static str> {
+    static BUILTIN: OnceLock<Option<String>> = OnceLock::new();
+    BUILTIN
+        .get_or_init(|| decode_masked_id(BUILTIN_APP_ID_DATA, BUILTIN_APP_ID_MASK))
+        .as_deref()
+}
+
+/// Whether this binary ships with a built-in Handy API v3 Application ID.
+pub fn has_builtin_application_id() -> bool {
+    builtin_application_id().is_some()
+}
+
+fn resolve_application_id_with(override_id: &str, builtin: Option<&str>) -> String {
+    let trimmed = override_id.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    builtin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_default()
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -66,9 +104,19 @@ impl Settings {
         self
     }
 
-    pub fn handy_ready(&self) -> bool {
-        !self.handy_application_id.is_empty()
+    /// Effective Handy API v3 Application ID: user override if entered, otherwise the
+    /// compile-time built-in ID (if this build includes one).
+    pub fn effective_handy_application_id(&self) -> String {
+        resolve_application_id_with(&self.handy_application_id, builtin_application_id())
+    }
+
+    fn handy_ready_with(&self, builtin: Option<&str>) -> bool {
+        !resolve_application_id_with(&self.handy_application_id, builtin).is_empty()
             && super::handy::valid_connection_key(&self.handy_connection_key)
+    }
+
+    pub fn handy_ready(&self) -> bool {
+        self.handy_ready_with(builtin_application_id())
     }
 }
 
@@ -244,5 +292,46 @@ mod tests {
         let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn masked_builtin_id_round_trips_and_rejects_empty_or_mismatched() {
+        let plain = b"test-app-id-1234";
+        let mask: Vec<u8> = (0..plain.len())
+            .map(|i| (i as u8).wrapping_mul(37) ^ 0x5a)
+            .collect();
+        let data: Vec<u8> = plain
+            .iter()
+            .zip(mask.iter())
+            .map(|(&p, &m)| p ^ m)
+            .collect();
+        assert_eq!(
+            decode_masked_id(&data, &mask).as_deref(),
+            Some("test-app-id-1234")
+        );
+        assert_eq!(decode_masked_id(&[], &[]), None);
+        assert_eq!(decode_masked_id(&data[..4], &mask), None);
+    }
+
+    #[test]
+    fn effective_application_id_prefers_user_override_then_builtin() {
+        assert_eq!(
+            resolve_application_id_with("  user-key  ", Some("builtin-key")),
+            "user-key"
+        );
+        assert_eq!(
+            resolve_application_id_with("   ", Some("builtin-key")),
+            "builtin-key"
+        );
+        assert_eq!(resolve_application_id_with("", None), "");
+
+        let key_only = Settings {
+            handy_application_id: String::new(),
+            handy_connection_key: "abcde".into(),
+            ..Settings::default()
+        };
+        assert!(key_only.handy_ready_with(Some("builtin-key")));
+        assert!(!key_only.handy_ready_with(None));
+        assert!(!Settings::default().handy_ready_with(Some("builtin-key")));
     }
 }
