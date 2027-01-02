@@ -161,8 +161,11 @@ fn steps(files: &Inventory, old: &str, new: &str, ext: &str) -> Result<Vec<Step>
                 pairs.push((name.clone(), format!("{new}.{suffix}")));
             } else if let Some(axis) = stem
                 .strip_prefix(actual)
-                .or_else(|| stem.strip_prefix(old_stem.as_str()))
                 .and_then(|rest| rest.strip_prefix('.'))
+                .or_else(|| {
+                    stem.strip_prefix(old_stem.as_str())
+                        .and_then(|rest| rest.strip_prefix('.'))
+                })
                 .filter(|a| !a.is_empty() && !a.contains('.'))
             {
                 pairs.push((name.clone(), format!("{new}.{axis}.{suffix}")));
@@ -498,6 +501,31 @@ mod tests {
         );
         assert_eq!(
             std::fs::read(info.join("renamed.roll.funscript")).unwrap(),
+            b"roll-script"
+        );
+    }
+
+    #[test]
+    fn rename_moves_old_stem_axis_sidecar_even_when_actual_is_prefix_of_old_stem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let info = tmp.path().join("VID2.info");
+        let backup = BackupSet {
+            dir: tmp.path().join("backup"),
+        };
+        std::fs::create_dir(&info).unwrap();
+        std::fs::create_dir(&backup.dir).unwrap();
+        // Actual payload on disk is `clip.mp4`, while old catalog name was `clip_v2`
+        // (so `actual = "clip"` is a prefix of `old_stem = "clip_v2"`).
+        std::fs::write(info.join("clip.mp4"), b"video").unwrap();
+        std::fs::write(info.join("clip_v2.roll.funscript"), b"roll-script").unwrap();
+
+        let digest = blake3::hash(b"vid2 metadata");
+        let plan = Plan::inspect(&info, "clip_v2", "final", "mp4", digest, None, "VID2").unwrap();
+        assert_eq!(plan.batch.moves.len(), 2);
+        plan.execute(&info, &backup, "VID2").unwrap();
+        assert_eq!(std::fs::read(info.join("final.mp4")).unwrap(), b"video");
+        assert_eq!(
+            std::fs::read(info.join("final.roll.funscript")).unwrap(),
             b"roll-script"
         );
     }

@@ -13,7 +13,8 @@
 //!   candidates in `funscript_review_queue`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use phoenix_core::{FolderId, ItemId, now_ms};
@@ -45,6 +46,11 @@ pub struct AutoMatchSnapshot {
 struct Coordinator {
     snapshot: AutoMatchSnapshot,
     queued_rerun: bool,
+    pending_focus: Vec<ItemId>,
+    snapshot_epoch: u64,
+    stats_refresh_in_flight: bool,
+    last_stats_key: Option<(PathBuf, Vec<u32>, u64)>,
+    cancel: Arc<AtomicBool>,
 }
 
 fn coordinator() -> &'static Mutex<Coordinator> {
@@ -53,6 +59,11 @@ fn coordinator() -> &'static Mutex<Coordinator> {
         Mutex::new(Coordinator {
             snapshot: AutoMatchSnapshot::default(),
             queued_rerun: false,
+            pending_focus: Vec::new(),
+            snapshot_epoch: 0,
+            stats_refresh_in_flight: false,
+            last_stats_key: None,
+            cancel: Arc::new(AtomicBool::new(false)),
         })
     })
 }
@@ -65,8 +76,39 @@ pub fn snapshot() -> AutoMatchSnapshot {
         .clone()
 }
 
-/// Refreshes pool stats & review queue snapshot synchronously from DB (fast read-only query).
+/// Immediately clears cached pool stats & review queue (called on App Lock, folder re-lock,
+/// or library switch so locked vault metadata never lingers on screen).
+pub fn clear_cached_state() {
+    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    c.snapshot_epoch = c.snapshot_epoch.wrapping_add(1);
+    c.snapshot.stats = PoolStats::default();
+    c.snapshot.reviews.clear();
+    c.snapshot.status_line.clear();
+    c.last_stats_key = None;
+}
+
+/// Called whenever folder lock state changes (unlock or re-lock): clears cached snapshot and
+/// forces any subsequent stats refresh to re-query against the new locked folder set.
+pub fn on_lock_state_changed() {
+    clear_cached_state();
+}
+
+/// Signals any in-flight `ffmpeg` signature extraction to terminate promptly (app shutdown).
+pub fn cancel_running() {
+    let cancel = coordinator()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cancel
+        .clone();
+    cancel.store(true, Ordering::Release);
+}
+
+/// Refreshes pool stats & review queue snapshot synchronously from DB (used on worker threads).
 pub fn refresh_stats(lib: &LiveLibrary, locked_folders: &[FolderId]) {
+    let epoch = coordinator()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot_epoch;
     let stats = lib
         .funscript_pool_stats_excluding_locked(locked_folders)
         .unwrap_or_default();
@@ -74,26 +116,89 @@ pub fn refresh_stats(lib: &LiveLibrary, locked_folders: &[FolderId]) {
         .list_funscript_review_proposals_excluding_locked(30, locked_folders)
         .unwrap_or_default();
     let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-    c.snapshot.stats = stats;
-    c.snapshot.reviews = reviews;
+    if c.snapshot_epoch == epoch {
+        c.snapshot.stats = stats;
+        c.snapshot.reviews = reviews;
+        c.last_stats_key = None;
+    }
 }
 
-/// Launches a serialized background pass: optional legacy absorption + Stage 1/2/3 matching.
+/// Non-blocking stats refresh for the UI poll loop: returns immediately when `(db_path, locked, epoch)`
+/// is unchanged or a refresh is already running, and runs SQLite queries on a worker thread.
+pub fn request_stats_refresh(
+    lib: &Arc<LiveLibrary>,
+    locked_folders: &[FolderId],
+    wake: Option<rune::Waker>,
+) {
+    let mut sorted_locked: Vec<u32> = locked_folders.iter().map(|f| f.0).collect();
+    sorted_locked.sort_unstable();
+    sorted_locked.dedup();
+    let (should_spawn, epoch) = {
+        let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+        let key = (lib.db_path.clone(), sorted_locked, c.snapshot_epoch);
+        if c.stats_refresh_in_flight || c.last_stats_key.as_ref() == Some(&key) {
+            (false, c.snapshot_epoch)
+        } else {
+            c.stats_refresh_in_flight = true;
+            c.last_stats_key = Some(key);
+            (true, c.snapshot_epoch)
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+    let lib = Arc::clone(lib);
+    let locked = locked_folders.to_vec();
+    let _ = std::thread::Builder::new()
+        .name("suzaku-funscript-stats".into())
+        .spawn(move || {
+            let stats = lib
+                .funscript_pool_stats_excluding_locked(&locked)
+                .unwrap_or_default();
+            let reviews = lib
+                .list_funscript_review_proposals_excluding_locked(30, &locked)
+                .unwrap_or_default();
+            let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+            c.stats_refresh_in_flight = false;
+            if c.snapshot_epoch == epoch {
+                c.snapshot.stats = stats;
+                c.snapshot.reviews = reviews;
+            } else {
+                // Lock state changed while querying; drop stale result and allow re-query.
+                c.last_stats_key = None;
+            }
+            drop(c);
+            if let Some(w) = wake {
+                w();
+            }
+        });
+}
+
+/// Launches a serialized background pass: legacy absorption + Stage 1/2/3 matching.
+///
+/// Always resolves the authoritative locked-folder set directly from `lib.effective_locked_folder_ids()`
+/// (failing closed to every password-protected folder in SQLite when unlocked state is empty),
+/// and merges `focus_videos` across queued reruns.
 pub fn trigger_background_scan(
     lib: Arc<LiveLibrary>,
     focus_videos: Vec<ItemId>,
-    locked_folders: Option<Vec<FolderId>>,
     wake: Option<rune::Waker>,
 ) {
-    let should_spawn = {
+    let (should_spawn, cancel) = {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+        for vid in focus_videos {
+            if !c.pending_focus.contains(&vid) {
+                c.pending_focus.push(vid);
+            }
+        }
         if c.snapshot.running {
             c.queued_rerun = true;
-            false
+            (false, Arc::clone(&c.cancel))
         } else {
+            c.cancel = Arc::new(AtomicBool::new(false));
             c.snapshot.running = true;
             c.snapshot.status_line = "Scanning & matching funscripts…".to_string();
-            true
+            (true, Arc::clone(&c.cancel))
         }
     };
     if let Some(w) = &wake {
@@ -106,15 +211,28 @@ pub fn trigger_background_scan(
     let _ = std::thread::Builder::new()
         .name("suzaku-funscript-match".into())
         .spawn(move || {
-            let locked = locked_folders.unwrap_or_default();
             loop {
-                let absorbed = pool::absorb_legacy_funscript_items(&lib);
-                let summary = run_match_pass(&lib, &focus_videos, &locked);
+                let (run_focus, start_epoch) = {
+                    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+                    (std::mem::take(&mut c.pending_focus), c.snapshot_epoch)
+                };
+                // Fail closed: if locked folders cannot be read, abort without exposing vault rows.
+                let Ok(locked) = lib.effective_locked_folder_ids() else {
+                    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+                    c.snapshot.running = false;
+                    c.queued_rerun = false;
+                    break;
+                };
+                let absorbed = pool::absorb_legacy_funscript_items(&lib, &locked);
+                let summary = run_match_pass_cancellable(&lib, &run_focus, &locked, &cancel);
+                // Re-read authoritative locked folders before publishing stats & review queue so
+                // a mid-scan folder re-lock can never leak newly locked rows into the UI snapshot.
+                let locked_after = lib.effective_locked_folder_ids().unwrap_or(locked);
                 let stats = lib
-                    .funscript_pool_stats_excluding_locked(&locked)
+                    .funscript_pool_stats_excluding_locked(&locked_after)
                     .unwrap_or_default();
                 let reviews = lib
-                    .list_funscript_review_proposals_excluding_locked(30, &locked)
+                    .list_funscript_review_proposals_excluding_locked(30, &locked_after)
                     .unwrap_or_default();
                 let status_line = if absorbed > 0 {
                     format!(
@@ -126,10 +244,17 @@ pub fn trigger_background_scan(
                 };
                 let rerun = {
                     let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-                    c.snapshot.stats = stats;
-                    c.snapshot.reviews = reviews;
-                    c.snapshot.status_line = status_line;
-                    if c.queued_rerun {
+                    if c.snapshot_epoch == start_epoch {
+                        c.snapshot.stats = stats;
+                        c.snapshot.reviews = reviews;
+                        c.snapshot.status_line = status_line;
+                    } else {
+                        // Lock state changed mid-scan: publish freshly filtered stats/reviews.
+                        c.snapshot.stats = stats;
+                        c.snapshot.reviews = reviews;
+                    }
+                    c.last_stats_key = None;
+                    if c.queued_rerun && !cancel.load(Ordering::Acquire) {
                         c.queued_rerun = false;
                         true
                     } else {
@@ -287,27 +412,40 @@ fn load_video_candidates(lib: &LiveLibrary, locked_folders: &[FolderId]) -> Vec<
 }
 
 /// Runs all 3 stages synchronously (called on the background matcher worker or directly in tests).
+#[allow(dead_code)]
 pub fn run_match_pass(
     lib: &LiveLibrary,
     focus_videos: &[ItemId],
     locked_folders: &[FolderId],
 ) -> MatchPassSummary {
+    let cancel = Arc::new(AtomicBool::new(false));
+    run_match_pass_cancellable(lib, focus_videos, locked_folders, &cancel)
+}
+
+fn run_match_pass_cancellable(
+    lib: &LiveLibrary,
+    focus_videos: &[ItemId],
+    locked_folders: &[FolderId],
+    cancel: &Arc<AtomicBool>,
+) -> MatchPassSummary {
     let mut summary = MatchPassSummary::default();
     let videos = load_video_candidates(lib, locked_folders);
-    if videos.is_empty() {
+    if videos.is_empty() || cancel.load(Ordering::Acquire) {
         return summary;
     }
 
     // Stage 1: 1:1 matching of unmatched main pool scripts -> library videos.
-    run_stage1_one_to_one(lib, &videos, &mut summary);
+    run_stage1_one_to_one(lib, &videos, cancel, &mut summary);
 
     // Stage 2: Video↔Video sub-clip bridge (bidirectional forward stitch + reverse split).
     let pipeline = FfmpegVideoPipeline::new();
     let has_ffmpeg = phoenix_media::video::ffmpeg_available();
-    if has_ffmpeg {
-        run_stage2_subclip_bridge(lib, &pipeline, &videos, focus_videos, &mut summary);
-        // Stage 3: Direct Script↔Video alignment for remaining unmatched scripts into compilations.
-        run_stage3_direct_align(lib, &pipeline, &videos, &mut summary);
+    if has_ffmpeg && !cancel.load(Ordering::Acquire) {
+        run_stage2_subclip_bridge(lib, &pipeline, &videos, focus_videos, cancel, &mut summary);
+        if !cancel.load(Ordering::Acquire) {
+            // Stage 3: Direct Script↔Video alignment for remaining unmatched scripts into compilations.
+            run_stage3_direct_align(lib, &pipeline, &videos, cancel, &mut summary);
+        }
     }
 
     summary
@@ -399,6 +537,7 @@ fn score_1to1(script: &PoolScriptRow, script_parsed: &ParsedName, video: &VideoC
 fn run_stage1_one_to_one(
     lib: &LiveLibrary,
     videos: &[VideoCandidate],
+    cancel: &Arc<AtomicBool>,
     summary: &mut MatchPassSummary,
 ) {
     let unmatched = {
@@ -411,6 +550,9 @@ fn run_stage1_one_to_one(
 
     let mut claimed_videos: HashSet<ItemId> = HashSet::new();
     for script in unmatched {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
         let script_parsed = normalize::parse_name(&script.original_name, None, None);
         let mut ranked: Vec<(&VideoCandidate, f32)> = videos
             .iter()
@@ -425,8 +567,10 @@ fn run_stage1_one_to_one(
         let second_score = ranked.get(1).map_or(0.0, |&(_, s)| s);
         let margin = best_score - second_score;
 
-        // Skip videos that already have a manual choice or existing sidecar.
-        if video_has_manual_choice(lib, best_vid.id) {
+        // Never overwrite an existing manual choice or an existing main-axis sidecar!
+        if video_has_manual_choice(lib, best_vid.id)
+            || read_existing_sidecars(lib, best_vid.id, &best_vid.name).contains_key(MAIN_AXIS)
+        {
             continue;
         }
 
@@ -451,8 +595,13 @@ fn run_stage1_one_to_one(
             // Try Stage 3 drift calibration if ffmpeg is available; otherwise queue for review.
             let pipeline = FfmpegVideoPipeline::new();
             let calibrated = if phoenix_media::video::ffmpeg_available()
-                && let Some(sig) =
-                    get_or_extract_video_sig(lib, &pipeline, best_vid.id, best_vid.duration_ms)
+                && let Some(sig) = get_or_extract_video_sig(
+                    lib,
+                    &pipeline,
+                    best_vid.id,
+                    best_vid.duration_ms,
+                    cancel,
+                )
                 && let Some((_raw, parsed)) = pool::read_pool_script(lib.data_dir(), &script.hash)
                 && let Some(res) = video_sig::calibrate_1to1_drift(
                     &script.speed_env,
@@ -621,7 +770,11 @@ fn get_or_extract_video_sig(
     pipeline: &FfmpegVideoPipeline,
     item_id: ItemId,
     duration_ms: u64,
+    cancel: &Arc<AtomicBool>,
 ) -> Option<VideoSignature> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
     let path = lib.resolve_original_for_item(item_id)?;
     let meta = std::fs::metadata(&path).ok()?;
     let size = meta.len();
@@ -648,7 +801,7 @@ fn get_or_extract_video_sig(
     }
 
     let sig =
-        video_sig::extract_video_signature(pipeline, &path, duration_ms, true, &|| false).ok()?;
+        video_sig::extract_video_signature(pipeline, &path, duration_ms, true, cancel).ok()?;
     let row = VideoSigRow {
         item_id,
         file_size: size,
@@ -686,6 +839,7 @@ fn run_stage2_subclip_bridge(
     pipeline: &FfmpegVideoPipeline,
     videos: &[VideoCandidate],
     focus_videos: &[ItemId],
+    cancel: &Arc<AtomicBool>,
     summary: &mut MatchPassSummary,
 ) {
     // Identify compilation candidates: videos at least 2x longer than another same-scope video
@@ -749,7 +903,8 @@ fn run_stage2_subclip_bridge(
             continue;
         }
 
-        let Some(comp_sig) = get_or_extract_video_sig(lib, pipeline, comp.id, comp.duration_ms)
+        let Some(comp_sig) =
+            get_or_extract_video_sig(lib, pipeline, comp.id, comp.duration_ms, cancel)
         else {
             continue;
         };
@@ -758,8 +913,11 @@ fn run_stage2_subclip_bridge(
         let mut forward_axis_sources: BTreeMap<String, Vec<StitchSource>> = BTreeMap::new();
 
         for single in &singles {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             let Some(single_sig) =
-                get_or_extract_video_sig(lib, pipeline, single.id, single.duration_ms)
+                get_or_extract_video_sig(lib, pipeline, single.id, single.duration_ms, cancel)
             else {
                 continue;
             };
@@ -856,7 +1014,7 @@ fn run_stage2_subclip_bridge(
             && write_or_merge_stitched_comp(
                 lib,
                 comp,
-                comp_sidecars.get(MAIN_AXIS),
+                &comp_sidecars,
                 forward_main_sources,
                 forward_axis_sources,
             )
@@ -877,41 +1035,80 @@ fn find_pool_hash_for_item(lib: &LiveLibrary, item_id: ItemId) -> Option<String>
         .ok()
 }
 
-fn write_or_merge_stitched_comp(
-    lib: &LiveLibrary,
-    comp: &VideoCandidate,
-    existing_comp_script: Option<&Funscript>,
-    incoming_main: Vec<StitchSource>,
-    incoming_axes: BTreeMap<String, Vec<StitchSource>>,
-) -> bool {
-    let existing_segments: &[SuzakuSegment] = existing_comp_script
-        .and_then(|s| s.metadata.suzaku.as_ref())
-        .filter(|p| p.kind == "stitched")
-        .map(|p| p.segments.as_slice())
-        .unwrap_or(&[]);
-
-    let merged_main = recut::merge_stitched_sources(existing_segments, incoming_main, |hash| {
+fn load_segment_script_for_axis(lib: &LiveLibrary, hash: &str, axis: &str) -> Option<Funscript> {
+    if axis == MAIN_AXIS {
         if let Some((_, s)) = pool::read_pool_script(lib.data_dir(), hash) {
             return Some(s);
         }
-        if let Some(raw_id) = hash
-            .strip_prefix("item:")
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            let sid = ItemId(raw_id);
+    } else if phoenix_db::funscript::is_valid_pool_hash(hash) {
+        // Resolve the sibling axis pool entry sharing the same group_key as `hash`, or check
+        // the matched single video's sibling sidecar.
+        let (group_key, matched_item) = {
+            let db = lib.aux();
+            get_pool_script(db.conn(), hash)
+                .ok()
+                .flatten()
+                .map(|r| (r.group_key, r.matched_item_id))
+                .unwrap_or_default()
+        };
+        if !group_key.is_empty() {
+            let siblings = {
+                let db = lib.aux();
+                list_pool_siblings_by_group(db.conn(), &group_key).unwrap_or_default()
+            };
+            if let Some(sib) = siblings.into_iter().find(|s| s.axis == axis)
+                && let Some((_, s)) = pool::read_pool_script(lib.data_dir(), &sib.hash)
+            {
+                return Some(s);
+            }
+        }
+        if let Some(sid) = matched_item {
             let orig = lib.resolve_original_for_item(sid);
             let stem = orig
                 .as_deref()
                 .and_then(Path::file_stem)
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
-            return read_existing_sidecars(lib, sid, stem).remove(MAIN_AXIS);
+            if let Some(s) = read_existing_sidecars(lib, sid, stem).remove(axis) {
+                return Some(s);
+            }
         }
-        None
+    }
+    if let Some(raw_id) = hash
+        .strip_prefix("item:")
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        let sid = ItemId(raw_id);
+        let orig = lib.resolve_original_for_item(sid);
+        let stem = orig
+            .as_deref()
+            .and_then(Path::file_stem)
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        return read_existing_sidecars(lib, sid, stem).remove(axis);
+    }
+    None
+}
+
+fn write_or_merge_stitched_comp(
+    lib: &LiveLibrary,
+    comp: &VideoCandidate,
+    existing_comp_sidecars: &BTreeMap<String, Funscript>,
+    incoming_main: Vec<StitchSource>,
+    incoming_axes: BTreeMap<String, Vec<StitchSource>>,
+) -> bool {
+    let existing_segments: &[SuzakuSegment] = existing_comp_sidecars
+        .get(MAIN_AXIS)
+        .and_then(|s| s.metadata.suzaku.as_ref())
+        .filter(|p| p.kind == "stitched")
+        .map(|p| p.segments.as_slice())
+        .unwrap_or(&[]);
+
+    let merged_main = recut::merge_stitched_sources(existing_segments, incoming_main, |hash| {
+        load_segment_script_for_axis(lib, hash, MAIN_AXIS)
     });
 
-    // Skip rewriting if segments are unchanged.
-    if existing_segments.len() == merged_main.len()
+    let main_unchanged = existing_segments.len() == merged_main.len()
         && existing_segments
             .iter()
             .zip(merged_main.iter())
@@ -919,35 +1116,69 @@ fn write_or_merge_stitched_comp(
                 a.start_ms == b.comp_start_ms
                     && a.end_ms == b.comp_end_ms
                     && a.source_hash == b.source_hash
-            })
-    {
-        return false;
+            });
+
+    let mut wrote_any = false;
+    if !main_unchanged {
+        let Some(stitched) =
+            recut::stitch_compilation(&merged_main, comp.duration_ms, Some(comp.name.clone()))
+        else {
+            return false;
+        };
+        let json = stitched.to_sidecar_json();
+        if pool::write_sidecar_for_item(lib, comp.id, MAIN_AXIS, &json).is_err() {
+            return false;
+        }
+        wrote_any = true;
+        for src in &merged_main {
+            if phoenix_db::funscript::is_valid_pool_hash(&src.source_hash) {
+                // Never overwrite `matched_item_id` on a pool script already matched 1:1 to a single clip!
+                let already_matched = {
+                    let db = lib.aux();
+                    get_pool_script(db.conn(), &src.source_hash)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|r| r.matched_item_id.is_some())
+                };
+                if !already_matched {
+                    let _ = lib.set_funscript_pool_match(
+                        &src.source_hash,
+                        Some(comp.id),
+                        Some("stitched"),
+                    );
+                }
+                let _ = lib.delete_funscript_review_proposals_for_pool(&src.source_hash);
+            }
+        }
     }
 
-    let Some(stitched) =
-        recut::stitch_compilation(&merged_main, comp.duration_ms, Some(comp.name.clone()))
-    else {
-        return false;
-    };
-    let json = stitched.to_sidecar_json();
-    if pool::write_sidecar_for_item(lib, comp.id, MAIN_AXIS, &json).is_err() {
-        return false;
-    }
-    for src in &merged_main {
-        if phoenix_db::funscript::is_valid_pool_hash(&src.source_hash) {
-            let _ = lib.set_funscript_pool_match(&src.source_hash, Some(comp.id), Some("stitched"));
-            let _ = lib.delete_funscript_review_proposals_for_pool(&src.source_hash);
-        }
-    }
+    // Merge existing stitched segments per sibling axis so earlier sibling segments are preserved!
     for (axis, ax_sources) in incoming_axes {
-        if let Some(ax_stitched) =
-            recut::stitch_compilation(&ax_sources, comp.duration_ms, Some(comp.name.clone()))
+        let existing_ax_segs: &[SuzakuSegment] = existing_comp_sidecars
+            .get(&axis)
+            .and_then(|s| s.metadata.suzaku.as_ref())
+            .filter(|p| p.kind == "stitched")
+            .map(|p| p.segments.as_slice())
+            .unwrap_or(&[]);
+        let merged_ax = recut::merge_stitched_sources(existing_ax_segs, ax_sources, |hash| {
+            load_segment_script_for_axis(lib, hash, &axis)
+        });
+        let ax_unchanged = existing_ax_segs.len() == merged_ax.len()
+            && existing_ax_segs.iter().zip(merged_ax.iter()).all(|(a, b)| {
+                a.start_ms == b.comp_start_ms
+                    && a.end_ms == b.comp_end_ms
+                    && a.source_hash == b.source_hash
+            });
+        if !ax_unchanged
+            && let Some(ax_stitched) =
+                recut::stitch_compilation(&merged_ax, comp.duration_ms, Some(comp.name.clone()))
+            && pool::write_sidecar_for_item(lib, comp.id, &axis, &ax_stitched.to_sidecar_json())
+                .is_ok()
         {
-            let _ =
-                pool::write_sidecar_for_item(lib, comp.id, &axis, &ax_stitched.to_sidecar_json());
+            wrote_any = true;
         }
     }
-    true
+    wrote_any
 }
 
 /// Stage 3: Direct Script↔Video Alignment when only one video side exists.
@@ -955,6 +1186,7 @@ fn run_stage3_direct_align(
     lib: &LiveLibrary,
     pipeline: &FfmpegVideoPipeline,
     videos: &[VideoCandidate],
+    cancel: &Arc<AtomicBool>,
     summary: &mut MatchPassSummary,
 ) {
     let unmatched = {
@@ -966,6 +1198,9 @@ fn run_stage3_direct_align(
     }
 
     for comp in videos {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         if comp.duration_ms < 30_000 {
             continue;
         }
@@ -989,7 +1224,8 @@ fn run_stage3_direct_align(
         }) {
             continue;
         }
-        let Some(comp_sig) = get_or_extract_video_sig(lib, pipeline, comp.id, comp.duration_ms)
+        let Some(comp_sig) =
+            get_or_extract_video_sig(lib, pipeline, comp.id, comp.duration_ms, cancel)
         else {
             continue;
         };
@@ -1076,13 +1312,7 @@ fn run_stage3_direct_align(
                 }
             })
             .collect();
-        if write_or_merge_stitched_comp(
-            lib,
-            comp,
-            comp_sidecars.get(MAIN_AXIS),
-            sources,
-            BTreeMap::new(),
-        ) {
+        if write_or_merge_stitched_comp(lib, comp, &comp_sidecars, sources, BTreeMap::new()) {
             summary.stitched_comps += 1;
         }
     }
@@ -1157,13 +1387,7 @@ pub fn apply_review_proposal(lib: &LiveLibrary, proposal_id: i64) -> phoenix_cor
                 source_hash: prop.pool_hash.clone(),
                 source_name: prop.pool_name.clone(),
             };
-            write_or_merge_stitched_comp(
-                lib,
-                &comp,
-                existing.get(MAIN_AXIS),
-                vec![source],
-                BTreeMap::new(),
-            );
+            write_or_merge_stitched_comp(lib, &comp, &existing, vec![source], BTreeMap::new());
         }
         "split_clip" => {
             if let Some(sliced) = recut::slice_single(
@@ -1276,7 +1500,8 @@ mod tests {
 
         let mut summary = MatchPassSummary::default();
         let videos = load_video_candidates(&lib, &[]);
-        run_stage1_one_to_one(&lib, &videos, &mut summary);
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_stage1_one_to_one(&lib, &videos, &cancel, &mut summary);
         assert_eq!(summary.matched_1to1, 1);
 
         let sidecar = vid_info.join("2025-7-1 - Chizuru's Thanks.funscript");
@@ -1285,6 +1510,211 @@ mod tests {
         let db = lib.aux();
         let row = get_pool_script(db.conn(), &hash).unwrap().unwrap();
         assert_eq!(row.matched_item_id, Some(ItemId(900)));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stage1_skips_video_that_already_has_main_sidecar() {
+        let (lib, dir) = seeded_library("fs-automatch-skip-existing");
+        let vid_info = lib.uploads_dir().join("VIDEXIST00001.info");
+        std::fs::create_dir_all(&vid_info).unwrap();
+        std::fs::write(vid_info.join("Alya Beach.mp4"), b"mp4").unwrap();
+        let original_sidecar =
+            br#"{"version":"1.0","actions":[{"at":0,"pos":42},{"at":5000,"pos":42}]}"#;
+        std::fs::write(vid_info.join("Alya Beach.funscript"), original_sidecar).unwrap();
+        lib.mark_uploads_present();
+
+        lib.exec_sql_for_test(
+            "INSERT INTO items (id, eagle_id, name, ext, kind, duration_ms, created_at_ms, modified_at_ms)
+               VALUES (910, 'VIDEXIST00001', 'Alya Beach', 'mp4', 'video', 96000, 1, 1);",
+        );
+
+        let (hash, _) = pool::ingest_script_bytes(&lib, "Alya Beach", "grp-alya", SAMPLE).unwrap();
+        let mut summary = MatchPassSummary::default();
+        let videos = load_video_candidates(&lib, &[]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_stage1_one_to_one(&lib, &videos, &cancel, &mut summary);
+        assert_eq!(summary.matched_1to1, 0);
+
+        let on_disk = std::fs::read(vid_info.join("Alya Beach.funscript")).unwrap();
+        assert_eq!(
+            on_disk, original_sidecar,
+            "existing main sidecar must not be overwritten"
+        );
+        let row = get_pool_script(lib.aux().conn(), &hash).unwrap().unwrap();
+        assert_eq!(row.matched_item_id, None);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stitched_comp_merges_sibling_axes_and_preserves_single_matched_item_id() {
+        let (lib, dir) = seeded_library("fs-stitch-merge-axes");
+        let comp_info = lib.uploads_dir().join("COMPVID000001.info");
+        std::fs::create_dir_all(&comp_info).unwrap();
+        std::fs::write(comp_info.join("Compilation.mp4"), b"mp4").unwrap();
+        lib.mark_uploads_present();
+
+        lib.exec_sql_for_test(
+            "INSERT INTO items (id, eagle_id, name, ext, kind, duration_ms, created_at_ms, modified_at_ms)
+               VALUES (920, 'COMPVID000001', 'Compilation', 'mp4', 'video', 120000, 1, 1);
+             INSERT INTO items (id, eagle_id, name, ext, kind, duration_ms, created_at_ms, modified_at_ms)
+               VALUES (921, 'SINGVID000001', 'SingleOne', 'mp4', 'video', 30000, 1, 1);",
+        );
+
+        let main_1 = br#"{"version":"1.0","actions":[{"at":0,"pos":10},{"at":10000,"pos":90}]}"#;
+        let roll_1 = br#"{"version":"1.0","actions":[{"at":0,"pos":25},{"at":10000,"pos":75}]}"#;
+        let main_2 = br#"{"version":"1.0","actions":[{"at":0,"pos":20},{"at":10000,"pos":80}]}"#;
+        let roll_2 = br#"{"version":"1.0","actions":[{"at":0,"pos":30},{"at":10000,"pos":70}]}"#;
+
+        let (h1, _) = pool::ingest_script_bytes(&lib, "SingleOne", "grp-s1", main_1).unwrap();
+        let _ = pool::ingest_script_bytes(&lib, "SingleOne.roll", "grp-s1", roll_1).unwrap();
+        let (h2, _) = pool::ingest_script_bytes(&lib, "SingleTwo", "grp-s2", main_2).unwrap();
+        let _ = pool::ingest_script_bytes(&lib, "SingleTwo.roll", "grp-s2", roll_2).unwrap();
+
+        // SingleOne is ALREADY matched 1:1 to single video 921; stitching it into comp 920 must NOT clobber 921.
+        lib.set_funscript_pool_match(&h1, Some(ItemId(921)), Some("exact"))
+            .unwrap();
+
+        let comp = VideoCandidate {
+            id: ItemId(920),
+            name: "Compilation".into(),
+            duration_ms: 120_000,
+            folder_names_lower: Vec::new(),
+            tags_lower: Vec::new(),
+            parsed: ParsedName::default(),
+        };
+
+        // Pass 1: stitch segment 1 (main + roll).
+        let mut axes1 = BTreeMap::new();
+        axes1.insert(
+            "roll".to_string(),
+            vec![StitchSource {
+                script: phoenix_media::funscript::parse(roll_1).unwrap(),
+                comp_start_ms: 0,
+                comp_end_ms: 10_000,
+                clip_in_ms: 0,
+                clip_out_ms: 10_000,
+                rate: 1.0,
+                source_hash: h1.clone(),
+                source_name: "SingleOne".into(),
+            }],
+        );
+        assert!(write_or_merge_stitched_comp(
+            &lib,
+            &comp,
+            &BTreeMap::new(),
+            vec![StitchSource {
+                script: phoenix_media::funscript::parse(main_1).unwrap(),
+                comp_start_ms: 0,
+                comp_end_ms: 10_000,
+                clip_in_ms: 0,
+                clip_out_ms: 10_000,
+                rate: 1.0,
+                source_hash: h1.clone(),
+                source_name: "SingleOne".into(),
+            }],
+            axes1,
+        ));
+
+        // Verify single 921 match was NOT clobbered to comp 920.
+        let r1 = get_pool_script(lib.aux().conn(), &h1).unwrap().unwrap();
+        assert_eq!(r1.matched_item_id, Some(ItemId(921)));
+
+        // Pass 2: later, segment 2 arrives (main + roll). Existing roll segment 1 MUST be preserved!
+        let existing = read_existing_sidecars(&lib, comp.id, &comp.name);
+        assert!(existing.contains_key("roll"));
+        let mut axes2 = BTreeMap::new();
+        axes2.insert(
+            "roll".to_string(),
+            vec![StitchSource {
+                script: phoenix_media::funscript::parse(roll_2).unwrap(),
+                comp_start_ms: 20_000,
+                comp_end_ms: 30_000,
+                clip_in_ms: 0,
+                clip_out_ms: 10_000,
+                rate: 1.0,
+                source_hash: h2.clone(),
+                source_name: "SingleTwo".into(),
+            }],
+        );
+        assert!(write_or_merge_stitched_comp(
+            &lib,
+            &comp,
+            &existing,
+            vec![StitchSource {
+                script: phoenix_media::funscript::parse(main_2).unwrap(),
+                comp_start_ms: 20_000,
+                comp_end_ms: 30_000,
+                clip_in_ms: 0,
+                clip_out_ms: 10_000,
+                rate: 1.0,
+                source_hash: h2.clone(),
+                source_name: "SingleTwo".into(),
+            }],
+            axes2,
+        ));
+
+        // Segment 2 had matched_item_id == None, so it gets linked to comp 920.
+        let r2 = get_pool_script(lib.aux().conn(), &h2).unwrap().unwrap();
+        assert_eq!(r2.matched_item_id, Some(ItemId(920)));
+        // Segment 1 STILL points to single 921.
+        let r1_after = get_pool_script(lib.aux().conn(), &h1).unwrap().unwrap();
+        assert_eq!(r1_after.matched_item_id, Some(ItemId(921)));
+
+        // Both main and roll sidecars now contain 2 merged stitched segments.
+        let merged = read_existing_sidecars(&lib, comp.id, &comp.name);
+        let main_segs = &merged[MAIN_AXIS].metadata.suzaku.as_ref().unwrap().segments;
+        let roll_segs = &merged["roll"].metadata.suzaku.as_ref().unwrap().segments;
+        assert_eq!(main_segs.len(), 2);
+        assert_eq!(
+            roll_segs.len(),
+            2,
+            "previous roll segment must be preserved when merging new stitched segment"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn locked_vault_folder_fails_closed_in_match_pass_and_clears_snapshot_on_relock() {
+        let (lib, dir) = seeded_library("fs-vault-lock-isolation");
+        let vid_info = lib.uploads_dir().join("VAULTVID00001.info");
+        std::fs::create_dir_all(&vid_info).unwrap();
+        std::fs::write(vid_info.join("Secret Clip.mp4"), b"mp4").unwrap();
+        lib.mark_uploads_present();
+
+        lib.exec_sql_for_test(
+            "INSERT INTO folders (id, name, eagle_extra_json, sort_order, modified_at_ms)
+               VALUES (88, 'Vault', '{\"password\":\"secret\"}', 0, 1);
+             INSERT INTO items (id, eagle_id, name, ext, kind, duration_ms, created_at_ms, modified_at_ms)
+               VALUES (930, 'VAULTVID00001', 'Secret Clip', 'mp4', 'video', 96000, 1, 1);
+             INSERT INTO item_folders (item_id, folder_id, position) VALUES (930, 88, 0);",
+        );
+        let _ = pool::ingest_script_bytes(&lib, "Secret Clip", "grp-secret", SAMPLE).unwrap();
+
+        // Fail-closed: before any UI unlock, `effective_locked_folder_ids` includes folder 88.
+        let locked = lib.effective_locked_folder_ids().unwrap();
+        assert!(locked.contains(&FolderId(88)));
+
+        let summary = run_match_pass(&lib, &[], &locked);
+        assert_eq!(summary.matched_1to1, 0);
+        assert!(
+            !vid_info.join("Secret Clip.funscript").exists(),
+            "locked vault video must never receive sidecar from background scan"
+        );
+
+        // Unlocking removes folder 88 from effective locked set; re-locking clears cached state.
+        let mut unlocked = std::collections::HashSet::new();
+        unlocked.insert(FolderId(88));
+        lib.set_exif_unlocked_folders(&unlocked);
+        assert!(lib.effective_locked_folder_ids().unwrap().is_empty());
+
+        clear_cached_state();
+        let snap = snapshot();
+        assert!(snap.reviews.is_empty());
+        assert_eq!(snap.stats.total_scripts, 0);
 
         let _ = std::fs::remove_dir_all(dir);
     }

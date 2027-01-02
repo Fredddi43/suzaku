@@ -710,7 +710,7 @@ fn kill_process_group(pid: u32) {
     }
 }
 
-fn terminate_child_tree(child: &mut std::process::Child) {
+pub(crate) fn terminate_child_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     kill_process_group(child.id());
     let _ = child.kill();

@@ -3075,7 +3075,6 @@ impl DesktopState {
             crate::funscript::automatch::trigger_background_scan(
                 lib,
                 report.imported.clone(),
-                Some(self.locked_folder_ids_set()),
                 self.waker.clone(),
             );
         }

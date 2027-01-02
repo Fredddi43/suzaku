@@ -326,7 +326,7 @@ pub fn poll(state: &mut DesktopState, now_s: f64) -> bool {
         && state.runner_panel.as_deref() == Some(PLUGIN_ID)
         && let Some(lib) = state.live_library.as_ref()
     {
-        automatch::refresh_stats(lib, &state.locked_folder_ids_set());
+        automatch::request_stats_refresh(lib, &state.locked_folder_ids_set(), state.waker.clone());
     }
     let probe = if plugin_on {
         crate::viewer::funscript_probe(state)
@@ -473,9 +473,10 @@ pub fn stop_all_devices() {
     }
 }
 
-/// Ends the engine at app exit, stopping the devices and watched script folder first.
+/// Ends the engine at app exit, stopping the devices, watched script folder, and matcher first.
 pub fn shutdown() {
     watch::stop();
+    automatch::cancel_running();
     engine::shutdown();
 }
 
@@ -622,7 +623,6 @@ fn spawn_pool_ingest(state: &mut DesktopState, paths: Vec<PathBuf>) {
     let Some(lib) = state.live_library.clone() else {
         return;
     };
-    let locked = state.locked_folder_ids_set();
     let wake = state.waker.clone();
     std::thread::spawn(move || {
         let report = pool::ingest_paths(&lib, &paths);
@@ -639,7 +639,7 @@ fn spawn_pool_ingest(state: &mut DesktopState, paths: Vec<PathBuf>) {
             "No funscript files found".to_string()
         };
         push(Event::Notice(msg), wake.clone());
-        automatch::trigger_background_scan(lib, Vec::new(), Some(locked), wake);
+        automatch::trigger_background_scan(lib, Vec::new(), wake);
     });
 }
 
@@ -652,12 +652,7 @@ pub fn trigger_rescan(state: &mut DesktopState) {
         state.status_toast = Some("Open a Suzaku library first".to_string());
         return;
     };
-    automatch::trigger_background_scan(
-        lib,
-        Vec::new(),
-        Some(state.locked_folder_ids_set()),
-        state.waker.clone(),
-    );
+    automatch::trigger_background_scan(lib, Vec::new(), state.waker.clone());
 }
 
 /// RunnerPanel action: choose a Watched Script Folder.

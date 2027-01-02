@@ -738,9 +738,13 @@ pub fn pool_stats_excluding_folders(
             )
             .map_err(|e| storage("query pool stats", e))?;
         let review: i64 = conn
-            .query_row("SELECT COUNT(*) FROM funscript_review_queue", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM funscript_review_queue q
+                 JOIN items i ON i.id = q.video_item_id
+                 WHERE i.trashed_at_ms IS NULL",
+                [],
+                |r| r.get(0),
+            )
             .map_err(|e| storage("query review count", e))?;
         return Ok(PoolStats {
             total_scripts: total.max(0) as usize,
@@ -773,7 +777,9 @@ pub fn pool_stats_excluding_folders(
     let review: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM funscript_review_queue q
-             WHERE NOT EXISTS (
+             JOIN items i ON i.id = q.video_item_id
+             WHERE i.trashed_at_ms IS NULL
+               AND NOT EXISTS (
                  SELECT 1 FROM item_folders lf
                  WHERE lf.item_id = q.video_item_id
                    AND lf.folder_id IN (SELECT value FROM json_each(?1))
@@ -1170,7 +1176,7 @@ mod tests {
         upsert_video_sig(c, &sig).unwrap();
         assert_eq!(get_video_sig(c, ItemId(1)).unwrap().unwrap(), sig);
 
-        // Review queue round-trip + lock filtering.
+        // Review queue round-trip + lock filtering + trashed video exclusion in stats.
         upsert_review_proposal(
             c,
             &hash,
@@ -1192,11 +1198,41 @@ mod tests {
                 .len(),
             1
         );
+        assert_eq!(
+            pool_stats_excluding_folders(c, &[]).unwrap().review_count,
+            1
+        );
         assert!(
             list_review_proposals_excluding_folders(c, 10, &[FolderId(10)])
                 .unwrap()
                 .is_empty()
         );
+        assert_eq!(
+            pool_stats_excluding_folders(c, &[FolderId(10)])
+                .unwrap()
+                .review_count,
+            0
+        );
+        // Trashing the video hides the proposal from both listing and stats badge count.
+        c.execute("UPDATE items SET trashed_at_ms = 999 WHERE id = 1", [])
+            .unwrap();
+        assert!(
+            list_review_proposals_excluding_folders(c, 10, &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            pool_stats_excluding_folders(c, &[]).unwrap().review_count,
+            0
+        );
+        assert_eq!(
+            pool_stats_excluding_folders(c, &[FolderId(11)])
+                .unwrap()
+                .review_count,
+            0
+        );
+        c.execute("UPDATE items SET trashed_at_ms = NULL WHERE id = 1", [])
+            .unwrap();
 
         // Legacy library link migration.
         set_target(c, ItemId(1), &LinkTarget::Library(ItemId(2)), "clip", 500).unwrap();

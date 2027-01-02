@@ -30,6 +30,21 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const SETTLE_FOR: Duration = Duration::from_millis(1_500);
 const MAX_SCAN_FILES: usize = 20_000;
 
+#[derive(Clone, PartialEq, Eq)]
+struct SyncKey {
+    enabled: bool,
+    read_only: bool,
+    watch_folder: String,
+    remove_source: bool,
+    db_path: Option<PathBuf>,
+    library_root: Option<PathBuf>,
+}
+
+struct WatchState {
+    last_key: Option<SyncKey>,
+    active: Option<ActiveWatch>,
+}
+
 struct ActiveWatch {
     dir: PathBuf,
     db_path: PathBuf,
@@ -37,20 +52,29 @@ struct ActiveWatch {
     stop: Arc<AtomicBool>,
 }
 
-fn slot() -> &'static Mutex<Option<ActiveWatch>> {
-    static SLOT: OnceLock<Mutex<Option<ActiveWatch>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+fn slot() -> &'static Mutex<WatchState> {
+    static SLOT: OnceLock<Mutex<WatchState>> = OnceLock::new();
+    SLOT.get_or_init(|| {
+        Mutex::new(WatchState {
+            last_key: None,
+            active: None,
+        })
+    })
 }
 
 /// Stops any running watched script folder thread (plugin disabled, read-only, library closed, exit).
 pub fn stop() {
     let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(active) = guard.take() {
+    guard.last_key = None;
+    if let Some(active) = guard.active.take() {
         active.stop.store(true, Ordering::Release);
     }
 }
 
 /// Reconciles the watched script folder worker with the current plugin settings and open library.
+///
+/// Short-circuits in memory without touching the filesystem whenever the inputs are unchanged so
+/// per-frame UI polling never stalls on `stat` / `canonicalize`.
 pub fn sync(
     plugin_enabled: bool,
     read_only: bool,
@@ -58,19 +82,30 @@ pub fn sync(
     wake: Option<rune::Waker>,
 ) {
     let s = settings::get();
-    let watch_dir = s.watch_folder.trim();
-    let Some(lib) = lib.filter(|_| plugin_enabled && !read_only && !watch_dir.is_empty()) else {
-        stop();
-        return;
+    let watch_dir = s.watch_folder.trim().to_string();
+    let key = SyncKey {
+        enabled: plugin_enabled,
+        read_only,
+        watch_folder: watch_dir.clone(),
+        remove_source: s.remove_source_after_import,
+        db_path: lib.map(|l| l.db_path.clone()),
+        library_root: lib.and_then(|l| l.library_root.clone()),
     };
-    let dir = PathBuf::from(watch_dir);
-    if !is_safe_watch_dir(&dir, lib) {
-        stop();
-        return;
-    }
 
     let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(active) = guard.as_ref()
+    if guard.last_key.as_ref() == Some(&key) {
+        return;
+    }
+    guard.last_key = Some(key);
+
+    let Some(lib) = lib.filter(|_| plugin_enabled && !read_only && !watch_dir.is_empty()) else {
+        if let Some(active) = guard.active.take() {
+            active.stop.store(true, Ordering::Release);
+        }
+        return;
+    };
+    let dir = PathBuf::from(&watch_dir);
+    if let Some(active) = guard.active.as_ref()
         && active.dir == dir
         && active.db_path == lib.db_path
     {
@@ -79,7 +114,7 @@ pub fn sync(
             .store(s.remove_source_after_import, Ordering::Relaxed);
         return;
     }
-    if let Some(prev) = guard.take() {
+    if let Some(prev) = guard.active.take() {
         prev.stop.store(true, Ordering::Release);
     }
 
@@ -91,9 +126,15 @@ pub fn sync(
     let remove_clone = Arc::clone(&remove_flag);
     let _ = std::thread::Builder::new()
         .name("suzaku-funscript-watch".into())
-        .spawn(move || run_loop(dir_clone, lib_clone, remove_clone, stop_clone, wake));
+        .spawn(move || {
+            // Perform filesystem validation off the UI thread before watching.
+            if !is_safe_watch_dir(&dir_clone, &lib_clone) {
+                return;
+            }
+            run_loop(dir_clone, lib_clone, remove_clone, stop_clone, wake);
+        });
 
-    *guard = Some(ActiveWatch {
+    guard.active = Some(ActiveWatch {
         dir,
         db_path: lib.db_path.clone(),
         remove_source: remove_flag,
@@ -331,7 +372,7 @@ fn run_loop(
             save_seen(&seen_file, &seen);
         }
         if ingested_any {
-            automatch::trigger_background_scan(Arc::clone(&lib), Vec::new(), None, wake.clone());
+            automatch::trigger_background_scan(Arc::clone(&lib), Vec::new(), wake.clone());
         }
 
         // Sleep in small increments so `stop()` exits promptly.

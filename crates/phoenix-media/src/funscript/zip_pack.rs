@@ -40,6 +40,7 @@ fn is_safe_entry_name(name: &str) -> bool {
         || name.starts_with('/')
         || name.starts_with('\\')
         || name.contains('\0')
+        || name.contains(':')
         || name.chars().any(|c| c.is_control())
     {
         return false;
@@ -101,8 +102,14 @@ fn inspect_archive<R: Read + io::Seek>(archive: &zip::ZipArchive<R>) -> io::Resu
     let mut funscript_entries = 0usize;
     let mut non_doc_entries = 0usize;
     for idx in 0..archive.len() {
-        let Some(Ok(raw_name)) = archive.name_for_index(idx) else {
-            continue;
+        let raw_name = match archive.name_for_index(idx) {
+            Some(Ok(name)) => name,
+            // Non-UTF-8 (e.g. Shift-JIS/CP437) or unreadable entry names must fail closed as
+            // non-doc entries so a mixed archive is NEVER misclassified as pure and deleted.
+            Some(Err(_)) | None => {
+                non_doc_entries += 1;
+                continue;
+            }
         };
         let raw_name = raw_name.as_ref();
         if raw_name.ends_with('/') || raw_name.ends_with('\\') {
@@ -167,19 +174,23 @@ pub fn extract_zip_funscripts(path: &Path) -> io::Result<(ZipInspection, Vec<Ext
         if entry.size() > MAX_FUNSCRIPT_BYTES as u64 {
             continue;
         }
+        let remaining_budget = MAX_ZIP_TOTAL_EXTRACTED_BYTES.saturating_sub(total_bytes);
+        let read_limit = (MAX_FUNSCRIPT_BYTES as u64).min(remaining_budget);
         let mut bytes = Vec::new();
         entry
-            .take(MAX_FUNSCRIPT_BYTES as u64 + 1)
+            .take(read_limit.saturating_add(1))
             .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_FUNSCRIPT_BYTES {
-            continue;
-        }
+        // Always charge decompressed bytes against the archive budget BEFORE any per-entry skip
+        // so forged headers / oversized entries cannot decompress gigabytes past the 128 MiB cap.
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         if total_bytes > MAX_ZIP_TOTAL_EXTRACTED_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "zip archive exceeds maximum extracted funscript size",
             ));
+        }
+        if bytes.len() > MAX_FUNSCRIPT_BYTES {
+            continue;
         }
         let (parent_dir, file_name) = match norm.rsplit_once('/') {
             Some((p, f)) => (p, f),
@@ -264,8 +275,65 @@ mod tests {
     }
 
     #[test]
-    fn traversal_entry_is_rejected() {
+    fn traversal_and_colon_entries_are_rejected() {
         let (_dir, path) = make_zip(&[("../evil.funscript", b"{}")]);
         assert!(inspect_zip_path(&path).is_err());
+
+        let (_dir2, path2) = make_zip(&[("C:evil.funscript", b"{}")]);
+        assert!(inspect_zip_path(&path2).is_err());
+    }
+
+    #[test]
+    fn non_utf8_entry_makes_zip_mixed_and_never_pure() {
+        let script = br#"{"actions":[{"at":0,"pos":10}]}"#;
+        let (_dir, path) = make_zip(&[("clip.funscript", script), ("ZZZZ.mp4", b"video")]);
+        // Patch the second entry name in both Local File Header and Central Directory to invalid
+        // UTF-8 bytes (Shift-JIS-like `0x82 0xA0`) so `name_for_index` returns `Some(Err(_))`.
+        let mut raw = std::fs::read(&path).unwrap();
+        let needle = b"ZZZZ.mp4";
+        let mut patched = 0usize;
+        for i in 0..=raw.len().saturating_sub(needle.len()) {
+            if &raw[i..i + needle.len()] == needle {
+                raw[i] = 0x82;
+                raw[i + 1] = 0xA0;
+                patched += 1;
+            }
+        }
+        assert_eq!(
+            patched, 2,
+            "expected local + central directory header match"
+        );
+        std::fs::write(&path, &raw).unwrap();
+
+        let insp = inspect_zip_path(&path).unwrap();
+        assert!(
+            !insp.is_pure_funscript_pack,
+            "non-UTF-8 entry must never be pure"
+        );
+        assert_eq!(insp.funscript_entries, 1);
+        assert_eq!(insp.non_doc_entries, 1);
+    }
+
+    #[test]
+    fn zip_bomb_total_budget_caps_oversized_skipped_entries() {
+        // 3 entries of 65 MiB of zeros (compresses to ~65 KiB each with deflate, > MAX_FUNSCRIPT_BYTES).
+        // Without charging skipped bytes to `total_bytes`, all 3 would decompress (195 MiB > 128 MiB).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bomb.zip");
+        let file = File::create(&path).unwrap();
+        let mut w = zip::ZipWriter::new(file);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let chunk = vec![b' '; 1024 * 1024];
+        for n in 0..3 {
+            w.start_file(format!("huge_{n}.funscript"), opts).unwrap();
+            for _ in 0..64 {
+                w.write_all(&chunk).unwrap();
+            }
+        }
+        w.finish().unwrap();
+
+        let err = extract_zip_funscripts(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
