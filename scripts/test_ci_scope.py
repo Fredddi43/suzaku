@@ -221,6 +221,27 @@ class HostedWorkflows(unittest.TestCase):
         setup = (ROOT / ".github/actions/prepare-apple/action.yml").read_text()
         self.assertNotIn("secrets.", setup)
 
+    def test_handy_application_id_is_tag_release_desktop_build_only(self):
+        workflows = ROOT / ".github/workflows"
+        for name in ("ci.yml", "ios-testflight.yml", "pages.yml"):
+            self.assertNotIn("SUZAKU_HANDY_APPLICATION_ID", (workflows / name).read_text())
+        release = (workflows / "release.yml").read_text()
+        self.assertEqual(
+            release.count(
+                "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SUZAKU_HANDY_APPLICATION_ID"
+            ),
+            4,
+        )
+        self.assertEqual(release.count("secrets.SUZAKU_HANDY_APPLICATION_ID"), 4)
+        self.assertIn("--env SUZAKU_HANDY_APPLICATION_ID", release)
+        # Never expose the secret in mobile, signing, packaging, or manager smoke-test jobs.
+        for start_marker, end_marker in [
+            ("\n  build-ios:\n", "\n  assemble:\n"),
+            ("\n  prepare-managers:\n", "\n  build-microsoft-store:\n"),
+        ]:
+            section = release.split(start_marker, 1)[1].split(end_marker, 1)[0]
+            self.assertNotIn("SUZAKU_HANDY_APPLICATION_ID", section)
+
     def test_rust_ci_runs_tests_on_windows(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         rust_job = ci.split("\n  rust:\n", 1)[1].split("\n  mobile:\n", 1)[0]

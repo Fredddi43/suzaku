@@ -564,8 +564,13 @@ fn handy_row(state: &DesktopState, theme: &PhoenixTheme, status: &Status) -> El 
             }),
     );
     if !s.handy_ready() {
+        let missing = if settings::has_builtin_application_id() {
+            "Add your Handy connection key"
+        } else {
+            "Add your connection key and Application ID"
+        };
         lines = lines
-            .child(caption("Add your connection key and Application ID", theme))
+            .child(caption(missing, theme))
             .child(caption("in Device settings first.", theme));
     }
     let mut detail = text_;
@@ -981,6 +986,17 @@ pub fn settings_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
     if !form.seeded {
         return hint("Loading device settings…");
     }
+    let has_builtin_app_id = settings::has_builtin_application_id();
+    let app_id_label = if has_builtin_app_id {
+        "Handy Application ID (optional override)"
+    } else {
+        "Handy Application ID"
+    };
+    let app_id_hint = if has_builtin_app_id {
+        "Suzaku includes a built-in Handy Application ID. Leave this blank to use it, or enter your own from user.handyfeeling.com to override."
+    } else {
+        "Sign in at user.handyfeeling.com and create an Application ID under API tokens."
+    };
     let mut card = crate::settings::card(theme)
         .key("settings-funscript")
         .child(text("The Handy").font(TYPE_TITLE).color(theme.text_primary))
@@ -998,7 +1014,7 @@ pub fn settings_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
             theme,
         ))
         .child(crate::settings_sections::password_field(
-            "Handy Application ID",
+            app_id_label,
             "set-funscript-app-id",
             &form.app_id,
             |s| {
@@ -1007,9 +1023,7 @@ pub fn settings_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
             },
             theme,
         ))
-        .child(hint(
-            "Sign in at user.handyfeeling.com and create an Application ID under API tokens.",
-        ))
+        .child(hint(app_id_hint))
         .child(el().w_full().h(1.0).fill(theme.border))
         .child(
             text("Intiface Central")

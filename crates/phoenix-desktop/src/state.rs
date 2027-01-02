@@ -3118,8 +3118,11 @@ pub struct DesktopPreferences {
     pub subfolders_hidden: bool,
     /// Which edge of a folder's items the subfolder panel docks on.
     pub subfolder_dock: crate::subfolder_dock::SubfolderDock,
-    /// The dragged size of the subfolder panel on each edge (`None`: never dragged).
+    /// The dragged size of the expanded subfolder panel on each edge (`None`: never dragged).
     pub subfolder_sizes: crate::subfolder_dock::SubfolderSizes,
+    /// The dragged height of the collapsed top/bottom subfolder band (`None`: crisp single row).
+    #[serde(default)]
+    pub subfolder_collapsed_sizes: crate::subfolder_dock::SubfolderSizes,
     /// Dock edge and vertical-stack placements for the shell panels (Library, Viewer, Info, AI).
     pub panel_docks: crate::panel_dock::PanelDockPrefs,
     pub sticky_multiselect: bool,
@@ -3457,6 +3460,7 @@ impl Default for DesktopPreferences {
             subfolders_hidden: false,
             subfolder_dock: Default::default(),
             subfolder_sizes: Default::default(),
+            subfolder_collapsed_sizes: Default::default(),
             panel_docks: Default::default(),
             sticky_multiselect: true,
             viewer_wheel_mode: ViewerWheelMode::Zoom,

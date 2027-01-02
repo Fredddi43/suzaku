@@ -6805,15 +6805,15 @@ impl SubfolderPanel {
         };
         // The folder view is as wide as the item grid's usable width plus its padding.
         let view_w = full_w + 2.0 * GRID_PADDING + 6.0;
+        let stored_extent = if dock.is_side() || state.subfolders_expanded {
+            state.prefs.subfolder_sizes.get(dock)
+        } else {
+            state.prefs.subfolder_collapsed_sizes.get(dock)
+        };
         SubfolderPanel {
             dock,
             expanded: state.subfolders_expanded,
-            extent: dock::resolve_extent(
-                dock,
-                state.prefs.subfolder_sizes.get(dock),
-                view_w,
-                avail_h,
-            ),
+            extent: dock::resolve_extent(dock, stored_extent, view_w, avail_h),
             full_w,
             max_extent: dock::bounds(dock, view_w, avail_h).1,
         }
@@ -6880,9 +6880,42 @@ fn subfolder_dock_menu(state: &DesktopState) -> PopupMenu {
             },
         ))
         .item(
-            PopupItem::new("reset", "Reset Panel Size")
-                .enabled(state.prefs.subfolder_sizes.get(current).is_some()),
+            PopupItem::new("reset", "Reset Panel Size").enabled(
+                state.prefs.subfolder_sizes.get(current).is_some()
+                    || state.prefs.subfolder_collapsed_sizes.get(current).is_some(),
+            ),
         )
+}
+
+fn toggle_subfolders_expanded(state: &mut DesktopState) {
+    let dock = state.prefs.subfolder_dock;
+    let next = !state.subfolders_expanded;
+    state.subfolders_expanded = next;
+    if !dock.is_side() {
+        let current = state.subfolder_panel_extent;
+        let mut prefs_changed = false;
+        if next {
+            // If a previously saved expanded height is no taller than the collapsed strip
+            // (for example migrated from an older build where dragging while collapsed saved
+            // into `subfolder_sizes`), drop it so expanding genuinely grows the subfolder area.
+            if let Some(stored) = state.prefs.subfolder_sizes.get(dock)
+                && current > 0.0
+                && stored <= current + 24.0
+            {
+                state.prefs.subfolder_sizes.set(dock, None);
+                prefs_changed = true;
+            }
+        } else if let Some(stored) = state.prefs.subfolder_collapsed_sizes.get(dock)
+            && current > 0.0
+            && stored >= current - 24.0
+        {
+            state.prefs.subfolder_collapsed_sizes.set(dock, None);
+            prefs_changed = true;
+        }
+        if prefs_changed {
+            state.save_prefs();
+        }
+    }
 }
 
 fn apply_subfolder_menu_pick(state: &mut DesktopState, picked: &str) {
@@ -6894,7 +6927,7 @@ fn apply_subfolder_menu_pick(state: &mut DesktopState, picked: &str) {
         return;
     }
     match picked {
-        "toggle" => state.subfolders_expanded = !state.subfolders_expanded,
+        "toggle" => toggle_subfolders_expanded(state),
         "hide" => set_subfolders_hidden(state, !state.subfolders_hidden),
         "reset" => reset_subfolder_size(state),
         _ => {}
@@ -6922,8 +6955,11 @@ pub(crate) fn set_subfolder_dock(state: &mut DesktopState, dock: SubfolderDock) 
 /// returns to its default width.
 fn reset_subfolder_size(state: &mut DesktopState) {
     let dock = state.prefs.subfolder_dock;
-    if state.prefs.subfolder_sizes.get(dock).is_some() {
+    let had_expanded = state.prefs.subfolder_sizes.get(dock).is_some();
+    let had_collapsed = state.prefs.subfolder_collapsed_sizes.get(dock).is_some();
+    if had_expanded || had_collapsed {
         state.prefs.subfolder_sizes.set(dock, None);
+        state.prefs.subfolder_collapsed_sizes.set(dock, None);
         state.save_prefs();
     }
 }
@@ -6968,7 +7004,11 @@ fn subfolder_divider(theme: &PhoenixTheme, panel: &SubfolderPanel) -> El {
                     } else {
                         state.subfolder_panel_extent
                     };
-                    state.subfolder_drag_origin = state.prefs.subfolder_sizes.get(dock);
+                    state.subfolder_drag_origin = if side || state.subfolders_expanded {
+                        state.prefs.subfolder_sizes.get(dock)
+                    } else {
+                        state.prefs.subfolder_collapsed_sizes.get(dock)
+                    };
                     state.subfolder_drag_expanded_origin = state.subfolders_expanded;
                     state.subfolder_drag_changed = false;
                 }
@@ -6989,13 +7029,24 @@ fn subfolder_divider(theme: &PhoenixTheme, panel: &SubfolderPanel) -> El {
                         full_w,
                         state.folder_view_height.max(1.0),
                     );
-                    state.prefs.subfolder_sizes.set(dock, Some(extent));
+                    if side || state.subfolders_expanded {
+                        state.prefs.subfolder_sizes.set(dock, Some(extent));
+                    } else {
+                        state
+                            .prefs
+                            .subfolder_collapsed_sizes
+                            .set(dock, Some(extent));
+                    }
                     state.subfolder_drag_changed = true;
                 }
                 Phase::Up => {
                     if drag.cancelled() {
                         let origin = state.subfolder_drag_origin;
-                        state.prefs.subfolder_sizes.set(dock, origin);
+                        if side || state.subfolder_drag_expanded_origin {
+                            state.prefs.subfolder_sizes.set(dock, origin);
+                        } else {
+                            state.prefs.subfolder_collapsed_sizes.set(dock, origin);
+                        }
                         state.subfolders_expanded = state.subfolder_drag_expanded_origin;
                     } else if state.subfolder_drag_changed {
                         state.save_prefs();
@@ -7060,9 +7111,7 @@ fn subfolder_expand_toggle(theme: &PhoenixTheme, expanded: bool, total: usize) -
             .font(TYPE_META_MEDIUM)
             .color(theme.text_secondary),
         )
-        .on_press(|s: &mut DesktopState| {
-            s.subfolders_expanded = !s.subfolders_expanded;
-        })
+        .on_press(toggle_subfolders_expanded)
 }
 
 /// The shared dock-move icon button retrofitted onto the subfolder panel header.
@@ -13118,14 +13167,22 @@ mod tests {
 
     #[test]
     fn collapsed_subfolder_browser_can_be_hidden_restored_and_resized() {
-        // 1. Collapsed Top band can be hidden, restored, and resized via its divider.
+        // 1. Collapsed Top band can be hidden, restored, resized, and expanded/collapsed with
+        // real height changes.
         let mut rt = dock_runtime(SubfolderDock::Top, (1440.0, 900.0));
+        // Add enough subfolders to fill multiple rows when expanded.
+        for id in 6..=30u32 {
+            rt.state
+                .folders
+                .push(child_folder(id, 1, &format!("Sub {id}"), 2, id as i32));
+        }
         rt.state.subfolders_expanded = false;
         settle(&mut rt);
         let initial_h = rect_of(&rt, "subfolder-strip")[3];
         assert!(rt.presented("subfolder-hide-toggle").is_some());
 
-        // Dragging the collapsed Top divider resizes the collapsed band height.
+        // Dragging the collapsed Top divider resizes the collapsed band height without pinning
+        // the expanded height.
         let div = rect_of(&rt, "subfolder-divider");
         let (dx, dy) = (div[0] + div[2] * 0.5, div[1] + div[3] * 0.5);
         rt.pointer_move(dx, dy);
@@ -13144,6 +13201,55 @@ mod tests {
             rt.presented("subfolder-collapsed-scroll").is_some(),
             "resized collapsed band scrolls cleanly"
         );
+        assert_eq!(
+            rt.state.prefs.subfolder_sizes.get(SubfolderDock::Top),
+            None,
+            "collapsed drag must not lock the expanded height"
+        );
+
+        // Clicking Show all N after resizing collapsed must genuinely grow the subfolder area,
+        // and clicking Collapse must shrink it back.
+        click_key(&mut rt, "subfolder-expand-toggle");
+        settle(&mut rt);
+        assert!(rt.state.subfolders_expanded);
+        let expanded_h = rect_of(&rt, "subfolder-strip")[3];
+        assert!(
+            expanded_h > resized_h + 100.0,
+            "expanding after collapsed drag must grow the area: resized={resized_h}, expanded={expanded_h}"
+        );
+
+        // Even if a stale expanded size smaller than or equal to the collapsed strip exists in
+        // prefs, collapsing and expanding still genuinely changes the area size.
+        rt.state
+            .prefs
+            .subfolder_sizes
+            .set(SubfolderDock::Top, Some(480.0));
+        settle(&mut rt);
+        let tall_expanded_h = rect_of(&rt, "subfolder-strip")[3];
+        assert!((tall_expanded_h - 480.0).abs() < 1.0);
+        click_key(&mut rt, "subfolder-expand-toggle");
+        settle(&mut rt);
+        assert!(!rt.state.subfolders_expanded);
+        let collapsed_again_h = rect_of(&rt, "subfolder-strip")[3];
+        assert!(
+            collapsed_again_h < tall_expanded_h - 150.0,
+            "collapsing a dragged expanded band must shrink it: expanded={tall_expanded_h}, collapsed={collapsed_again_h}"
+        );
+        // Simulate an old-build polluted `subfolder_sizes.top` (<= collapsed height).
+        rt.state
+            .prefs
+            .subfolder_sizes
+            .set(SubfolderDock::Top, Some(collapsed_again_h));
+        click_key(&mut rt, "subfolder-expand-toggle");
+        settle(&mut rt);
+        let recovered_expanded_h = rect_of(&rt, "subfolder-strip")[3];
+        assert!(
+            recovered_expanded_h > collapsed_again_h + 100.0,
+            "expanding with stale small subfolder_sizes must reset and grow: collapsed={collapsed_again_h}, expanded={recovered_expanded_h}"
+        );
+        // Return to collapsed for the hide/restore checks below.
+        click_key(&mut rt, "subfolder-expand-toggle");
+        settle(&mut rt);
 
         // Hide the collapsed subfolder browser completely.
         rt.click("subfolder-hide-toggle");

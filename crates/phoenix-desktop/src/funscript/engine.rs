@@ -292,7 +292,7 @@ impl HandyDriver {
             s.handy_rtd_ms = None;
         });
         let creds = Credentials {
-            application_id: settings.handy_application_id.clone(),
+            application_id: settings.effective_handy_application_id(),
             connection_key: settings.handy_connection_key.clone(),
         };
         let result = Client::new(creds).and_then(|client| {

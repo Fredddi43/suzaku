@@ -933,6 +933,11 @@ impl TestPluginsGuard {
         Self { previous }
     }
 
+    pub(crate) fn with_manifests(manifests: Vec<PluginManifest>) -> Self {
+        let previous = TEST_PLUGINS.with(|t| t.borrow_mut().replace(manifests));
+        Self { previous }
+    }
+
     pub(crate) fn install_and_enable(state: &mut DesktopState, ids: &[&str]) -> Self {
         let previous = TEST_PLUGINS.with(|t| t.borrow().clone());
         install_scene_plugins(state, ids);
