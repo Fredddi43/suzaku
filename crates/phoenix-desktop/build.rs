@@ -15,7 +15,15 @@ fn main() {
 fn emit_builtin_handy_application_id() {
     println!("cargo:rerun-if-env-changed=SUZAKU_HANDY_APPLICATION_ID");
 
-    let raw = std::env::var("SUZAKU_HANDY_APPLICATION_ID").unwrap_or_default();
+    let raw = match std::env::var("SUZAKU_HANDY_APPLICATION_ID") {
+        Ok(val) => val,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            panic!(
+                "SUZAKU_HANDY_APPLICATION_ID must contain only printable non-whitespace ASCII characters"
+            );
+        }
+    };
     let trimmed = raw.trim();
     if !trimmed.is_empty() && !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         panic!(

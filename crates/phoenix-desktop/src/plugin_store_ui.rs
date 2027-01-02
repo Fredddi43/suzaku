@@ -161,18 +161,20 @@ impl Default for PluginStoreUiState {
 }
 
 impl PluginStoreUiState {
-    /// Returns the currently selected offer for `plugin`: explicit user selection if still valid,
-    /// otherwise the installed source (if offered), otherwise the first offer.
-    pub fn selected_offer<'a>(
+    /// Returns the currently selected offer for `plugin` using the reconciled `installed_origin`
+    /// (explicit user selection if still valid, otherwise the live installed source if offered,
+    /// otherwise the first offer).
+    pub fn selected_offer_with_origin<'a>(
         &self,
         plugin: &'a AggregatedStorePlugin,
+        installed_origin: Option<&InstalledPluginOrigin>,
     ) -> Option<&'a PluginSourceOffer> {
         if let Some(chosen) = self.selected_source_for_plugin.get(&plugin.id)
             && let Some(offer) = plugin.offers.iter().find(|o| o.source_id == *chosen)
         {
             return Some(offer);
         }
-        if let Some(ref origin) = plugin.installed_from
+        if let Some(origin) = installed_origin
             && let Some(offer) = plugin
                 .offers
                 .iter()
@@ -1336,7 +1338,13 @@ pub fn plugin_store_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
         let discovered = crate::plugins::discover_plugins();
         let mut list = col().w_full().min_w(0.0).gap(10.0);
         for plugin in filtered {
-            list = list.child(store_plugin_row(state, store_ui, plugin, &discovered, theme));
+            list = list.child(store_plugin_row(
+                state,
+                store_ui,
+                plugin,
+                &discovered,
+                theme,
+            ));
         }
         c = c.child(list);
     }
@@ -1405,9 +1413,6 @@ fn store_plugin_row(
     discovered: &[crate::plugins::PluginManifest],
     theme: &PhoenixTheme,
 ) -> El {
-    let Some(selected) = store_ui.selected_offer(plugin) else {
-        return el();
-    };
     // Reconcile store metadata with the actual discovered plugins on disk so an uninstalled
     // plugin can never show an Enable toggle (even with a stale `installed_sources` entry) and a
     // locally installed plugin without a store origin still displays as installed + uninstallable.
@@ -1416,6 +1421,9 @@ fn store_plugin_row(
     let installed_origin = is_installed
         .then_some(plugin.installed_from.as_ref())
         .flatten();
+    let Some(selected) = store_ui.selected_offer_with_origin(plugin, installed_origin) else {
+        return el();
+    };
 
     let mut header_left = row()
         .grow(1.0)
@@ -1478,8 +1486,8 @@ fn store_plugin_row(
         .gap(8.0)
         .child(header_left);
 
-    if is_installed {
-        let is_enabled = crate::plugins::is_plugin_enabled(state, &plugin.id);
+    if let Some(manifest) = installed_manifest {
+        let is_enabled = crate::plugins::enabled(state, manifest);
         let pid_toggle = plugin.id.clone();
         let display_name_toggle =
             crate::plugins::plugin_display_name(&plugin.name, &plugin.id).to_string();
@@ -1492,6 +1500,7 @@ fn store_plugin_row(
                 let next = !crate::plugins::is_plugin_enabled(s, &pid_toggle);
                 crate::plugins::set_plugin_enabled(s, &pid_toggle, next);
                 if crate::plugins::is_plugin_enabled(s, &pid_toggle) == next {
+                    s.status_toast_filter = None;
                     s.status_toast = Some(format!(
                         "{} plugin “{display_name_toggle}”",
                         if next { "Enabled" } else { "Disabled" }
@@ -3079,13 +3088,14 @@ mod tests {
     fn uninstalled_store_plugin_never_renders_enable_toggle_even_with_stale_origin() {
         let _guard = crate::plugins::TestPluginsGuard::clear();
         let mut cfg = sample_multi_source_config();
-        // Simulate a stale `installed_sources` record whose plugin folder was removed from disk.
+        // Simulate a stale `installed_sources` record pointing to the secondary source whose
+        // plugin folder was removed from disk: card must default back to the first offer.
         cfg.installed_sources.insert(
             "shared-tagger".to_string(),
             InstalledPluginOrigin {
-                source_id: "official".to_string(),
-                source_name: "Official Repo".to_string(),
-                version: "1.0.0".to_string(),
+                source_id: "community".to_string(),
+                source_name: "Community Fork".to_string(),
+                version: "2.0.0".to_string(),
                 installed_at_ms: 300,
             },
         );

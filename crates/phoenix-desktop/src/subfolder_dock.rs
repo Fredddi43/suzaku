@@ -74,6 +74,9 @@ impl SubfolderSizes {
 
 /// Smallest band (top / bottom dock): a header and a sliver of covers.
 pub const MIN_BAND_HEIGHT: f32 = 120.0;
+/// Maximum height a collapsed single-row top/bottom band can be dragged to so expanding always
+/// grows meaningfully taller than the collapsed strip.
+pub const MAX_COLLAPSED_BAND_HEIGHT: f32 = 260.0;
 /// The height of the covers a never-dragged top / bottom panel shows before it scrolls.
 pub const AUTO_BAND_MAX: f32 = 400.0;
 /// Smallest side panel: one column of covers.
@@ -101,6 +104,35 @@ pub fn bounds(dock: SubfolderDock, avail_w: f32, avail_h: f32) -> (f32, f32) {
         let max = avail_h - MIN_GRID_HEIGHT - DIVIDER_THICKNESS;
         (MIN_BAND_HEIGHT, max.max(MIN_BAND_HEIGHT))
     }
+}
+
+/// The `(min, max)` height of a collapsed top/bottom subfolder band.
+pub fn collapsed_band_bounds(avail_w: f32, avail_h: f32) -> (f32, f32) {
+    let (min, max) = bounds(SubfolderDock::Top, avail_w, avail_h);
+    (min, max.min(MAX_COLLAPSED_BAND_HEIGHT).max(min))
+}
+
+/// The extent to draw for a collapsed top/bottom band, clamped into [`collapsed_band_bounds`].
+pub fn resolve_collapsed_band_extent(
+    stored: Option<f32>,
+    avail_w: f32,
+    avail_h: f32,
+) -> Option<f32> {
+    let (min, max) = collapsed_band_bounds(avail_w, avail_h);
+    stored.filter(|e| e.is_finite()).map(|e| e.clamp(min, max))
+}
+
+/// The extent after dragging a collapsed top/bottom band divider.
+pub fn dragged_collapsed_band_extent(
+    dock: SubfolderDock,
+    start: f32,
+    delta: f32,
+    avail_w: f32,
+    avail_h: f32,
+) -> f32 {
+    let signed = if dock.leads() { delta } else { -delta };
+    let (min, max) = collapsed_band_bounds(avail_w, avail_h);
+    (start + signed).clamp(min, max)
 }
 
 /// The extent to draw, clamped into [`bounds`]. A side panel that was never dragged is

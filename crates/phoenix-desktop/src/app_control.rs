@@ -869,7 +869,7 @@ pub fn apply_app_action_with_origin(
                 state.show_captions = c;
             }
             if let Some(exp) = subfolders_expanded {
-                state.subfolders_expanded = exp;
+                crate::grid::set_subfolders_expanded(state, exp);
             }
             AppActionResult::ok(
                 "Updated layout",
@@ -1431,7 +1431,7 @@ pub fn apply_app_action_with_origin(
                 "subfolders_expanded_default" | "subfolders_expanded" => {
                     if let Some(b) = parse_bool(&value) {
                         state.prefs.subfolders_expanded_default = b;
-                        state.subfolders_expanded = b;
+                        crate::grid::set_subfolders_expanded(state, b);
                     }
                 }
                 "auto_tag_general_threshold" | "auto_tag_threshold" => {

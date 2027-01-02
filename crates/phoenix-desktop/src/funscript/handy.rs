@@ -198,8 +198,13 @@ pub fn describe_error(status: u16, body: &str) -> String {
     }
     match status {
         401 | 403 => {
-            "The Handy service refused the Application ID. Check it in Plugins → Funscript devices."
-                .to_string()
+            if super::settings::has_builtin_application_id() {
+                "The Handy service refused the Application ID. Check or override it in Plugins → Funscript devices."
+                    .to_string()
+            } else {
+                "The Handy service refused the Application ID. Check it in Plugins → Funscript devices."
+                    .to_string()
+            }
         }
         429 => "The Handy service is busy (too many requests). Try again in a moment.".to_string(),
         _ => format!("The Handy service returned an error ({status})."),

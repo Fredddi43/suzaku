@@ -297,8 +297,14 @@ mod tests {
     #[test]
     fn masked_builtin_id_round_trips_and_rejects_empty_or_mismatched() {
         let plain = b"test-app-id-1234";
-        let mask: Vec<u8> = (0..plain.len()).map(|i| (i as u8).wrapping_mul(37) ^ 0x5a).collect();
-        let data: Vec<u8> = plain.iter().zip(mask.iter()).map(|(&p, &m)| p ^ m).collect();
+        let mask: Vec<u8> = (0..plain.len())
+            .map(|i| (i as u8).wrapping_mul(37) ^ 0x5a)
+            .collect();
+        let data: Vec<u8> = plain
+            .iter()
+            .zip(mask.iter())
+            .map(|(&p, &m)| p ^ m)
+            .collect();
         assert_eq!(
             decode_masked_id(&data, &mask).as_deref(),
             Some("test-app-id-1234")
