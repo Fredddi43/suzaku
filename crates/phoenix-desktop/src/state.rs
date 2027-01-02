@@ -7366,7 +7366,9 @@ impl DesktopState {
         self.updates = old.updates;
         old.folder_scrub.clear_all();
         crate::funscript::ui::clear_standalone_preview_cache();
-        crate::funscript::automatch::clear_cached_state();
+        crate::funscript::automatch::on_library_switched(
+            self.live_library.as_ref().map(|l| l.db_path.clone()),
+        );
         if let Some(waker) = old.waker.clone() {
             self.scrub.set_waker(waker.clone());
             self.folder_scrub.set_waker(waker.clone());

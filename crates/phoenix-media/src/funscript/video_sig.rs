@@ -188,9 +188,10 @@ pub(crate) fn extract_video_signature_with_timeouts(
     cancel: &Arc<AtomicBool>,
 ) -> Result<VideoSignature> {
     if cancel.load(Ordering::Acquire) {
-        return Err(PhoenixError::InvalidInput(
-            "signature extraction cancelled".into(),
-        ));
+        return Err(PhoenixError::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "signature extraction cancelled",
+        )));
     }
     let mut cmd = pipeline.ffmpeg_command();
     cmd.arg("-hide_banner")
@@ -237,9 +238,10 @@ pub(crate) fn extract_video_signature_with_timeouts(
     loop {
         if cancel.load(Ordering::Acquire) {
             watchdog.finish();
-            return Err(PhoenixError::InvalidInput(
-                "signature extraction cancelled".into(),
-            ));
+            return Err(PhoenixError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "signature extraction cancelled",
+            )));
         }
         if frame_idx >= MAX_VIDEO_FRAMES {
             break;
@@ -286,11 +288,12 @@ pub(crate) fn extract_video_signature_with_timeouts(
     }
     let timed_out = watchdog.finish();
     if cancel.load(Ordering::Acquire) {
-        return Err(PhoenixError::InvalidInput(
-            "signature extraction cancelled".into(),
-        ));
+        return Err(PhoenixError::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "signature extraction cancelled",
+        )));
     }
-    if timed_out && frame_idx == 0 {
+    if timed_out {
         return Err(PhoenixError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             format!("ffmpeg video signature timed out on {}", path.display()),
@@ -298,10 +301,26 @@ pub(crate) fn extract_video_signature_with_timeouts(
     }
 
     let audio_20hz = if try_audio && !cancel.load(Ordering::Acquire) {
-        extract_audio_20hz(pipeline, path, audio_timeout, cancel).unwrap_or_default()
+        match extract_audio_20hz(pipeline, path, audio_timeout, cancel) {
+            Ok(a) => a,
+            Err(e) if cancel.load(Ordering::Acquire) => return Err(e),
+            Err(PhoenixError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(PhoenixError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    io_err.to_string(),
+                )));
+            }
+            Err(_) => Vec::new(),
+        }
     } else {
         Vec::new()
     };
+    if cancel.load(Ordering::Acquire) {
+        return Err(PhoenixError::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "signature extraction cancelled",
+        )));
+    }
 
     // Boost cut seams where audio drops to near-silence right at a transition.
     if !audio_20hz.is_empty() {
@@ -385,7 +404,19 @@ fn extract_audio_20hz(
             Ok(false) | Err(_) => break,
         }
     }
-    let _ = watchdog.finish();
+    let timed_out = watchdog.finish();
+    if cancel.load(Ordering::Acquire) {
+        return Err(PhoenixError::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "audio signature extraction cancelled",
+        )));
+    }
+    if timed_out {
+        return Err(PhoenixError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("ffmpeg audio signature timed out on {}", path.display()),
+        )));
+    }
     Ok(out)
 }
 
@@ -965,5 +996,49 @@ mod tests {
             started.elapsed()
         );
         assert!(matches!(err, PhoenixError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_frame_then_hang_returns_timed_out_and_never_runs_audio() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_ffmpeg = dir.path().join("fake-partial-ffmpeg.sh");
+        let audio_marker = dir.path().join("audio-invoked");
+        // Emit 1 full 36x20=720-byte frame on video pass then hang; touch marker if audio pass runs.
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-vn\" ]; then\n    touch \"{}\"\n    exit 0\n  fi\ndone\ndd if=/dev/zero bs=720 count=1 2>/dev/null\nsleep 30\n",
+            audio_marker.display()
+        );
+        std::fs::write(&fake_ffmpeg, script).unwrap();
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pipeline = FfmpegVideoPipeline::with_programs(&fake_ffmpeg, &fake_ffmpeg);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let err = extract_video_signature_with_timeouts(
+            &pipeline,
+            Path::new("dummy.mp4"),
+            10_000,
+            true,
+            Duration::from_millis(250),
+            Duration::from_millis(250),
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "partial-frame hang should time out promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(err, PhoenixError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut on partial hang, got {err:?}"
+        );
+        assert!(
+            !audio_marker.exists(),
+            "audio pass must not run after video pass timed out"
+        );
     }
 }

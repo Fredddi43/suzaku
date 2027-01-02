@@ -483,13 +483,32 @@ pub fn copy_sibling_funscripts_on_import(
 }
 
 /// One-time safe absorption helper: moves any existing non-trashed visible `items WHERE ext = 'funscript'`
-/// rows (EXCLUDING any item belonging to a locked folder in `locked_folders`) into `funscript_pool`,
-/// rewires any `funscript_links` pointing at them to `LinkTarget::Pool`, and removes the clutter rows
-/// from `items`. Enforces `require_plain` and `MAX_FUNSCRIPT_BYTES` before reading.
+/// rows into `funscript_pool`, rewires any `funscript_links` pointing at them to `LinkTarget::Pool`,
+/// and removes the clutter rows from `items`.
+///
+/// Unconditionally excludes ALL password-protected folders and their descendants (regardless of
+/// temporary session unlocks) plus `locked_folders` so vault-protected scripts can never be moved
+/// into the global pool and leaked once the vault re-locks. Enforces `require_plain` and
+/// `MAX_FUNSCRIPT_BYTES` before reading.
 pub fn absorb_legacy_funscript_items(lib: &LiveLibrary, locked_folders: &[FolderId]) -> usize {
     let legacy_rows: Vec<(ItemId, String)> = {
         let db = lib.aux();
-        if locked_folders.is_empty() {
+        // Fail closed: always exclude every password-protected folder and its descendants, even
+        // when currently unlocked in this session.
+        let Ok(all_protected) = phoenix_db::folders::locked_folder_ids_in_conn(
+            db.conn(),
+            &std::collections::HashSet::new(),
+        ) else {
+            return 0;
+        };
+        let mut excluded_ids: Vec<u32> = all_protected
+            .into_iter()
+            .chain(locked_folders.iter().copied())
+            .map(|f| f.0)
+            .collect();
+        excluded_ids.sort_unstable();
+        excluded_ids.dedup();
+        if excluded_ids.is_empty() {
             let Ok(mut stmt) = db.conn().prepare(
                 "SELECT id, name FROM items WHERE ext = 'funscript' AND trashed_at_ms IS NULL ORDER BY id ASC",
             ) else {
@@ -500,10 +519,7 @@ pub fn absorb_legacy_funscript_items(lib: &LiveLibrary, locked_folders: &[Folder
                 .map(|rows| rows.flatten().collect())
                 .unwrap_or_default()
         } else {
-            let mut ids: Vec<u32> = locked_folders.iter().map(|f| f.0).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            let Ok(locked_json) = serde_json::to_string(&ids) else {
+            let Ok(locked_json) = serde_json::to_string(&excluded_ids) else {
                 return 0;
             };
             let Ok(mut stmt) = db.conn().prepare(
@@ -773,6 +789,61 @@ mod tests {
     }
 
     #[test]
+    fn legacy_funscript_absorption_excludes_temporarily_unlocked_vault_and_descendants() {
+        let (lib, lib_dir) = seeded_library("fs-legacy-unlocked-vault");
+        let vault_info = lib.uploads_dir().join("UNLKFS0000001.info");
+        let child_info = lib.uploads_dir().join("UNLKFS0000002.info");
+        std::fs::create_dir_all(&vault_info).unwrap();
+        std::fs::create_dir_all(&child_info).unwrap();
+        std::fs::write(vault_info.join("vault_script.funscript"), SCRIPT_A).unwrap();
+        std::fs::write(child_info.join("child_script.funscript"), SCRIPT_B).unwrap();
+        lib.mark_uploads_present();
+
+        lib.exec_sql_for_test(
+            "INSERT INTO folders (id, name, eagle_extra_json, sort_order, modified_at_ms)
+               VALUES (78, 'Vault', '{\"password\":\"secret\"}', 0, 1);
+             INSERT INTO folders (id, name, parent_id, sort_order, modified_at_ms)
+               VALUES (79, 'VaultChild', 78, 0, 1);
+             INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+               VALUES (715, 'UNLKFS0000001', 'vault_script', 'funscript', 'other', 1, 1);
+             INSERT INTO item_folders (item_id, folder_id, position) VALUES (715, 78, 0);
+             INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+               VALUES (716, 'UNLKFS0000002', 'child_script', 'funscript', 'other', 1, 1);
+             INSERT INTO item_folders (item_id, folder_id, position) VALUES (716, 79, 0);",
+        );
+
+        // Temporarily unlock the vault folder so `effective_locked_folder_ids` is empty.
+        let mut unlocked = std::collections::HashSet::new();
+        unlocked.insert(FolderId(78));
+        lib.set_exif_unlocked_folders(&unlocked);
+        let eff_locked = lib.effective_locked_folder_ids().unwrap();
+        assert!(eff_locked.is_empty());
+
+        // Even while unlocked, legacy absorption MUST NOT move protected-folder scripts into the
+        // global pool where they would leak once the vault re-locks.
+        let absorbed = absorb_legacy_funscript_items(&lib, &eff_locked);
+        assert_eq!(absorbed, 0);
+        let pool_count: i64 = lib
+            .aux()
+            .conn()
+            .query_row("SELECT COUNT(*) FROM funscript_pool", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pool_count, 0);
+        let remaining_items: i64 = lib
+            .aux()
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM items WHERE id IN (715, 716)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_items, 2);
+
+        let _ = std::fs::remove_dir_all(lib_dir);
+    }
+
+    #[test]
     fn write_sidecar_rejects_traversal_and_sanitizes_catalog_name() {
         let (lib, lib_dir) = seeded_library("fs-sidecar-safety");
         lib.exec_sql_for_test(
@@ -836,12 +907,16 @@ mod tests {
 
         // 2. Watched import: valid funscript passes WatchBatch::verify_content, while a file
         //    outside the watched root fails WatchBatch::check and never enters funscript_pool.
-        let watched_root = drop_dir.path().join("watched");
+        //    Canonicalize `drop_dir` and `watched_root` to match `auto_import`'s canonical paths
+        //    (Windows `\\?\` verbatim UNC prefix and macOS `/private/var`).
+        let drop_root = drop_dir.path().canonicalize().unwrap();
+        let watched_root = drop_root.join("watched");
         std::fs::create_dir_all(&watched_root).unwrap();
+        let watched_root = watched_root.canonicalize().unwrap();
         let watched_vid = watched_root.join("clip.mp4");
         let watched_fs = watched_root.join("clip.funscript");
         let standalone_fs = watched_root.join("standalone.funscript");
-        let outside_fs = drop_dir.path().join("outside.funscript");
+        let outside_fs = drop_root.join("outside.funscript");
         std::fs::write(&watched_vid, b"video-bytes-2").unwrap();
         std::fs::write(&watched_fs, SCRIPT_A).unwrap();
         std::fs::write(&standalone_fs, SCRIPT_B).unwrap();
