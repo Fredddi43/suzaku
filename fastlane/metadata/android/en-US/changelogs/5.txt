@@ -1,0 +1,7 @@
+Suzaku 0.1.4 update:
+
+- Fixed bottom navigation bar and sidebar spacing in 3-button and gesture navigation
+- Hierarchical parent-child tags with collapsible tree and recursive filtering
+- EXIF GPS location metadata, location filters, and GPS stripping on share
+- Non-destructive moodboard item crop synced with Suzaku Desktop
+- Faster camera backup, improved viewer navigation, and locked folder reliability

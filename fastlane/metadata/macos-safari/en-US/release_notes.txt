@@ -1,1 +1,4 @@
-Initial release of Suzaku Clipper for Safari on macOS with drag-and-drop capture, batch media save, area/visible/full-page screenshots, and zero-config local Suzaku Desktop auto-detection.
+Suzaku Clipper 0.1.4 update:
+
+- Complete multi-language localization across the popup and capture tools
+- Reliability and polish improvements for saving media and screenshots to Suzaku Desktop
