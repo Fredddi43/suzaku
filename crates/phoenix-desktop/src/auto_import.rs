@@ -497,7 +497,10 @@ impl WatchCore {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
-        if is_transient_name(name) || !crate::library::is_supported_media_file(path) {
+        if is_transient_name(name)
+            || (!crate::library::is_supported_media_file(path)
+                && !crate::funscript::pool::is_funscript_path(path))
+        {
             return false;
         }
         if path
@@ -1415,6 +1418,7 @@ impl DesktopState {
             .iter()
             .chain(&report.duplicate_files)
             .map(|(p, _)| p)
+            .chain(&report.funscript_paths)
             .collect();
         let failed: HashSet<&PathBuf> = report.failed.iter().map(|(p, _)| p).collect();
         let mut touched: Vec<Arc<Mutex<SeenIndex>>> = Vec::new();

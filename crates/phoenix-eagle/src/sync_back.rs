@@ -1661,6 +1661,45 @@ fn upload_files(data_dir: &Path, item: &DbItem) -> Result<(PathBuf, Option<PathB
     Ok(((*payload).clone(), thumb.cloned()))
 }
 
+/// Companion `<stem>.funscript` and `<stem>.<axis>.funscript` sidecars stored next to an uploaded
+/// original in `uploads/<eagle_id>.info/`.
+fn upload_funscripts(
+    data_dir: &Path,
+    item: &DbItem,
+    payload: &Path,
+) -> Result<Vec<(PathBuf, Option<String>)>> {
+    if item.ext.eq_ignore_ascii_case("funscript") {
+        return Ok(Vec::new());
+    }
+    let info = plain_child(
+        data_dir,
+        &Path::new("uploads").join(format!("{}.info", item.eagle_id)),
+    )?;
+    let payload_stem = file_stem(payload);
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&info)? {
+        let entry = entry?;
+        let path = entry.path();
+        require_plain(&path)?;
+        if !entry.file_type()?.is_file() || !file_ext(&path).eq_ignore_ascii_case("funscript") {
+            continue;
+        }
+        let stem = file_stem(&path);
+        if stem == payload_stem {
+            out.push((path, None));
+        } else if let Some(axis) = stem
+            .strip_prefix(payload_stem)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .filter(|a| !a.is_empty() && !a.contains('.'))
+            .map(str::to_string)
+        {
+            out.push((path, Some(axis)));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
 #[allow(clippy::too_many_lines)]
 fn run(
     mode: Mode,

@@ -300,11 +300,16 @@ pub(crate) fn find_original(info_dir: &FsPath, item: &ItemMedia) -> Option<PathB
     if let Some(exact) = files.iter().find(|path| name_of(path) == wanted) {
         return Some(exact.clone());
     }
+    let expect_funscript = item.ext.eq_ignore_ascii_case("funscript");
     let candidates: Vec<&PathBuf> = files
         .iter()
         .filter(|path| {
             let name = name_of(path);
-            name != "metadata.json" && !is_thumbnail_name(&name)
+            let is_fs = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("funscript"));
+            name != "metadata.json" && !is_thumbnail_name(&name) && (expect_funscript || !is_fs)
         })
         .collect();
     if let Some(by_ext) = candidates.iter().find(|path| {

@@ -14,6 +14,11 @@
 //! * A script is inverted when the file says so **or** the user asks for it, but not both
 //!   (inverting twice is the identity); an inverted position is `100 - pos`.
 
+pub mod normalize;
+pub mod recut;
+pub mod video_sig;
+pub mod zip_pack;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +41,34 @@ pub struct Action {
     pub pos: f32,
 }
 
+/// A named chapter span inside a funscript's metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chapter {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// One stitched or sliced source segment recorded under `metadata.suzaku.segments`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuzakuSegment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub clip_in_ms: u64,
+    pub clip_out_ms: u64,
+    pub source_hash: String,
+    pub source_name: String,
+}
+
+/// Provenance embedded by Suzaku when stitching compilations, slicing singles, or calibrating.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuzakuProvenance {
+    pub kind: String,
+    #[serde(default)]
+    pub segments: Vec<SuzakuSegment>,
+}
+
 /// The descriptive fields of a funscript (all optional in the files).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Metadata {
@@ -48,6 +81,10 @@ pub struct Metadata {
     /// Intended video length in seconds, when the file states it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<Chapter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suzaku: Option<SuzakuProvenance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +161,96 @@ fn text(value: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+fn parse_chapter_time_ms(val: &Value) -> Option<u64> {
+    match val {
+        Value::Number(n) => {
+            let f = n.as_f64()?;
+            if !f.is_finite() || f < 0.0 {
+                return None;
+            }
+            Some(f.round() as u64)
+        }
+        Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if let Ok(num) = s.parse::<f64>()
+                && num.is_finite()
+                && num >= 0.0
+            {
+                return Some(num.round() as u64);
+            }
+            let parts: Vec<&str> = s.split(':').collect();
+            if parts.is_empty() || parts.len() > 3 {
+                return None;
+            }
+            let mut secs = 0.0f64;
+            for part in parts {
+                let v: f64 = part.trim().parse().ok()?;
+                if !v.is_finite() || v < 0.0 {
+                    return None;
+                }
+                secs = secs * 60.0 + v;
+            }
+            Some((secs * 1000.0).round() as u64)
+        }
+        _ => None,
+    }
+}
+
+fn format_clock_ms(ms: u64) -> String {
+    let total_s = ms / 1000;
+    let rem_ms = ms % 1000;
+    let h = total_s / 3600;
+    let m = (total_s % 3600) / 60;
+    let s = total_s % 60;
+    format!("{h:02}:{m:02}:{s:02}.{rem_ms:03}")
+}
+
+fn parse_chapters(meta: Option<&serde_json::Map<String, Value>>) -> Vec<Chapter> {
+    let Some(arr) = meta
+        .and_then(|m| m.get("chapters"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let start_ms = obj
+            .get("start_ms")
+            .and_then(parse_chapter_time_ms)
+            .or_else(|| obj.get("startTime").and_then(parse_chapter_time_ms))
+            .or_else(|| obj.get("start").and_then(parse_chapter_time_ms));
+        let end_ms = obj
+            .get("end_ms")
+            .and_then(parse_chapter_time_ms)
+            .or_else(|| obj.get("endTime").and_then(parse_chapter_time_ms))
+            .or_else(|| obj.get("end").and_then(parse_chapter_time_ms));
+        let Some(start_ms) = start_ms else {
+            continue;
+        };
+        let end_ms = end_ms.unwrap_or(start_ms).max(start_ms);
+        let name = text(obj.get("name")).unwrap_or_default();
+        out.push(Chapter {
+            start_ms,
+            end_ms,
+            name,
+        });
+    }
+    out
+}
+
+fn parse_suzaku_provenance(
+    meta: Option<&serde_json::Map<String, Value>>,
+) -> Option<SuzakuProvenance> {
+    let raw = meta.and_then(|m| m.get("suzaku"))?;
+    serde_json::from_value(raw.clone()).ok()
+}
+
 /// Parses a funscript. Tolerates a UTF-8 BOM, numbers written as strings, floating-point times
 /// and positions, positions outside `0..=100` (clamped), actions in any order, duplicate times
 /// (the last one wins) and a `range` or `inverted` written as a number. Entries without a usable
@@ -182,6 +309,8 @@ pub fn parse(bytes: &[u8]) -> Result<Funscript, FunscriptError> {
             .and_then(|m| m.get("duration"))
             .and_then(number)
             .filter(|d| *d > 0.0),
+        chapters: parse_chapters(meta),
+        suzaku: parse_suzaku_provenance(meta),
     };
     Ok(Funscript {
         actions: deduped,
@@ -260,6 +389,120 @@ impl Funscript {
         serde_json::to_vec(&doc).unwrap_or_default()
     }
 
+    /// Clean standard `.funscript` JSON for writing co-located sidecars, preserving `metadata`
+    /// (`title`, `creator`, `description`, `duration`, `chapters`, `suzaku`).
+    pub fn to_sidecar_json(&self) -> Vec<u8> {
+        let mut meta = serde_json::Map::new();
+        if let Some(title) = &self.metadata.title {
+            meta.insert("title".to_string(), Value::String(title.clone()));
+        }
+        if let Some(creator) = &self.metadata.creator {
+            meta.insert("creator".to_string(), Value::String(creator.clone()));
+        }
+        if let Some(desc) = &self.metadata.description {
+            meta.insert("description".to_string(), Value::String(desc.clone()));
+        }
+        if let Some(dur) = self
+            .metadata
+            .duration_s
+            .filter(|d| d.is_finite() && *d > 0.0)
+        {
+            meta.insert("duration".to_string(), serde_json::json!(dur));
+        }
+        if !self.metadata.chapters.is_empty() {
+            let chapters: Vec<Value> = self
+                .metadata
+                .chapters
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "name": c.name,
+                        "startTime": format_clock_ms(c.start_ms),
+                        "endTime": format_clock_ms(c.end_ms),
+                    })
+                })
+                .collect();
+            meta.insert("chapters".to_string(), Value::Array(chapters));
+        }
+        if let Some(suzaku) = &self.metadata.suzaku
+            && let Ok(val) = serde_json::to_value(suzaku)
+        {
+            meta.insert("suzaku".to_string(), val);
+        }
+
+        let actions: Vec<Value> = self
+            .actions
+            .iter()
+            .map(|a| serde_json::json!({ "at": a.at, "pos": a.pos.round() as u32 }))
+            .collect();
+        let mut doc = serde_json::Map::new();
+        doc.insert(
+            "version".to_string(),
+            Value::String(self.version.clone().unwrap_or_else(|| "1.0".to_string())),
+        );
+        doc.insert("inverted".to_string(), Value::Bool(self.inverted));
+        doc.insert("range".to_string(), Value::from(self.range));
+        if !meta.is_empty() {
+            doc.insert("metadata".to_string(), Value::Object(meta));
+        }
+        doc.insert("actions".to_string(), Value::Array(actions));
+        serde_json::to_vec(&Value::Object(doc)).unwrap_or_default()
+    }
+
+    /// Precomputed 10 Hz quantized speed envelope (`0..=255`) for Stage 3 matching without
+    /// re-parsing JSON from disk.
+    pub fn speed_envelope_10hz(&self) -> Vec<u8> {
+        let dur_ms = self.duration_ms();
+        if dur_ms == 0 {
+            return Vec::new();
+        }
+        let buckets = ((dur_ms / 100) as usize).clamp(1, 144_000);
+        let raw = self.speed_buckets(dur_ms, buckets);
+        // Light 3-tap smoothing so discrete stroke impulses correlate smoothly with 10 fps motion.
+        let mut out = Vec::with_capacity(raw.len());
+        for i in 0..raw.len() {
+            let lo = i.saturating_sub(1);
+            let hi = (i + 1).min(raw.len() - 1);
+            let avg = raw[lo..=hi].iter().copied().sum::<f32>() / (hi - lo + 1) as f32;
+            let norm = (avg / HEAT_FULL_SPEED).clamp(0.0, 1.0);
+            out.push((norm * 255.0).round() as u8);
+        }
+        out
+    }
+
+    /// Action pauses (`Δat >= min_gap_ms`) as `(start_ms, end_ms)` pairs.
+    pub fn pauses(&self, min_gap_ms: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for pair in self.actions.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if b.at.saturating_sub(a.at) >= min_gap_ms {
+                out.push((a.at, b.at));
+            }
+        }
+        out
+    }
+
+    /// Boundary impulse map for Stage 3 direct alignment: start/end (`2.0`), chapters (`1.0`),
+    /// and action pauses `>= 1200 ms` (`0.7`).
+    pub fn boundary_impulses(&self) -> Vec<(u64, f32)> {
+        let dur = self.duration_ms();
+        let mut out = vec![(0, 2.0)];
+        if dur > 0 {
+            out.push((dur, 2.0));
+        }
+        for ch in &self.metadata.chapters {
+            out.push((ch.start_ms, 1.0));
+            if ch.end_ms > ch.start_ms {
+                out.push((ch.end_ms, 1.0));
+            }
+        }
+        for (start, end) in self.pauses(1_200) {
+            out.push((start, 0.7));
+            out.push((end, 0.7));
+        }
+        out
+    }
+
     /// The script as the daemon's JSON contract carries it: the normalised file content.
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
@@ -328,6 +571,37 @@ pub fn heat_color(speed: f32) -> (u8, u8, u8) {
 // ---------------------------------------------------------------------------
 // Axes and matching
 // ---------------------------------------------------------------------------
+
+/// Known standard TCode / multi-axis suffix used when splitting standalone pool filenames
+/// (`Title.roll` -> `("Title", "roll")`) without misclassifying version suffixes like `Title.v2`.
+pub fn known_axis_suffix(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "main" | "stroke" | "l0" | "up" | "updown" => Some(MAIN_AXIS),
+        "surge" | "l1" => Some("surge"),
+        "sway" | "l2" => Some("sway"),
+        "twist" | "r0" => Some("twist"),
+        "roll" | "r1" => Some("roll"),
+        "pitch" | "r2" => Some("pitch"),
+        "vib" | "vibe" | "vibrate" | "v0" => Some("vib"),
+        "lube" | "pump" | "v1" => Some("lube"),
+        "suck" | "a0" => Some("suck"),
+        "a1" => Some("a1"),
+        "a2" => Some("a2"),
+        _ => None,
+    }
+}
+
+/// Splits a standalone `.funscript` filename stem (without `.funscript`) into `(base_stem, axis)`.
+/// Unknown dot suffixes (e.g. `Title.v2` or `Movie.1080p`) stay part of `base_stem` on `"main"`.
+pub fn split_script_axis_stem(stem: &str) -> (String, String) {
+    if let Some((base, suffix)) = stem.rsplit_once('.')
+        && !base.is_empty()
+        && let Some(axis) = known_axis_suffix(suffix)
+    {
+        return (base.to_string(), axis.to_string());
+    }
+    (stem.to_string(), MAIN_AXIS.to_string())
+}
 
 /// Axis name for a TCode-style or descriptive suffix (`roll`, `R1`, `stroke`...), or `None` for
 /// something that does not look like an axis name.
@@ -1029,5 +1303,67 @@ mod tests {
         );
         let got = library_candidates(&[nfd.to_owned()], [("Été", 1)]);
         assert_eq!(got[0].location, 1);
+    }
+
+    #[test]
+    fn sidecar_json_preserves_chapters_and_suzaku_provenance() {
+        let raw = r#"{
+            "version": "1.0",
+            "inverted": false,
+            "range": 95,
+            "metadata": {
+                "title": "Comp",
+                "creator": "Artist",
+                "duration": 120.5,
+                "chapters": [
+                    {"name": "Intro", "startTime": "00:00:02.500", "endTime": "00:00:10.000"}
+                ],
+                "suzaku": {
+                    "kind": "stitched",
+                    "segments": [
+                        {
+                            "start_ms": 2500,
+                            "end_ms": 10000,
+                            "clip_in_ms": 0,
+                            "clip_out_ms": 7500,
+                            "source_hash": "abcd",
+                            "source_name": "Clip 1"
+                        }
+                    ]
+                }
+            },
+            "actions": [{"at": 0, "pos": 50}, {"at": 2500, "pos": 10}, {"at": 5000, "pos": 90}]
+        }"#;
+        let parsed = parse(raw.as_bytes()).unwrap();
+        assert_eq!(parsed.metadata.chapters.len(), 1);
+        assert_eq!(parsed.metadata.chapters[0].start_ms, 2500);
+        assert_eq!(parsed.metadata.chapters[0].end_ms, 10000);
+        assert_eq!(parsed.metadata.chapters[0].name, "Intro");
+        let prov = parsed.metadata.suzaku.as_ref().unwrap();
+        assert_eq!(prov.kind, "stitched");
+        assert_eq!(prov.segments.len(), 1);
+
+        let serialized = parsed.to_sidecar_json();
+        let reparsed = parse(&serialized).unwrap();
+        assert_eq!(reparsed.metadata.chapters, parsed.metadata.chapters);
+        assert_eq!(reparsed.metadata.suzaku, parsed.metadata.suzaku);
+        assert!(!reparsed.speed_envelope_10hz().is_empty());
+        assert_eq!(reparsed.pauses(1_200), vec![(0, 2500), (2500, 5000)]);
+    }
+
+    #[test]
+    fn split_script_axis_stem_distinguishes_known_axes_from_version_dots() {
+        assert_eq!(
+            split_script_axis_stem("Clip.roll"),
+            ("Clip".into(), "roll".into())
+        );
+        assert_eq!(
+            split_script_axis_stem("Clip.R2"),
+            ("Clip".into(), "pitch".into())
+        );
+        assert_eq!(
+            split_script_axis_stem("Clip.v2"),
+            ("Clip.v2".into(), "main".into())
+        );
     }
 }

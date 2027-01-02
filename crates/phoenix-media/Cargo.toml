@@ -27,6 +27,7 @@ tempfile.workspace = true
 tracing.workspace = true
 ttf-parser.workspace = true
 wuff.workspace = true
+zip.workspace = true
 zune-heic.workspace = true
 
 [dev-dependencies]

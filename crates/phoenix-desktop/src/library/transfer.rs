@@ -59,6 +59,10 @@ pub struct ImportReport {
     pub auto_filed_folders: Vec<FolderId>,
     /// Moodboards created from imported PureRef `.pur` scene files.
     pub pureref_imports: Vec<PurerefImportReport>,
+    /// Funscripts absorbed into `funscript_pool` or copied as video sidecars (never inserted into `items`).
+    pub funscripts_ingested: usize,
+    /// Source paths handled as funscripts or pure-funscript `.zip` packs (used to advance Auto-Import's seen index).
+    pub funscript_paths: Vec<PathBuf>,
 }
 
 /// Structured summary of importing one PureRef `.pur` scene file into a Suzaku moodboard.
@@ -523,9 +527,51 @@ impl LiveLibrary {
         if done > 0 {
             progress(done, total);
         }
+        // Partition out `.funscript` files and (on manual imports) pure-funscript `.zip` packs so
+        // they are never inserted as visible `items` rows.
+        let mut media_files: Vec<(PathBuf, Option<usize>)> = Vec::with_capacity(plan.files.len());
+        let mut funscript_files: Vec<PathBuf> = Vec::new();
+        let mut funscript_zips: Vec<PathBuf> = Vec::new();
+        let mut folder_has_media = vec![false; plan.folders.len()];
+        let mut folder_has_any_file = vec![false; plan.folders.len()];
+        for (path, parent) in plan.files {
+            if let Some(mut idx) = parent {
+                folder_has_any_file[idx] = true;
+                while let Some(p) = plan.folders[idx].parent {
+                    folder_has_any_file[p] = true;
+                    idx = p;
+                }
+            }
+            if crate::funscript::pool::is_funscript_path(&path) {
+                funscript_files.push(path);
+                continue;
+            }
+            if watch.is_none()
+                && crate::funscript::pool::is_zip_path(&path)
+                && phoenix_media::funscript::zip_pack::inspect_zip_path(&path)
+                    .is_ok_and(|insp| insp.is_pure_funscript_pack)
+            {
+                funscript_zips.push(path);
+                continue;
+            }
+            if let Some(mut idx) = parent {
+                folder_has_media[idx] = true;
+                while let Some(p) = plan.folders[idx].parent {
+                    folder_has_media[p] = true;
+                    idx = p;
+                }
+            }
+            media_files.push((path, parent));
+        }
+
         let mut resolved: Vec<Option<FolderId>> = Vec::with_capacity(plan.folders.len());
         let mut reported = std::collections::HashSet::new();
-        for ImportFolder { path, name, parent } in plan.folders {
+        for (idx, ImportFolder { path, name, parent }) in plan.folders.into_iter().enumerate() {
+            // Skip creating library folders that only held funscripts / pure script zips.
+            if folder_has_any_file[idx] && !folder_has_media[idx] {
+                resolved.push(None);
+                continue;
+            }
             let base = match parent {
                 Some(index) if resolved[index].is_none() => {
                     // A failed parent must never redirect its children to the root.
@@ -564,7 +610,8 @@ impl LiveLibrary {
                     Vec::new()
                 }
             };
-        let mut files = plan.files.into_iter().peekable();
+        let remaining_scripts = funscript_files.len() + funscript_zips.len();
+        let mut files = media_files.into_iter().peekable();
         while files.peek().is_some() {
             // Publish the first file promptly, then amortize subsequent commits.
             let limit = if done == 0 { 1 } else { IMPORT_BATCH };
@@ -655,9 +702,71 @@ impl LiveLibrary {
                     Err(reason) => report.failed.push((path, reason)),
                 }
             }
-            while done < total - files.len() {
+            while done < total - files.len() - remaining_scripts {
                 done += 1;
                 progress(done, total);
+            }
+        }
+        // Handle `.funscript` files and pure-funscript `.zip` packs after media files have landed.
+        // Any `.funscript` whose sibling video was just imported in the same folder already had its
+        // bytes copied directly into that video's `uploads/<eagle_id>.info/` by `prepare_import`.
+        if !funscript_files.is_empty() || !funscript_zips.is_empty() {
+            let mut newly_imported_videos: std::collections::HashSet<(PathBuf, String)> =
+                std::collections::HashSet::new();
+            for (src_path, _) in &report.new_files {
+                let ext = src_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(phoenix_core::normalize_ext)
+                    .unwrap_or_default();
+                if kind_for(&ext, false) == MediaKind::Video
+                    && let (Some(parent), Some(stem)) = (
+                        src_path.parent(),
+                        src_path.file_stem().and_then(|s| s.to_str()),
+                    )
+                {
+                    newly_imported_videos.insert((
+                        parent.to_path_buf(),
+                        phoenix_media::funscript::name_key(stem),
+                    ));
+                }
+            }
+            for fs_path in funscript_files {
+                let already_colocated = fs_path
+                    .parent()
+                    .zip(fs_path.file_stem().and_then(|s| s.to_str()))
+                    .is_some_and(|(parent, stem)| {
+                        let (base_stem, _) = phoenix_media::funscript::split_script_axis_stem(stem);
+                        newly_imported_videos.contains(&(
+                            parent.to_path_buf(),
+                            phoenix_media::funscript::name_key(&base_stem),
+                        ))
+                    });
+                if already_colocated {
+                    report.funscripts_ingested += 1;
+                    report.funscript_paths.push(fs_path);
+                } else {
+                    match crate::funscript::pool::ingest_funscript_file(self, &fs_path) {
+                        Ok(_) => {
+                            report.funscripts_ingested += 1;
+                            report.funscript_paths.push(fs_path);
+                        }
+                        Err(e) => report.failed.push((fs_path, e.to_string())),
+                    }
+                }
+                done += 1;
+                progress(done.min(total), total);
+            }
+            for zip_path in funscript_zips {
+                match crate::funscript::pool::ingest_zip_file(self, &zip_path) {
+                    Ok((_, sub)) => {
+                        report.funscripts_ingested += sub.scripts_added + sub.scripts_existing;
+                        report.funscript_paths.push(zip_path);
+                    }
+                    Err(e) => report.failed.push((zip_path, e.to_string())),
+                }
+                done += 1;
+                progress(done.min(total), total);
             }
         }
         for (folder, count) in &mut report.watch_counts {
@@ -863,6 +972,10 @@ impl LiveLibrary {
                 &thumb.bytes,
             )
             .map_err(|e| cleanup(format!("cannot write the thumbnail: {e}")))?;
+        }
+        if kind == MediaKind::Video {
+            let _ =
+                crate::funscript::pool::copy_sibling_funscripts_on_import(path, &info_dir, &stem);
         }
 
         Ok(ImportCopy {
@@ -1864,7 +1977,17 @@ impl LiveLibrary {
                     row.blake3_hash,
                 ) {
                     Ok(snapshot) => match publish_unique(snapshot, dest, &file_name) {
-                        Ok(_) => item_report.copied = 1,
+                        Ok(exported_path) => {
+                            item_report.copied = 1;
+                            if !row.ext.eq_ignore_ascii_case("funscript") {
+                                self.copy_exported_funscript_sidecars(
+                                    row.id,
+                                    &row.name,
+                                    source,
+                                    &exported_path,
+                                );
+                            }
+                        }
                         Err(_) => item_report.failed = 1,
                     },
                     Err(e) if unverified(&e) => {
@@ -1894,6 +2017,68 @@ impl LiveLibrary {
             progress(done.min(ids.len()), ids.len());
         }
         Ok(report)
+    }
+
+    /// Copies any resolved companion `<stem>[.<axis>].funscript` sidecars alongside an exported
+    /// video, naming them after the exported video's final stem (`<exported_stem>[.<axis>].funscript`).
+    fn copy_exported_funscript_sidecars(
+        &self,
+        item_id: ItemId,
+        catalog_name: &str,
+        source_video: &Path,
+        exported_video: &Path,
+    ) {
+        let Some(dest_dir) = exported_video.parent() else {
+            return;
+        };
+        let Some(exported_stem) = exported_video.file_stem().and_then(|s| s.to_str()) else {
+            return;
+        };
+        let stems = phoenix_media::funscript::video_stems(
+            Some(catalog_name),
+            source_video.file_stem().and_then(|s| s.to_str()),
+        );
+        if stems.is_empty() {
+            return;
+        }
+        let mut dirs = self.info_dirs_for_item(item_id);
+        if let Some(parent) = source_video.parent()
+            && !dirs.iter().any(|d| d == parent)
+        {
+            dirs.push(parent.to_path_buf());
+        }
+        let mut copied_axes = std::collections::HashSet::new();
+        for dir in dirs {
+            let Ok(names) = phoenix_media::funscript::sidecar_names(&dir) else {
+                continue;
+            };
+            let candidates =
+                phoenix_media::funscript::sidecar_candidates(&stems, &names, |name| dir.join(name));
+            for cand in candidates {
+                if !copied_axes.insert(cand.axis.clone()) {
+                    continue;
+                }
+                if phoenix_db::layout::require_plain(&cand.location).is_err() {
+                    continue;
+                }
+                let out_name = if cand.axis == phoenix_media::funscript::MAIN_AXIS {
+                    format!("{exported_stem}.funscript")
+                } else {
+                    format!("{exported_stem}.{}.funscript", cand.axis)
+                };
+                let dst = dest_dir.join(out_name);
+                if dst.exists() {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&cand.location) {
+                    let _ = phoenix_core::atomic_fs::write(
+                        &dst,
+                        &bytes,
+                        phoenix_core::atomic_fs::WriteOptions::FILE_SYNCED,
+                    );
+                }
+            }
+        }
     }
 
     // The general item reader treats malformed hashes as NULL. Validate raw evidence
@@ -3684,6 +3869,8 @@ fn merge_import_report(into: &mut ImportReport, other: ImportReport) {
         }
     }
     into.pureref_imports.extend(other.pureref_imports);
+    into.funscripts_ingested += other.funscripts_ingested;
+    into.funscript_paths.extend(other.funscript_paths);
 }
 
 fn unique_board_name(base: &str, existing: &[phoenix_core::board::Moodboard]) -> String {

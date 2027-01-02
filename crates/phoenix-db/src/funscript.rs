@@ -28,6 +28,28 @@ pub fn upload_path(data: &std::path::Path, id: ItemId, stored: &str) -> Option<s
     Some(file)
 }
 
+/// Validates a 64-character lowercase hex BLAKE3 pool hash.
+pub fn is_valid_pool_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Resolve a raw pool script under `<data_dir>/funscripts/pool/<hash>.funscript` safely.
+pub fn pool_path(data: &std::path::Path, hash: &str) -> Option<std::path::PathBuf> {
+    if !is_valid_pool_hash(hash) {
+        return None;
+    }
+    let funscripts_dir = data.join("funscripts");
+    let pool_dir = funscripts_dir.join("pool");
+    let file = pool_dir.join(format!("{hash}.funscript"));
+    for part in [data, &funscripts_dir, &pool_dir, &file] {
+        crate::layout::require_plain(part).ok()?;
+    }
+    Some(file)
+}
+
 /// What a manual script choice points at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkTarget {
@@ -37,6 +59,8 @@ pub enum LinkTarget {
     Library(ItemId),
     /// A script a phone uploaded, kept in Suzaku's data folder under this file name.
     Upload(String),
+    /// A script stored in the invisible funscript pool (`<data_dir>/funscripts/pool/<hash>.funscript`).
+    Pool(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +95,10 @@ fn row_to_link(raw: RawLink) -> FunscriptLink {
             .library_item_id
             .map(|id| LinkTarget::Library(ItemId(id))),
         Some("upload") => raw.stored_name.map(LinkTarget::Upload),
+        Some("pool") => raw
+            .stored_name
+            .filter(|h| is_valid_pool_hash(h))
+            .map(LinkTarget::Pool),
         _ => None,
     };
     FunscriptLink {
@@ -115,6 +143,7 @@ fn bind_target(target: &LinkTarget) -> (&'static str, Option<u32>, Option<&str>,
         LinkTarget::File(path) => ("file", None, Some(path.as_str()), None),
         LinkTarget::Library(id) => ("library", Some(id.0), None, None),
         LinkTarget::Upload(name) => ("upload", None, None, Some(name.as_str())),
+        LinkTarget::Pool(hash) => ("pool", None, None, Some(hash.as_str())),
     }
 }
 
@@ -335,6 +364,663 @@ fn encode_folder_ids_json(folders: &[FolderId]) -> Result<String> {
         .map_err(|e| PhoenixError::Storage(format!("encode excluded folder ids: {e}")))
 }
 
+// ---------------------------------------------------------------------------
+// Invisible Funscript Pool, Video Signatures & Review Queue (schema v27)
+// ---------------------------------------------------------------------------
+
+/// One row of `funscript_pool`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolScriptRow {
+    pub hash: String,
+    pub original_name: String,
+    pub axis: String,
+    pub group_key: String,
+    pub creator_norm: String,
+    pub series_norm: String,
+    pub title_norm: String,
+    pub date_ymd: Option<String>,
+    pub variant_flags: String,
+    pub duration_ms: u64,
+    pub metadata_duration_ms: Option<u64>,
+    pub action_count: u64,
+    pub chapters_json: String,
+    pub pauses_json: String,
+    pub speed_env: Vec<u8>,
+    pub matched_item_id: Option<ItemId>,
+    pub match_kind: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Compact pool item for pickers and daemon `/api/funscript/pool`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolSummary {
+    pub hash: String,
+    pub original_name: String,
+    pub axis: String,
+    pub duration_ms: u64,
+    pub matched_item_id: Option<ItemId>,
+    pub match_kind: Option<String>,
+}
+
+/// Aggregate pool + review counts for the RunnerPanel summary line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    pub total_scripts: usize,
+    pub matched_scripts: usize,
+    pub stitched_scripts: usize,
+    pub review_count: usize,
+}
+
+/// Cached audiovisual signature row in `funscript_video_sigs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoSigRow {
+    pub item_id: ItemId,
+    pub file_size: u64,
+    pub file_mtime_ns: i64,
+    pub duration_ms: u64,
+    pub dhash_2fps: Vec<u8>,
+    pub cuts_10fps: Vec<u8>,
+    pub motion_10fps: Vec<u8>,
+    pub audio_20hz: Vec<u8>,
+    pub updated_at_ms: i64,
+}
+
+/// Pending moderate-confidence proposal in `funscript_review_queue`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewProposal {
+    pub id: i64,
+    pub pool_hash: String,
+    pub pool_name: String,
+    pub video_item_id: ItemId,
+    pub video_name: String,
+    pub proposal_kind: String,
+    pub video_start_ms: u64,
+    pub video_end_ms: u64,
+    pub script_in_ms: u64,
+    pub script_out_ms: u64,
+    pub rate_ppm: i64,
+    pub score_bps: i64,
+    pub margin_bps: i64,
+    pub created_at_ms: i64,
+}
+
+fn read_pool_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PoolScriptRow> {
+    let matched: Option<u32> = r.get(15)?;
+    let meta_dur: Option<i64> = r.get(10)?;
+    Ok(PoolScriptRow {
+        hash: r.get(0)?,
+        original_name: r.get(1)?,
+        axis: r.get(2)?,
+        group_key: r.get(3)?,
+        creator_norm: r.get(4)?,
+        series_norm: r.get(5)?,
+        title_norm: r.get(6)?,
+        date_ymd: r.get(7)?,
+        variant_flags: r.get(8)?,
+        duration_ms: r.get::<_, i64>(9)?.max(0) as u64,
+        metadata_duration_ms: meta_dur.filter(|&d| d > 0).map(|d| d as u64),
+        action_count: r.get::<_, i64>(11)?.max(0) as u64,
+        chapters_json: r.get(12)?,
+        pauses_json: r.get(13)?,
+        speed_env: r.get(14)?,
+        matched_item_id: matched.map(ItemId),
+        match_kind: r.get(16)?,
+        created_at_ms: r.get(17)?,
+        updated_at_ms: r.get(18)?,
+    })
+}
+
+/// Inserts or updates a script entry in `funscript_pool`, preserving any existing match link
+/// when re-ingesting the same content hash.
+pub fn upsert_pool_script(conn: &Connection, row: &PoolScriptRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO funscript_pool (
+            hash, original_name, axis, group_key, creator_norm, series_norm, title_norm,
+            date_ymd, variant_flags, duration_ms, metadata_duration_ms, action_count,
+            chapters_json, pauses_json, speed_env, matched_item_id, match_kind,
+            created_at_ms, updated_at_ms
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19
+         )
+         ON CONFLICT(hash) DO UPDATE SET
+            original_name = CASE
+                WHEN length(excluded.original_name) > length(funscript_pool.original_name)
+                THEN excluded.original_name ELSE funscript_pool.original_name END,
+            group_key = CASE
+                WHEN funscript_pool.group_key = '' THEN excluded.group_key
+                ELSE funscript_pool.group_key END,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            row.hash,
+            row.original_name,
+            row.axis,
+            row.group_key,
+            row.creator_norm,
+            row.series_norm,
+            row.title_norm,
+            row.date_ymd,
+            row.variant_flags,
+            row.duration_ms as i64,
+            row.metadata_duration_ms.map(|d| d as i64),
+            row.action_count as i64,
+            row.chapters_json,
+            row.pauses_json,
+            row.speed_env,
+            row.matched_item_id.map(|id| id.0),
+            row.match_kind,
+            row.created_at_ms,
+            row.updated_at_ms,
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| storage("upsert funscript pool script", e))
+}
+
+pub fn get_pool_script(conn: &Connection, hash: &str) -> Result<Option<PoolScriptRow>> {
+    conn.query_row(
+        "SELECT hash, original_name, axis, group_key, creator_norm, series_norm, title_norm,
+                date_ymd, variant_flags, duration_ms, metadata_duration_ms, action_count,
+                chapters_json, pauses_json, speed_env, matched_item_id, match_kind,
+                created_at_ms, updated_at_ms
+         FROM funscript_pool WHERE hash = ?1",
+        [hash],
+        read_pool_row,
+    )
+    .optional()
+    .map_err(|e| storage("read funscript pool script", e))
+}
+
+pub fn list_pool_scripts(
+    conn: &Connection,
+    axis: Option<&str>,
+    unmatched_only: bool,
+) -> Result<Vec<PoolScriptRow>> {
+    let sql = match (axis.is_some(), unmatched_only) {
+        (true, true) => {
+            "SELECT hash, original_name, axis, group_key, creator_norm, series_norm, title_norm,
+                    date_ymd, variant_flags, duration_ms, metadata_duration_ms, action_count,
+                    chapters_json, pauses_json, speed_env, matched_item_id, match_kind,
+                    created_at_ms, updated_at_ms
+             FROM funscript_pool WHERE axis = ?1 AND matched_item_id IS NULL
+             ORDER BY created_at_ms DESC"
+        }
+        (true, false) => {
+            "SELECT hash, original_name, axis, group_key, creator_norm, series_norm, title_norm,
+                    date_ymd, variant_flags, duration_ms, metadata_duration_ms, action_count,
+                    chapters_json, pauses_json, speed_env, matched_item_id, match_kind,
+                    created_at_ms, updated_at_ms
+             FROM funscript_pool WHERE axis = ?1
+             ORDER BY created_at_ms DESC"
+        }
+        (false, true) => {
+            "SELECT hash, original_name, axis, group_key, creator_norm, series_norm, title_norm,
+                    date_ymd, variant_flags, duration_ms, metadata_duration_ms, action_count,
+                    chapters_json, pauses_json, speed_env, matched_item_id, match_kind,
+                    created_at_ms, updated_at_ms
+             FROM funscript_pool WHERE matched_item_id IS NULL
+             ORDER BY created_at_ms DESC"
+        }
+        (false, false) => {
+            "SELECT hash, original_name, axis, group_key, creator_norm, series_norm, title_norm,
+                    date_ymd, variant_flags, duration_ms, metadata_duration_ms, action_count,
+                    chapters_json, pauses_json, speed_env, matched_item_id, match_kind,
+                    created_at_ms, updated_at_ms
+             FROM funscript_pool
+             ORDER BY created_at_ms DESC"
+        }
+    };
+    let mut stmt = conn
+        .prepare_cached(sql)
+        .map_err(|e| storage("prepare list funscript pool", e))?;
+    let rows = if let Some(axis) = axis {
+        stmt.query_map([axis], read_pool_row)
+    } else {
+        stmt.query_map([], read_pool_row)
+    }
+    .map_err(|e| storage("query list funscript pool", e))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| storage("read list funscript pool", e))
+}
+
+pub fn list_pool_siblings_by_group(
+    conn: &Connection,
+    group_key: &str,
+) -> Result<Vec<PoolScriptRow>> {
+    if group_key.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT hash, original_name, axis, group_key, creator_norm, series_norm, title_norm,
+                    date_ymd, variant_flags, duration_ms, metadata_duration_ms, action_count,
+                    chapters_json, pauses_json, speed_env, matched_item_id, match_kind,
+                    created_at_ms, updated_at_ms
+             FROM funscript_pool WHERE group_key = ?1 AND axis != 'main'
+             ORDER BY axis ASC",
+        )
+        .map_err(|e| storage("prepare pool siblings", e))?;
+    let rows = stmt
+        .query_map([group_key], read_pool_row)
+        .map_err(|e| storage("query pool siblings", e))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| storage("read pool siblings", e))
+}
+
+pub fn set_pool_match(
+    conn: &Connection,
+    hash: &str,
+    matched_item_id: Option<ItemId>,
+    match_kind: Option<&str>,
+    now_ms: i64,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE funscript_pool
+         SET matched_item_id = ?2, match_kind = ?3, updated_at_ms = ?4
+         WHERE hash = ?1",
+        params![hash, matched_item_id.map(|id| id.0), match_kind, now_ms],
+    )
+    .map(|_| ())
+    .map_err(|e| storage("update pool match", e))
+}
+
+/// Lock-aware search of main-axis scripts in `funscript_pool`: omits any script whose matched
+/// item belongs to a locked folder in `excluded_folders`.
+pub fn search_pool_funscripts_excluding_folders(
+    conn: &Connection,
+    needle: &str,
+    limit: usize,
+    excluded_folders: &[FolderId],
+) -> Result<Vec<PoolSummary>> {
+    let pattern = crate::search::like_pattern(needle);
+    let capped = limit.clamp(1, 500) as i64;
+    if excluded_folders.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT hash, original_name, axis, duration_ms, matched_item_id, match_kind
+                 FROM funscript_pool
+                 WHERE axis = 'main' AND original_name LIKE ?1 ESCAPE '\\'
+                 ORDER BY updated_at_ms DESC, original_name ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| storage("prepare pool search", e))?;
+        let rows = stmt
+            .query_map(params![pattern, capped], |r| {
+                let matched: Option<u32> = r.get(4)?;
+                Ok(PoolSummary {
+                    hash: r.get(0)?,
+                    original_name: r.get(1)?,
+                    axis: r.get(2)?,
+                    duration_ms: r.get::<_, i64>(3)?.max(0) as u64,
+                    matched_item_id: matched.map(ItemId),
+                    match_kind: r.get(5)?,
+                })
+            })
+            .map_err(|e| storage("query pool search", e))?;
+        return rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| storage("read pool search", e));
+    }
+    let locked_json = encode_folder_ids_json(excluded_folders)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT p.hash, p.original_name, p.axis, p.duration_ms, p.matched_item_id, p.match_kind
+             FROM funscript_pool p
+             WHERE p.axis = 'main' AND p.original_name LIKE ?1 ESCAPE '\\'
+               AND (
+                   p.matched_item_id IS NULL
+                   OR NOT EXISTS (
+                       SELECT 1 FROM item_folders lf
+                       WHERE lf.item_id = p.matched_item_id
+                         AND lf.folder_id IN (SELECT value FROM json_each(?3))
+                   )
+               )
+             ORDER BY p.updated_at_ms DESC, p.original_name ASC
+             LIMIT ?2",
+        )
+        .map_err(|e| storage("prepare lock-aware pool search", e))?;
+    let rows = stmt
+        .query_map(params![pattern, capped, locked_json], |r| {
+            let matched: Option<u32> = r.get(4)?;
+            Ok(PoolSummary {
+                hash: r.get(0)?,
+                original_name: r.get(1)?,
+                axis: r.get(2)?,
+                duration_ms: r.get::<_, i64>(3)?.max(0) as u64,
+                matched_item_id: matched.map(ItemId),
+                match_kind: r.get(5)?,
+            })
+        })
+        .map_err(|e| storage("query lock-aware pool search", e))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| storage("read lock-aware pool search", e))
+}
+
+/// Checks whether a pool script is accessible (not matched to an item in `excluded_folders`).
+pub fn is_pool_script_unlocked(
+    conn: &Connection,
+    hash: &str,
+    excluded_folders: &[FolderId],
+) -> Result<bool> {
+    if excluded_folders.is_empty() {
+        return Ok(true);
+    }
+    let locked_json = encode_folder_ids_json(excluded_folders)?;
+    let locked: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM funscript_pool p
+                JOIN item_folders lf ON lf.item_id = p.matched_item_id
+                WHERE p.hash = ?1
+                  AND lf.folder_id IN (SELECT value FROM json_each(?2))
+            )",
+            params![hash, locked_json],
+            |r| r.get(0),
+        )
+        .map_err(|e| storage("check pool script lock", e))?;
+    Ok(!locked)
+}
+
+pub fn pool_stats_excluding_folders(
+    conn: &Connection,
+    excluded_folders: &[FolderId],
+) -> Result<PoolStats> {
+    if excluded_folders.is_empty() {
+        let (total, matched, stitched): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN matched_item_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN match_kind = 'stitched' THEN 1 ELSE 0 END), 0)
+                 FROM funscript_pool WHERE axis = 'main'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| storage("query pool stats", e))?;
+        let review: i64 = conn
+            .query_row("SELECT COUNT(*) FROM funscript_review_queue", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| storage("query review count", e))?;
+        return Ok(PoolStats {
+            total_scripts: total.max(0) as usize,
+            matched_scripts: matched.max(0) as usize,
+            stitched_scripts: stitched.max(0) as usize,
+            review_count: review.max(0) as usize,
+        });
+    }
+    let locked_json = encode_folder_ids_json(excluded_folders)?;
+    let (total, matched, stitched): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN p.matched_item_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN p.match_kind = 'stitched' THEN 1 ELSE 0 END), 0)
+             FROM funscript_pool p
+             WHERE p.axis = 'main'
+               AND (
+                   p.matched_item_id IS NULL
+                   OR NOT EXISTS (
+                       SELECT 1 FROM item_folders lf
+                       WHERE lf.item_id = p.matched_item_id
+                         AND lf.folder_id IN (SELECT value FROM json_each(?1))
+                   )
+               )",
+            [&locked_json],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| storage("query lock-aware pool stats", e))?;
+    let review: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM funscript_review_queue q
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM item_folders lf
+                 WHERE lf.item_id = q.video_item_id
+                   AND lf.folder_id IN (SELECT value FROM json_each(?1))
+             )",
+            [&locked_json],
+            |r| r.get(0),
+        )
+        .map_err(|e| storage("query lock-aware review count", e))?;
+    Ok(PoolStats {
+        total_scripts: total.max(0) as usize,
+        matched_scripts: matched.max(0) as usize,
+        stitched_scripts: stitched.max(0) as usize,
+        review_count: review.max(0) as usize,
+    })
+}
+
+pub fn get_video_sig(conn: &Connection, item_id: ItemId) -> Result<Option<VideoSigRow>> {
+    conn.query_row(
+        "SELECT item_id, file_size, file_mtime_ns, duration_ms,
+                dhash_2fps, cuts_10fps, motion_10fps, audio_20hz, updated_at_ms
+         FROM funscript_video_sigs WHERE item_id = ?1",
+        [item_id.0],
+        |r| {
+            Ok(VideoSigRow {
+                item_id: ItemId(r.get(0)?),
+                file_size: r.get::<_, i64>(1)?.max(0) as u64,
+                file_mtime_ns: r.get(2)?,
+                duration_ms: r.get::<_, i64>(3)?.max(0) as u64,
+                dhash_2fps: r.get(4)?,
+                cuts_10fps: r.get(5)?,
+                motion_10fps: r.get(6)?,
+                audio_20hz: r.get(7)?,
+                updated_at_ms: r.get(8)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| storage("read video sig", e))
+}
+
+pub fn upsert_video_sig(conn: &Connection, sig: &VideoSigRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO funscript_video_sigs (
+            item_id, file_size, file_mtime_ns, duration_ms,
+            dhash_2fps, cuts_10fps, motion_10fps, audio_20hz, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(item_id) DO UPDATE SET
+            file_size = excluded.file_size,
+            file_mtime_ns = excluded.file_mtime_ns,
+            duration_ms = excluded.duration_ms,
+            dhash_2fps = excluded.dhash_2fps,
+            cuts_10fps = excluded.cuts_10fps,
+            motion_10fps = excluded.motion_10fps,
+            audio_20hz = excluded.audio_20hz,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            sig.item_id.0,
+            sig.file_size as i64,
+            sig.file_mtime_ns,
+            sig.duration_ms as i64,
+            sig.dhash_2fps,
+            sig.cuts_10fps,
+            sig.motion_10fps,
+            sig.audio_20hz,
+            sig.updated_at_ms,
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| storage("upsert video sig", e))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_review_proposal(
+    conn: &Connection,
+    pool_hash: &str,
+    video_item_id: ItemId,
+    proposal_kind: &str,
+    video_start_ms: u64,
+    video_end_ms: u64,
+    script_in_ms: u64,
+    script_out_ms: u64,
+    rate_ppm: i64,
+    score_bps: i64,
+    margin_bps: i64,
+    now_ms: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO funscript_review_queue (
+            pool_hash, video_item_id, proposal_kind,
+            video_start_ms, video_end_ms, script_in_ms, script_out_ms,
+            rate_ppm, score_bps, margin_bps, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(pool_hash, video_item_id, video_start_ms) DO UPDATE SET
+            proposal_kind = excluded.proposal_kind,
+            video_end_ms = excluded.video_end_ms,
+            script_in_ms = excluded.script_in_ms,
+            script_out_ms = excluded.script_out_ms,
+            rate_ppm = excluded.rate_ppm,
+            score_bps = excluded.score_bps,
+            margin_bps = excluded.margin_bps",
+        params![
+            pool_hash,
+            video_item_id.0,
+            proposal_kind,
+            video_start_ms as i64,
+            video_end_ms as i64,
+            script_in_ms as i64,
+            script_out_ms as i64,
+            rate_ppm,
+            score_bps,
+            margin_bps,
+            now_ms,
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| storage("upsert review proposal", e))
+}
+
+pub fn list_review_proposals_excluding_folders(
+    conn: &Connection,
+    limit: usize,
+    excluded_folders: &[FolderId],
+) -> Result<Vec<ReviewProposal>> {
+    let capped = limit.clamp(1, 200) as i64;
+    if excluded_folders.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT q.id, q.pool_hash, p.original_name, q.video_item_id, i.name,
+                        q.proposal_kind, q.video_start_ms, q.video_end_ms,
+                        q.script_in_ms, q.script_out_ms, q.rate_ppm,
+                        q.score_bps, q.margin_bps, q.created_at_ms
+                 FROM funscript_review_queue q
+                 JOIN funscript_pool p ON p.hash = q.pool_hash
+                 JOIN items i ON i.id = q.video_item_id
+                 WHERE i.trashed_at_ms IS NULL
+                 ORDER BY q.score_bps DESC, q.id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| storage("prepare list review queue", e))?;
+        let rows = stmt
+            .query_map([capped], read_review_row)
+            .map_err(|e| storage("query list review queue", e))?;
+        return rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| storage("read list review queue", e));
+    }
+    let locked_json = encode_folder_ids_json(excluded_folders)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT q.id, q.pool_hash, p.original_name, q.video_item_id, i.name,
+                    q.proposal_kind, q.video_start_ms, q.video_end_ms,
+                    q.script_in_ms, q.script_out_ms, q.rate_ppm,
+                    q.score_bps, q.margin_bps, q.created_at_ms
+             FROM funscript_review_queue q
+             JOIN funscript_pool p ON p.hash = q.pool_hash
+             JOIN items i ON i.id = q.video_item_id
+             WHERE i.trashed_at_ms IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM item_folders lf
+                   WHERE lf.item_id = q.video_item_id
+                     AND lf.folder_id IN (SELECT value FROM json_each(?2))
+               )
+             ORDER BY q.score_bps DESC, q.id DESC
+             LIMIT ?1",
+        )
+        .map_err(|e| storage("prepare lock-aware review queue", e))?;
+    let rows = stmt
+        .query_map(params![capped, locked_json], read_review_row)
+        .map_err(|e| storage("query lock-aware review queue", e))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| storage("read lock-aware review queue", e))
+}
+
+fn read_review_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewProposal> {
+    Ok(ReviewProposal {
+        id: r.get(0)?,
+        pool_hash: r.get(1)?,
+        pool_name: r.get(2)?,
+        video_item_id: ItemId(r.get(3)?),
+        video_name: r.get(4)?,
+        proposal_kind: r.get(5)?,
+        video_start_ms: r.get::<_, i64>(6)?.max(0) as u64,
+        video_end_ms: r.get::<_, i64>(7)?.max(0) as u64,
+        script_in_ms: r.get::<_, i64>(8)?.max(0) as u64,
+        script_out_ms: r.get::<_, i64>(9)?.max(0) as u64,
+        rate_ppm: r.get(10)?,
+        score_bps: r.get(11)?,
+        margin_bps: r.get(12)?,
+        created_at_ms: r.get(13)?,
+    })
+}
+
+pub fn get_review_proposal(conn: &Connection, id: i64) -> Result<Option<ReviewProposal>> {
+    conn.query_row(
+        "SELECT q.id, q.pool_hash, p.original_name, q.video_item_id, i.name,
+                q.proposal_kind, q.video_start_ms, q.video_end_ms,
+                q.script_in_ms, q.script_out_ms, q.rate_ppm,
+                q.score_bps, q.margin_bps, q.created_at_ms
+         FROM funscript_review_queue q
+         JOIN funscript_pool p ON p.hash = q.pool_hash
+         JOIN items i ON i.id = q.video_item_id
+         WHERE q.id = ?1",
+        [id],
+        read_review_row,
+    )
+    .optional()
+    .map_err(|e| storage("read review proposal", e))
+}
+
+pub fn delete_review_proposal(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM funscript_review_queue WHERE id = ?1", [id])
+        .map(|_| ())
+        .map_err(|e| storage("delete review proposal", e))
+}
+
+pub fn delete_review_proposals_for_pool(conn: &Connection, pool_hash: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM funscript_review_queue WHERE pool_hash = ?1",
+        [pool_hash],
+    )
+    .map(|_| ())
+    .map_err(|e| storage("delete review proposals for pool", e))
+}
+
+/// Migrates any `funscript_links` row pointing at a legacy `ext = 'funscript'` library item
+/// (`kind = 'library'`, `library_item_id = old_item_id`) over to `LinkTarget::Pool(pool_hash)`.
+pub fn migrate_library_links_to_pool(
+    conn: &Connection,
+    old_item_id: ItemId,
+    pool_hash: &str,
+    display_name: &str,
+    now_ms: i64,
+) -> Result<usize> {
+    conn.execute(
+        "UPDATE funscript_links
+         SET kind = 'pool',
+             library_item_id = NULL,
+             file_path = NULL,
+             stored_name = ?2,
+             display_name = COALESCE(display_name, ?3),
+             updated_at_ms = ?4
+         WHERE kind = 'library' AND library_item_id = ?1",
+        params![old_item_id.0, pool_hash, display_name, now_ms],
+    )
+    .map_err(|e| storage("migrate funscript library link to pool", e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,10 +1092,12 @@ mod tests {
     fn manual_target_round_trips_for_every_kind() {
         let db = db();
         let c = db.conn();
+        let sample_hash = "a".repeat(64);
         for target in [
             LinkTarget::File("D:\\scripts\\a.funscript".into()),
             LinkTarget::Library(ItemId(2)),
             LinkTarget::Upload("1.funscript".into()),
+            LinkTarget::Pool(sample_hash),
         ] {
             set_target(c, ItemId(1), &target, "name", 9).unwrap();
             let link = get_link(c, ItemId(1)).unwrap().unwrap();
@@ -417,6 +1105,106 @@ mod tests {
             assert_eq!(link.display_name.as_deref(), Some("name"));
             assert_eq!(link.updated_at_ms, 9);
         }
+    }
+
+    #[test]
+    fn pool_video_sigs_review_queue_and_legacy_link_migration_work() {
+        let db = db();
+        let c = db.conn();
+        let hash = "0123456789abcdef".repeat(4);
+        let row = PoolScriptRow {
+            hash: hash.clone(),
+            original_name: "[Totonito] Alya".into(),
+            axis: "main".into(),
+            group_key: "grp1".into(),
+            creator_norm: "totonito".into(),
+            series_norm: String::new(),
+            title_norm: "alya".into(),
+            date_ymd: Some("2025-04-02".into()),
+            variant_flags: "en".into(),
+            duration_ms: 95_000,
+            metadata_duration_ms: Some(96_000),
+            action_count: 400,
+            chapters_json: "[]".into(),
+            pauses_json: "[]".into(),
+            speed_env: vec![10, 20, 30],
+            matched_item_id: None,
+            match_kind: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        upsert_pool_script(c, &row).unwrap();
+        assert_eq!(
+            get_pool_script(c, &hash).unwrap().unwrap().original_name,
+            "[Totonito] Alya"
+        );
+
+        // Lock-aware pool search hides scripts matched to items in a locked folder.
+        set_pool_match(c, &hash, Some(ItemId(1)), Some("exact"), 200).unwrap();
+        assert_eq!(
+            search_pool_funscripts_excluding_folders(c, "", 20, &[])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            search_pool_funscripts_excluding_folders(c, "", 20, &[FolderId(10)])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!is_pool_script_unlocked(c, &hash, &[FolderId(10)]).unwrap());
+        assert!(is_pool_script_unlocked(c, &hash, &[FolderId(11)]).unwrap());
+
+        // Video sig round-trip.
+        let sig = VideoSigRow {
+            item_id: ItemId(1),
+            file_size: 1024,
+            file_mtime_ns: 999,
+            duration_ms: 96_000,
+            dhash_2fps: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            cuts_10fps: vec![0, 255],
+            motion_10fps: vec![10, 20],
+            audio_20hz: vec![5, 6],
+            updated_at_ms: 300,
+        };
+        upsert_video_sig(c, &sig).unwrap();
+        assert_eq!(get_video_sig(c, ItemId(1)).unwrap().unwrap(), sig);
+
+        // Review queue round-trip + lock filtering.
+        upsert_review_proposal(
+            c,
+            &hash,
+            ItemId(1),
+            "stitch_segment",
+            10_000,
+            20_000,
+            0,
+            10_000,
+            1_000_000,
+            7800,
+            1200,
+            400,
+        )
+        .unwrap();
+        assert_eq!(
+            list_review_proposals_excluding_folders(c, 10, &[])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            list_review_proposals_excluding_folders(c, 10, &[FolderId(10)])
+                .unwrap()
+                .is_empty()
+        );
+
+        // Legacy library link migration.
+        set_target(c, ItemId(1), &LinkTarget::Library(ItemId(2)), "clip", 500).unwrap();
+        let moved =
+            migrate_library_links_to_pool(c, ItemId(2), &hash, "clip.funscript", 600).unwrap();
+        assert_eq!(moved, 1);
+        let link = get_link(c, ItemId(1)).unwrap().unwrap();
+        assert_eq!(link.target, Some(LinkTarget::Pool(hash)));
     }
 
     #[test]

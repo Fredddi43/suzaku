@@ -206,33 +206,39 @@ impl DefaultEagleExporter {
         let files = list_regular_files(&source_info)?;
         let stem = safe_file_stem(&item.name);
         let declared = payload_name(&stem, &item.ext)?;
-        // Payloads are every non-metadata file that is not a thumbnail sidecar
-        // of another file; an original whose own name ends in `_thumbnail`
+        // Payloads are every non-metadata file that is not a thumbnail or funscript
+        // sidecar of another file; an original whose own name ends in `_thumbnail`
         // (e.g. `shot_thumbnail.png`) is a payload, not a sidecar.
         let payloads: Vec<&PathBuf> = files
             .iter()
-            .filter(|p| !is_metadata_name(p) && !is_thumbnail_sidecar(&files, p))
+            .filter(|p| {
+                !is_metadata_name(p)
+                    && !is_funscript_sidecar(p, &item.ext)
+                    && !is_thumbnail_sidecar(&files, p)
+            })
             .collect();
         match payloads
             .iter()
             .find(|p| file_name_str(p).as_deref() == Some(declared.as_str()))
         {
             // The file the metadata already declares: replicate it and its
-            // sidecar under the declared names.
+            // sidecars under the declared names.
             Some(asset) => {
                 replicate(asset, &dest_info_dir.join(&declared), mode)?;
                 replicate_thumbnail(&files, asset, dest_info_dir, &stem, mode)?;
+                replicate_funscripts(&files, asset, &item.ext, dest_info_dir, &stem, mode)?;
             }
             None => match payloads.as_slice() {
                 // A single legacy payload (a renamed asset): replicate it under
-                // the declared name with its sidecar.
+                // the declared name with its sidecars.
                 [asset] => {
                     replicate(asset, &dest_info_dir.join(&declared), mode)?;
                     replicate_thumbnail(&files, asset, dest_info_dir, &stem, mode)?;
+                    replicate_funscripts(&files, asset, &item.ext, dest_info_dir, &stem, mode)?;
                 }
                 [] => {}
                 // Ambiguous directories keep every payload under its own name,
-                // with each payload's thumbnail sidecar following it.
+                // with each payload's thumbnail and funscript sidecars following it.
                 _ => {
                     for asset in &payloads {
                         let Some(name) = file_name_str(asset) else {
@@ -241,6 +247,14 @@ impl DefaultEagleExporter {
                         replicate(asset, &dest_info_dir.join(name), mode)?;
                         if let Some(stem) = asset.file_stem().and_then(|s| s.to_str()) {
                             replicate_thumbnail(&files, asset, dest_info_dir, stem, mode)?;
+                            replicate_funscripts(
+                                &files,
+                                asset,
+                                &item.ext,
+                                dest_info_dir,
+                                stem,
+                                mode,
+                            )?;
                         }
                     }
                 }
@@ -298,7 +312,7 @@ fn reconcile_info_dir_assets(info_dir: &Path, item: &Item) -> Result<()> {
     // below, never as a sidecar.
     let valid_sidecars: Vec<&PathBuf> = files
         .iter()
-        .filter(|p| is_thumbnail_sidecar(&files, p))
+        .filter(|p| !is_funscript_sidecar(p, &item.ext) && is_thumbnail_sidecar(&files, p))
         .collect();
     let sidecar = match valid_sidecars.as_slice() {
         [only] => Some(*only),
@@ -307,7 +321,8 @@ fn reconcile_info_dir_assets(info_dir: &Path, item: &Item) -> Result<()> {
                 .iter()
                 .filter(|p| {
                     let name = file_name_str(p);
-                    name.as_deref().is_some_and(stem_ends_thumbnail)
+                    !is_funscript_sidecar(p, &item.ext)
+                        && name.as_deref().is_some_and(stem_ends_thumbnail)
                         && name.as_deref() != Some(declared.as_str())
                 })
                 .collect();
@@ -323,7 +338,7 @@ fn reconcile_info_dir_assets(info_dir: &Path, item: &Item) -> Result<()> {
         .and_then(|s| extension_of(s))
         .map(|ext| format!("{file_stem}_thumbnail.{ext}"));
 
-    // Payload candidates: non-metadata files that are not a thumbnail sidecar
+    // Payload candidates: non-metadata files that are not a thumbnail or funscript sidecar
     // of another file. A sidecar already parked at its final
     // `{name}_thumbnail.*` name by an interrupted earlier run is no longer
     // classifiable; when no valid sidecar remains, exactly one parked file
@@ -333,6 +348,7 @@ fn reconcile_info_dir_assets(info_dir: &Path, item: &Item) -> Result<()> {
         .filter(|p| {
             let name = file_name_str(p);
             !is_metadata_name(p)
+                && !is_funscript_sidecar(p, &item.ext)
                 && !is_thumbnail_sidecar(&files, p)
                 && name.as_deref().is_some_and(|n| {
                     n.rsplit_once('.')
@@ -342,7 +358,11 @@ fn reconcile_info_dir_assets(info_dir: &Path, item: &Item) -> Result<()> {
         .collect();
     let payloads_full: Vec<&PathBuf> = files
         .iter()
-        .filter(|p| !is_metadata_name(p) && !is_thumbnail_sidecar(&files, p))
+        .filter(|p| {
+            !is_metadata_name(p)
+                && !is_funscript_sidecar(p, &item.ext)
+                && !is_thumbnail_sidecar(&files, p)
+        })
         .collect();
     // A file at the declared name only blocks the payload rename when it is
     // neither the payload nor the sidecar (both of which move away here, the
@@ -377,6 +397,11 @@ fn reconcile_info_dir_assets(info_dir: &Path, item: &Item) -> Result<()> {
         (Some(p), Some(target)) if file_name_str(p).as_deref() == Some(target)
     );
 
+    let old_payload_stem = payload
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
+
     if let Some(p) = payload.filter(|_| payload_first) {
         rename_guarded(p, &info_dir.join(&declared))?;
     }
@@ -390,6 +415,19 @@ fn reconcile_info_dir_assets(info_dir: &Path, item: &Item) -> Result<()> {
         && !info_dir.join(&declared).exists()
     {
         rename_guarded(p, &info_dir.join(&declared))?;
+    }
+    if let Some(old_stem) = old_payload_stem
+        && old_stem != file_stem
+        && !item.ext.eq_ignore_ascii_case("funscript")
+    {
+        for (src, target_name) in matching_funscript_renames(&files, &old_stem, &file_stem) {
+            if file_name_str(src).as_deref() != Some(target_name.as_str()) {
+                let dst = info_dir.join(&target_name);
+                if !dst.exists() {
+                    rename_guarded(src, &dst)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -476,6 +514,62 @@ fn replicate_thumbnail(
     };
     let target = format!("{item_name}_thumbnail.{thumb_ext}");
     replicate(thumb, &dest_info_dir.join(target), mode)
+}
+
+/// Copies/hardlinks companion `<asset_stem>[.<axis>].funscript` sidecars alongside the exported
+/// asset under `{item_name}[.<axis>].funscript`.
+fn replicate_funscripts(
+    files: &[PathBuf],
+    asset: &Path,
+    item_ext: &str,
+    dest_info_dir: &Path,
+    item_name: &str,
+    mode: ExportMode,
+) -> Result<()> {
+    if item_ext.eq_ignore_ascii_case("funscript") {
+        return Ok(());
+    }
+    let Some(asset_stem) = asset.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(());
+    };
+    for (src, target_name) in matching_funscript_renames(files, asset_stem, item_name) {
+        replicate(src, &dest_info_dir.join(target_name), mode)?;
+    }
+    Ok(())
+}
+
+fn is_funscript_sidecar(path: &Path, item_ext: &str) -> bool {
+    !item_ext.eq_ignore_ascii_case("funscript")
+        && extension_of(path).is_some_and(|e| e.eq_ignore_ascii_case("funscript"))
+}
+
+fn matching_funscript_renames<'a>(
+    files: &'a [PathBuf],
+    old_stem: &str,
+    new_stem: &str,
+) -> Vec<(&'a PathBuf, String)> {
+    let mut out = Vec::new();
+    for file in files {
+        let Some(name) = file_name_str(file) else {
+            continue;
+        };
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if !ext.eq_ignore_ascii_case("funscript") {
+            continue;
+        }
+        if stem == old_stem {
+            out.push((file, format!("{new_stem}.{ext}")));
+        } else if let Some(axis) = stem
+            .strip_prefix(old_stem)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .filter(|a| !a.is_empty() && !a.contains('.'))
+        {
+            out.push((file, format!("{new_stem}.{axis}.{ext}")));
+        }
+    }
+    out
 }
 
 /// Never replace an unrelated item file, even if a second writer has

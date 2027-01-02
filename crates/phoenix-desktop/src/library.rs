@@ -507,10 +507,10 @@ impl QueryCancel {
 }
 
 /// A locked read-only connection; `conn()` mirrors [`PhoenixDb::conn`] so read paths read alike.
-struct ReadGuard<'a>(std::sync::MutexGuard<'a, rusqlite::Connection>);
+pub(crate) struct ReadGuard<'a>(std::sync::MutexGuard<'a, rusqlite::Connection>);
 
 impl ReadGuard<'_> {
-    fn conn(&self) -> &rusqlite::Connection {
+    pub(crate) fn conn(&self) -> &rusqlite::Connection {
         &self.0
     }
 }
@@ -2699,7 +2699,7 @@ impl LiveLibrary {
     }
 
     /// The read-only connection of the small lookups.
-    fn aux(&self) -> ReadGuard<'_> {
+    pub(crate) fn aux(&self) -> ReadGuard<'_> {
         ReadGuard(self.aux_conn.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
@@ -5473,6 +5473,24 @@ impl LiveLibrary {
             dirs.push(root.join("images").join(format!("{eagle_id}.info")));
         }
         dirs
+    }
+
+    /// Marks `<data_dir>/uploads/` as populated so `info_dirs` checks it (used when writing a
+    /// fallback funscript sidecar for an adopted item in a read-only library).
+    pub(crate) fn mark_uploads_present(&self) {
+        self.uploads_present.store(true, Ordering::Relaxed);
+    }
+
+    /// Looks up `(eagle_id, name, ext)` for `id` and returns its `.info` directories.
+    pub(crate) fn info_dirs_for_item(&self, id: ItemId) -> Vec<PathBuf> {
+        let db = self.aux();
+        let eagle_id: Option<String> = db
+            .conn()
+            .query_row("SELECT eagle_id FROM items WHERE id = ?1", [id.0], |r| {
+                r.get(0)
+            })
+            .ok();
+        eagle_id.map(|eid| self.info_dirs(&eid)).unwrap_or_default()
     }
 
     /// The highest-priority `.info` directory of `eagle_id` (used where a single dir is needed).
@@ -9174,8 +9192,15 @@ fn scan_info_dir(info_dir: &Path, name: &str, ext: &str) -> InfoFiles {
     } else {
         format!("{name}.{}", ext.trim_start_matches('.'))
     };
-    let originals: Vec<&(PathBuf, String, u64)> =
-        files.iter().filter(|(_, f, _)| !is_thumb(f)).collect();
+    let expect_funscript = ext.eq_ignore_ascii_case("funscript");
+    let is_funscript_name = |f: &str| {
+        f.rsplit_once('.')
+            .is_some_and(|(_, e)| e.eq_ignore_ascii_case("funscript"))
+    };
+    let originals: Vec<&(PathBuf, String, u64)> = files
+        .iter()
+        .filter(|(_, f, _)| !is_thumb(f) && (expect_funscript || !is_funscript_name(f)))
+        .collect();
     // Exact filename match checks all files first so an original whose own name ends in
     // `_thumbnail` (e.g. `shot_thumbnail.png`) is still recognized as the primary asset.
     let asset = files

@@ -23,7 +23,9 @@ use axum::{
 use phoenix_core::{Item, ItemId, now_ms};
 use phoenix_db::funscript::{
     FunscriptLink, LibraryScript, LinkTarget, clear_target,
-    funscripts_in_video_folders_excluding_folders, get_link, set_settings, set_target,
+    funscripts_in_video_folders_excluding_folders, get_link, get_pool_script,
+    is_pool_script_unlocked, is_valid_pool_hash, pool_path,
+    search_pool_funscripts_excluding_folders, set_settings, set_target,
 };
 use phoenix_db::items::ItemRepository;
 use phoenix_media::funscript::{self, Funscript, MAIN_AXIS, MAX_FUNSCRIPT_BYTES, Source, parse};
@@ -142,23 +144,33 @@ struct Discovery {
     stems: Vec<String>,
 }
 
-/// Files next to the video, in the directory that holds the item's original. Names are tried
-/// as the catalog name, then the original's file stem when it differs (renamed in the catalog).
+/// Files next to the video across all `info_dirs(eagle_id)` (`uploads/<id>.info` first, then
+/// `images/<id>.info`). Resolves the video's original stem from whichever directory holds the
+/// media file so a fallback sidecar in `uploads/<id>.info` is found even when the video itself
+/// lives in a read-only `images/<id>.info`.
 fn sidecar_candidates(state: &DaemonState, item: &Item) -> Result<Discovery, ApiError> {
-    let mut first_stems = None;
-    for dir in item_info_dirs(state, item)? {
+    let dirs = item_info_dirs(state, item)?;
+    let mut original_stem: Option<String> = None;
+    let mut listed: Vec<(PathBuf, Vec<String>)> = Vec::with_capacity(dirs.len());
+    for dir in dirs {
         // Probe the directory first. find_original treats a failed scan as a missing original.
         let names = funscript::sidecar_names(&dir).map_err(file_error)?;
+        if original_stem.is_none()
+            && !names.is_empty()
+            && let Some(original) = crate::original::find_original(&dir, &item.into())
+        {
+            original_stem = original
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string);
+        }
+        listed.push((dir, names));
+    }
+    let stems = funscript::video_stems(Some(&item.name), original_stem.as_deref());
+    for (dir, names) in listed {
         if names.is_empty() {
             continue;
         }
-        let Some(original) = crate::original::find_original(&dir, &item.into()) else {
-            continue;
-        };
-        let stems = funscript::video_stems(
-            Some(&item.name),
-            original.file_stem().and_then(|s| s.to_str()),
-        );
         let sidecars = funscript::sidecar_candidates(&stems, &names, |name| Location::Confined {
             path: dir.join(name),
             root: Some(dir.clone()),
@@ -166,11 +178,10 @@ fn sidecar_candidates(state: &DaemonState, item: &Item) -> Result<Discovery, Api
         if !sidecars.is_empty() {
             return Ok(Discovery { sidecars, stems });
         }
-        first_stems.get_or_insert(stems);
     }
     Ok(Discovery {
         sidecars: Vec::new(),
-        stems: first_stems.unwrap_or_else(|| funscript::video_stems(Some(&item.name), None)),
+        stems,
     })
 }
 
@@ -195,6 +206,22 @@ fn manual_candidate(
             let path = phoenix_db::funscript::upload_path(data, link.item_id, stored)
                 .ok_or_else(invalid)?;
             (Location::Path(path), stored.clone())
+        }
+        Some(LinkTarget::Pool(hash)) => {
+            if !is_valid_pool_hash(hash) {
+                return Err(invalid());
+            }
+            let session_id = crate::api::current_session_id();
+            let db = read_db(state)?;
+            let locked_folders = state
+                .locked_folder_ids_for(&db, session_id)
+                .map_err(storage)?;
+            if !is_pool_script_unlocked(db.conn(), hash, &locked_folders).map_err(storage)? {
+                return Err(ApiError::forbidden("funscript belongs to a locked folder"));
+            }
+            let data = state.uploads_parent().ok_or_else(invalid)?;
+            let path = pool_path(data, hash).ok_or_else(invalid)?;
+            (Location::Path(path), format!("{hash}.funscript"))
         }
         Some(LinkTarget::File(path)) => {
             // Only serve a desktop pick from inside the adopted library.
@@ -303,6 +330,43 @@ fn answer(state: &DaemonState, raw: &str) -> Result<Value, ApiError> {
     Ok(resolved_json(&resolved, link.as_ref()))
 }
 
+/// `GET /api/funscript/pool` — lock-aware list of main-axis scripts in the invisible pool.
+pub async fn list_funscript_pool(
+    State(state): State<DaemonState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    run_json(move || {
+        let session_id = crate::api::current_session_id();
+        let needle = params.get("q").map(String::as_str).unwrap_or("");
+        let limit = params
+            .get("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(200)
+            .clamp(1, 500);
+        let db = read_db(&state)?;
+        let _view = snapshot(&db)?;
+        let locked_folders = state
+            .locked_folder_ids_for(&db, session_id)
+            .map_err(storage)?;
+        let rows =
+            search_pool_funscripts_excluding_folders(db.conn(), needle, limit, &locked_folders)
+                .map_err(storage)?;
+        let scripts: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "id": format!("pool:{}", r.hash),
+                    "hash": r.hash,
+                    "name": r.original_name,
+                    "durationMs": r.duration_ms,
+                })
+            })
+            .collect();
+        Ok(json!({ "scripts": scripts }))
+    })
+    .await
+}
+
 /// `GET /api/item/funscript?id=`
 pub async fn item_funscript(
     State(state): State<DaemonState>,
@@ -345,18 +409,37 @@ fn set_impl(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
         Some(_) => return Err(ApiError::bad_request("inverted must be true or false")),
     };
     let clear = body.get("clear").and_then(Value::as_bool).unwrap_or(false);
-    let library_pick = match body.get("libraryItemId") {
+    let raw_pool_hash = match body.get("poolHash") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(_) => return Err(ApiError::bad_request("poolHash must be a hex string")),
+    };
+    let raw_library_pick = match body.get("libraryItemId") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         Some(Value::Number(n)) => Some(n.to_string()),
         Some(_) => return Err(ApiError::bad_request("libraryItemId must be an item id")),
     };
+    let (pool_pick, library_pick) = match (raw_pool_hash, raw_library_pick) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::bad_request(
+                "send one of poolHash, libraryItemId, script or clear",
+            ));
+        }
+        (Some(hash), None) => (Some(hash), None),
+        (None, Some(pick)) if pick.starts_with("pool:") => {
+            (Some(pick.trim_start_matches("pool:").to_string()), None)
+        }
+        (None, pick) => (None, pick),
+    };
     let upload = body.get("script").filter(|v| !v.is_null());
-    let modes =
-        usize::from(clear) + usize::from(library_pick.is_some()) + usize::from(upload.is_some());
+    let modes = usize::from(clear)
+        + usize::from(pool_pick.is_some())
+        + usize::from(library_pick.is_some())
+        + usize::from(upload.is_some());
     if modes > 1 {
         return Err(ApiError::bad_request(
-            "send one of libraryItemId, script or clear",
+            "send one of poolHash, libraryItemId, script or clear",
         ));
     }
     if let Some(axis) = body.get("axis").and_then(Value::as_str)
@@ -383,6 +466,22 @@ fn set_impl(state: &DaemonState, body: &Value) -> Result<Value, ApiError> {
     crate::api::ensure_item_unlocked(state, &db, session_id, item.id)?;
     let conn = db.conn();
     let now = now_ms();
+    if let Some(hash) = pool_pick {
+        if !is_valid_pool_hash(&hash) {
+            return Err(ApiError::bad_request("invalid poolHash"));
+        }
+        let locked_folders = state
+            .locked_folder_ids_for(&db, session_id)
+            .map_err(storage)?;
+        if !is_pool_script_unlocked(conn, &hash, &locked_folders).map_err(storage)? {
+            return Err(ApiError::forbidden("funscript belongs to a locked folder"));
+        }
+        let row = get_pool_script(conn, &hash)
+            .map_err(storage)?
+            .ok_or_else(|| ApiError::not_found("pool funscript not found"))?;
+        let display = format!("{}.funscript", row.original_name);
+        set_target(conn, item.id, &LinkTarget::Pool(hash), &display, now).map_err(storage)?;
+    }
     if let Some(pick) = library_pick {
         let target = resolve_item(&db, &pick)?
             .ok_or_else(|| ApiError::not_found(format!("item {pick} not found")))?;
@@ -691,5 +790,131 @@ mod tests {
         assert_eq!(scripts.len(), 1);
         assert_eq!(scripts[0].id, ItemId(2));
         assert_eq!(scripts[0].name, "clip");
+    }
+
+    #[test]
+    fn sidecar_discovery_finds_fallback_sidecar_in_uploads_when_video_is_in_images() {
+        let root = tempfile::tempdir().unwrap();
+        let eagle_root = root.path().join("eagle.library");
+        let data_dir = root.path().join("suzaku");
+        let img_info = eagle_root.join("images").join("EAGLEFALLBK01.info");
+        let up_info = data_dir.join("uploads").join("EAGLEFALLBK01.info");
+        std::fs::create_dir_all(&img_info).unwrap();
+        std::fs::create_dir_all(&up_info).unwrap();
+        std::fs::write(img_info.join("disk_stem.mp4"), b"mp4").unwrap();
+        std::fs::write(
+            up_info.join("disk_stem.funscript"),
+            br#"{"actions":[{"at":0,"pos":10},{"at":500,"pos":90}]}"#,
+        )
+        .unwrap();
+
+        let state = DaemonState::open_in_memory()
+            .unwrap()
+            .with_data_dir(&data_dir);
+        {
+            let db = read_db(&state).unwrap();
+            db.conn()
+                .execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('library_root', ?1)",
+                    [eagle_root.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+                     VALUES (1, 'EAGLEFALLBK01', 'Renamed Catalog Title', 'mp4', 'video', 1, 1)",
+                    [],
+                )
+                .unwrap();
+        }
+        let body = answer(&state, "EAGLEFALLBK01").unwrap();
+        assert_eq!(body["source"], "sidecar");
+        assert_eq!(body["name"], "disk_stem.funscript");
+    }
+
+    #[test]
+    fn pool_post_and_lock_aware_listing_work_and_respect_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool_dir = dir.path().join("funscripts").join("pool");
+        std::fs::create_dir_all(&pool_dir).unwrap();
+        let script_bytes = br#"{"actions":[{"at":0,"pos":20},{"at":1000,"pos":80}]}"#;
+        let hash_open = "a".repeat(64);
+        let hash_locked = "b".repeat(64);
+        std::fs::write(
+            pool_dir.join(format!("{hash_open}.funscript")),
+            script_bytes,
+        )
+        .unwrap();
+        std::fs::write(
+            pool_dir.join(format!("{hash_locked}.funscript")),
+            script_bytes,
+        )
+        .unwrap();
+
+        let state = DaemonState::open_in_memory()
+            .unwrap()
+            .with_data_dir(dir.path());
+        {
+            let db = read_db(&state).unwrap();
+            let c = db.conn();
+            c.execute_batch(
+                "INSERT INTO folders (id, name, sort_order, modified_at_ms) VALUES (1, 'Open', 0, 1);
+                 INSERT INTO folders (id, name, sort_order, modified_at_ms, eagle_extra_json)
+                   VALUES (2, 'Vault', 1, 1, '{\"password\":\"secret\"}');
+                 INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+                   VALUES (1, 'VID0000000001', 'clip', 'mp4', 'video', 1, 1);
+                 INSERT INTO items (id, eagle_id, name, ext, kind, created_at_ms, modified_at_ms)
+                   VALUES (2, 'VID0000000002', 'secret_clip', 'mp4', 'video', 1, 1);
+                 INSERT INTO item_folders (item_id, folder_id, position) VALUES (1, 1, 0), (2, 2, 0);",
+            )
+            .unwrap();
+            for (h, name, matched) in [
+                (&hash_open, "Public Script", Some(ItemId(1))),
+                (&hash_locked, "Vault Script", Some(ItemId(2))),
+            ] {
+                phoenix_db::funscript::upsert_pool_script(
+                    c,
+                    &phoenix_db::funscript::PoolScriptRow {
+                        hash: h.clone(),
+                        original_name: name.into(),
+                        axis: "main".into(),
+                        group_key: String::new(),
+                        creator_norm: String::new(),
+                        series_norm: String::new(),
+                        title_norm: String::new(),
+                        date_ymd: None,
+                        variant_flags: String::new(),
+                        duration_ms: 1000,
+                        metadata_duration_ms: None,
+                        action_count: 2,
+                        chapters_json: "[]".into(),
+                        pauses_json: "[]".into(),
+                        speed_env: vec![10],
+                        matched_item_id: matched,
+                        match_kind: Some("exact".into()),
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        // Choosing a locked pool script is forbidden.
+        let err = set_impl(
+            &state,
+            &json!({ "id": "VID0000000001", "poolHash": hash_locked }),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        // Choosing an unlocked pool script via `libraryItemId: "pool:<hash>"` succeeds and resolves!
+        let res = set_impl(
+            &state,
+            &json!({ "id": "VID0000000001", "libraryItemId": format!("pool:{hash_open}") }),
+        )
+        .unwrap();
+        assert_eq!(res["source"], "manual");
+        assert_eq!(res["name"], "Public Script.funscript");
     }
 }

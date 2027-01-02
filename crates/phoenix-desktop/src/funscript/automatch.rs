@@ -1,0 +1,1336 @@
+//! 3-Stage Auto-Matcher and Bidirectional Compilation/Single Recutter.
+//!
+//! - **Stage 1 (1:1 Match + Trim/FPS Calibration):** matches unmatched pool scripts against
+//!   unlocked library videos using normalized creator/series/title tokens, folder/tag affinity,
+//!   variant conflict penalties, date proximity, and duration agreement (plus Stage 3 calibration
+//!   for trimmed/drifted 1:1 matches).
+//! - **Stage 2 (Video↔Video Sub-Clip Bridge):** lazily computes cached audiovisual signatures
+//!   (`funscript_video_sigs`) via `FfmpegVideoPipeline` and finds exact `V_single ⊂ V_comp`
+//!   containment to stitch partial/full compilations forward AND slice singles in reverse.
+//! - **Stage 3 (Direct Script↔Video Alignment):** when only one video side exists, aligns script
+//!   boundaries + 10 Hz speed envelopes against compilation cuts/motion/audio and solves 1D
+//!   weighted interval scheduling (DP) to auto-commit high-margin placements or queue moderate
+//!   candidates in `funscript_review_queue`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use phoenix_core::{FolderId, ItemId, now_ms};
+use phoenix_db::funscript::{
+    PoolScriptRow, PoolStats, ReviewProposal, VideoSigRow, get_link, get_pool_script,
+    get_video_sig, list_pool_scripts, list_pool_siblings_by_group,
+};
+use phoenix_media::funscript::{
+    self, Funscript, MAIN_AXIS, SuzakuSegment,
+    normalize::{self, ParsedName},
+    recut::{self, StitchSource, WeightedInterval},
+    video_sig::{self, VideoSignature},
+};
+use phoenix_media::video::FfmpegVideoPipeline;
+
+use crate::library::LiveLibrary;
+
+use super::pool;
+
+/// Live background auto-matcher snapshot displayed in the Funscript RunnerPanel.
+#[derive(Debug, Clone, Default)]
+pub struct AutoMatchSnapshot {
+    pub running: bool,
+    pub status_line: String,
+    pub stats: PoolStats,
+    pub reviews: Vec<ReviewProposal>,
+}
+
+struct Coordinator {
+    snapshot: AutoMatchSnapshot,
+    queued_rerun: bool,
+}
+
+fn coordinator() -> &'static Mutex<Coordinator> {
+    static COORD: OnceLock<Mutex<Coordinator>> = OnceLock::new();
+    COORD.get_or_init(|| {
+        Mutex::new(Coordinator {
+            snapshot: AutoMatchSnapshot::default(),
+            queued_rerun: false,
+        })
+    })
+}
+
+pub fn snapshot() -> AutoMatchSnapshot {
+    coordinator()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot
+        .clone()
+}
+
+/// Refreshes pool stats & review queue snapshot synchronously from DB (fast read-only query).
+pub fn refresh_stats(lib: &LiveLibrary, locked_folders: &[FolderId]) {
+    let stats = lib
+        .funscript_pool_stats_excluding_locked(locked_folders)
+        .unwrap_or_default();
+    let reviews = lib
+        .list_funscript_review_proposals_excluding_locked(30, locked_folders)
+        .unwrap_or_default();
+    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    c.snapshot.stats = stats;
+    c.snapshot.reviews = reviews;
+}
+
+/// Launches a serialized background pass: optional legacy absorption + Stage 1/2/3 matching.
+pub fn trigger_background_scan(
+    lib: Arc<LiveLibrary>,
+    focus_videos: Vec<ItemId>,
+    locked_folders: Option<Vec<FolderId>>,
+    wake: Option<rune::Waker>,
+) {
+    let should_spawn = {
+        let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+        if c.snapshot.running {
+            c.queued_rerun = true;
+            false
+        } else {
+            c.snapshot.running = true;
+            c.snapshot.status_line = "Scanning & matching funscripts…".to_string();
+            true
+        }
+    };
+    if let Some(w) = &wake {
+        w();
+    }
+    if !should_spawn {
+        return;
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("suzaku-funscript-match".into())
+        .spawn(move || {
+            let locked = locked_folders.unwrap_or_default();
+            loop {
+                let absorbed = pool::absorb_legacy_funscript_items(&lib);
+                let summary = run_match_pass(&lib, &focus_videos, &locked);
+                let stats = lib
+                    .funscript_pool_stats_excluding_locked(&locked)
+                    .unwrap_or_default();
+                let reviews = lib
+                    .list_funscript_review_proposals_excluding_locked(30, &locked)
+                    .unwrap_or_default();
+                let status_line = if absorbed > 0 {
+                    format!(
+                        "Absorbed {absorbed} legacy scripts · {}",
+                        summary.format_line()
+                    )
+                } else {
+                    summary.format_line()
+                };
+                let rerun = {
+                    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+                    c.snapshot.stats = stats;
+                    c.snapshot.reviews = reviews;
+                    c.snapshot.status_line = status_line;
+                    if c.queued_rerun {
+                        c.queued_rerun = false;
+                        true
+                    } else {
+                        c.snapshot.running = false;
+                        false
+                    }
+                };
+                if let Some(w) = &wake {
+                    w();
+                }
+                if !rerun {
+                    break;
+                }
+            }
+        });
+}
+
+/// Summary of one auto-match pass.
+#[derive(Debug, Clone, Default)]
+pub struct MatchPassSummary {
+    pub matched_1to1: usize,
+    pub stitched_comps: usize,
+    pub sliced_singles: usize,
+    pub queued_reviews: usize,
+}
+
+impl MatchPassSummary {
+    pub fn format_line(&self) -> String {
+        let mut parts = Vec::new();
+        if self.matched_1to1 > 0 {
+            parts.push(format!("{} matched", self.matched_1to1));
+        }
+        if self.stitched_comps > 0 {
+            parts.push(format!("{} stitched", self.stitched_comps));
+        }
+        if self.sliced_singles > 0 {
+            parts.push(format!("{} sliced", self.sliced_singles));
+        }
+        if self.queued_reviews > 0 {
+            parts.push(format!("{} for review", self.queued_reviews));
+        }
+        if parts.is_empty() {
+            "Up to date".to_string()
+        } else {
+            format!("Last scan: {}", parts.join(" · "))
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VideoCandidate {
+    id: ItemId,
+    name: String,
+    duration_ms: u64,
+    folder_names_lower: Vec<String>,
+    tags_lower: Vec<String>,
+    parsed: ParsedName,
+}
+
+fn load_video_candidates(lib: &LiveLibrary, locked_folders: &[FolderId]) -> Vec<VideoCandidate> {
+    let db = lib.aux();
+    let conn = db.conn();
+    let locked_set: HashSet<u32> = locked_folders.iter().map(|f| f.0).collect();
+
+    // Load folder names + parents to build ancestor chains.
+    let mut folder_info: HashMap<u32, (String, Option<u32>)> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT id, name, parent_id FROM folders")
+        && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, u32>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<u32>>(2)?,
+            ))
+        })
+    {
+        for (id, name, parent) in rows.flatten() {
+            folder_info.insert(id, (name, parent));
+        }
+    }
+
+    // Load item -> folder_ids map.
+    let mut item_folders: HashMap<u32, Vec<u32>> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT item_id, folder_id FROM item_folders")
+        && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)))
+    {
+        for (iid, fid) in rows.flatten() {
+            item_folders.entry(iid).or_default().push(fid);
+        }
+    }
+
+    let mut out = Vec::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, name, duration_ms, tags_text FROM items
+         WHERE kind = 'video' AND trashed_at_ms IS NULL
+         ORDER BY id DESC",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, u32>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    }) else {
+        return out;
+    };
+    for (raw_id, name, dur_ms, tags_text) in rows.flatten() {
+        let fids = item_folders.get(&raw_id);
+        if let Some(fids) = fids
+            && fids.iter().any(|f| locked_set.contains(f))
+        {
+            continue;
+        }
+        let mut folder_names_lower = Vec::new();
+        if let Some(fids) = fids {
+            for &fid in fids {
+                let mut cur = Some(fid);
+                let mut depth = 0;
+                while let Some(c) = cur {
+                    if depth > 12 {
+                        break;
+                    }
+                    depth += 1;
+                    if let Some((fname, parent)) = folder_info.get(&c) {
+                        let low = funscript::name_key(fname);
+                        if !folder_names_lower.contains(&low) {
+                            folder_names_lower.push(low);
+                        }
+                        cur = *parent;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let tags_lower: Vec<String> = tags_text
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(funscript::name_key)
+            .filter(|t| !t.is_empty())
+            .collect();
+        let parsed = normalize::parse_name(&name, None, None);
+        out.push(VideoCandidate {
+            id: ItemId(raw_id),
+            name,
+            duration_ms: dur_ms.unwrap_or(0).max(0) as u64,
+            folder_names_lower,
+            tags_lower,
+            parsed,
+        });
+    }
+    out
+}
+
+/// Runs all 3 stages synchronously (called on the background matcher worker or directly in tests).
+pub fn run_match_pass(
+    lib: &LiveLibrary,
+    focus_videos: &[ItemId],
+    locked_folders: &[FolderId],
+) -> MatchPassSummary {
+    let mut summary = MatchPassSummary::default();
+    let videos = load_video_candidates(lib, locked_folders);
+    if videos.is_empty() {
+        return summary;
+    }
+
+    // Stage 1: 1:1 matching of unmatched main pool scripts -> library videos.
+    run_stage1_one_to_one(lib, &videos, &mut summary);
+
+    // Stage 2: Video↔Video sub-clip bridge (bidirectional forward stitch + reverse split).
+    let pipeline = FfmpegVideoPipeline::new();
+    let has_ffmpeg = phoenix_media::video::ffmpeg_available();
+    if has_ffmpeg {
+        run_stage2_subclip_bridge(lib, &pipeline, &videos, focus_videos, &mut summary);
+        // Stage 3: Direct Script↔Video alignment for remaining unmatched scripts into compilations.
+        run_stage3_direct_align(lib, &pipeline, &videos, &mut summary);
+    }
+
+    summary
+}
+
+fn score_1to1(script: &PoolScriptRow, script_parsed: &ParsedName, video: &VideoCandidate) -> f32 {
+    let s_key = funscript::name_key(&script.original_name);
+    let v_key = funscript::name_key(&video.name);
+    if !s_key.is_empty() && s_key == v_key {
+        return 1.0;
+    }
+
+    // Reject explicit part-number mismatch (e.g. `pt 1` vs `pt 2`).
+    if !normalize::part_tokens_match(&script_parsed.part_tokens, &video.parsed.part_tokens) {
+        return 0.0;
+    }
+
+    let tok_sim = normalize::token_set_similarity(&script_parsed.tokens, &video.parsed.tokens);
+    let title_sim = if !script.title_norm.is_empty() && !video.parsed.title_norm.is_empty() {
+        normalize::trigram_jaccard(&script.title_norm, &video.parsed.title_norm).max(
+            normalize::normalized_edit_sim(&script.title_norm, &video.parsed.title_norm),
+        )
+    } else {
+        0.0
+    };
+    let mut score = tok_sim.max(title_sim) * 0.65;
+
+    // Creator / series folder & tag affinity.
+    let creator_match = !script.creator_norm.is_empty()
+        && (video.parsed.creator_norm == script.creator_norm
+            || video.folder_names_lower.iter().any(|f| {
+                f.contains(&script.creator_norm)
+                    || normalize::normalized_edit_sim(f, &script.creator_norm) >= 0.8
+            })
+            || video.tags_lower.iter().any(|t| t == &script.creator_norm));
+    if creator_match {
+        score += 0.14;
+    }
+
+    let series_match = !script.series_norm.is_empty()
+        && (video.parsed.series_norm == script.series_norm
+            || video
+                .folder_names_lower
+                .iter()
+                .any(|f| f.contains(&script.series_norm))
+            || video.parsed.tokens.iter().any(|t| t == &script.series_norm));
+    if series_match {
+        score += 0.08;
+    }
+
+    // Date proximity.
+    let date_close = match (script.date_ymd.as_deref(), video.parsed.date_ymd.as_deref()) {
+        (Some(sd), Some(vd)) => normalize::date_distance_days(sd, vd).is_some_and(|d| d <= 3),
+        _ => false,
+    };
+    if date_close {
+        score += 0.12;
+    }
+
+    // Duration agreement (using either actual action duration or metadata.duration).
+    let s_dur = script.metadata_duration_ms.unwrap_or(script.duration_ms);
+    let v_dur = video.duration_ms;
+    if s_dur > 0 && v_dur > 0 {
+        let diff_actual = script.duration_ms.abs_diff(v_dur);
+        let diff_meta = s_dur.abs_diff(v_dur);
+        let best_diff = diff_actual.min(diff_meta);
+        let rel = best_diff as f64 / v_dur.max(1) as f64;
+        if best_diff <= 1_500 || rel <= 0.015 {
+            score += 0.22;
+            // Same-creator/folder date (±3 days) + exact duration (±1.5s) fallback for renamed titles!
+            if date_close && (creator_match || series_match) {
+                score = score.max(0.84);
+            }
+        } else if best_diff <= 3_500 || rel <= 0.025 {
+            score += 0.15;
+        } else if rel > 0.35 {
+            // Very different duration -> unlikely to be a 1:1 match (may be a compilation segment).
+            score *= 0.45;
+        }
+    }
+
+    // Variant conflict penalty (EN vs JP, no_male_sounds, futa, censored/uncensored).
+    let script_flags = normalize::parse_variant_flags(&script.variant_flags);
+    score -= normalize::variant_conflict_penalty(&script_flags, &video.parsed.variant_flags);
+
+    score.clamp(0.0, 1.0)
+}
+
+fn run_stage1_one_to_one(
+    lib: &LiveLibrary,
+    videos: &[VideoCandidate],
+    summary: &mut MatchPassSummary,
+) {
+    let unmatched = {
+        let db = lib.aux();
+        list_pool_scripts(db.conn(), Some(MAIN_AXIS), true).unwrap_or_default()
+    };
+    if unmatched.is_empty() {
+        return;
+    }
+
+    let mut claimed_videos: HashSet<ItemId> = HashSet::new();
+    for script in unmatched {
+        let script_parsed = normalize::parse_name(&script.original_name, None, None);
+        let mut ranked: Vec<(&VideoCandidate, f32)> = videos
+            .iter()
+            .filter(|v| !claimed_videos.contains(&v.id))
+            .map(|v| (v, score_1to1(&script, &script_parsed, v)))
+            .filter(|&(_, sc)| sc >= 0.48)
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let Some(&(best_vid, best_score)) = ranked.first() else {
+            continue;
+        };
+        let second_score = ranked.get(1).map_or(0.0, |&(_, s)| s);
+        let margin = best_score - second_score;
+
+        // Skip videos that already have a manual choice or existing sidecar.
+        if video_has_manual_choice(lib, best_vid.id) {
+            continue;
+        }
+
+        let s_dur = script.metadata_duration_ms.unwrap_or(script.duration_ms);
+        let v_dur = best_vid.duration_ms;
+        let ratio = if s_dur > 0 && v_dur > 0 {
+            v_dur as f64 / s_dur as f64
+        } else {
+            1.0
+        };
+        let needs_trim_calibration = s_dur > 0
+            && v_dur > 0
+            && (s_dur.abs_diff(v_dur) > 3_500)
+            && (0.65..=1.35).contains(&ratio);
+
+        if best_score >= 0.78 && (margin >= 0.08 || best_score >= 0.99) && !needs_trim_calibration {
+            if commit_1to1_match(lib, &script, best_vid.id, best_score >= 0.99) {
+                claimed_videos.insert(best_vid.id);
+                summary.matched_1to1 += 1;
+            }
+        } else if needs_trim_calibration && best_score >= 0.65 {
+            // Try Stage 3 drift calibration if ffmpeg is available; otherwise queue for review.
+            let pipeline = FfmpegVideoPipeline::new();
+            let calibrated = if phoenix_media::video::ffmpeg_available()
+                && let Some(sig) =
+                    get_or_extract_video_sig(lib, &pipeline, best_vid.id, best_vid.duration_ms)
+                && let Some((_raw, parsed)) = pool::read_pool_script(lib.data_dir(), &script.hash)
+                && let Some(res) = video_sig::calibrate_1to1_drift(
+                    &script.speed_env,
+                    &parsed.boundary_impulses(),
+                    &sig,
+                ) {
+                if res.score >= 0.60 && res.margin >= 0.10 {
+                    if let Some(cal) = recut::calibrate_1to1(
+                        &parsed,
+                        res.offset_ms,
+                        res.rate,
+                        best_vid.duration_ms,
+                        &script.hash,
+                        &script.original_name,
+                    ) {
+                        let json = cal.to_sidecar_json();
+                        if pool::write_sidecar_for_item(lib, best_vid.id, MAIN_AXIS, &json).is_ok()
+                        {
+                            let _ = lib.set_funscript_pool_match(
+                                &script.hash,
+                                Some(best_vid.id),
+                                Some("fuzzy"),
+                            );
+                            let _ = lib.delete_funscript_review_proposals_for_pool(&script.hash);
+                            claimed_videos.insert(best_vid.id);
+                            summary.matched_1to1 += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    let _ = lib.upsert_funscript_review_proposal(
+                        &script.hash,
+                        best_vid.id,
+                        "one_to_one",
+                        res.offset_ms.max(0) as u64,
+                        best_vid.duration_ms,
+                        (-res.offset_ms).max(0) as u64,
+                        script.duration_ms,
+                        (res.rate * 1_000_000.0).round() as i64,
+                        (res.score * 10_000.0).round() as i64,
+                        (res.margin * 10_000.0).round() as i64,
+                    );
+                    summary.queued_reviews += 1;
+                    true
+                }
+            } else {
+                false
+            };
+            if !calibrated {
+                let _ = lib.upsert_funscript_review_proposal(
+                    &script.hash,
+                    best_vid.id,
+                    "one_to_one",
+                    0,
+                    best_vid.duration_ms.max(script.duration_ms),
+                    0,
+                    script.duration_ms,
+                    (ratio * 1_000_000.0).round() as i64,
+                    (best_score * 10_000.0).round() as i64,
+                    (margin * 10_000.0).round() as i64,
+                );
+                summary.queued_reviews += 1;
+            }
+        } else if best_score >= 0.56 {
+            let _ = lib.upsert_funscript_review_proposal(
+                &script.hash,
+                best_vid.id,
+                "one_to_one",
+                0,
+                best_vid.duration_ms.max(script.duration_ms),
+                0,
+                script.duration_ms,
+                1_000_000,
+                (best_score * 10_000.0).round() as i64,
+                (margin * 10_000.0).round() as i64,
+            );
+            summary.queued_reviews += 1;
+        }
+    }
+}
+
+fn commit_1to1_match(
+    lib: &LiveLibrary,
+    script: &PoolScriptRow,
+    video_id: ItemId,
+    is_exact: bool,
+) -> bool {
+    let Some((raw_bytes, _)) = pool::read_pool_script(lib.data_dir(), &script.hash) else {
+        return false;
+    };
+    if pool::write_sidecar_for_item(lib, video_id, MAIN_AXIS, &raw_bytes).is_err() {
+        return false;
+    }
+    let kind = if is_exact { "exact" } else { "fuzzy" };
+    let _ = lib.set_funscript_pool_match(&script.hash, Some(video_id), Some(kind));
+    let _ = lib.delete_funscript_review_proposals_for_pool(&script.hash);
+
+    // Also copy multi-axis siblings from the same group!
+    let siblings = {
+        let db = lib.aux();
+        list_pool_siblings_by_group(db.conn(), &script.group_key).unwrap_or_default()
+    };
+    for sib in siblings {
+        if let Some((sib_bytes, _)) = pool::read_pool_script(lib.data_dir(), &sib.hash)
+            && pool::write_sidecar_for_item(lib, video_id, &sib.axis, &sib_bytes).is_ok()
+        {
+            let _ = lib.set_funscript_pool_match(&sib.hash, Some(video_id), Some(kind));
+        }
+    }
+    true
+}
+
+fn video_has_manual_choice(lib: &LiveLibrary, item_id: ItemId) -> bool {
+    let db = lib.aux();
+    get_link(db.conn(), item_id)
+        .ok()
+        .flatten()
+        .is_some_and(|l| l.target.is_some())
+}
+
+/// Reads the resolved main (+ sibling axis) sidecar scripts currently sitting next to `video_id`.
+fn read_existing_sidecars(
+    lib: &LiveLibrary,
+    video_id: ItemId,
+    name: &str,
+) -> BTreeMap<String, Funscript> {
+    let mut out = BTreeMap::new();
+    let original = lib.resolve_original_for_item(video_id);
+    let stems = funscript::video_stems(
+        Some(name),
+        original
+            .as_deref()
+            .and_then(Path::file_stem)
+            .and_then(|s| s.to_str()),
+    );
+    let mut dirs = lib.info_dirs_for_item(video_id);
+    if let Some(parent) = original.as_deref().and_then(Path::parent)
+        && !dirs.iter().any(|d| d == parent)
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    for dir in dirs {
+        let Ok(names) = funscript::sidecar_names(&dir) else {
+            continue;
+        };
+        for cand in funscript::sidecar_candidates(&stems, &names, |n| dir.join(n)) {
+            if out.contains_key(&cand.axis) {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&cand.location)
+                && let Ok(parsed) = funscript::parse(&bytes)
+            {
+                out.insert(cand.axis, parsed);
+            }
+        }
+    }
+    out
+}
+
+fn get_or_extract_video_sig(
+    lib: &LiveLibrary,
+    pipeline: &FfmpegVideoPipeline,
+    item_id: ItemId,
+    duration_ms: u64,
+) -> Option<VideoSignature> {
+    let path = lib.resolve_original_for_item(item_id)?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let size = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+
+    {
+        let db = lib.aux();
+        if let Ok(Some(cached)) = get_video_sig(db.conn(), item_id)
+            && cached.file_size == size
+            && cached.file_mtime_ns == mtime_ns
+        {
+            return Some(VideoSignature {
+                duration_ms: cached.duration_ms,
+                dhash_2fps: video_sig::unpack_dhashes(&cached.dhash_2fps),
+                cuts_10fps: cached.cuts_10fps,
+                motion_10fps: cached.motion_10fps,
+                audio_20hz: cached.audio_20hz,
+            });
+        }
+    }
+
+    let sig =
+        video_sig::extract_video_signature(pipeline, &path, duration_ms, true, &|| false).ok()?;
+    let row = VideoSigRow {
+        item_id,
+        file_size: size,
+        file_mtime_ns: mtime_ns,
+        duration_ms: sig.duration_ms,
+        dhash_2fps: video_sig::pack_dhashes(&sig.dhash_2fps),
+        cuts_10fps: sig.cuts_10fps.clone(),
+        motion_10fps: sig.motion_10fps.clone(),
+        audio_20hz: sig.audio_20hz.clone(),
+        updated_at_ms: now_ms(),
+    };
+    let _ = lib.upsert_funscript_video_sig(&row);
+    Some(sig)
+}
+
+fn shares_scope(a: &VideoCandidate, b: &VideoCandidate) -> bool {
+    if !a.parsed.creator_norm.is_empty() && a.parsed.creator_norm == b.parsed.creator_norm {
+        return true;
+    }
+    if !a.parsed.series_norm.is_empty() && a.parsed.series_norm == b.parsed.series_norm {
+        return true;
+    }
+    if a.folder_names_lower
+        .iter()
+        .any(|f| !f.is_empty() && b.folder_names_lower.contains(f))
+    {
+        return true;
+    }
+    false
+}
+
+/// Stage 2: Video↔Video Sub-Clip Containment (`V_single ⊂ V_comp`) for bidirectional stitch & split.
+fn run_stage2_subclip_bridge(
+    lib: &LiveLibrary,
+    pipeline: &FfmpegVideoPipeline,
+    videos: &[VideoCandidate],
+    focus_videos: &[ItemId],
+    summary: &mut MatchPassSummary,
+) {
+    // Identify compilation candidates: videos at least 2x longer than another same-scope video
+    // (or explicitly tagged as compilation) with duration >= 20s.
+    let comps: Vec<&VideoCandidate> = videos
+        .iter()
+        .filter(|v| {
+            v.duration_ms >= 20_000
+                && (v.parsed.variant_flags.contains("compilation")
+                    || videos.iter().any(|s| {
+                        s.id != v.id
+                            && s.duration_ms >= 4_000
+                            && v.duration_ms >= s.duration_ms.saturating_mul(2)
+                            && shares_scope(s, v)
+                    }))
+        })
+        .collect();
+    if comps.is_empty() {
+        return;
+    }
+
+    for comp in comps {
+        let singles: Vec<&VideoCandidate> = videos
+            .iter()
+            .filter(|s| {
+                s.id != comp.id
+                    && s.duration_ms >= 4_000
+                    && s.duration_ms * 10 <= comp.duration_ms * 9
+                    && shares_scope(s, comp)
+                    && (focus_videos.is_empty()
+                        || focus_videos.contains(&comp.id)
+                        || focus_videos.contains(&s.id))
+            })
+            .collect();
+        if singles.is_empty() {
+            continue;
+        }
+
+        let comp_sidecars = read_existing_sidecars(lib, comp.id, &comp.name);
+        let comp_has_non_stitched = comp_sidecars.get(MAIN_AXIS).is_some_and(|s| {
+            s.metadata
+                .suzaku
+                .as_ref()
+                .is_none_or(|p| p.kind != "stitched")
+        });
+
+        // Only pay ffmpeg extraction cost if at least one direction has a script to transfer!
+        let mut single_sidecars_map: HashMap<ItemId, BTreeMap<String, Funscript>> = HashMap::new();
+        for s in &singles {
+            let sc = read_existing_sidecars(lib, s.id, &s.name);
+            if !sc.is_empty() {
+                single_sidecars_map.insert(s.id, sc);
+            }
+        }
+        let can_forward = !comp_has_non_stitched && !single_sidecars_map.is_empty();
+        let can_reverse = comp_sidecars.contains_key(MAIN_AXIS)
+            && singles.iter().any(|s| {
+                !single_sidecars_map.contains_key(&s.id) && !video_has_manual_choice(lib, s.id)
+            });
+        if !can_forward && !can_reverse {
+            continue;
+        }
+
+        let Some(comp_sig) = get_or_extract_video_sig(lib, pipeline, comp.id, comp.duration_ms)
+        else {
+            continue;
+        };
+
+        let mut forward_main_sources: Vec<StitchSource> = Vec::new();
+        let mut forward_axis_sources: BTreeMap<String, Vec<StitchSource>> = BTreeMap::new();
+
+        for single in &singles {
+            let Some(single_sig) =
+                get_or_extract_video_sig(lib, pipeline, single.id, single.duration_ms)
+            else {
+                continue;
+            };
+            let Some(m) = video_sig::find_subclip_in_compilation(&single_sig, &comp_sig) else {
+                continue;
+            };
+
+            // Forward Stitch: Single -> Compilation
+            if can_forward
+                && let Some(sc_map) = single_sidecars_map.get(&single.id)
+                && let Some(main_script) = sc_map.get(MAIN_AXIS)
+            {
+                let source_hash = find_pool_hash_for_item(lib, single.id)
+                    .unwrap_or_else(|| format!("item:{}", single.id.0));
+                forward_main_sources.push(StitchSource {
+                    script: main_script.clone(),
+                    comp_start_ms: m.comp_start_ms,
+                    comp_end_ms: m.comp_end_ms,
+                    clip_in_ms: m.clip_in_ms,
+                    clip_out_ms: m.clip_out_ms,
+                    rate: 1.0,
+                    source_hash: source_hash.clone(),
+                    source_name: single.name.clone(),
+                });
+                for (axis, ax_script) in sc_map {
+                    if axis != MAIN_AXIS {
+                        forward_axis_sources
+                            .entry(axis.clone())
+                            .or_default()
+                            .push(StitchSource {
+                                script: ax_script.clone(),
+                                comp_start_ms: m.comp_start_ms,
+                                comp_end_ms: m.comp_end_ms,
+                                clip_in_ms: m.clip_in_ms,
+                                clip_out_ms: m.clip_out_ms,
+                                rate: 1.0,
+                                source_hash: source_hash.clone(),
+                                source_name: single.name.clone(),
+                            });
+                    }
+                }
+            }
+
+            // Reverse Split: Compilation -> Single
+            if can_reverse
+                && !single_sidecars_map.contains_key(&single.id)
+                && !video_has_manual_choice(lib, single.id)
+                && let Some(comp_main) = comp_sidecars.get(MAIN_AXIS)
+            {
+                let comp_hash = find_pool_hash_for_item(lib, comp.id)
+                    .unwrap_or_else(|| format!("item:{}", comp.id.0));
+                if let Some(sliced) = recut::slice_single(
+                    comp_main,
+                    m.comp_start_ms,
+                    m.comp_end_ms,
+                    m.clip_in_ms,
+                    1.0,
+                    &comp_hash,
+                    &comp.name,
+                    Some(single.name.clone()),
+                ) {
+                    let json = sliced.to_sidecar_json();
+                    if pool::write_sidecar_for_item(lib, single.id, MAIN_AXIS, &json).is_ok() {
+                        summary.sliced_singles += 1;
+                        // Also slice matching sibling axes!
+                        for (axis, comp_ax) in &comp_sidecars {
+                            if axis == MAIN_AXIS {
+                                continue;
+                            }
+                            if let Some(ax_sliced) = recut::slice_single(
+                                comp_ax,
+                                m.comp_start_ms,
+                                m.comp_end_ms,
+                                m.clip_in_ms,
+                                1.0,
+                                &comp_hash,
+                                &comp.name,
+                                Some(single.name.clone()),
+                            ) {
+                                let _ = pool::write_sidecar_for_item(
+                                    lib,
+                                    single.id,
+                                    axis,
+                                    &ax_sliced.to_sidecar_json(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !forward_main_sources.is_empty()
+            && write_or_merge_stitched_comp(
+                lib,
+                comp,
+                comp_sidecars.get(MAIN_AXIS),
+                forward_main_sources,
+                forward_axis_sources,
+            )
+        {
+            summary.stitched_comps += 1;
+        }
+    }
+}
+
+fn find_pool_hash_for_item(lib: &LiveLibrary, item_id: ItemId) -> Option<String> {
+    let db = lib.aux();
+    db.conn()
+        .query_row(
+            "SELECT hash FROM funscript_pool WHERE matched_item_id = ?1 AND axis = 'main' LIMIT 1",
+            [item_id.0],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
+fn write_or_merge_stitched_comp(
+    lib: &LiveLibrary,
+    comp: &VideoCandidate,
+    existing_comp_script: Option<&Funscript>,
+    incoming_main: Vec<StitchSource>,
+    incoming_axes: BTreeMap<String, Vec<StitchSource>>,
+) -> bool {
+    let existing_segments: &[SuzakuSegment] = existing_comp_script
+        .and_then(|s| s.metadata.suzaku.as_ref())
+        .filter(|p| p.kind == "stitched")
+        .map(|p| p.segments.as_slice())
+        .unwrap_or(&[]);
+
+    let merged_main = recut::merge_stitched_sources(existing_segments, incoming_main, |hash| {
+        if let Some((_, s)) = pool::read_pool_script(lib.data_dir(), hash) {
+            return Some(s);
+        }
+        if let Some(raw_id) = hash
+            .strip_prefix("item:")
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            let sid = ItemId(raw_id);
+            let orig = lib.resolve_original_for_item(sid);
+            let stem = orig
+                .as_deref()
+                .and_then(Path::file_stem)
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            return read_existing_sidecars(lib, sid, stem).remove(MAIN_AXIS);
+        }
+        None
+    });
+
+    // Skip rewriting if segments are unchanged.
+    if existing_segments.len() == merged_main.len()
+        && existing_segments
+            .iter()
+            .zip(merged_main.iter())
+            .all(|(a, b)| {
+                a.start_ms == b.comp_start_ms
+                    && a.end_ms == b.comp_end_ms
+                    && a.source_hash == b.source_hash
+            })
+    {
+        return false;
+    }
+
+    let Some(stitched) =
+        recut::stitch_compilation(&merged_main, comp.duration_ms, Some(comp.name.clone()))
+    else {
+        return false;
+    };
+    let json = stitched.to_sidecar_json();
+    if pool::write_sidecar_for_item(lib, comp.id, MAIN_AXIS, &json).is_err() {
+        return false;
+    }
+    for src in &merged_main {
+        if phoenix_db::funscript::is_valid_pool_hash(&src.source_hash) {
+            let _ = lib.set_funscript_pool_match(&src.source_hash, Some(comp.id), Some("stitched"));
+            let _ = lib.delete_funscript_review_proposals_for_pool(&src.source_hash);
+        }
+    }
+    for (axis, ax_sources) in incoming_axes {
+        if let Some(ax_stitched) =
+            recut::stitch_compilation(&ax_sources, comp.duration_ms, Some(comp.name.clone()))
+        {
+            let _ =
+                pool::write_sidecar_for_item(lib, comp.id, &axis, &ax_stitched.to_sidecar_json());
+        }
+    }
+    true
+}
+
+/// Stage 3: Direct Script↔Video Alignment when only one video side exists.
+fn run_stage3_direct_align(
+    lib: &LiveLibrary,
+    pipeline: &FfmpegVideoPipeline,
+    videos: &[VideoCandidate],
+    summary: &mut MatchPassSummary,
+) {
+    let unmatched = {
+        let db = lib.aux();
+        list_pool_scripts(db.conn(), Some(MAIN_AXIS), true).unwrap_or_default()
+    };
+    if unmatched.is_empty() {
+        return;
+    }
+
+    for comp in videos {
+        if comp.duration_ms < 30_000 {
+            continue;
+        }
+        let scoped_scripts: Vec<&PoolScriptRow> = unmatched
+            .iter()
+            .filter(|s| {
+                s.duration_ms >= 5_000
+                    && s.duration_ms * 10 <= comp.duration_ms * 9
+                    && script_shares_scope(s, comp)
+            })
+            .collect();
+        if scoped_scripts.is_empty() {
+            continue;
+        }
+        let comp_sidecars = read_existing_sidecars(lib, comp.id, &comp.name);
+        if comp_sidecars.get(MAIN_AXIS).is_some_and(|s| {
+            s.metadata
+                .suzaku
+                .as_ref()
+                .is_none_or(|p| p.kind != "stitched")
+        }) {
+            continue;
+        }
+        let Some(comp_sig) = get_or_extract_video_sig(lib, pipeline, comp.id, comp.duration_ms)
+        else {
+            continue;
+        };
+
+        struct AlignedCand<'a> {
+            pool: &'a PoolScriptRow,
+            script: Funscript,
+            start_ms: u64,
+            end_ms: u64,
+            score: f32,
+            margin: f32,
+        }
+
+        let mut high_cands: Vec<AlignedCand<'_>> = Vec::new();
+        for ps in scoped_scripts {
+            let Some((_, parsed)) = pool::read_pool_script(lib.data_dir(), &ps.hash) else {
+                continue;
+            };
+            let bounds = parsed.boundary_impulses();
+            let Some(res) = video_sig::align_script_to_video(&ps.speed_env, &bounds, &comp_sig)
+            else {
+                continue;
+            };
+            let start_ms = res.offset_ms.max(0) as u64;
+            let end_ms = start_ms
+                .saturating_add(ps.duration_ms)
+                .min(comp.duration_ms);
+            if end_ms <= start_ms {
+                continue;
+            }
+            if res.score >= 0.62 && res.margin >= 0.12 {
+                high_cands.push(AlignedCand {
+                    pool: ps,
+                    script: parsed,
+                    start_ms,
+                    end_ms,
+                    score: res.score,
+                    margin: res.margin,
+                });
+            } else if res.score >= 0.42 && res.margin >= 0.05 {
+                let _ = lib.upsert_funscript_review_proposal(
+                    &ps.hash,
+                    comp.id,
+                    "stitch_segment",
+                    start_ms,
+                    end_ms,
+                    0,
+                    ps.duration_ms,
+                    1_000_000,
+                    (res.score * 10_000.0).round() as i64,
+                    (res.margin * 10_000.0).round() as i64,
+                );
+                summary.queued_reviews += 1;
+            }
+        }
+
+        if high_cands.is_empty() {
+            continue;
+        }
+        let intervals: Vec<WeightedInterval> = high_cands
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| WeightedInterval {
+                index: idx,
+                start_ms: c.start_ms,
+                end_ms: c.end_ms,
+                weight: f64::from(c.score) + f64::from(c.margin) * 0.5,
+            })
+            .collect();
+        let chosen = recut::select_non_overlapping(&intervals, 0);
+        let sources: Vec<StitchSource> = chosen
+            .into_iter()
+            .map(|idx| {
+                let c = &high_cands[idx];
+                StitchSource {
+                    script: c.script.clone(),
+                    comp_start_ms: c.start_ms,
+                    comp_end_ms: c.end_ms,
+                    clip_in_ms: 0,
+                    clip_out_ms: c.pool.duration_ms,
+                    rate: 1.0,
+                    source_hash: c.pool.hash.clone(),
+                    source_name: c.pool.original_name.clone(),
+                }
+            })
+            .collect();
+        if write_or_merge_stitched_comp(
+            lib,
+            comp,
+            comp_sidecars.get(MAIN_AXIS),
+            sources,
+            BTreeMap::new(),
+        ) {
+            summary.stitched_comps += 1;
+        }
+    }
+}
+
+fn script_shares_scope(script: &PoolScriptRow, video: &VideoCandidate) -> bool {
+    if !script.creator_norm.is_empty()
+        && (video.parsed.creator_norm == script.creator_norm
+            || video
+                .folder_names_lower
+                .iter()
+                .any(|f| f.contains(&script.creator_norm))
+            || video.tags_lower.iter().any(|t| t == &script.creator_norm))
+    {
+        return true;
+    }
+    if !script.series_norm.is_empty()
+        && (video.parsed.series_norm == script.series_norm
+            || video
+                .folder_names_lower
+                .iter()
+                .any(|f| f.contains(&script.series_norm)))
+    {
+        return true;
+    }
+    false
+}
+
+/// Applies one queued review proposal (`one_to_one`, `stitch_segment`, or `split_clip`) and
+/// removes it from `funscript_review_queue`.
+pub fn apply_review_proposal(lib: &LiveLibrary, proposal_id: i64) -> phoenix_core::Result<()> {
+    let Some(prop) = lib.get_funscript_review_proposal(proposal_id)? else {
+        return Ok(());
+    };
+    let Some((raw_bytes, parsed)) = pool::read_pool_script(lib.data_dir(), &prop.pool_hash) else {
+        lib.delete_funscript_review_proposal(proposal_id)?;
+        return Ok(());
+    };
+    let rate = (prop.rate_ppm as f64 / 1_000_000.0).clamp(0.5, 2.0);
+    let video_dur: u64 = {
+        let db = lib.aux();
+        db.conn()
+            .query_row(
+                "SELECT duration_ms FROM items WHERE id = ?1",
+                [prop.video_item_id.0],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            .max(0) as u64
+    };
+
+    match prop.proposal_kind.as_str() {
+        "stitch_segment" => {
+            let existing = read_existing_sidecars(lib, prop.video_item_id, &prop.video_name);
+            let comp = VideoCandidate {
+                id: prop.video_item_id,
+                name: prop.video_name.clone(),
+                duration_ms: video_dur.max(prop.video_end_ms),
+                folder_names_lower: Vec::new(),
+                tags_lower: Vec::new(),
+                parsed: ParsedName::default(),
+            };
+            let source = StitchSource {
+                script: parsed,
+                comp_start_ms: prop.video_start_ms,
+                comp_end_ms: prop.video_end_ms,
+                clip_in_ms: prop.script_in_ms,
+                clip_out_ms: prop.script_out_ms,
+                rate,
+                source_hash: prop.pool_hash.clone(),
+                source_name: prop.pool_name.clone(),
+            };
+            write_or_merge_stitched_comp(
+                lib,
+                &comp,
+                existing.get(MAIN_AXIS),
+                vec![source],
+                BTreeMap::new(),
+            );
+        }
+        "split_clip" => {
+            if let Some(sliced) = recut::slice_single(
+                &parsed,
+                prop.script_in_ms,
+                prop.script_out_ms,
+                prop.video_start_ms,
+                rate,
+                &prop.pool_hash,
+                &prop.pool_name,
+                Some(prop.video_name.clone()),
+            ) {
+                pool::write_sidecar_for_item(
+                    lib,
+                    prop.video_item_id,
+                    MAIN_AXIS,
+                    &sliced.to_sidecar_json(),
+                )?;
+            }
+        }
+        _ => {
+            // `one_to_one`
+            let bytes =
+                if prop.video_start_ms > 0 || prop.script_in_ms > 0 || (rate - 1.0).abs() > 0.005 {
+                    let offset = prop.video_start_ms as i64 - prop.script_in_ms as i64;
+                    recut::calibrate_1to1(
+                        &parsed,
+                        offset,
+                        rate,
+                        video_dur.max(prop.video_end_ms),
+                        &prop.pool_hash,
+                        &prop.pool_name,
+                    )
+                    .map(|s| s.to_sidecar_json())
+                    .unwrap_or(raw_bytes)
+                } else {
+                    raw_bytes
+                };
+            pool::write_sidecar_for_item(lib, prop.video_item_id, MAIN_AXIS, &bytes)?;
+            let _ = lib.set_funscript_pool_match(
+                &prop.pool_hash,
+                Some(prop.video_item_id),
+                Some("manual"),
+            );
+            // Also write multi-axis siblings from the same group if present.
+            let group_key = {
+                let db = lib.aux();
+                get_pool_script(db.conn(), &prop.pool_hash)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.group_key)
+                    .unwrap_or_default()
+            };
+            if !group_key.is_empty() {
+                let siblings = {
+                    let db = lib.aux();
+                    list_pool_siblings_by_group(db.conn(), &group_key).unwrap_or_default()
+                };
+                for sib in siblings {
+                    if let Some((sib_bytes, _)) = pool::read_pool_script(lib.data_dir(), &sib.hash)
+                    {
+                        let _ = pool::write_sidecar_for_item(
+                            lib,
+                            prop.video_item_id,
+                            &sib.axis,
+                            &sib_bytes,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    lib.delete_funscript_review_proposal(proposal_id)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::tests::seeded_library;
+
+    const SAMPLE: &[u8] =
+        br#"{"version":"1.0","actions":[{"at":0,"pos":10},{"at":1000,"pos":90},{"at":96000,"pos":10}]}"#;
+
+    #[test]
+    fn stage1_matches_renamed_video_via_folder_date_and_exact_duration_and_writes_colocated_sidecar()
+     {
+        let (lib, dir) = seeded_library("fs-automatch-stage1");
+        let vid_info = lib.uploads_dir().join("VIDDATE000001.info");
+        std::fs::create_dir_all(&vid_info).unwrap();
+        std::fs::write(vid_info.join("2025-7-1 - Chizuru's Thanks.mp4"), b"mp4").unwrap();
+        lib.mark_uploads_present();
+
+        lib.exec_sql_for_test(
+            "INSERT INTO folders (id, name, sort_order, modified_at_ms)
+               VALUES (90, 'Totonito', 0, 1);
+             INSERT INTO items (id, eagle_id, name, ext, kind, duration_ms, created_at_ms, modified_at_ms)
+               VALUES (900, 'VIDDATE000001', '2025-7-1 - Chizuru''s Thanks', 'mp4', 'video', 96080, 1, 1);
+             INSERT INTO item_folders (item_id, folder_id, position) VALUES (900, 90, 0);",
+        );
+
+        let (hash, added) = pool::ingest_script_bytes(
+            &lib,
+            "[Totonito] [2025-07-02] Finally Moved Forward",
+            "grp-chizuru",
+            SAMPLE,
+        )
+        .unwrap();
+        assert!(added);
+
+        let mut summary = MatchPassSummary::default();
+        let videos = load_video_candidates(&lib, &[]);
+        run_stage1_one_to_one(&lib, &videos, &mut summary);
+        assert_eq!(summary.matched_1to1, 1);
+
+        let sidecar = vid_info.join("2025-7-1 - Chizuru's Thanks.funscript");
+        assert!(sidecar.is_file(), "sidecar written directly next to video");
+
+        let db = lib.aux();
+        let row = get_pool_script(db.conn(), &hash).unwrap().unwrap();
+        assert_eq!(row.matched_item_id, Some(ItemId(900)));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn variant_conflict_prevents_en_script_from_matching_jp_video() {
+        let script_parsed = normalize::parse_name("[Totonito] Alya - EN Version", None, None);
+        let row = PoolScriptRow {
+            hash: "0".repeat(64),
+            original_name: "[Totonito] Alya - EN Version".into(),
+            axis: "main".into(),
+            group_key: String::new(),
+            creator_norm: "totonito".into(),
+            series_norm: String::new(),
+            title_norm: "alya".into(),
+            date_ymd: None,
+            variant_flags: "en".into(),
+            duration_ms: 60_000,
+            metadata_duration_ms: None,
+            action_count: 10,
+            chapters_json: "[]".into(),
+            pauses_json: "[]".into(),
+            speed_env: Vec::new(),
+            matched_item_id: None,
+            match_kind: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let vid_en = VideoCandidate {
+            id: ItemId(1),
+            name: "[Totonito] Alya - EN Version".into(),
+            duration_ms: 60_000,
+            folder_names_lower: vec!["totonito".into()],
+            tags_lower: Vec::new(),
+            parsed: normalize::parse_name("[Totonito] Alya - EN Version", None, None),
+        };
+        let vid_jp = VideoCandidate {
+            id: ItemId(2),
+            name: "[Totonito] Alya - JAP Version".into(),
+            duration_ms: 60_000,
+            folder_names_lower: vec!["totonito".into()],
+            tags_lower: Vec::new(),
+            parsed: normalize::parse_name("[Totonito] Alya - JAP Version", None, None),
+        };
+        let sc_en = score_1to1(&row, &script_parsed, &vid_en);
+        let sc_jp = score_1to1(&row, &script_parsed, &vid_jp);
+        assert!(sc_en > sc_jp + 0.25, "en={sc_en} jp={sc_jp}");
+    }
+}

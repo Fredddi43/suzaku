@@ -66,6 +66,11 @@ pub struct Settings {
     pub intiface_url: String,
     /// Time a command takes to act on the device, compensated by sending commands earlier.
     pub latency_ms: i32,
+    /// Optional watched folder for `.funscript` files and `.zip` script packs (empty = disabled).
+    pub watch_folder: String,
+    /// When true, remove standalone `.funscript` or pure-funscript `.zip` files from `watch_folder`
+    /// after verified ingestion into `funscript_pool`. Default `false` keeps source files untouched.
+    pub remove_source_after_import: bool,
 }
 
 impl Default for Settings {
@@ -75,6 +80,8 @@ impl Default for Settings {
             handy_connection_key: String::new(),
             intiface_url: DEFAULT_URL.to_string(),
             latency_ms: 0,
+            watch_folder: String::new(),
+            remove_source_after_import: false,
         }
     }
 }
@@ -87,6 +94,11 @@ impl std::fmt::Debug for Settings {
             .field("handy_connection_key", &hidden(&self.handy_connection_key))
             .field("intiface_url", &self.intiface_url)
             .field("latency_ms", &self.latency_ms)
+            .field("watch_folder", &self.watch_folder)
+            .field(
+                "remove_source_after_import",
+                &self.remove_source_after_import,
+            )
             .finish()
     }
 }
@@ -101,6 +113,7 @@ impl Settings {
             self.intiface_url = DEFAULT_URL.to_string();
         }
         self.latency_ms = self.latency_ms.clamp(-MAX_LATENCY_MS, MAX_LATENCY_MS);
+        self.watch_folder = self.watch_folder.trim().to_string();
         self
     }
 
@@ -265,11 +278,15 @@ mod tests {
             handy_connection_key: " abcde ".into(),
             intiface_url: "   ".into(),
             latency_ms: 99_999,
+            watch_folder: "  /tmp/scripts  ".into(),
+            remove_source_after_import: false,
         }
         .normalized();
         assert_eq!(s.handy_application_id, "id");
         assert_eq!(s.intiface_url, DEFAULT_URL);
         assert_eq!(s.latency_ms, MAX_LATENCY_MS);
+        assert_eq!(s.watch_folder, "/tmp/scripts");
+        assert!(!s.remove_source_after_import);
         assert!(s.handy_ready());
         assert!(!Settings::default().handy_ready());
     }

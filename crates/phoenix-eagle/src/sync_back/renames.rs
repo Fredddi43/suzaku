@@ -147,15 +147,26 @@ fn steps(files: &Inventory, old: &str, new: &str, ext: &str) -> Result<Vec<Step>
         }
         let path = Path::new(name);
         let stem = file_stem(path);
-        if stem != actual_thumb && stem != old_thumb {
-            continue;
-        }
         let suffix = file_ext(path);
         if matches!(
             suffix.to_ascii_lowercase().as_str(),
             "png" | "webp" | "jpg" | "jpeg"
-        ) {
+        ) && (stem == actual_thumb || stem == old_thumb)
+        {
             pairs.push((name.clone(), format!("{new}_thumbnail.{suffix}")));
+            continue;
+        }
+        if !ext.eq_ignore_ascii_case("funscript") && suffix.eq_ignore_ascii_case("funscript") {
+            if stem == actual || stem == old_stem {
+                pairs.push((name.clone(), format!("{new}.{suffix}")));
+            } else if let Some(axis) = stem
+                .strip_prefix(actual)
+                .or_else(|| stem.strip_prefix(old_stem.as_str()))
+                .and_then(|rest| rest.strip_prefix('.'))
+                .filter(|a| !a.is_empty() && !a.contains('.'))
+            {
+                pairs.push((name.clone(), format!("{new}.{axis}.{suffix}")));
+            }
         }
     }
     // A payload may be moving into its own sidecar's old name (or vice versa).
@@ -207,7 +218,7 @@ fn remaining(files: &Inventory, batch: &Batch, old: &str, ext: &str) -> Result<u
             && !s.contains(['/', '\\', ':', '\0'])
             && !s.eq_ignore_ascii_case("metadata.json")
     };
-    if batch.moves.len() > 32 || batch.moves.iter().any(|m| !plain(&m.from) || !plain(&m.to)) {
+    if batch.moves.len() > 64 || batch.moves.iter().any(|m| !plain(&m.from) || !plain(&m.to)) {
         return Err(invalid("Unsafe rename backup."));
     }
     'prefix: for count in 0..=batch.moves.len() {
@@ -443,5 +454,51 @@ mod tests {
         assert!(crate::exporter::rename_no_replace(&info.join("photo.png"), &target).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"unrelated");
         assert_eq!(std::fs::read(info.join("photo.png")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn rename_also_moves_companion_funscript_sidecars_and_recovers_from_interruption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let info = tmp.path().join("VID1.info");
+        let backup = BackupSet {
+            dir: tmp.path().join("backup"),
+        };
+        std::fs::create_dir(&info).unwrap();
+        std::fs::create_dir(&backup.dir).unwrap();
+        std::fs::write(info.join("clip.mp4"), b"video").unwrap();
+        std::fs::write(info.join("clip.funscript"), b"main-script").unwrap();
+        std::fs::write(info.join("clip.roll.funscript"), b"roll-script").unwrap();
+
+        let digest = blake3::hash(b"vid metadata");
+        let plan = Plan::inspect(&info, "clip", "renamed", "mp4", digest, None, "VID1").unwrap();
+        assert_eq!(plan.batch.moves.len(), 3);
+        plan.record(&backup, "VID1").unwrap();
+        // Simulate interruption after moving the video only.
+        rename_guarded(
+            &info.join(&plan.batch.moves[0].from),
+            &info.join(&plan.batch.moves[0].to),
+        )
+        .unwrap();
+        let retry = Plan::inspect(
+            &info,
+            "clip",
+            "renamed",
+            "mp4",
+            digest,
+            Some(&backup.dir),
+            "VID1",
+        )
+        .unwrap();
+        assert_eq!(retry.start, 1);
+        retry.execute(&info, &backup, "VID1").unwrap();
+        assert_eq!(std::fs::read(info.join("renamed.mp4")).unwrap(), b"video");
+        assert_eq!(
+            std::fs::read(info.join("renamed.funscript")).unwrap(),
+            b"main-script"
+        );
+        assert_eq!(
+            std::fs::read(info.join("renamed.roll.funscript")).unwrap(),
+            b"roll-script"
+        );
     }
 }

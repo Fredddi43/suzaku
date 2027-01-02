@@ -330,13 +330,14 @@ pub fn resolve_info_dir(
             asset_path = Some((*exact).clone());
         }
     }
+    let expect_funscript = expected_ext.is_some_and(|e| e.eq_ignore_ascii_case("funscript"));
     if asset_path.is_none() {
         let alternatives: Vec<&PathBuf> = non_metadata
             .iter()
             .copied()
             .filter(|p| {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                !is_thumbnail_file(name)
+                !is_thumbnail_file(name) && (expect_funscript || !is_funscript_file(name))
             })
             .collect();
         if alternatives.len() == 1 {
@@ -437,8 +438,15 @@ fn is_metadata_file(name: &str) -> bool {
 }
 
 fn is_thumbnail_file(name: &str) -> bool {
+    !is_funscript_file(name)
+        && name
+            .rsplit_once('.')
+            .is_some_and(|(stem, _ext)| stem.ends_with("_thumbnail"))
+}
+
+fn is_funscript_file(name: &str) -> bool {
     name.rsplit_once('.')
-        .is_some_and(|(stem, _ext)| stem.ends_with("_thumbnail"))
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("funscript"))
 }
 
 #[cfg(test)]
