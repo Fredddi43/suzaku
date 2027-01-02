@@ -371,8 +371,12 @@ fn run_loop(
         if dirty_seen {
             save_seen(&seen_file, &seen);
         }
-        if ingested_any {
-            automatch::trigger_background_scan(Arc::clone(&lib), Vec::new(), wake.clone());
+        if ingested_any && !stop.load(Ordering::Acquire) {
+            automatch::trigger_background_scan_if_active(
+                Arc::clone(&lib),
+                Vec::new(),
+                wake.clone(),
+            );
         }
 
         // Sleep in small increments so `stop()` exits promptly.

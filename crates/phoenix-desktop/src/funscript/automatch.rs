@@ -50,6 +50,7 @@ struct Coordinator {
     pending_lib: Option<Arc<LiveLibrary>>,
     pending_wake: Option<rune::Waker>,
     active_db_path: Option<PathBuf>,
+    allow_writes: bool,
     snapshot_epoch: u64,
     stats_refresh_in_flight: bool,
     last_stats_key: Option<(PathBuf, Vec<u32>, u64)>,
@@ -66,6 +67,7 @@ fn coordinator() -> &'static Mutex<Coordinator> {
             pending_lib: None,
             pending_wake: None,
             active_db_path: None,
+            allow_writes: true,
             snapshot_epoch: 0,
             stats_refresh_in_flight: false,
             last_stats_key: None,
@@ -80,6 +82,51 @@ pub fn snapshot() -> AutoMatchSnapshot {
         .unwrap_or_else(|e| e.into_inner())
         .snapshot
         .clone()
+}
+
+/// Returns the current snapshot epoch (captured on the UI thread before spawning background
+/// operations whose completion refreshes cached stats/reviews).
+pub fn current_epoch() -> u64 {
+    coordinator()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot_epoch
+}
+
+/// Synchronizes UI-thread runtime state (`allow_writes = plugin_enabled && !read_only` and the
+/// active library DB path). Cancels any in-flight scan when writes become disallowed or the active
+/// library changes/closes, and prevents stale background workers from hijacking `active_db_path`.
+pub fn sync_runtime_state(allow_writes: bool, active_db: Option<&Path>) {
+    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    apply_runtime_state(&mut c, allow_writes, active_db);
+}
+
+fn apply_runtime_state(c: &mut Coordinator, allow_writes: bool, active_db: Option<&Path>) {
+    if c.active_db_path.as_deref() != active_db {
+        if c.active_db_path.is_some() {
+            c.cancel.store(true, Ordering::Release);
+            c.queued_rerun = false;
+            c.pending_focus.clear();
+            c.pending_lib = None;
+            c.pending_wake = None;
+            c.snapshot_epoch = c.snapshot_epoch.wrapping_add(1);
+            c.snapshot.stats = PoolStats::default();
+            c.snapshot.reviews.clear();
+            c.snapshot.status_line.clear();
+            c.last_stats_key = None;
+        }
+        c.active_db_path = active_db.map(Path::to_path_buf);
+    }
+    if c.allow_writes != allow_writes {
+        c.allow_writes = allow_writes;
+        if !allow_writes {
+            c.cancel.store(true, Ordering::Release);
+            c.queued_rerun = false;
+            c.pending_focus.clear();
+            c.pending_lib = None;
+            c.pending_wake = None;
+        }
+    }
 }
 
 /// Immediately clears cached pool stats & review queue (called on App Lock or folder lock-state
@@ -128,28 +175,46 @@ pub fn cancel_running() {
     c.pending_wake = None;
 }
 
-/// Refreshes pool stats & review queue snapshot synchronously from DB (used on worker threads).
-pub fn refresh_stats(lib: &LiveLibrary, locked_folders: &[FolderId]) {
-    let epoch = {
-        let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-        if c.active_db_path.is_none() {
-            c.active_db_path = Some(lib.db_path.clone());
+/// Refreshes pool stats & review queue snapshot synchronously from DB (used on worker threads
+/// after apply/dismiss review actions). Requires `expected_epoch` captured on the UI thread before
+/// the operation started, verifies `active_db_path` matches `lib.db_path` without modifying it,
+/// and reads the authoritative locked-folder set directly from `lib`.
+pub fn refresh_stats(lib: &LiveLibrary, expected_epoch: u64) {
+    {
+        let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+        if c.snapshot_epoch != expected_epoch
+            || c.active_db_path.as_deref() != Some(lib.db_path.as_path())
+        {
+            return;
         }
-        c.snapshot_epoch
+    }
+    let Ok(locked_folders) = lib.effective_locked_folder_ids() else {
+        return;
     };
     let stats = lib
-        .funscript_pool_stats_excluding_locked(locked_folders)
+        .funscript_pool_stats_excluding_locked(&locked_folders)
         .unwrap_or_default();
     let reviews = lib
-        .list_funscript_review_proposals_excluding_locked(30, locked_folders)
+        .list_funscript_review_proposals_excluding_locked(30, &locked_folders)
         .unwrap_or_default();
     let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-    let same_lib =
-        c.active_db_path.is_none() || c.active_db_path.as_deref() == Some(lib.db_path.as_path());
-    if c.snapshot_epoch == epoch && same_lib {
+    publish_direct_stats_refresh(&mut c, &lib.db_path, expected_epoch, stats, reviews);
+}
+
+fn publish_direct_stats_refresh(
+    c: &mut Coordinator,
+    lib_db_path: &Path,
+    expected_epoch: u64,
+    stats: PoolStats,
+    reviews: Vec<ReviewProposal>,
+) -> bool {
+    if c.snapshot_epoch == expected_epoch && c.active_db_path.as_deref() == Some(lib_db_path) {
         c.snapshot.stats = stats;
         c.snapshot.reviews = reviews;
         c.last_stats_key = None;
+        true
+    } else {
+        false
     }
 }
 
@@ -227,6 +292,23 @@ struct ScanIterationOutcome {
     status_line: String,
 }
 
+/// Checks whether a background worker may begin work for `current_lib_db_path`.
+/// Returns `None` without touching `pending_focus` if the iteration was already cancelled,
+/// writes were disabled, or the active library changed before the worker started.
+fn begin_scan_iteration(
+    c: &mut Coordinator,
+    current_lib_db_path: &Path,
+    current_cancel: &AtomicBool,
+) -> Option<(Vec<ItemId>, u64)> {
+    if !c.allow_writes
+        || current_cancel.load(Ordering::Acquire)
+        || c.active_db_path.as_deref() != Some(current_lib_db_path)
+    {
+        return None;
+    }
+    Some((std::mem::take(&mut c.pending_focus), c.snapshot_epoch))
+}
+
 /// Applies the result of one background scan iteration under the coordinator lock and returns
 /// the next `(library, wake, cancel)` to run if a rerun was queued.
 fn finish_scan_iteration(
@@ -252,16 +334,21 @@ fn finish_scan_iteration(
     // Always invalidate the UI stats key so the next poll can re-query if needed.
     c.last_stats_key = None;
 
-    if c.queued_rerun {
+    if c.queued_rerun && c.allow_writes {
         c.queued_rerun = false;
         let next_lib = c.pending_lib.take();
         let next_wake = c.pending_wake.take();
         if let Some(new_lib) = next_lib {
-            let fresh_cancel = Arc::new(AtomicBool::new(false));
-            c.cancel = Arc::clone(&fresh_cancel);
-            c.active_db_path = Some(new_lib.db_path.clone());
-            c.snapshot.status_line = "Scanning & matching funscripts…".to_string();
-            Some((new_lib, next_wake, fresh_cancel))
+            if c.active_db_path.as_deref() == Some(new_lib.db_path.as_path()) {
+                let fresh_cancel = Arc::new(AtomicBool::new(false));
+                c.cancel = Arc::clone(&fresh_cancel);
+                c.snapshot.status_line = "Scanning & matching funscripts…".to_string();
+                Some((new_lib, next_wake, fresh_cancel))
+            } else {
+                c.pending_focus.clear();
+                c.snapshot.running = false;
+                None
+            }
         } else if !was_cancelled && still_same_lib {
             Some((
                 Arc::clone(current_lib),
@@ -274,24 +361,46 @@ fn finish_scan_iteration(
             None
         }
     } else {
+        c.queued_rerun = false;
+        c.pending_lib = None;
+        c.pending_wake = None;
+        c.pending_focus.clear();
         c.snapshot.running = false;
         None
     }
 }
 
-/// Launches a serialized background pass: legacy absorption + Stage 1/2/3 matching.
-///
-/// Always resolves the authoritative locked-folder set directly from `lib.effective_locked_folder_ids()`
-/// (failing closed to every password-protected folder in SQLite when unlocked state is empty),
-/// merges `focus_videos` across queued reruns for the same library, and cancels/replaces any
-/// in-flight scan when switched to a different library.
+/// UI-thread entry point: launches a serialized background pass (legacy absorption + Stage 1/2/3
+/// matching) for the currently open writable library. Updates `active_db_path` and cancels/replaces
+/// any in-flight scan on a previous library.
 pub fn trigger_background_scan(
     lib: Arc<LiveLibrary>,
     focus_videos: Vec<ItemId>,
     wake: Option<rune::Waker>,
 ) {
-    let (should_spawn, initial_cancel) = {
-        let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    trigger_background_scan_impl(lib, focus_videos, wake, true);
+}
+
+/// Background-worker entry point (watched script folder, async pool ingest): only launches or
+/// queues a scan if writes are currently allowed AND `lib.db_path` still matches the active
+/// library in `Coordinator`. Never hijacks `active_db_path` back to a closed or previous library.
+pub fn trigger_background_scan_if_active(
+    lib: Arc<LiveLibrary>,
+    focus_videos: Vec<ItemId>,
+    wake: Option<rune::Waker>,
+) {
+    trigger_background_scan_impl(lib, focus_videos, wake, false);
+}
+
+fn prepare_scan_trigger(
+    c: &mut Coordinator,
+    lib: &Arc<LiveLibrary>,
+    focus_videos: Vec<ItemId>,
+    wake: &Option<rune::Waker>,
+    allow_takeover: bool,
+) -> Option<(bool, Arc<AtomicBool>)> {
+    if allow_takeover {
+        c.allow_writes = true;
         let switched_lib = c
             .active_db_path
             .as_deref()
@@ -314,25 +423,42 @@ pub fn trigger_background_scan(
             c.pending_focus.clear();
         }
         c.active_db_path = Some(lib.db_path.clone());
-        for vid in focus_videos {
-            if !c.pending_focus.contains(&vid) {
-                c.pending_focus.push(vid);
-            }
+    } else if !c.allow_writes || c.active_db_path.as_deref() != Some(lib.db_path.as_path()) {
+        return None;
+    }
+
+    for vid in focus_videos {
+        if !c.pending_focus.contains(&vid) {
+            c.pending_focus.push(vid);
         }
-        if c.snapshot.running {
-            c.queued_rerun = true;
-            c.pending_lib = Some(Arc::clone(&lib));
-            c.pending_wake = wake.clone();
-            (false, Arc::clone(&c.cancel))
-        } else {
-            let fresh_cancel = Arc::new(AtomicBool::new(false));
-            c.cancel = Arc::clone(&fresh_cancel);
-            c.pending_lib = None;
-            c.pending_wake = None;
-            c.snapshot.running = true;
-            c.snapshot.status_line = "Scanning & matching funscripts…".to_string();
-            (true, fresh_cancel)
-        }
+    }
+    if c.snapshot.running {
+        c.queued_rerun = true;
+        c.pending_lib = Some(Arc::clone(lib));
+        c.pending_wake = wake.clone();
+        Some((false, Arc::clone(&c.cancel)))
+    } else {
+        let fresh_cancel = Arc::new(AtomicBool::new(false));
+        c.cancel = Arc::clone(&fresh_cancel);
+        c.pending_lib = None;
+        c.pending_wake = None;
+        c.snapshot.running = true;
+        c.snapshot.status_line = "Scanning & matching funscripts…".to_string();
+        Some((true, fresh_cancel))
+    }
+}
+
+fn trigger_background_scan_impl(
+    lib: Arc<LiveLibrary>,
+    focus_videos: Vec<ItemId>,
+    wake: Option<rune::Waker>,
+    allow_takeover: bool,
+) {
+    let Some((should_spawn, initial_cancel)) = ({
+        let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+        prepare_scan_trigger(&mut c, &lib, focus_videos, &wake, allow_takeover)
+    }) else {
+        return;
     };
     if let Some(w) = &wake {
         w();
@@ -348,60 +474,76 @@ pub fn trigger_background_scan(
             let mut current_wake = wake;
             let mut current_cancel = initial_cancel;
             loop {
-                let (run_focus, start_epoch) = {
+                let started = {
                     let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-                    (std::mem::take(&mut c.pending_focus), c.snapshot_epoch)
+                    begin_scan_iteration(&mut c, &current_lib.db_path, &current_cancel)
                 };
-                // Fail closed: if locked folders cannot be read, skip work for this iteration
-                // without exposing vault rows (while still honoring any queued library switch).
-                let (publish_payload, status_line, post_epoch) =
-                    if let Ok(locked) = current_lib.effective_locked_folder_ids() {
-                        let absorbed = pool::absorb_legacy_funscript_items(&current_lib, &locked);
-                        let summary = run_match_pass_cancellable(
-                            &current_lib,
-                            &run_focus,
-                            &locked,
-                            &current_cancel,
-                        );
-                        // Capture `post_epoch` and active-library match BEFORE reading the final
-                        // locked-folder set so any concurrent `clear_cached_state()` / re-lock /
-                        // App Lock / library switch invalidates publishing.
-                        let (post_epoch, is_active_lib) = {
-                            let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-                            (
-                                c.snapshot_epoch,
-                                c.active_db_path.as_deref() == Some(current_lib.db_path.as_path()),
-                            )
-                        };
-                        let payload = if is_active_lib
-                            && !current_cancel.load(Ordering::Acquire)
-                            && let Ok(locked_after) = current_lib.effective_locked_folder_ids()
-                        {
-                            let stats = current_lib
-                                .funscript_pool_stats_excluding_locked(&locked_after)
-                                .unwrap_or_default();
-                            let reviews = current_lib
-                                .list_funscript_review_proposals_excluding_locked(30, &locked_after)
-                                .unwrap_or_default();
-                            Some((stats, reviews))
-                        } else {
-                            None
-                        };
-                        let status_line = if absorbed > 0 {
-                            format!(
-                                "Absorbed {absorbed} legacy scripts · {}",
+                // If already cancelled / switched / read-only before starting, skip work without
+                // stealing `pending_focus` and fall through to `finish_scan_iteration` so any
+                // queued `pending_lib` takes over with its `pending_focus` intact.
+                let (start_epoch, post_epoch, publish_payload, status_line) =
+                    if let Some((run_focus, start_epoch)) = started {
+                        // Fail closed: if locked folders cannot be read, skip work for this iteration
+                        // without exposing vault rows (while still honoring any queued library switch).
+                        if let Ok(locked) = current_lib.effective_locked_folder_ids() {
+                            let absorbed =
+                                pool::absorb_legacy_funscript_items(&current_lib, &locked);
+                            let summary = run_match_pass_cancellable(
+                                &current_lib,
+                                &run_focus,
+                                &locked,
+                                &current_cancel,
+                            );
+                            // Capture `post_epoch` and active-library match BEFORE reading the final
+                            // locked-folder set so any concurrent `clear_cached_state()` / re-lock /
+                            // App Lock / library switch invalidates publishing.
+                            let (post_epoch, is_active_lib) = {
+                                let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+                                (
+                                    c.snapshot_epoch,
+                                    c.active_db_path.as_deref()
+                                        == Some(current_lib.db_path.as_path()),
+                                )
+                            };
+                            let payload = if is_active_lib
+                                && !current_cancel.load(Ordering::Acquire)
+                                && let Ok(locked_after) = current_lib.effective_locked_folder_ids()
+                            {
+                                let stats = current_lib
+                                    .funscript_pool_stats_excluding_locked(&locked_after)
+                                    .unwrap_or_default();
+                                let reviews = current_lib
+                                    .list_funscript_review_proposals_excluding_locked(
+                                        30,
+                                        &locked_after,
+                                    )
+                                    .unwrap_or_default();
+                                Some((stats, reviews))
+                            } else {
+                                None
+                            };
+                            let status_line = if absorbed > 0 {
+                                format!(
+                                    "Absorbed {absorbed} legacy scripts · {}",
+                                    summary.format_line()
+                                )
+                            } else {
                                 summary.format_line()
-                            )
+                            };
+                            (start_epoch, post_epoch, payload, status_line)
                         } else {
-                            summary.format_line()
-                        };
-                        (payload, status_line, post_epoch)
+                            let post_epoch = coordinator()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .snapshot_epoch;
+                            (start_epoch, post_epoch, None, String::new())
+                        }
                     } else {
-                        let post_epoch = coordinator()
+                        let epoch = coordinator()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .snapshot_epoch;
-                        (None, String::new(), post_epoch)
+                        (epoch, epoch, None, String::new())
                     };
 
                 let next = {
@@ -1897,6 +2039,7 @@ mod tests {
             pending_lib: None,
             pending_wake: None,
             active_db_path: Some(lib.db_path.clone()),
+            allow_writes: true,
             snapshot_epoch: 10,
             stats_refresh_in_flight: true,
             last_stats_key: Some((lib.db_path.clone(), vec![], 10)),
@@ -1981,6 +2124,7 @@ mod tests {
             pending_lib: Some(Arc::clone(&lib_a)),
             pending_wake: None,
             active_db_path: Some(lib_a.db_path.clone()),
+            allow_writes: true,
             snapshot_epoch: 1,
             stats_refresh_in_flight: false,
             last_stats_key: None,
@@ -2038,6 +2182,198 @@ mod tests {
         let snap = snapshot();
         assert_eq!(snap.stats.total_scripts, 0);
         assert!(snap.reviews.is_empty());
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn refresh_stats_rejects_stale_epoch_and_closed_or_switched_library() {
+        let (lib_a, dir_a) = seeded_library("fs-refresh-stale-a");
+        let (lib_b, dir_b) = seeded_library("fs-refresh-stale-b");
+
+        let stats = PoolStats {
+            total_scripts: 3,
+            matched_scripts: 2,
+            stitched_scripts: 0,
+            review_count: 1,
+        };
+        let mut c = Coordinator {
+            snapshot: AutoMatchSnapshot::default(),
+            queued_rerun: false,
+            pending_focus: Vec::new(),
+            pending_lib: None,
+            pending_wake: None,
+            active_db_path: None,
+            allow_writes: true,
+            snapshot_epoch: 5,
+            stats_refresh_in_flight: false,
+            last_stats_key: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        // 1. active_db_path == None (library closed): must reject & NEVER set active_db_path.
+        assert!(!publish_direct_stats_refresh(
+            &mut c,
+            &lib_a.db_path,
+            5,
+            stats,
+            Vec::new(),
+        ));
+        assert!(c.active_db_path.is_none());
+        assert_eq!(c.snapshot.stats.total_scripts, 0);
+
+        // 2. Active library matches, but epoch bumped (folder re-lock / App Lock): must reject.
+        c.active_db_path = Some(lib_a.db_path.clone());
+        c.snapshot_epoch = 6;
+        assert!(!publish_direct_stats_refresh(
+            &mut c,
+            &lib_a.db_path,
+            5,
+            stats,
+            Vec::new(),
+        ));
+        assert_eq!(c.snapshot.stats.total_scripts, 0);
+
+        // 3. Switched to Library B: stale Library A refresh must reject.
+        c.active_db_path = Some(lib_b.db_path.clone());
+        assert!(!publish_direct_stats_refresh(
+            &mut c,
+            &lib_a.db_path,
+            6,
+            stats,
+            Vec::new(),
+        ));
+        assert_eq!(c.snapshot.stats.total_scripts, 0);
+
+        // 4. Matching active library and exact epoch succeeds.
+        assert!(publish_direct_stats_refresh(
+            &mut c,
+            &lib_b.db_path,
+            6,
+            stats,
+            Vec::new(),
+        ));
+        assert_eq!(c.snapshot.stats.total_scripts, 3);
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn background_scan_if_active_refuses_stale_library_read_only_and_disabled_state() {
+        let (lib_a, dir_a) = seeded_library("fs-bg-active-a");
+        let (lib_b, dir_b) = seeded_library("fs-bg-active-b");
+        let lib_a = Arc::new(lib_a);
+        let lib_b = Arc::new(lib_b);
+        let mut c = Coordinator {
+            snapshot: AutoMatchSnapshot::default(),
+            queued_rerun: false,
+            pending_focus: Vec::new(),
+            pending_lib: None,
+            pending_wake: None,
+            active_db_path: Some(lib_b.db_path.clone()),
+            allow_writes: true,
+            snapshot_epoch: 1,
+            stats_refresh_in_flight: false,
+            last_stats_key: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        // 1. Stale background worker for Library A must NOT hijack active_db_path from Library B.
+        assert!(prepare_scan_trigger(&mut c, &lib_a, vec![ItemId(1)], &None, false).is_none());
+        assert_eq!(c.active_db_path.as_deref(), Some(lib_b.db_path.as_path()));
+        assert!(!c.snapshot.running);
+        assert!(c.pending_focus.is_empty());
+
+        // 2. When Read-Only Mode or plugin disable flips allow_writes -> false, background
+        //    workers for Library B are refused and any running scan is cancelled.
+        let running_cancel = Arc::clone(&c.cancel);
+        apply_runtime_state(&mut c, false, Some(lib_b.db_path.as_path()));
+        assert!(running_cancel.load(Ordering::Acquire));
+        assert!(!c.allow_writes);
+        assert!(prepare_scan_trigger(&mut c, &lib_b, vec![ItemId(2)], &None, false).is_none());
+        assert!(!c.snapshot.running);
+
+        // 3. When library closes (active_db = None), background triggers are refused.
+        apply_runtime_state(&mut c, true, None);
+        assert!(c.active_db_path.is_none());
+        assert!(prepare_scan_trigger(&mut c, &lib_b, vec![ItemId(3)], &None, false).is_none());
+
+        // 4. When Library B is active and writable, background trigger succeeds.
+        apply_runtime_state(&mut c, true, Some(lib_b.db_path.as_path()));
+        let started = prepare_scan_trigger(&mut c, &lib_b, vec![ItemId(4)], &None, false);
+        assert!(matches!(started, Some((true, _))));
+        assert!(c.snapshot.running);
+        assert_eq!(c.pending_focus, vec![ItemId(4)]);
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn startup_cancellation_preserves_pending_library_focus_without_stealing() {
+        let (lib_a, dir_a) = seeded_library("fs-startup-race-a");
+        let (lib_b, dir_b) = seeded_library("fs-startup-race-b");
+        let lib_a = Arc::new(lib_a);
+        let lib_b = Arc::new(lib_b);
+        let mut c = Coordinator {
+            snapshot: AutoMatchSnapshot::default(),
+            queued_rerun: false,
+            pending_focus: Vec::new(),
+            pending_lib: None,
+            pending_wake: None,
+            active_db_path: None,
+            allow_writes: true,
+            snapshot_epoch: 0,
+            stats_refresh_in_flight: false,
+            last_stats_key: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Step 1: UI spawns worker for Library A with focus [101].
+        let (spawned_a, cancel_a) =
+            prepare_scan_trigger(&mut c, &lib_a, vec![ItemId(101)], &None, true).unwrap();
+        assert!(spawned_a);
+        assert!(c.snapshot.running);
+
+        // Step 2: BEFORE Worker A enters its loop, user switches to Library B and triggers a scan
+        // with focus [202, 203].
+        apply_runtime_state(&mut c, true, Some(lib_b.db_path.as_path()));
+        let (spawned_b, _) =
+            prepare_scan_trigger(&mut c, &lib_b, vec![ItemId(202), ItemId(203)], &None, true)
+                .unwrap();
+        assert!(!spawned_b); // Queued onto running worker thread.
+        assert!(cancel_a.load(Ordering::Acquire));
+        assert_eq!(c.pending_focus, vec![ItemId(202), ItemId(203)]);
+
+        // Step 3: Worker A finally reaches `begin_scan_iteration`: it MUST return `None` and MUST
+        // NOT steal Library B's `pending_focus`!
+        assert!(begin_scan_iteration(&mut c, &lib_a.db_path, &cancel_a).is_none());
+        assert_eq!(c.pending_focus, vec![ItemId(202), ItemId(203)]);
+
+        // Step 4: Worker A falls straight into `finish_scan_iteration` and hands off to Library B
+        // with a fresh cancel token and Library B's `pending_focus` completely intact!
+        let epoch = c.snapshot_epoch;
+        let (next_lib, _, cancel_b) = finish_scan_iteration(
+            &mut c,
+            &lib_a,
+            &None,
+            &cancel_a,
+            ScanIterationOutcome {
+                start_epoch: epoch,
+                post_epoch: epoch,
+                publish_payload: None,
+                status_line: String::new(),
+            },
+        )
+        .expect("pending Library B must take over");
+        assert_eq!(next_lib.db_path, lib_b.db_path);
+        assert!(!cancel_b.load(Ordering::Acquire));
+
+        let (run_focus_b, _) = begin_scan_iteration(&mut c, &next_lib.db_path, &cancel_b)
+            .expect("Library B iteration must begin");
+        assert_eq!(run_focus_b, vec![ItemId(202), ItemId(203)]);
 
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);

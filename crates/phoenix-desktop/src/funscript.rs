@@ -316,6 +316,10 @@ fn start_resolve(state: &DesktopState, item: ItemId, generation: u64) {
 /// stops them when the viewer leaves the video. Returns `true` when the UI should repaint.
 pub fn poll(state: &mut DesktopState, now_s: f64) -> bool {
     let plugin_on = enabled(state);
+    automatch::sync_runtime_state(
+        plugin_on && !state.is_read_only(),
+        state.live_library.as_ref().map(|l| l.db_path.as_path()),
+    );
     watch::sync(
         plugin_on,
         state.is_read_only(),
@@ -620,9 +624,16 @@ pub fn begin_import_script_folder(state: &mut DesktopState, tx: &mut rune::Tx) {
 }
 
 fn spawn_pool_ingest(state: &mut DesktopState, paths: Vec<PathBuf>) {
+    if state.reject_if_read_only("import funscripts") {
+        return;
+    }
     let Some(lib) = state.live_library.clone() else {
         return;
     };
+    automatch::sync_runtime_state(
+        enabled(state) && !state.is_read_only(),
+        Some(lib.db_path.as_path()),
+    );
     let wake = state.waker.clone();
     std::thread::spawn(move || {
         let report = pool::ingest_paths(&lib, &paths);
@@ -639,7 +650,7 @@ fn spawn_pool_ingest(state: &mut DesktopState, paths: Vec<PathBuf>) {
             "No funscript files found".to_string()
         };
         push(Event::Notice(msg), wake.clone());
-        automatch::trigger_background_scan(lib, Vec::new(), wake);
+        automatch::trigger_background_scan_if_active(lib, Vec::new(), wake);
     });
 }
 
@@ -719,12 +730,16 @@ pub fn apply_review(state: &mut DesktopState, proposal_id: i64) {
     let Some(lib) = state.live_library.clone() else {
         return;
     };
-    let locked = state.locked_folder_ids_set();
+    automatch::sync_runtime_state(
+        enabled(state) && !state.is_read_only(),
+        Some(lib.db_path.as_path()),
+    );
+    let expected_epoch = automatch::current_epoch();
     let wake = state.waker.clone();
     std::thread::spawn(
         move || match automatch::apply_review_proposal(&lib, proposal_id) {
             Ok(()) => {
-                automatch::refresh_stats(&lib, &locked);
+                automatch::refresh_stats(&lib, expected_epoch);
                 push(Event::Reload, wake.clone());
                 push(Event::Notice("Applied funscript match".to_string()), wake);
             }
@@ -741,11 +756,15 @@ pub fn dismiss_review(state: &mut DesktopState, proposal_id: i64) {
     let Some(lib) = state.live_library.clone() else {
         return;
     };
-    let locked = state.locked_folder_ids_set();
+    automatch::sync_runtime_state(
+        enabled(state) && !state.is_read_only(),
+        Some(lib.db_path.as_path()),
+    );
+    let expected_epoch = automatch::current_epoch();
     let wake = state.waker.clone();
     std::thread::spawn(move || {
         let _ = lib.delete_funscript_review_proposal(proposal_id);
-        automatch::refresh_stats(&lib, &locked);
+        automatch::refresh_stats(&lib, expected_epoch);
         if let Some(w) = wake {
             w();
         }
