@@ -178,70 +178,337 @@ function initPhoenix() {
   return controller;
 }
 
-function initFilm() {
-  const video = document.getElementById('film-video');
-  const play = document.getElementById('film-play');
-  if (!video || !play) return;
-  const frame = video.parentElement;
-  const wide = { src: video.getAttribute('src'), poster: video.getAttribute('poster') };
-  const upright = window.matchMedia('(max-aspect-ratio: 4/5)');
+async function fetchMp4BlobUrl(src, { fetchImpl, urlImpl, signal }) {
+  const response = await fetchImpl(src, { signal, cache: 'no-store' });
+  if (response.status !== 200) throw new Error('Video unavailable');
+  const blob = await response.blob();
+  if (!blob.size || !/^video\/mp4\b/i.test(blob.type)) throw new Error('Invalid video');
+  return urlImpl.createObjectURL(blob);
+}
+
+function appendTrack(doc, parent, { kind, srclang, label, src }) {
+  if (!src) return;
+  const track = doc.createElement('track');
+  track.kind = kind;
+  track.src = src;
+  if (srclang) track.srclang = srclang;
+  if (label) track.label = label;
+  track.setAttribute('kind', kind);
+  track.setAttribute('src', src);
+  if (srclang) track.setAttribute('srclang', srclang);
+  if (label) track.setAttribute('label', label);
+  parent.appendChild(track);
+}
+
+export function initFilm({
+  doc = document,
+  win = window,
+  fetchImpl = fetch,
+  urlImpl = URL,
+  AbortControllerImpl = AbortController,
+} = {}) {
+  const initialVideo = doc.getElementById('film-video');
+  const play = doc.getElementById('film-play');
+  if (!initialVideo || !play) return null;
+  const frame = initialVideo.parentElement;
+  const wide = {
+    src: initialVideo.getAttribute('src'),
+    poster: initialVideo.getAttribute('poster'),
+  };
+  const tall = {
+    src: initialVideo.dataset.srcTall || wide.src,
+    poster: initialVideo.dataset.posterTall || wide.poster,
+  };
+  const labelledBy = initialVideo.getAttribute('aria-labelledby');
+  const width = initialVideo.getAttribute('width');
+  const height = initialVideo.getAttribute('height');
+  const tracks = [...initialVideo.querySelectorAll('track')]
+    .map((track) => ({
+      kind: track.getAttribute('kind') || 'captions',
+      srclang: track.getAttribute('srclang') || '',
+      label: track.getAttribute('label') || '',
+      src: track.getAttribute('src') || '',
+    }))
+    .filter((track) => track.src);
+
+  const posterImg = doc.createElement('img');
+  posterImg.className = 'film-poster';
+  posterImg.alt = '';
+  posterImg.decoding = 'async';
+  if (width) posterImg.setAttribute('width', width);
+  if (height) posterImg.setAttribute('height', height);
+  initialVideo.replaceWith(posterImg);
+  initialVideo.removeAttribute?.('src');
+
+  const upright = win.matchMedia('(max-aspect-ratio: 4/5)');
+  let video = null;
+  let activeCut = wide;
+  let playRequest = 0;
+  let recovery = null;
+  let localFilm = null;
 
   function pickCut() {
-    if (frame.classList.contains('is-playing')) return;
-    const tall = upright.matches;
-    frame.classList.toggle('is-tall', tall);
-    const src = tall ? video.dataset.srcTall : wide.src;
-    if (video.getAttribute('src') === src) return;
-    video.poster = tall ? video.dataset.posterTall : wide.poster;
-    video.src = src;
+    if (video || frame.classList.contains('is-playing')) return;
+    const isTall = upright.matches;
+    activeCut = isTall ? tall : wide;
+    frame.classList.toggle('is-tall', isTall);
+    if (posterImg.getAttribute('src') !== activeCut.poster) {
+      posterImg.setAttribute('src', activeCut.poster);
+    }
   }
 
   function showCover() {
+    const old = video;
+    video = null;
+    ++playRequest;
+    recovery?.abort();
+    recovery = null;
+    if (localFilm) {
+      urlImpl.revokeObjectURL(localFilm);
+      localFilm = null;
+    }
+    const focused = Boolean(old && (doc.activeElement === old || old.contains?.(doc.activeElement)));
     frame.classList.remove('is-playing');
-    video.controls = false;
     play.hidden = false;
+    if (old) {
+      old.pause?.();
+      old.removeAttribute?.('src');
+      old.load?.();
+      old.remove();
+    }
     pickCut();
+    if (focused) play.focus?.({ preventScroll: true });
+  }
+
+  function playVideo(v) {
+    const request = ++playRequest;
+    Promise.resolve(v.play()).catch((error) => {
+      if (request !== playRequest || error?.name === 'AbortError' || v !== video) return;
+      if (error?.name === 'NotSupportedError') {
+        if (!recovery) void recover(v);
+        return;
+      }
+      if (!localFilm && error?.name !== 'NotAllowedError') {
+        showCover();
+      }
+    });
+  }
+
+  // Safari can fail a media range request even though a plain GET works.
+  // Fetch the static cut once, independently of the range handler, and mount
+  // a fresh player so a failed decoder cannot carry over to the retry.
+  async function recover(v) {
+    if (v !== video || recovery) return;
+    if (localFilm || !activeCut.src) {
+      showCover();
+      return;
+    }
+    const attempt = new AbortControllerImpl();
+    recovery = attempt;
+    ++playRequest;
+    try {
+      const objectUrl = await fetchMp4BlobUrl(activeCut.src, {
+        fetchImpl,
+        urlImpl,
+        signal: attempt.signal,
+      });
+      if (v !== video || attempt.signal.aborted) {
+        urlImpl.revokeObjectURL(objectUrl);
+        return;
+      }
+      localFilm = objectUrl;
+      const focused = doc.activeElement === v;
+      const muted = v.muted;
+      const volume = v.volume;
+      const replacement = make(localFilm, activeCut.poster, { muted, volume });
+      v.pause?.();
+      v.removeAttribute?.('src');
+      v.load?.();
+      v.remove();
+      if (focused) replacement.focus?.({ preventScroll: true });
+      recovery = null;
+      playVideo(replacement);
+    } catch {
+      if (v === video && !attempt.signal.aborted) showCover();
+    }
+  }
+
+  function make(src, poster, { muted = false, volume } = {}) {
+    const v = doc.createElement('video');
+    video = v;
+    v.id = 'film-video';
+    v.tabIndex = -1;
+    if (width) v.setAttribute('width', width);
+    if (height) v.setAttribute('height', height);
+    // Configure the connected element before Safari starts media selection.
+    posterImg.after(v);
+    v.poster = poster;
+    v.controls = true;
+    v.muted = muted;
+    if (muted) v.setAttribute('muted', '');
+    if (typeof volume === 'number') v.volume = volume;
+    v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    if (labelledBy) v.setAttribute('aria-labelledby', labelledBy);
+
+    // Let WebKit start the video before asking it to load optional text tracks.
+    v.addEventListener('playing', () => {
+      if (video !== v) return;
+      for (const track of tracks) appendTrack(doc, v, track);
+    }, { once: true });
+
+    v.addEventListener('error', () => {
+      void recover(v);
+    });
+
+    v.addEventListener('ended', () => {
+      if (video !== v) return;
+      if (doc.fullscreenElement) void doc.exitFullscreen?.().catch?.(() => {});
+      showCover();
+    });
+
+    v.src = src;
+    return v;
   }
 
   function start() {
+    if (video) {
+      video.focus?.({ preventScroll: true });
+      if (!recovery) playVideo(video);
+      return;
+    }
     pickCut();
     frame.classList.add('is-playing');
-    video.controls = true;
     play.hidden = true;
-    video.focus({ preventScroll: true });
-    video.play().catch(() => {});
+    const v = make(activeCut.src, activeCut.poster);
+    v.focus?.({ preventScroll: true });
+    playVideo(v);
   }
 
   showCover();
   upright.addEventListener('change', pickCut);
   play.addEventListener('click', start);
-  video.addEventListener('ended', () => {
-    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
-    video.load();
-    showCover();
+  doc.querySelectorAll('[data-play-film]').forEach((link) => link.addEventListener('click', start));
+  win.addEventListener?.('pagehide', () => {
+    recovery?.abort();
+    recovery = null;
+    if (localFilm) {
+      urlImpl.revokeObjectURL(localFilm);
+      localFilm = null;
+    }
   });
-  document.querySelectorAll('[data-play-film]').forEach((link) => link.addEventListener('click', start));
+  return { start, showCover, getVideo: () => video };
 }
 
 // Each clip is shorter than five seconds and plays once when it comes into view.
-function initClips(motion) {
-  const observer = new IntersectionObserver((entries) => {
+export function initClips(motion, {
+  doc = document,
+  win = window,
+  fetchImpl = fetch,
+  urlImpl = URL,
+  AbortControllerImpl = AbortController,
+  IntersectionObserverImpl = IntersectionObserver,
+} = {}) {
+  const controllers = new Map();
+  const observer = new IntersectionObserverImpl((entries) => {
     for (const { isIntersecting, target } of entries) {
       if (!isIntersecting || motion.isPaused()) continue;
       observer.unobserve(target);
-      void target.play().catch(() => {});
+      controllers.get(target)?.play();
     }
   }, { threshold: 0.65 });
 
-  for (const clip of document.querySelectorAll('[data-clip]')) {
-    const video = clip.querySelector('video');
+  for (const clip of doc.querySelectorAll('[data-clip]')) {
+    const initialVideo = clip.querySelector('video');
     const button = clip.querySelector('[data-clip-play]');
+    if (!initialVideo || !button) continue;
+    const src = initialVideo.getAttribute('src');
+    const poster = initialVideo.getAttribute('poster');
+    const width = initialVideo.getAttribute('width');
+    const height = initialVideo.getAttribute('height');
+    const ariaLabel = initialVideo.getAttribute('aria-label');
+
+    let video = initialVideo;
+    let localUrl = null;
+    let recovery = null;
+    let playRequest = 0;
+
+    function playClip(v) {
+      const request = ++playRequest;
+      Promise.resolve(v.play()).catch((error) => {
+        if (request !== playRequest || error?.name === 'AbortError' || v !== video) return;
+        if (error?.name === 'NotSupportedError' && !recovery) {
+          void recoverClip(v);
+        }
+      });
+    }
+
+    function wireVideo(v) {
+      v.addEventListener('play', () => {
+        if (v === video) button.textContent = 'Replay clip';
+      });
+      v.addEventListener('error', () => {
+        void recoverClip(v);
+      });
+    }
+
+    async function recoverClip(v) {
+      if (v !== video || recovery || localUrl || !src) return;
+      const attempt = new AbortControllerImpl();
+      recovery = attempt;
+      ++playRequest;
+      try {
+        const objectUrl = await fetchMp4BlobUrl(src, {
+          fetchImpl,
+          urlImpl,
+          signal: attempt.signal,
+        });
+        if (v !== video || attempt.signal.aborted) {
+          urlImpl.revokeObjectURL(objectUrl);
+          return;
+        }
+        localUrl = objectUrl;
+        const replacement = doc.createElement('video');
+        video = replacement;
+        if (width) replacement.setAttribute('width', width);
+        if (height) replacement.setAttribute('height', height);
+        v.after(replacement);
+        replacement.poster = poster || '';
+        replacement.muted = true;
+        replacement.setAttribute('muted', '');
+        replacement.playsInline = true;
+        replacement.setAttribute('playsinline', '');
+        if (ariaLabel) replacement.setAttribute('aria-label', ariaLabel);
+        wireVideo(replacement);
+        replacement.src = localUrl;
+        observer.unobserve(v);
+        v.pause?.();
+        v.removeAttribute?.('src');
+        v.load?.();
+        v.remove();
+        recovery = null;
+        playClip(replacement);
+      } catch {
+        if (v === video) recovery = null;
+      }
+    }
+
+    wireVideo(video);
+    controllers.set(video, { play: () => playClip(video) });
     observer.observe(video);
-    video.addEventListener('play', () => { button.textContent = 'Replay clip'; });
     button.addEventListener('click', () => {
       observer.unobserve(video);
+      if (recovery) return;
       video.currentTime = 0;
-      void video.play().catch(() => {});
+      playClip(video);
+    });
+    win.addEventListener?.('pagehide', () => {
+      recovery?.abort();
+      recovery = null;
+      if (localUrl) {
+        urlImpl.revokeObjectURL(localUrl);
+        localUrl = null;
+      }
     });
   }
 }

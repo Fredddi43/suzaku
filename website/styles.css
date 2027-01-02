@@ -412,13 +412,15 @@ html[data-page-theme='light'] .theme-icon { transform: rotate(180deg); }
 
 .film { background: #000000; color: #ffffff; }
 .film-frame { position: relative; overflow: hidden; background: #000000; }
-.film video {
+.film video,
+.film .film-poster {
   width: 100%;
   height: min(56.25vw, calc(100svh - var(--nav-h)));
   object-fit: cover;
   background: #000000;
 }
 .film-frame.is-playing video { object-fit: contain; }
+.film-frame.is-playing .film-poster { display: none; }
 .film-play {
   position: absolute;
   inset: 0;
@@ -451,7 +453,8 @@ html[data-page-theme='light'] .theme-icon { transform: rotate(180deg); }
 .film-label strong { font-size: clamp(1.5rem, 3.4vw, 3.25rem); font-weight: 800; font-stretch: 112%; line-height: 1; letter-spacing: -0.04em; }
 .film-label > span { font-size: var(--text-body); }
 @media (max-aspect-ratio: 4/5) {
-  .film-frame.is-tall video { height: min(177.78vw, calc(100svh - var(--nav-h))); }
+  .film-frame.is-tall video,
+  .film-frame.is-tall .film-poster { height: min(177.78vw, calc(100svh - var(--nav-h))); }
 }
 @supports (animation-timeline: view()) {
   @media (prefers-reduced-motion: no-preference) {
