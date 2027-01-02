@@ -244,17 +244,33 @@ pub(crate) fn locked_folders_clause(
 }
 
 impl LiveLibrary {
-    /// Shares session unlocks with EXIF and OCR indexing. Returns true on a new unlock.
+    /// Shares session unlocks with EXIF, OCR, and funscript background workers. Returns true on a new unlock.
     pub(crate) fn set_exif_unlocked_folders(&self, unlocked: &HashSet<FolderId>) -> bool {
         let mut current = self
             .exif_unlocked_folders
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let opened = !unlocked.is_subset(&current);
-        if *current != *unlocked {
+        let changed = *current != *unlocked;
+        if changed {
             current.clone_from(unlocked);
         }
+        drop(current);
+        if changed {
+            crate::funscript::automatch::on_lock_state_changed();
+        }
         opened
+    }
+
+    /// Authoritative locked folder IDs for background funscript workers (watched folder,
+    /// auto-match, legacy absorption). Fails closed to every password-protected folder in SQLite
+    /// unless explicitly unlocked via [`Self::set_exif_unlocked_folders`].
+    pub(crate) fn effective_locked_folder_ids(&self) -> phoenix_core::Result<Vec<FolderId>> {
+        let conn = super::open_read_only(&self.db_path)?;
+        let locked = self.exif_locked_folders(&conn)?;
+        let mut out: Vec<FolderId> = locked.into_iter().collect();
+        out.sort_unstable_by_key(|f| f.0);
+        Ok(out)
     }
 
     fn exif_locked_folders(&self, conn: &rusqlite::Connection) -> Result<HashSet<FolderId>> {

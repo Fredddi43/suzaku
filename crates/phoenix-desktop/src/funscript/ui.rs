@@ -72,11 +72,14 @@ impl FunscriptUi {
             .ok()
             .filter(|n| n.unsigned_abs() <= settings::MAX_LATENCY_MS as u32)
             .ok_or("Enter a delay between −1000 and 1000 ms.")?;
+        let current = settings::get();
         let next = settings::Settings {
             handy_application_id: self.app_id.text.clone(),
             handy_connection_key: self.key.text.clone(),
             intiface_url: self.url.text.clone(),
             latency_ms: latency,
+            watch_folder: current.watch_folder,
+            remove_source_after_import: current.remove_source_after_import,
         }
         .normalized();
         if !next.handy_connection_key.is_empty()
@@ -343,8 +346,27 @@ pub fn panel(
         return None;
     }
     let status = super::engine_status();
-    let (load, name, origin, source, offset, invert, axes, has_choice, picker) =
+    let playhead_ms = crate::viewer::funscript_sample(state)
+        .map(|(_, pos_ms, _, _)| pos_ms)
+        .unwrap_or(0);
+    let (load, name, origin, source, offset, invert, axes, stitched_note, has_choice, picker) =
         with_session(|s| {
+            let stitched_note = s
+                .active
+                .as_ref()
+                .and_then(|a| a.script.metadata.suzaku.as_ref())
+                .filter(|p| p.kind == "stitched" && !p.segments.is_empty())
+                .map(|p| {
+                    let count = p.segments.len();
+                    let active_seg = p
+                        .segments
+                        .iter()
+                        .find(|seg| playhead_ms >= seg.start_ms && playhead_ms <= seg.end_ms);
+                    match active_seg {
+                        Some(seg) => format!("Stitched ({count} parts) · Now: {}", seg.source_name),
+                        None => format!("Stitched ({count} parts)"),
+                    }
+                });
             (
                 s.load.clone(),
                 s.active.as_ref().map(|a| a.name.clone()),
@@ -356,6 +378,7 @@ pub fn panel(
                     .as_ref()
                     .map(|a| a.axes.clone())
                     .unwrap_or_default(),
+                stitched_note,
                 s.has_choice,
                 s.picker.clone(),
             )
@@ -398,6 +421,9 @@ pub fn panel(
         };
         body = body.child(caption(&detail, theme));
     }
+    if let Some(note) = stitched_note {
+        body = body.child(caption(&note, theme).key("funscript-stitched-segment"));
+    }
     if axes.len() > 1 {
         let list: Vec<String> = axes.iter().map(|(a, n)| format!("{a} ({n})")).collect();
         body = body
@@ -412,7 +438,7 @@ pub fn panel(
                     .on_press(|s: &mut DesktopState, tx: &mut Tx| super::begin_load_file(s, tx)),
             )
             .child(
-                small_button("funscript-pick".into(), "From library", theme, false)
+                small_button("funscript-pick".into(), "From script pool", theme, false)
                     .on_press(|s: &mut DesktopState| super::toggle_picker(s)),
             )
             .child(if has_choice {
@@ -428,14 +454,15 @@ pub fn panel(
             .max_h(150.0)
             .scroll(rune::ScrollSpec::default());
         if list.is_empty() {
-            rows = rows.child(caption("No funscript items in this library", theme));
+            rows = rows.child(caption("No scripts in pool yet", theme));
         }
-        for script in list {
-            let label = format!("{}.funscript", script.name);
-            let picked = script.clone();
+        for entry in list {
+            let label = entry.label();
+            let key = format!("funscript-pick-{}", entry.key_suffix());
+            let picked = entry.clone();
             rows = rows.child(
                 row()
-                    .key(format!("funscript-pick-{}", script.id.0))
+                    .key(key)
                     .h(24.0)
                     .px(8.0)
                     .items_center()
@@ -451,7 +478,7 @@ pub fn panel(
                             .truncate(),
                     )
                     .on_press(move |s: &mut DesktopState| {
-                        super::pick_library_script(s, picked.clone())
+                        super::pick_script_entry(s, picked.clone())
                     }),
             );
         }
@@ -972,6 +999,200 @@ pub fn graph_overlay(video_ms: i64, theme: &PhoenixTheme, stage: (f32, f32)) -> 
 // Settings card
 // ---------------------------------------------------------------------------
 
+/// The "Scripts & Auto-Match" card displayed above the device settings card in the RunnerPanel.
+fn scripts_and_automatch_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
+    let hint = |t: &str| {
+        text(t.to_string())
+            .font(TYPE_META)
+            .color(theme.text_secondary)
+            .w_full()
+            .wrap()
+    };
+    let s = settings::get();
+    let snap = super::automatch::snapshot();
+    let read_only = state.is_read_only();
+    let metrics = format!(
+        "Pool: {} scripts · Matched: {} · Stitched: {} · Review: {}",
+        snap.stats.total_scripts,
+        snap.stats.matched_scripts,
+        snap.stats.stitched_scripts,
+        snap.stats.review_count
+    );
+
+    let mut card = crate::settings::card(theme)
+        .key("settings-funscript-scripts")
+        .child(
+            text("Scripts & Auto-Match")
+                .font(TYPE_TITLE)
+                .color(theme.text_primary),
+        )
+        .child(hint(
+            "Imported .funscript files and script .zip packs stay out of your media grid and are automatically matched, stitched, or sliced as invisible sidecars next to matching videos.",
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    small_button(
+                        "funscript-import-files".into(),
+                        "Import Scripts / ZIP…",
+                        theme,
+                        true,
+                    )
+                    .disabled(read_only)
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        super::begin_import_scripts(s, tx)
+                    }),
+                )
+                .child(
+                    small_button(
+                        "funscript-import-folder".into(),
+                        "Import Folder…",
+                        theme,
+                        false,
+                    )
+                    .disabled(read_only)
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        super::begin_import_script_folder(s, tx)
+                    }),
+                )
+                .child(
+                    small_button(
+                        "funscript-rescan".into(),
+                        if snap.running {
+                            "Scanning…"
+                        } else {
+                            "Scan & Match"
+                        },
+                        theme,
+                        false,
+                    )
+                    .disabled(read_only || snap.running)
+                    .on_press(|s: &mut DesktopState| super::trigger_rescan(s)),
+                ),
+        )
+        .child(
+            text(metrics)
+                .key("funscript-pool-metrics")
+                .font(TYPE_META_MEDIUM)
+                .color(theme.text_primary)
+                .w_full()
+                .wrap(),
+        );
+
+    if !snap.status_line.is_empty() {
+        card = card.child(hint(&snap.status_line).key("funscript-match-status"));
+    }
+
+    // Watched Script Folder section
+    let watch_label = if s.watch_folder.is_empty() {
+        "None".to_string()
+    } else {
+        s.watch_folder.clone()
+    };
+    let mut watch_controls = row().w_full().items_center().gap(6.0).child(
+        text(watch_label)
+            .key("funscript-watch-path")
+            .font(TYPE_META)
+            .color(theme.text_secondary)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
+    watch_controls = watch_controls.child(
+        small_button(
+            "funscript-watch-pick".into(),
+            "Choose Folder…",
+            theme,
+            false,
+        )
+        .on_press(|s: &mut DesktopState, tx: &mut Tx| super::pick_watch_folder(s, tx)),
+    );
+    if !s.watch_folder.is_empty() {
+        watch_controls = watch_controls.child(
+            small_button("funscript-watch-clear".into(), "Clear", theme, false)
+                .on_press(|s: &mut DesktopState| super::clear_watch_folder(s)),
+        );
+    }
+
+    card = card
+        .child(el().w_full().h(1.0).fill(theme.border))
+        .child(
+            text("Watched Script Folder")
+                .font(TYPE_BODY_SEMIBOLD)
+                .color(theme.text_primary),
+        )
+        .child(watch_controls)
+        .child(crate::settings::setting_row(
+            "Remove imported script files from watched folder",
+            "Only standalone .funscript files and pure funscript .zip packs are removed after verified import. Mixed .zip archives are never deleted.",
+            crate::settings::toggle_switch(
+                "set-funscript-remove-source",
+                "Remove imported script files from watched folder",
+                s.remove_source_after_import,
+                theme,
+                |s: &mut DesktopState| super::toggle_remove_source_after_import(s),
+            ),
+            theme,
+        ));
+
+    // Review Queue section (shown only when there are pending proposals)
+    if !snap.reviews.is_empty() {
+        card = card.child(el().w_full().h(1.0).fill(theme.border)).child(
+            text(format!("Review Queue ({})", snap.reviews.len()))
+                .font(TYPE_BODY_SEMIBOLD)
+                .color(theme.text_primary),
+        );
+        for prop in snap.reviews.iter().take(12) {
+            let pid = prop.id;
+            let span = format!(
+                "[{}-{}]",
+                format_funscript_duration(prop.video_start_ms),
+                format_funscript_duration(prop.video_end_ms)
+            );
+            let label = format!("{} → {} {span}", prop.pool_name, prop.video_name);
+            card = card.child(
+                row()
+                    .key(format!("funscript-review-row-{pid}"))
+                    .w_full()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text(label)
+                            .font(TYPE_META)
+                            .color(theme.text_primary)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        small_button(
+                            format!("funscript-review-apply-{pid}"),
+                            "Apply",
+                            theme,
+                            true,
+                        )
+                        .disabled(read_only)
+                        .on_press(move |s: &mut DesktopState| super::apply_review(s, pid)),
+                    )
+                    .child(
+                        small_button(
+                            format!("funscript-review-dismiss-{pid}"),
+                            "Dismiss",
+                            theme,
+                            false,
+                        )
+                        .disabled(read_only)
+                        .on_press(move |s: &mut DesktopState| super::dismiss_review(s, pid)),
+                    ),
+            );
+        }
+    }
+
+    card
+}
+
 /// The device form is private to the plugin panel. General preferences only
 /// manage the plugin and never receive these credentials.
 pub fn settings_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
@@ -983,8 +1204,13 @@ pub fn settings_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
             .w_full()
             .wrap()
     };
+    let scripts_card = scripts_and_automatch_card(state, theme);
     if !form.seeded {
-        return hint("Loading device settings…");
+        return col()
+            .w_full()
+            .gap(12.0)
+            .child(scripts_card)
+            .child(hint("Loading device settings…"));
     }
     let has_builtin_app_id = settings::has_builtin_application_id();
     let app_id_label = if has_builtin_app_id {
@@ -1062,7 +1288,7 @@ pub fn settings_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
         };
         card = card.child(note.key("funscript-save-notice"));
     }
-    card.child(
+    let device_card = card.child(
         row().w_full().child(el().grow(1.0)).child(
             small_button(
                 "set-funscript-save".into(),
@@ -1077,7 +1303,12 @@ pub fn settings_card(state: &DesktopState, theme: &PhoenixTheme) -> El {
             .disabled(form.saving)
             .on_press(|s: &mut DesktopState| s.funscript_ui.save()),
         ),
-    )
+    );
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(scripts_card)
+        .child(device_card)
 }
 
 #[cfg(test)]

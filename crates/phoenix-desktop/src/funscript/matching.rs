@@ -20,6 +20,13 @@ pub trait Env {
     fn link(&self) -> Option<FunscriptLink>;
     /// The folder the video file sits in.
     fn video_dir(&self) -> Option<&Path>;
+    /// All candidate sidecar directories in priority order (`uploads/<id>.info` first, then
+    /// `images/<id>.info`). Defaults to `[video_dir]` for tests.
+    fn sidecar_dirs(&self) -> Vec<PathBuf> {
+        self.video_dir()
+            .map(|d| vec![d.to_path_buf()])
+            .unwrap_or_default()
+    }
     /// Funscript items sharing a library folder with the video.
     fn folder_scripts(&self) -> Vec<LibraryScript>;
     /// The file of a library item.
@@ -126,6 +133,11 @@ fn manual_candidate(
                 .ok_or("Invalid funscript upload")?,
             None,
         ),
+        Some(LinkTarget::Pool(hash)) => (
+            phoenix_db::funscript::pool_path(env.data_dir(), hash)
+                .ok_or("Invalid funscript pool script")?,
+            None,
+        ),
     };
     let name = link
         .display_name
@@ -152,16 +164,20 @@ fn resolve_with(
     let result = funscript::resolve(
         manual_candidate(env, link.as_ref())?,
         || {
-            let Some(dir) = env.video_dir() else {
-                return Ok(Vec::new());
-            };
-            let names = funscript::sidecar_names(dir)?;
-            Ok(funscript::sidecar_candidates(stems, &names, |name| {
-                Location {
+            for dir in env.sidecar_dirs() {
+                let names = funscript::sidecar_names(&dir)?;
+                if names.is_empty() {
+                    continue;
+                }
+                let found = funscript::sidecar_candidates(stems, &names, |name| Location {
                     path: dir.join(name),
                     library_item: None,
+                });
+                if !found.is_empty() {
+                    return Ok(found);
                 }
-            }))
+            }
+            Ok(Vec::new())
         },
         || {
             let scripts = env.folder_scripts();

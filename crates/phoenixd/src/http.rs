@@ -391,6 +391,10 @@ pub fn build_router_with_options(state: DaemonState, options: RouterOptions) -> 
         .route("/api/item/pdf-info", get(api::item_pdf_info))
         .route("/api/item/pdf-page", get(api::item_pdf_page))
         .route(
+            "/api/funscript/pool",
+            get(crate::funscript::list_funscript_pool),
+        )
+        .route(
             "/api/item/funscript",
             get(crate::funscript::item_funscript)
                 .post(crate::funscript::set_item_funscript)

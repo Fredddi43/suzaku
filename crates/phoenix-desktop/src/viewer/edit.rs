@@ -886,7 +886,7 @@ impl DesktopState {
                 }
             }
             TaskDone::Import {
-                report,
+                report: Box::new(report),
                 folder: primary_folder,
             }
         });

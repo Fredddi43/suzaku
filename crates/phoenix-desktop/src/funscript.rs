@@ -17,13 +17,16 @@
 //! connects a Handy. Nothing here runs for a video without a script beyond one background lookup
 //! when the viewer opens it.
 
+pub mod automatch;
 pub mod buttplug;
 pub mod engine;
 pub mod handy;
 pub mod matching;
+pub mod pool;
 pub mod scheduler;
 pub mod settings;
 pub mod ui;
+pub mod watch;
 pub mod ws;
 
 use std::cell::RefCell;
@@ -32,8 +35,9 @@ use std::sync::{Arc, Mutex};
 
 use phoenix_core::{FolderId, ItemId};
 use phoenix_db::funscript::{
-    FunscriptLink, LibraryScript, LinkTarget, MAX_OFFSET_MS,
+    FunscriptLink, LibraryScript, LinkTarget, MAX_OFFSET_MS, PoolSummary,
     funscripts_in_video_folders_excluding_folders, search_library_funscripts_excluding_folders,
+    search_pool_funscripts_excluding_folders,
 };
 use phoenix_media::funscript::{Funscript, Source};
 
@@ -104,12 +108,35 @@ impl Active {
     }
 }
 
+/// One entry shown in the Viewer Funscript panel's "From script pool" picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerEntry {
+    Pool(PoolSummary),
+    Library(LibraryScript),
+}
+
+impl PickerEntry {
+    pub fn key_suffix(&self) -> String {
+        match self {
+            Self::Pool(p) => format!("pool-{}", &p.hash[..12.min(p.hash.len())]),
+            Self::Library(l) => l.id.0.to_string(),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Pool(p) => format!("{}.funscript", p.original_name),
+            Self::Library(l) => format!("{}.funscript", l.name),
+        }
+    }
+}
+
 pub struct Session {
     pub item: Option<ItemId>,
     pub load: Load,
     pub active: Option<Active>,
     pub panel_open: bool,
-    pub picker: Option<Vec<LibraryScript>>,
+    pub picker: Option<Vec<PickerEntry>>,
     /// A choice is stored for this video, even one that failed to load; offers Clear.
     pub has_choice: bool,
     generation: u64,
@@ -144,7 +171,7 @@ pub fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> R {
 
 enum Event {
     Resolved(ItemId, u64, Box<matching::Lookup>),
-    Picker(Vec<LibraryScript>),
+    Picker(Vec<PickerEntry>),
     Reload,
     Notice(String),
 }
@@ -181,6 +208,36 @@ fn folder_scripts_excluding_locked(
         .unwrap_or_default()
 }
 
+fn search_picker_entries_excluding_locked(
+    db_path: &std::path::Path,
+    needle: &str,
+    limit: usize,
+    locked_folders: &[FolderId],
+) -> Vec<PickerEntry> {
+    let Ok(db) = phoenix_db::PhoenixDb::open_reader(db_path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PickerEntry> =
+        search_pool_funscripts_excluding_folders(db.conn(), needle, limit, locked_folders)
+            .unwrap_or_default()
+            .into_iter()
+            .map(PickerEntry::Pool)
+            .collect();
+    if out.len() < limit {
+        let remaining = limit - out.len();
+        let legacy = search_library_funscripts_excluding_folders(
+            db.conn(),
+            needle,
+            remaining,
+            locked_folders,
+        )
+        .unwrap_or_default();
+        out.extend(legacy.into_iter().map(PickerEntry::Library));
+    }
+    out
+}
+
+#[cfg(test)]
 fn search_picker_scripts_excluding_locked(
     db_path: &std::path::Path,
     needle: &str,
@@ -205,6 +262,16 @@ impl matching::Env for LibEnv {
 
     fn video_dir(&self) -> Option<&std::path::Path> {
         self.video.as_deref()?.parent()
+    }
+
+    fn sidecar_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = self.lib.info_dirs_for_item(self.item);
+        if let Some(parent) = self.video_dir()
+            && !dirs.iter().any(|d| d == parent)
+        {
+            dirs.push(parent.to_path_buf());
+        }
+        dirs
     }
 
     fn folder_scripts(&self) -> Vec<LibraryScript> {
@@ -248,7 +315,24 @@ fn start_resolve(state: &DesktopState, item: ItemId, generation: u64) {
 /// script lookup when a video opens, adopts its result, feeds the player's position to the devices and
 /// stops them when the viewer leaves the video. Returns `true` when the UI should repaint.
 pub fn poll(state: &mut DesktopState, now_s: f64) -> bool {
-    let probe = if enabled(state) {
+    let plugin_on = enabled(state);
+    automatch::sync_runtime_state(
+        plugin_on && !state.is_read_only(),
+        state.live_library.as_ref().map(|l| l.db_path.as_path()),
+    );
+    watch::sync(
+        plugin_on,
+        state.is_read_only(),
+        state.live_library.as_ref(),
+        state.waker.clone(),
+    );
+    if plugin_on
+        && state.runner_panel.as_deref() == Some(PLUGIN_ID)
+        && let Some(lib) = state.live_library.as_ref()
+    {
+        automatch::request_stats_refresh(lib, &state.locked_folder_ids_set(), state.waker.clone());
+    }
+    let probe = if plugin_on {
         crate::viewer::funscript_probe(state)
     } else {
         None
@@ -393,8 +477,10 @@ pub fn stop_all_devices() {
     }
 }
 
-/// Ends the engine at app exit, stopping the devices first.
+/// Ends the engine at app exit, stopping the devices, watched script folder, and matcher first.
 pub fn shutdown() {
+    watch::stop();
+    automatch::cancel_running();
     engine::shutdown();
 }
 
@@ -448,7 +534,7 @@ pub fn begin_load_file(state: &mut DesktopState, tx: &mut rune::Tx) {
     });
 }
 
-/// Opens or closes the list of funscript items in the library.
+/// Opens or closes the list of scripts in the invisible funscript pool.
 pub fn toggle_picker(state: &DesktopState) {
     let open = with_session(|s| {
         if s.picker.is_some() {
@@ -468,20 +554,220 @@ pub fn toggle_picker(state: &DesktopState) {
     let wake = state.waker.clone();
     std::thread::spawn(move || {
         let list =
-            search_picker_scripts_excluding_locked(&lib.db_path, "", PICKER_LIMIT, &locked_folders);
+            search_picker_entries_excluding_locked(&lib.db_path, "", PICKER_LIMIT, &locked_folders);
         push(Event::Picker(list), wake);
     });
 }
 
-/// Chooses a funscript item of the library for the current video.
-pub fn pick_library_script(state: &mut DesktopState, script: LibraryScript) {
+/// Chooses a funscript from the script pool (or legacy library item) for the current video.
+pub fn pick_script_entry(state: &mut DesktopState, entry: PickerEntry) {
     with_session(|s| s.picker = None);
-    spawn_link_write(state, move |lib, item| {
-        lib.set_funscript_target(
-            item,
-            &LinkTarget::Library(script.id),
-            &format!("{}.funscript", script.name),
-        )
+    match entry {
+        PickerEntry::Pool(pool_item) => {
+            let display = format!("{}.funscript", pool_item.original_name);
+            let target = LinkTarget::Pool(pool_item.hash);
+            spawn_link_write(state, move |lib, item| {
+                lib.set_funscript_target(item, &target, &display)
+            });
+        }
+        PickerEntry::Library(script) => {
+            spawn_link_write(state, move |lib, item| {
+                lib.set_funscript_target(
+                    item,
+                    &LinkTarget::Library(script.id),
+                    &format!("{}.funscript", script.name),
+                )
+            });
+        }
+    }
+}
+
+/// RunnerPanel action: pick `.funscript` or `.zip` files and ingest them into `funscript_pool`.
+pub fn begin_import_scripts(state: &mut DesktopState, tx: &mut rune::Tx) {
+    if state.reject_if_read_only("import funscripts") {
+        return;
+    }
+    if state.live_library.is_none() {
+        state.status_toast = Some("Open a Suzaku library first".to_string());
+        return;
+    }
+    let options = rune::FileDialogOptions {
+        title: "Import Funscripts or ZIP Packs".to_string(),
+        ..rune::FileDialogOptions::default()
+    }
+    .filter("Funscript / ZIP", &["funscript", "zip"]);
+    tx.open_files(options, |s: &mut DesktopState, result, _tx| match result {
+        Ok(Some(paths)) if !paths.is_empty() => spawn_pool_ingest(s, paths),
+        Ok(_) => {}
+        Err(_) => s.status_toast = Some("No file dialog is available on this system".to_string()),
+    });
+}
+
+/// RunnerPanel action: pick a folder of `.funscript` / `.zip` files and ingest them into `funscript_pool`.
+pub fn begin_import_script_folder(state: &mut DesktopState, tx: &mut rune::Tx) {
+    if state.reject_if_read_only("import funscripts") {
+        return;
+    }
+    if state.live_library.is_none() {
+        state.status_toast = Some("Open a Suzaku library first".to_string());
+        return;
+    }
+    let options = rune::FileDialogOptions {
+        title: "Import Funscript Folder".to_string(),
+        ..rune::FileDialogOptions::default()
+    };
+    tx.open_folder(options, |s: &mut DesktopState, result, _tx| match result {
+        Ok(Some(path)) => spawn_pool_ingest(s, vec![path]),
+        Ok(None) => {}
+        Err(_) => s.status_toast = Some("No folder dialog is available on this system".to_string()),
+    });
+}
+
+fn spawn_pool_ingest(state: &mut DesktopState, paths: Vec<PathBuf>) {
+    if state.reject_if_read_only("import funscripts") {
+        return;
+    }
+    let Some(lib) = state.live_library.clone() else {
+        return;
+    };
+    automatch::sync_runtime_state(
+        enabled(state) && !state.is_read_only(),
+        Some(lib.db_path.as_path()),
+    );
+    let wake = state.waker.clone();
+    std::thread::spawn(move || {
+        let report = pool::ingest_paths(&lib, &paths);
+        let msg = if report.scripts_added > 0 {
+            format!(
+                "Added {} funscript(s) to pool — matching…",
+                report.scripts_added
+            )
+        } else if report.scripts_existing > 0 {
+            format!("{} script(s) already in pool", report.scripts_existing)
+        } else if !report.errors.is_empty() {
+            format!("Could not import funscripts: {}", report.errors[0])
+        } else {
+            "No funscript files found".to_string()
+        };
+        push(Event::Notice(msg), wake.clone());
+        automatch::trigger_background_scan_if_active(lib, Vec::new(), wake);
+    });
+}
+
+/// RunnerPanel action: manually trigger a background scan & match pass.
+pub fn trigger_rescan(state: &mut DesktopState) {
+    if state.reject_if_read_only("scan and match funscripts") {
+        return;
+    }
+    let Some(lib) = state.live_library.clone() else {
+        state.status_toast = Some("Open a Suzaku library first".to_string());
+        return;
+    };
+    automatch::trigger_background_scan(lib, Vec::new(), state.waker.clone());
+}
+
+/// RunnerPanel action: choose a Watched Script Folder.
+pub fn pick_watch_folder(_state: &mut DesktopState, tx: &mut rune::Tx) {
+    let options = rune::FileDialogOptions {
+        title: "Choose Watched Funscript Folder".to_string(),
+        ..rune::FileDialogOptions::default()
+    };
+    tx.open_folder(options, |s: &mut DesktopState, result, _tx| match result {
+        Ok(Some(path)) => {
+            if let Some(lib) = s.live_library.as_ref()
+                && (crate::auto_import::paths_overlap(&path, lib.data_dir())
+                    || lib
+                        .library_root
+                        .as_deref()
+                        .is_some_and(|root| crate::auto_import::paths_overlap(&path, root)))
+            {
+                s.status_toast =
+                    Some("Watched script folder must be outside the Suzaku library.".to_string());
+                return;
+            }
+            let mut next = settings::get();
+            next.watch_folder = path.to_string_lossy().into_owned();
+            settings::set(next);
+            watch::sync(
+                enabled(s),
+                s.is_read_only(),
+                s.live_library.as_ref(),
+                s.waker.clone(),
+            );
+        }
+        Ok(None) => {}
+        Err(_) => s.status_toast = Some("No folder dialog is available on this system".to_string()),
+    });
+}
+
+/// RunnerPanel action: clear the Watched Script Folder.
+pub fn clear_watch_folder(state: &mut DesktopState) {
+    let mut next = settings::get();
+    next.watch_folder.clear();
+    settings::set(next);
+    watch::stop();
+    let _ = state;
+}
+
+/// RunnerPanel action: toggle `remove_source_after_import`.
+pub fn toggle_remove_source_after_import(state: &mut DesktopState) {
+    let mut next = settings::get();
+    next.remove_source_after_import = !next.remove_source_after_import;
+    settings::set(next);
+    watch::sync(
+        enabled(state),
+        state.is_read_only(),
+        state.live_library.as_ref(),
+        state.waker.clone(),
+    );
+}
+
+/// RunnerPanel action: apply a queued review proposal.
+pub fn apply_review(state: &mut DesktopState, proposal_id: i64) {
+    if state.reject_if_read_only("apply funscript match") {
+        return;
+    }
+    let Some(lib) = state.live_library.clone() else {
+        return;
+    };
+    automatch::sync_runtime_state(
+        enabled(state) && !state.is_read_only(),
+        Some(lib.db_path.as_path()),
+    );
+    let expected_epoch = automatch::current_epoch();
+    let wake = state.waker.clone();
+    std::thread::spawn(
+        move || match automatch::apply_review_proposal(&lib, proposal_id) {
+            Ok(()) => {
+                automatch::refresh_stats(&lib, expected_epoch);
+                push(Event::Reload, wake.clone());
+                push(Event::Notice("Applied funscript match".to_string()), wake);
+            }
+            Err(e) => push(Event::Notice(format!("Could not apply match: {e}")), wake),
+        },
+    );
+}
+
+/// RunnerPanel action: dismiss a queued review proposal.
+pub fn dismiss_review(state: &mut DesktopState, proposal_id: i64) {
+    if state.reject_if_read_only("dismiss funscript proposal") {
+        return;
+    }
+    let Some(lib) = state.live_library.clone() else {
+        return;
+    };
+    automatch::sync_runtime_state(
+        enabled(state) && !state.is_read_only(),
+        Some(lib.db_path.as_path()),
+    );
+    let expected_epoch = automatch::current_epoch();
+    let wake = state.waker.clone();
+    std::thread::spawn(move || {
+        let _ = lib.delete_funscript_review_proposal(proposal_id);
+        automatch::refresh_stats(&lib, expected_epoch);
+        if let Some(w) = wake {
+            w();
+        }
     });
 }
 

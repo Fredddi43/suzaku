@@ -193,11 +193,19 @@ impl FfmpegVideoPipeline {
         }
     }
 
-    fn ffmpeg_command(&self) -> Command {
+    pub(crate) fn ffmpeg_command(&self) -> Command {
         let mut command = Command::new(&self.ffmpeg_program);
         command.stdin(Stdio::null());
         hide_console_window(&mut command);
         command
+    }
+
+    pub(crate) fn ffmpeg_program(&self) -> &OsStr {
+        &self.ffmpeg_program
+    }
+
+    pub(crate) fn spawn_error_pub(program: &OsStr, error: std::io::Error) -> PhoenixError {
+        Self::spawn_error(program, error)
     }
 
     /// Validates a caller-supplied seek timestamp in seconds (must be finite and non-negative).
@@ -702,7 +710,7 @@ fn kill_process_group(pid: u32) {
     }
 }
 
-fn terminate_child_tree(child: &mut std::process::Child) {
+pub(crate) fn terminate_child_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     kill_process_group(child.id());
     let _ = child.kill();

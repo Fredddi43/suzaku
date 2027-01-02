@@ -1142,6 +1142,7 @@ impl DesktopState {
         crate::viewer::edit::clear_grayscale_cache();
         crate::bookmark_preview::clear_cache();
         crate::funscript::ui::clear_standalone_preview_cache();
+        crate::funscript::automatch::clear_cached_state();
         self.comments = Default::default();
         self.filmstrip_revealed = None;
         self.detached_filmstrip_revealed = None;

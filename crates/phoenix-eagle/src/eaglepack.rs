@@ -870,9 +870,19 @@ fn is_thumbnail_sidecar(files: &[PathBuf], path: &Path) -> bool {
 }
 
 fn pick_payload_file(files: &[PathBuf], meta: &EagleItemMetadata) -> Option<PathBuf> {
+    let expect_funscript = meta.ext.eq_ignore_ascii_case("funscript");
     let payloads: Vec<&PathBuf> = files
         .iter()
-        .filter(|p| file_name_str(p) != Some("metadata.json") && !is_thumbnail_sidecar(files, p))
+        .filter(|p| {
+            let name = file_name_str(p);
+            name != Some("metadata.json")
+                && !is_thumbnail_sidecar(files, p)
+                && (expect_funscript
+                    || !p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("funscript")))
+        })
         .collect();
     if payloads.is_empty() {
         return None;

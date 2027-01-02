@@ -41,7 +41,7 @@ pub enum ExportKind {
 /// Finished background work, delivered through the aux inbox.
 pub enum TaskDone {
     Import {
-        report: ImportReport,
+        report: Box<ImportReport>,
         folder: Option<FolderId>,
     },
     Export {
@@ -2946,7 +2946,10 @@ impl DesktopState {
         let temp_root = std::env::temp_dir();
         self.run_busy_task("Importing pasted image…", move |lib, folder| {
             let report = import_png_via_temp(lib, &temp_root, &name, image.png(), folder);
-            TaskDone::Import { report, folder }
+            TaskDone::Import {
+                report: Box::new(report),
+                folder,
+            }
         });
     }
 
@@ -3014,7 +3017,10 @@ impl DesktopState {
                         progress_waker();
                     }
                 });
-            guard.finish(TaskDone::Import { report, folder });
+            guard.finish(TaskDone::Import {
+                report: Box::new(report),
+                folder,
+            });
         });
     }
 
@@ -3060,6 +3066,17 @@ impl DesktopState {
         let imported = report.imported.len();
         if imported > 0 {
             self.spawn_ocr_backfill_if_allowed();
+        }
+        if (imported > 0 || report.funscripts_ingested > 0)
+            && !self.is_read_only()
+            && crate::funscript::enabled(self)
+            && let Some(lib) = self.live_library.clone()
+        {
+            crate::funscript::automatch::trigger_background_scan(
+                lib,
+                report.imported.clone(),
+                self.waker.clone(),
+            );
         }
         // A manual import is one Undo step (its items go to the Trash, the folders it created
         // go when nothing else is in them). Watched-folder imports run in the background and
@@ -3185,6 +3202,12 @@ impl DesktopState {
                 parts.push(format!("{duplicates} already in the library"));
             }
         }
+        if report.funscripts_ingested > 0 && notices.allows(done_kind) {
+            parts.push(format!(
+                "Imported {} into funscript pool",
+                plural(report.funscripts_ingested, "funscript", "funscripts")
+            ));
+        }
         if !report.folders_created.is_empty() && notices.allows(done_kind) {
             parts.push(format!(
                 "{} created",
@@ -3202,11 +3225,17 @@ impl DesktopState {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
             parts.push(format!("{} failed ({name}: {reason})", report.failed.len()));
         }
-        let silenced =
-            (imported + duplicates > 0 || !report.pureref_imports.is_empty()) && parts.is_empty();
+        let silenced = (imported + duplicates + report.funscripts_ingested > 0
+            || !report.pureref_imports.is_empty())
+            && parts.is_empty();
         // A watched folder with nothing new is never worth a toast.
-        let nothing_new =
-            auto && imported + duplicates + report.failed.len() + report.pureref_imports.len() == 0;
+        let nothing_new = auto
+            && imported
+                + duplicates
+                + report.funscripts_ingested
+                + report.failed.len()
+                + report.pureref_imports.len()
+                == 0;
         if silenced || nothing_new {
             return;
         }
@@ -3414,7 +3443,7 @@ impl DesktopState {
         match done {
             TaskDone::Import { report, folder } => {
                 self.progress_cancellable = false;
-                self.finish_import(report, folder);
+                self.finish_import(*report, folder);
             }
             TaskDone::Export { message } | TaskDone::Aborted { message } => {
                 if self.auto_import.import_in_flight {

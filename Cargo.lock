@@ -2487,6 +2487,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "wuff",
  "zbus 6.8.0",
+ "zip",
  "zune-heic",
 ]
 

@@ -116,6 +116,11 @@ fn locate_dir_candidate(
         if name.eq_ignore_ascii_case(".DS_Store")
             || name.starts_with("._")
             || (eagle && name.eq_ignore_ascii_case("metadata.json"))
+            || (!ext.eq_ignore_ascii_case("funscript")
+                && file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("funscript")))
         {
             continue;
         }

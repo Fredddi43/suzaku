@@ -1,7 +1,7 @@
 use phoenix_core::{PhoenixError, Result};
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: u32 = 26;
+pub const SCHEMA_VERSION: u32 = 27;
 pub const MIGRATION_0001_INIT: &str = include_str!("../migrations/0001_init.sql");
 pub const MIGRATION_0002_SORT_INDEXES: &str = include_str!("../migrations/0002_sort_indexes.sql");
 pub const MIGRATION_0003_DELETED_ITEMS: &str = include_str!("../migrations/0003_deleted_items.sql");
@@ -39,6 +39,7 @@ const MIGRATION_0023_ITEM_OCR: &str = include_str!("../migrations/0023_item_ocr.
 const MIGRATION_0024_ITEM_OCR_PERF: &str = include_str!("../migrations/0024_item_ocr_perf.sql");
 const MIGRATION_0025_ITEM_GPS_EXIF: &str = include_str!("../migrations/0025_item_gps_exif.sql");
 const MIGRATION_0026_TAG_HIERARCHY: &str = include_str!("../migrations/0026_tag_hierarchy.sql");
+const MIGRATION_0027_FUNSCRIPT_POOL: &str = include_str!("../migrations/0027_funscript_pool.sql");
 pub const ITEMS_FTS_TRIGGERS: &str = include_str!("items_fts_triggers.sql");
 
 /// A failed or interrupted cache import can leave a partial catalog with
@@ -518,6 +519,13 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
 
     if current < 26 {
         apply_0026_tag_hierarchy(&tx)?;
+    }
+
+    if current < 27 {
+        tx.execute_batch(MIGRATION_0027_FUNSCRIPT_POOL)
+            .map_err(|e| {
+                PhoenixError::Storage(format!("apply migration 0027_funscript_pool: {e}"))
+            })?;
     }
 
     tx.execute(
@@ -1601,8 +1609,8 @@ mod tests {
             );
             let tx = conn.unchecked_transaction().expect("seed tx");
             // Seed enough rows that dropping the 5 redundant v13 item/palette indexes saves
-            // more pages than the fixed empty-schema pages added by later migrations (v15..v20).
-            for i in 1i64..=1000 {
+            // more pages than the fixed empty-schema pages added by later migrations (v15..v27).
+            for i in 1i64..=1500 {
                 tx.execute(
                     "INSERT INTO items (id, eagle_id, name, ext, kind, size_bytes, width, height, created_at_ms, modified_at_ms, rating, tags_text)
                      VALUES (?1, ?2, ?3, 'jpg', 'image', ?4, 100, 100, ?5, ?5, ?6, '')",
@@ -1646,11 +1654,11 @@ mod tests {
         let item_count: i64 = upgraded
             .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
             .expect("items preserved");
-        assert_eq!(item_count, 1000);
+        assert_eq!(item_count, 1500);
         let palette_count: i64 = upgraded
             .query_row("SELECT COUNT(*) FROM item_palettes", [], |r| r.get(0))
             .expect("palettes preserved");
-        assert_eq!(palette_count, 1000);
+        assert_eq!(palette_count, 1500);
 
         let pages_after_upgrade =
             crate::maintenance::page_count(&upgraded).expect("pages after upgrade");

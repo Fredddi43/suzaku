@@ -83,11 +83,26 @@ export function registerBuiltInPlugins(registry: PluginRegistry): BuiltInPluginH
       return { filename: file.filename, base64Data };
     },
     choose: async (title, choices) => native.choose(title, choices),
-    libraryScripts: async (item: ItemRef) => {
+    libraryScripts: async (_item: ItemRef) => {
       const client = session.client;
       if (!client) return [];
-      const rows = await client.items({ ext: "funscript", folderId: item.folderIds?.[0] ?? null, limit: 40 });
-      return rows.map(r => ({ id: r.id, name: r.name }));
+      try {
+        const raw = await client.requestJson("/api/funscript/pool", { timeoutMs: 30_000 });
+        const envelope = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+        const data = (envelope["status"] === "success" && envelope["data"] && typeof envelope["data"] === "object"
+          ? envelope["data"]
+          : envelope) as Record<string, unknown>;
+        const scripts = Array.isArray(data["scripts"]) ? data["scripts"] : [];
+        return scripts
+          .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
+          .map(entry => ({
+            id: typeof entry["id"] === "string" ? entry["id"] : "",
+            name: typeof entry["name"] === "string" ? entry["name"] : "",
+          }))
+          .filter(entry => entry.id.length > 0 && entry.name.length > 0);
+      } catch {
+        return [];
+      }
     },
   };
 

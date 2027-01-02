@@ -109,14 +109,20 @@ impl Asset {
 pub(super) struct Source {
     original: Asset,
     thumb: Option<Asset>,
+    funscripts: Vec<(Asset, Option<String>)>,
 }
 
 impl Source {
     pub fn inspect(data_dir: &Path, item: &DbItem) -> Result<Self> {
         let (payload, thumb) = upload_files(data_dir, item)?;
+        let funscripts = upload_funscripts(data_dir, item, &payload)?
+            .into_iter()
+            .map(|(path, axis)| Ok((Asset::inspect(path)?, axis)))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             original: Asset::inspect(payload)?,
             thumb: thumb.map(Asset::inspect).transpose()?,
+            funscripts,
         })
     }
 }
@@ -150,11 +156,21 @@ pub(super) fn stage(root: &Path, source: &Source, item: &DbItem, now: i64) -> Re
         }
         None => false,
     };
+    for (asset, axis) in &source.funscripts {
+        let dst_name = match axis {
+            Some(axis) => format!("{name}.{axis}.funscript"),
+            None => format!("{name}.funscript"),
+        };
+        copy_asset(&asset.path, &stage.join(dst_name))?;
+    }
     let meta = new_item_metadata(item, &name, thumb_ok, now);
     let bytes = json_bytes(&Value::Object(meta))?;
     write_atomic(&stage.join("metadata.json"), &bytes)?;
     source.original.verify()?;
     if let Some(asset) = &source.thumb {
+        asset.verify()?;
+    }
+    for (asset, _) in &source.funscripts {
         asset.verify()?;
     }
     Ok(Staged {
