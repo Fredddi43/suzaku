@@ -14,13 +14,12 @@ const storeInstaller = 'https://get.microsoft.com/installer/download/9NDL6WX7CZ6
 const storeListing = 'https://apps.microsoft.com/detail/9NDL6WX7CZ6B';
 const chromeListing = 'https://chromewebstore.google.com/detail/suzaku-clipper/fllbbkeecmpkjfdpfjkbaklhfclpebhn';
 
-test('downloads precede the screenshot on GitHub and the optional browser preview on Pages', () => {
+test('downloads come first on GitHub and right after the film on Pages', () => {
   const beforeScreenshot = readme.split('docs/screenshots/')[0];
   const hero = html.match(/<section class="hero"[\s\S]*?<\/section>/)[0];
   assert.match(hero, /id="hero-download" class="btn btn-primary [^"]+" href="#downloads"/);
-  assert.doesNotMatch(html.split('id="downloads"')[0], /href="#demo"|jump-demo/);
+  assert.ok(html.indexOf('id="film"') < html.indexOf('id="downloads"'));
   assert.ok(html.indexOf('id="downloads"') < html.indexOf('id="why-suzaku"'));
-  assert.match(html, /id="contribute"[\s\S]*<details id="demo" class="demo-section">/);
   const buttons = /<a href="([^"]+)"><img src="website\/assets\/install\/download-([a-z-]+)\.svg"/g;
   const top = [...beforeScreenshot.split('**Suzaku Clipper**')[0].matchAll(buttons)].map(([, href, name]) => [name, href]);
   const downloads = [...readme.split('## Downloads\n')[1].matchAll(buttons)].map(([, href, name]) => [name, href]);
@@ -36,8 +35,7 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
     assert.equal(url.origin, 'https://github.com');
     assert.match(url.pathname, new RegExp('^/Fredddi43/suzaku/releases/download/v(\\d+\\.\\d+\\.\\d+)/Suzaku-\\1' + extension + '$'));
   }
-  const cards = html.split('<div class="download-grid">')[1].split('<section class="package-options"')[0];
-  const more = html.split('<nav class="direct-downloads"')[1].split('</nav>')[0];
+  const list = html.split('<div class="download-list">')[1].split('<div class="downloads-end">')[0];
   for (const [name] of top) {
     const file = 'assets/install/download-' + name + '.svg';
     const badge = read('../' + file);
@@ -50,16 +48,15 @@ test('downloads precede the screenshot on GitHub and the optional browser previe
     const target = store
       ? 'href="' + direct[name] + '"'
       : 'data-release="' + platform + '" href="' + repo + '/releases"';
-    for (const [section, mark] of [[hero, icon], [cards, icon], [more, image]]) {
-      const anchors = section.match(/<a [^>]+>[\s\S]*?<\/a>/g).filter(link => link.includes(mark));
-      assert.equal(anchors.length, 1, name);
-      assert.ok(anchors[0].includes(target), anchors[0]);
-      if (name === 'app-store') assert.doesNotMatch(anchors[0], /in review/i);
-    }
+    const anchors = hero.match(/<a [^>]+>[\s\S]*?<\/a>/g).filter(link => link.includes(icon));
+    assert.equal(anchors.length, 1, name);
+    assert.ok(anchors[0].includes(target), anchors[0]);
+    assert.ok(list.includes(target), name);
   }
-  const extras = html.split('<div class="extra-downloads">')[1].split('</div>')[0];
-  assert.match(extras, /data-release="windows-portable"[^>]+>Windows portable ZIP/);
-  assert.match(extras, /data-release="linux-arm-appimage"[^>]+>Linux ARM64 AppImage/);
+  for (const platform of ['linux', 'linux-appimage', 'linux-deb', 'linux-flatpak', 'linux-cli', 'linux-arm',
+    'linux-arm-appimage', 'linux-arm-deb', 'linux-arm-flatpak', 'linux-arm-cli', 'windows-portable']) {
+    assert.ok(list.includes('data-release="' + platform + '" href="' + repo + '/releases"'), platform);
+  }
 });
 
 test('official stores lead each download group and precede the standalone files', () => {
@@ -69,14 +66,13 @@ test('official stores lead each download group and precede the standalone files'
     assert.match(row, /download-app-store\.svg" width="240"/);
     assert.equal(row.match(/<a /g).length, 2);
   }
-  for (const id of ['hero-platforms', 'direct-downloads']) {
-    const group = html.split('<nav class="' + id + '"')[1].split('</nav>')[0];
-    const first = group.split('data-release=')[0];
-    assert.ok(first.includes(storeInstaller));
-    assert.ok(first.includes('https://apps.apple.com/app/id6844010636'));
-  }
-  for (const id of ['microsoft-store-download', 'app-store-download']) {
-    assert.match(html, new RegExp('</h3>\\s*<a id="' + id + '"'));
+  const first = html.split('<nav class="hero-platforms"')[1].split('data-release=')[0];
+  assert.ok(first.includes(storeInstaller));
+  assert.ok(first.includes('https://apps.apple.com/app/id6844010636'));
+  for (const [row, id] of [['windows-downloads', 'microsoft-store-download'], ['ios-downloads', 'app-store-download']]) {
+    const files = html.split('id="' + row + '"')[1].split('</article>')[0];
+    assert.ok(files.includes('id="' + id + '"'));
+    assert.ok(files.indexOf('id="' + id + '"') < files.indexOf('data-release='));
   }
 });
 
@@ -116,7 +112,7 @@ test('Windows promotes Microsoft’s signed installer independently of the GitHu
   assert.equal(primary.replacement, listing);
   assert.equal(listing.href, storeInstaller);
   assert.equal(listing['aria-describedby'], 'download-detail');
-  assert.match(detail.textContent, /Microsoft-signed Store installer/);
+  assert.match(detail.textContent, /Signed by Microsoft/);
   assert.equal(all.hidden, false);
   // Microsoft’s official en-us dark badge, with LF line endings.
   assert.equal(createHash('sha256').update(read('../assets/install/download-microsoft-store.svg')).digest('hex'),
@@ -142,7 +138,7 @@ test('iOS recommends the App Store independently of the sideloaded IPA release',
   assert.equal(primary.replacement, listing);
   assert.equal(listing.href, 'https://apps.apple.com/app/id6844010636');
   assert.equal(listing['aria-describedby'], 'download-detail');
-  assert.match(detail.textContent, /\$3\.99.*Free IPA/);
+  assert.match(detail.textContent, /\$3\.99.*free as an IPA/);
   assert.equal(all.hidden, false);
   assert.doesNotMatch(suggestedDownload({ platform: 'Win32' })[2], /unsigned|unknown publisher/i);
 });
@@ -221,7 +217,7 @@ test('Clipper badges link directly to the published stores on Pages and GitHub',
   const listing = 'https://microsoftedge.microsoft.com/addons/detail/clmdefoepemipoogookdoacbpbpbcjid';
   const firefoxListing = 'https://addons.mozilla.org/en-US/firefox/addon/suzaku-clipper/';
   const clipper = html.split('<nav class="clipper-install-links"')[1].split('</nav>')[0];
-  assert.match(clipper, /Safari · iPhone &amp; iPad/);
+  assert.match(clipper, /Safari on iPhone and iPad/);
   for (const [group, prefix] of [
     [clipper, './'],
     [readme.split('**Suzaku Clipper**')[1].split('</p>')[0], 'website/'],
@@ -253,16 +249,14 @@ test('Clipper badges link directly to the published stores on Pages and GitHub',
   }
 });
 
-test('README badges reach the same named installer and local badge on Pages', () => {
+test('README badges reach the same named installer on Pages', () => {
   for (const name of ['feather', 'sidestore', 'altstore', 'obtainium']) {
     const svg = read('../assets/install/' + name + '.svg');
     assert.match(svg, /<title>Add to /);
     assert.doesNotMatch(svg, /<script|<image|<foreignObject|href=/i);
     assert.ok(readme.includes('href="' + site + '#' + name + '"><img src="website/assets/install/' + name + '.svg"'));
-    const tags = html.match(new RegExp('<a id="' + name + '"[^>]*>\\s*<img[^>]+>', 'g'));
+    const tags = html.match(new RegExp('<a id="' + name + '"[^>]*>Add to [^<]+</a>', 'g'));
     assert.equal(tags?.length, 1);
-    assert.ok(tags[0].includes('./assets/install/' + name + '.svg'));
-    assert.match(tags[0], /alt="Add to [^"]+"/);
     const url = new URL(tags[0].match(/href="([^"]+)"/)[1]);
     assert.equal(url.protocol, name + ':');
     if (name === 'obtainium') {
@@ -303,11 +297,11 @@ test('Windows visitors can choose an MSI or the portable ZIP', () => {
     ['Windows MSI', repo + '/releases/latest/download/suzaku-windows-x86_64.msi'],
     ['Portable ZIP', repo + '/releases/latest/download/suzaku-windows-x86_64.zip'],
   ]);
-  assert.match(html, /data-release="windows"[^>]*>\s*(?:<svg[^>]*>.*?<\/svg>\s*)?<span><strong>Windows MSI/);
+  assert.match(html, /data-release="windows"[^>]*>Windows MSI/);
   assert.match(html, /data-release="windows-portable"[^>]*>Windows portable ZIP/);
 });
 
-test('desktop badges open the setup file or guide on GitHub and matching panels on Pages', () => {
+test('desktop badges open the setup file or guide on GitHub and matching instructions on Pages', () => {
   const installers = {
     linux: 'docs/guides/getting-started.md#linux',
     homebrew: 'docs/guides/getting-started.md#homebrew',
@@ -326,8 +320,8 @@ test('desktop badges open the setup file or guide on GitHub and matching panels 
     } else {
       assert.equal(target, installers[id]);
     }
-    assert.ok(html.includes('href="#' + id + '"><img src="./assets/install/' + id + '.svg"'));
-    assert.equal(html.split('id="' + id + '" class="package-panel"').length, 2);
+    const block = id === 'linux' ? '<article id="linux" class="dl-row"' : '<details id="' + id + '" class="package"';
+    assert.equal(html.split(block).length, 2, id);
   }
   for (const command of [
     'brew tap fredddi43/suzaku ' + repo + '.git', 'brew install --cask fredddi43/suzaku/suzaku',

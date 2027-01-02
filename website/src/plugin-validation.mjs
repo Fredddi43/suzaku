@@ -3,7 +3,7 @@
  *
  * Single source of truth imported by both the Node.js plugin registry builder
  * (`scripts/build_plugin_registry.mjs`) and browser website modules
- * (`website/src/plugins-directory.mjs`, `website/src/demo-ui.mjs`).
+ * (`website/src/plugins-directory.mjs`).
  *
  * Zero Node-only dependencies so GitHub Pages serves it directly as an ES module.
  */

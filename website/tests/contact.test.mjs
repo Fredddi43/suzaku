@@ -7,9 +7,9 @@ const read = file => readFileSync(new URL(file, import.meta.url), 'utf8');
 const html = read('../index.html');
 const action = html.match(/<form id="contact-form"[^>]*action="([^"]+)"/)?.[1];
 
-test('plugin directory directly follows the hero links and Contact is reachable on every page', () => {
-  const hero = html.match(/<nav class="hero-platforms"[^>]*>([\s\S]*?)<\/nav>\s*<a class="hero-plugins" href="\.\/plugins\.html">/);
-  assert.equal(hero?.[1].match(/<a /g).length, 7);
+test('the hero links to the plugin directory and Contact is reachable on every page', () => {
+  const hero = html.match(/<section class="hero"[\s\S]*?<\/section>/)[0];
+  assert.ok(hero.includes('<a href="./plugins.html">Browse plugins</a>'));
   for (const [page, href] of [[html, '#contact'], [read('../plugins.html'), './index.html#contact'],
     [read('../privacy.html'), './index.html#contact']]) {
     for (const area of ['nav-links', 'mobile-nav-drawer', 'footer-links']) {
