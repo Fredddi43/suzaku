@@ -67,8 +67,8 @@ test('official stores lead each download group and precede the standalone files'
     assert.equal(row.match(/<a /g).length, 2);
   }
   const first = html.split('<nav class="hero-platforms"')[1].split('data-release=')[0];
-  assert.ok(first.includes(storeInstaller));
-  assert.ok(first.includes('https://apps.apple.com/app/id6844010636'));
+  const storeLinks = [...first.matchAll(/<a id="hero-[^"]*-store" href="([^"]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(storeLinks, [storeInstaller, 'https://apps.apple.com/app/id6844010636']);
   for (const [row, id] of [['windows-downloads', 'microsoft-store-download'], ['ios-downloads', 'app-store-download']]) {
     const files = html.split('id="' + row + '"')[1].split('</article>')[0];
     assert.ok(files.includes('id="' + id + '"'));
